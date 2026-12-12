@@ -6,9 +6,10 @@
 using SPHExampleGPU
 
 let
+    # Load inside the block so it can also run independently in the Julia editor.
+    drag_history = Base.include(@__MODULE__, joinpath(@__DIR__, "square_drag.jl"))
     SVector = SPHExampleGPU.SVector
     AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
-    h5open = SPHExampleGPU.ProduceHDFVTK.HDF5.h5open
     CSV = SPHExampleGPU.SimulationGeometry.CSV
 
     Dimensions = 2
@@ -166,108 +167,8 @@ let
         g = Float64(SimConstants.g), c₀ = Float64(SimConstants.c₀), δᵩ = Float64(SimConstants.δᵩ),
         BackgroundPressure = Float64(SimConstants.BackgroundPressure))
     k64 = SPHKernelInstance{Dimensions, Float64}(WendlandC2(); h = Float64(SimKernel.h))
-    drag_rows = NamedTuple[]
-    h5open(joinpath(SimMetaData.SaveLocation, "MovingSquare.vtkhdf"), "r") do file
-        root = haskey(file, "VTKHDF/Particles") ? file["VTKHDF/Particles"] : file["VTKHDF"]
-        times = read(root["Steps/Values"])
-        offsets = read(root["Steps/PointOffsets"])
-        counts = read(root["NumberOfPoints"])
-        for frame in eachindex(times)
-            cols = offsets[frame] + 1 : offsets[frame] + counts[frame]
-            pos = [SVector{2, Float64}(x[1], x[2]) for x in eachcol(root["Points"][:, cols])]
-            vel = [SVector{2, Float64}(v[1], v[2]) for v in eachcol(root["PointData/Velocity"][:, cols])]
-            rho = Float64.(root["PointData/Density"][cols])
-            prs = haskey(root, "PointData/Pressure") ? Float64.(root["PointData/Pressure"][cols]) : nothing
-            types = root["PointData/Type"][cols]
-            markers = root["PointData/GroupMarker"][cols]
-            fluid_cells = Dict{Tuple{Int, Int}, Vector{Int}}()
-            cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
-            for j in eachindex(types)
-                types[j] == Int(Fluid) && push!(get!(() -> Int[], fluid_cells, cell(pos[j])), j)
-            end
-            pf = zero(SVector{2, Float64})
-            vf = zero(pf)
-            # Reconstruct moving-square center for UpdatedMDBC tangential no-slip velocity mirroring.
-            mirror_tangent = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
-            bc_sum = zero(SVector{2, Float64})
-            bc_cnt = 0
-            if mirror_tangent
-                for i in eachindex(types)
-                    if markers[i] == Square.GroupMarker && types[i] == Int(Moving)
-                        bc_sum += pos[i]
-                        bc_cnt += 1
-                    end
-                end
-            end
-            bc_cur = bc_cnt > 0 ? bc_sum / bc_cnt : body_center
-            for i in eachindex(types)
-                (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
-                ix, iy = cell(pos[i])
-                pi = prs !== nothing ? prs[i] : EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
-                v_visc_i = vel[i]
-                if mirror_tangent
-                    rel = pos[i] - bc_cur
-                    gap = body_size / 2 - abs.(rel)
-                    off = SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-10) ?
-                        2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
-                    off_n = sqrt(sum(abs2, off))
-                    if off_n > 1e-12
-                        gp = pos[i] + off
-                        n_hat = off / off_n
-                        gix, giy = cell(gp)
-                        # 1st-order MLS ghost velocity matching UpdatedMDBC.updated_ghost_velocity (Shepard fallback)
-                        A = zero(SVector(0.0, 0.0, 0.0) * SVector(0.0, 0.0, 0.0)')
-                        b1 = zero(SVector{2, Float64})
-                        b2 = zero(SVector{2, Float64})
-                        b3 = zero(SVector{2, Float64})
-                        for cy in giy-1:giy+1, cx in gix-1:gix+1
-                            nbs = get(fluid_cells, (cx, cy), nothing)
-                            nbs === nothing && continue
-                            for j in nbs
-                                xij = gp - pos[j]
-                                d2g = sum(abs2, xij)
-                                0 < d2g < k64.H² || continue
-                                q = sqrt(d2g) * k64.h⁻¹
-                                Vj = c64.m₀ / rho[j]
-                                wg = Wᵢⱼ(k64, q) * Vj
-                                gW = ∇Wᵢⱼ(k64, q, xij) * Vj
-                                xji = -xij
-                                A += SVector(wg, gW[1], gW[2]) * SVector(1.0, xji[1], xji[2])'
-                                b1 += wg * vel[j]
-                                b2 += gW[1] * vel[j]
-                                b3 += gW[2] * vel[j]
-                            end
-                        end
-                        if A[1, 1] > 0.0
-                            b_vel = SVector(SVector(b1[1], b2[1], b3[1]), SVector(b1[2], b2[2], b3[2]))
-                            vg = SPHExampleGPU.GPUKernels.updated_ghost_velocity(A, b_vel, dx)
-                            dv_rel = vg - vel[i]
-                            dv_t = dv_rel - (dv_rel[1] * n_hat[1] + dv_rel[2] * n_hat[2]) * n_hat
-                            v_visc_i = vel[i] - dv_t
-                        end
-                    end
-                end
-                for cy in iy-1:iy+1, cx in ix-1:ix+1
-                    neighbors = get(fluid_cells, (cx, cy), nothing)
-                    neighbors === nothing && continue
-                    for j in neighbors
-                        sep = pos[i] - pos[j]
-                        d2 = sum(abs2, sep)
-                        0 < d2 < k64.H² || continue
-                        grad = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, sep)
-                        pj = prs !== nothing ? prs[j] : EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
-                        p_pair = use_isph ? (2.0 * pj) : (pi + pj)
-                        pf += -c64.m₀^2 * p_pair / (rho[i] * rho[j]) * grad
-                        visc, _ = compute_viscosity(SimViscosity, k64, c64, nothing, sep,
-                            v_visc_i - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
-                        vf += c64.m₀ * visc
-                    end
-                end
-            end
-            scale = -2.0 / (c64.ρ₀ * body_size[1])
-            push!(drag_rows, (; time = times[frame], cd_pressure = scale * pf[1], cd_viscous = scale * vf[1]))
-        end
-    end
+    drag_rows = Base.invokelatest(drag_history, joinpath(SimMetaData.SaveLocation, "MovingSquare.vtkhdf"),
+        c64, k64, SimViscosity, Square.GroupMarker, body_size, dx, use_isph, boundary_mode)
     n = round(Int, body_size[1] / dx)
     re_tag = lpad(string(reynolds), 3, '0')
     CSV.write(joinpath(SimMetaData.SaveLocation, "Re$(re_tag)_n$(lpad(string(n), 3, '0')).csv"), drag_rows)
