@@ -1180,7 +1180,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             save_dir = mktempdir()
             meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
                 SimulationName = "isph_buoyant_flt", SaveLocation = save_dir,
-                SimulationTime = 0.025, OutputTimes = 0.025,
+                SimulationTime = 0.02, OutputTimes = 0.02,
                 OutputVariables = ["Pressure", "Velocity", "Type"],
                 ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
                 GPUClipTimeStepToOutput = true,
@@ -1195,8 +1195,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     SimLogger = logger, SimParticles = sp, SimKernel = kernel,
                     SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
                     SimTimeStepping = ISPHTimeStepping(
-                        rtol = 1e-4, maxiter = 150, free_surface = true,
-                        boundary_pressure_bc = :adami, fixed_dt = 0.005,
+                        rtol = 1e-4, maxiter = 200, free_surface = true,
+                        free_surface_threshold = 0.85, density_invariant = true,
+                        boundary_pressure_bc = :adami, shifting_strength = 0.2, fixed_dt = 0.002,
                     ),
                 )
             end
@@ -1205,8 +1206,8 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             fs = res.final_state.floating
             @test fs !== nothing
             # Hydrodynamic upward buoyancy force must be recorded and exceed block weight (v_y > 0)
-            @test fs.load_force[1][2] > 0.0
-            @test fs.velocity[1][2] > 0.0
+            @test fs.load_force[1][2] > 50.0f0
+            @test fs.velocity[1][2] > 0.05f0
         end
     end
 
@@ -1221,7 +1222,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), g = zero(T), c₀ = T(10.0))
             V = SVector{D, T}
             # Physical wall surface at x_D = 0; 3 wall layers at -0.5, -1.5, -2.5 dx with reflected ghosts
-            nx = D == 2 ? 10 : 6
+            nx = D == 2 ? 10 : 7
             ny = D == 2 ? 6 : 6
             wall_pos = V[]; wall_gp = V[]; wall_gn = V[]
             fluid_pos = V[]
@@ -1246,8 +1247,8 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     end
                 end
             end
-            per = D == 2 ? PeriodicBoundary{2}(1, zero(T), T(nx) * dx) :
-                           PeriodicBox{3}((zero(T), zero(T), -T(10)), (T(nx) * dx, T(nx) * dx, T(10)))
+            per = D == 2 ? PeriodicBoundary{2, T}(1; min = zero(T), max = T(nx) * dx) :
+                           PeriodicBox{3, T}((zero(T), zero(T), -T(10)), (T(nx) * dx, T(nx) * dx, T(10)))
 
             # (a) Uniform tangential flow v_f = (1.5, 0[, 0]), stationary wall v_w = 0
             U_tan = V(ntuple(d -> d == 1 ? T(1.5) : zero(T), D))
@@ -1486,7 +1487,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     OutputVariables = ["Density", "Pressure", "Velocity", "Type"],
                     ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
                     GPUClipTimeStepToOutput = true,
-                    Periodicity = PeriodicBoundary{2}(1, 0.0, nx * dx),
+                    Periodicity = PeriodicBoundary{2}(1; min = 0.0, max = nx * dx),
                 )
                 consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
                 kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))

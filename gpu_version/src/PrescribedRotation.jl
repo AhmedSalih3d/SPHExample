@@ -6,8 +6,11 @@ using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
 using ..GPUCellGrid: thread_index, store_vel_rho!, update_cell_overflow!, block_update_cell_overflow!, VelRhoVelView
 using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
+import ..GPUKernels: prescribed_wall_acceleration, prescribed_ghost_offset, prescribed_surface_velocity, prepare_prescribed_mdbc!
 
 export RotationMotion, rotation_state, rotation_position
+
+const _PreparedRotation = NamedTuple{(:group_marker, :center, :times, :angles, :indices, :coefficients, :reference)}
 
 """
     RotationMotion(group_marker; times, angles, center = (0, 0))
@@ -189,6 +192,35 @@ function launch_rotation!(motion, position, velocity, types, groups, ids, step;
     @cuda threads=256 blocks=cld(n, 256) rotation_kernel!(position, velocity, types, groups,
         motion, step, pos_cells, cell_ids, grid, H, prepared ? coefficient_slot : 1, n,
         vel_rho, density, cell_overflow, overflow_slot)
+    return nothing
+end
+
+@inline function prescribed_wall_acceleration(motion::_PreparedRotation, group::Integer, coefficient_slot::Integer, position, zero_acc)
+    Int32(group) == Int32(motion.group_marker) || return zero_acc
+    @inbounds begin
+        omega = motion.coefficients[coefficient_slot][3]
+        r = SVector{2, Float64}(position) - motion.center
+        return typeof(zero_acc)(-(omega * omega) * r)
+    end
+end
+
+@inline function prescribed_ghost_offset(motion::_PreparedRotation, group::Integer, coefficient_slot::Integer, normal0::SVector{2, T}) where {T}
+    Int32(group) == Int32(motion.group_marker) || return normal0
+    @inbounds s, c, _ = motion.coefficients[coefficient_slot]
+    n0 = SVector{2, Float64}(normal0)
+    return SVector{2, T}(c * n0[1] - s * n0[2], s * n0[1] + c * n0[2])
+end
+
+@inline function prescribed_surface_velocity(motion::_PreparedRotation, group::Integer, coefficient_slot::Integer, normal0::SVector{2, T}, velocity::SVector{2, T}) where {T}
+    Int32(group) == Int32(motion.group_marker) || return velocity
+    @inbounds s, c, omega = motion.coefficients[coefficient_slot]
+    n0 = SVector{2, Float64}(normal0)
+    off = SVector{2, Float64}(c * n0[1] - s * n0[2], s * n0[1] + c * n0[2])
+    return velocity + SVector{2, T}(-0.5 * omega * off[2], 0.5 * omega * off[1])
+end
+
+function prepare_prescribed_mdbc!(motion::_PreparedRotation, step, fraction::Float64)
+    @cuda threads=1 blocks=1 rotation_coefficients_kernel!(motion, step, fraction)
     return nothing
 end
 

@@ -602,6 +602,30 @@ end
     end
 end
 
+@inline _zero_mls_matrix(::Val{2}, ::Type{T}) where {T} = zero(SMatrix{3, 3, T})
+@inline _zero_mls_matrix(::Val{3}, ::Type{T}) where {T} = zero(SMatrix{4, 4, T})
+
+@inline _zero_b_vel(::Val{2}, ::Type{T}) where {T} =
+    SVector{2, SVector{3, T}}(zero(SVector{3, T}), zero(SVector{3, T}))
+@inline _zero_b_vel(::Val{3}, ::Type{T}) where {T} =
+    SVector{3, SVector{4, T}}(zero(SVector{4, T}), zero(SVector{4, T}), zero(SVector{4, T}))
+
+@inline _mls_col(vw::T, vgW::SVector{2, T}) where {T} = @inbounds SVector{3, T}(vw, vgW[1], vgW[2])
+@inline _mls_col(vw::T, vgW::SVector{3, T}) where {T} = @inbounds SVector{4, T}(vw, vgW[1], vgW[2], vgW[3])
+
+@inline _mls_row(xij::SVector{2, T}) where {T} = @inbounds SVector{3, T}(one(T), -xij[1], -xij[2])
+@inline _mls_row(xij::SVector{3, T}) where {T} = @inbounds SVector{4, T}(one(T), -xij[1], -xij[2], -xij[3])
+
+@inline function _accum_b_vel(b_vel::SVector{2, SVector{3, T}}, first_col::SVector{3, T}, vj::SVector{2, T}) where {T}
+    @inbounds return SVector{2, SVector{3, T}}(b_vel[1] + first_col * vj[1], b_vel[2] + first_col * vj[2])
+end
+@inline function _accum_b_vel(b_vel::SVector{3, SVector{4, T}}, first_col::SVector{4, T}, vj::SVector{3, T}) where {T}
+    @inbounds return SVector{3, SVector{4, T}}(b_vel[1] + first_col * vj[1], b_vel[2] + first_col * vj[2], b_vel[3] + first_col * vj[3])
+end
+
+@inline _mls_divergence(A::SMatrix{3, 3, T}) where {T} = @inbounds A[2, 2] + A[3, 3]
+@inline _mls_divergence(A::SMatrix{4, 4, T}) where {T} = @inbounds A[2, 2] + A[3, 3] + A[4, 4]
+
 # 1st-order MLS ghost-point velocity interpolation for ISPH UpdatedMDBC (mirrored
 # no-slip) and FreeSlipMDBC (zero tangential shear) viscous wall conditions,
 # matching UpdatedMDBC.jl without touching WCSPH Density/Pressure buffers.
@@ -659,9 +683,8 @@ function isph_mdbc_wall_velocity_kernel!(
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     vol0 = m0 / rho0
-    N = D + 1
-    A = zero(SMatrix{N, N, T})
-    b_vel = SVector{D, SVector{N, T}}(ntuple(_ -> zero(SVector{N, T}), Val(D)))
+    A = _zero_mls_matrix(Val(D), T)
+    b_vel = _zero_b_vel(Val(D), T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
         ok, sh = _periodic_shift(gp_q, H_p, per, img)
@@ -685,28 +708,24 @@ function isph_mdbc_wall_velocity_kernel!(
                 jlo = max(CellStart[first_cell] + Int32(1), fz_start)
                 jhi = CellStart[first_cell + (xhi - xlo) + Int32(1)]
                 for j in jlo:jhi
-                    Int32(ParticleType[j]) == Int32(Fluid) || continue
+                    if !Partitioned
+                        Int32(ParticleType[j]) == Int32(Fluid) || continue
+                    end
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     d2 <= SimKernel.H² || continue
                     dij = sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
-                    vw = vol0 * w
-                    first_col = SVector{N, T}(vw, (vol0 * gW)...)
-                    row_vec = SVector{N, T}(one(T), (-xij)...)
-                    A += first_col * row_vec'
-                    vj = Velocity[j]
-                    b_vel = SVector{D, SVector{N, T}}(ntuple(c -> b_vel[c] + first_col * vj[c], Val(D)))
+                    first_col = _mls_col(vol0 * w, vol0 * gW)
+                    A += first_col * _mls_row(xij)'
+                    b_vel = _accum_b_vel(b_vel, first_col, Velocity[j])
                 end
             end
         end
     end
     @inbounds begin
-        divergence = zero(T)
-        for k in 2:N
-            divergence += A[k, k]
-        end
+        divergence = _mls_divergence(A)
         active = isfinite(divergence) && divergence > zero(T) && A[1, 1] > zero(T)
         data.active[state_slot] = active
         raw_normal = (pti == Int32(Floating) || pti == Int32(Moving)) ? SVector{D, T}(gp - xi) : n0
@@ -3921,8 +3940,7 @@ function launch_isph_wall_velocity!(
     slot = Int32(prepared ? coefficient_slot : 1)
     mirror = mirror_wall_viscosity(boundary_mode)
     free_slip = free_slip_wall_viscosity(boundary_mode)
-    fm = _use_fastmath(fastmath, T)
-    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(nghost, threads) isph_mdbc_wall_velocity_kernel!(
+    @cuda always_inline=always_inline threads=threads blocks=cld(nghost, threads) isph_mdbc_wall_velocity_kernel!(
         boundary_data, Position, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
         GroupMarker, CellStart, grid, SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀),
         T(SimConstants.dx), prescribed_motion, slot, floating_state,
@@ -4276,9 +4294,8 @@ function launch_adami_wall_pressure!(
     slot = Int32(prepared ? coefficient_slot : 1)
     eff_step = (step === nothing && floating_state !== nothing) ? HostStep(zero(T), 0.0) : step
     grav = _gravity_vec(Val(D), T, T(SimConstants.g))
-    fm = _use_fastmath(fastmath, T)
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
-    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_n, threads) adami_wall_pressure_kernel!(
+    @cuda always_inline=always_inline threads=threads blocks=cld(launch_n, threads) adami_wall_pressure_kernel!(
         Pressure, Position, ParticleType, CellStart, CellID,
         partitioned ? n_fluid_dev : nothing, grid, SimKernel,
         T(SimConstants.ρ₀), grav, clamp_negative,
