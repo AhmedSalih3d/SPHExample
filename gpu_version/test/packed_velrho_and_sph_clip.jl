@@ -644,47 +644,6 @@ end
         @test r_net.diagnostics.cell_list_rebuilds < r_cum.diagnostics.cell_list_rebuilds
         @test r_skin.diagnostics.cell_list_rebuilds > r_net.diagnostics.cell_list_rebuilds
     end
-
-    @testset "GPUWorkspace reuse with packed VelRho4 and SphClip" begin
-        ws = GPUWorkspace()
-        function run_ws(pack_vr, sph_clip, skin)
-            mktempdir() do save
-                kw = dambreak_3d(Float32, save)
-                meta = kw.SimMetaData
-                meta.GPUCellSubdivision = 2
-                meta.GPUXCellSubdivision = 4
-                meta.GPUPackVelRho = pack_vr
-                meta.GPUSphericalRowClip = sph_clip
-                meta.GPURebuildSkin = skin
-                meta.GPUDoublePosition = true
-                meta.GPUAsyncOutput = false
-                meta.SimulationTime = 0.005
-                meta.OutputTimes = 0.005
-                host = AllocateDataStructures(kw.SimGeometry, meta)
-                logger = SimulationLogger(save)
-                try
-                    redirect_stdout(devnull) do
-                        RunSimulation(; kw..., SimParticles = host, SimLogger = logger, SimWorkspace = ws)
-                    end
-                finally
-                    close(logger.LoggerIo)
-                end
-                ord = sortperm(host.ID)
-                return copy(host.Position[ord]), copy(host.Density[ord])
-            end
-        end
-        p1, r1 = run_ws(true, true, 0.0)
-        p2, r2 = run_ws(true, true, 0.0)
-        @test ws.runs == 2 && ws.reuses == 1
-        @test p1 == p2 && r1 == r2
-        # A failed run clears cached workspace storage; re-prime before each signature check.
-        @test_throws ArgumentError run_ws(false, true, 0.0)
-        run_ws(true, true, 0.0)
-        @test_throws ArgumentError run_ws(true, false, 0.0)
-        run_ws(true, true, 0.0)
-        @test_throws ArgumentError run_ws(true, true, 0.04)
-        empty!(ws)
-    end
 end
 
 end # module

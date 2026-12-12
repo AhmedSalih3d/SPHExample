@@ -138,7 +138,7 @@ using LinearAlgebra
                     SimGeometry = cs.geom, SimMetaData = meta, SimConstants = cs.c,
                     SimKernel = cs.kern, SimLogger = logger, SimParticles = p,
                     SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
-                    SimTimeStepping = ts, SimWorkspace = workspace,
+                    SimTimeStepping = ts,
                 )
             end
             return p, res
@@ -187,7 +187,7 @@ using LinearAlgebra
         end
     end
 
-    @testset "SimpleMDBC and GPUWorkspace reuse with VelRhoP2D" begin
+    @testset "SimpleMDBC with VelRhoP2D" begin
         cs_mdbc = make_tank_2d(; dx = 0.04f0, with_ghosts = true)
         for bf in (true, false)
             p_ref, r_ref = run_case(cs_mdbc; bmode = SimpleMDBC, bf, pack_vrp = false, fuse_corrector = true)
@@ -199,15 +199,5 @@ using LinearAlgebra
             @test d.dv < 5f-4
             @test d.dr < 5f-3
         end
-
-        cs = make_tank_2d(; dx = 0.04f0)
-        ws = GPUWorkspace()
-        p1, r1 = run_case(cs; bf = false, pack_vrp = true, fuse_corrector = true, workspace = ws)
-        p2, r2 = run_case(cs; bf = false, pack_vrp = true, fuse_corrector = true, workspace = ws)
-        @test r1.performance.steps == r2.performance.steps
-        d_ws = max_diffs(p1, p2)
-        @test d_ws.dx == 0.0f0
-        @test d_ws.dv == 0.0f0
-        @test d_ws.dr == 0.0f0
     end
 end

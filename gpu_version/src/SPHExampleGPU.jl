@@ -175,7 +175,7 @@ module SPHExampleGPU
 
     using .SPHCellList
     export GPUParticles, GPUSupportArrays, MotionArrays, upload_particles, download_particles!,
-           RunSimulation, GPUWorkspace, SimulationLoop, position_type, uses_pos_cells
+           RunSimulation, SimulationLoop, position_type, uses_pos_cells
 
     using .GPUDualDevice
     export DualGPUConfig, dual_gpu_devices, benchmark_dual_gpu_link

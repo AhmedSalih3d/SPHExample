@@ -64,8 +64,8 @@ using StaticArrays
     @test sup_full.Pos4ₙ⁺ !== nothing
     @test sup_full.Positionₙ⁺ isa SPHExampleGPU.GPUCellGrid.Pos4PosView
 
-    # Bit-for-bit parity between GPUPackPosition = false and true (R=1, R=2+SphClip, ExportGridCells, GPUWorkspace)
-    function run_pos4_case(pack_pos::Bool; R::Int = 1, export_grid::Bool = false, workspace = nothing)
+    # Bit-for-bit parity between GPUPackPosition = false and true (R=1, R=2+SphClip, ExportGridCells)
+    function run_pos4_case(pack_pos::Bool; R::Int = 1, export_grid::Bool = false)
         save = mktempdir()
         logger = SimulationLogger(save)
         try
@@ -88,7 +88,7 @@ using StaticArrays
                 SimGeometry = geom, SimMetaData = meta, SimConstants = constants,
                 SimKernel = kernel, SimLogger = logger, SimParticles = p,
                 SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
-                SimTimeStepping = SymplecticTimeStepping(), SimWorkspace = workspace,
+                SimTimeStepping = SymplecticTimeStepping(),
             )
             return (; res, pos = copy(p.Position), vel = copy(p.Velocity), rho = copy(p.Density))
         finally
@@ -109,13 +109,6 @@ using StaticArrays
         @test a.vel == b.vel
         @test a.rho == b.rho
     end
-
-    # GPUWorkspace reuse with GPUPackPosition = true
-    ws = GPUWorkspace()
-    w1 = run_pos4_case(true; R = 1, workspace = ws)
-    w2 = run_pos4_case(true; R = 1, workspace = ws)
-    @test ws.reuses == 1
-    @test w1.pos == w2.pos && w1.vel == w2.vel && w1.rho == w2.rho
 end
 
 @testset "Native rigid-body fast-path stack (3D & 2D)" begin

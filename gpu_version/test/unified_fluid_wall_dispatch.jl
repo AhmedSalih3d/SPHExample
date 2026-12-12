@@ -125,7 +125,7 @@ using LinearAlgebra
                     SimGeometry = cs.geom, SimMetaData = meta, SimConstants = cs.c,
                     SimKernel = cs.kern, SimLogger = logger, SimParticles = p,
                     SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
-                    SimTimeStepping = ts, SimWorkspace = workspace,
+                    SimTimeStepping = ts,
                 )
             end
             return p, res
@@ -192,7 +192,7 @@ using LinearAlgebra
         @test d_bf.dr_f < 5f-2
     end
 
-    @testset "SimpleMDBC and GPUWorkspace reuse with unified dispatch" begin
+    @testset "SimpleMDBC with unified dispatch" begin
         cs_mdbc = make_tank_2d(; dx = 0.04f0, with_ghosts = true)
         p_ref, r_ref = run_case(cs_mdbc; bmode = SimpleMDBC, bf = false, partitioned = false, fuse_corrector = true)
         p_uni, r_uni = run_case(cs_mdbc; bmode = SimpleMDBC, bf = false, partitioned = true,  fuse_corrector = true)
@@ -207,18 +207,6 @@ using LinearAlgebra
         p_mdbc_bf, r_mdbc_bf = run_case(cs_mdbc; bmode = SimpleMDBC, bf = true, partitioned = true, fuse_corrector = true)
         @test r_mdbc_bf.configuration.effective.boundary_forces
         @test maximum(norm(p_mdbc_bf.Acceleration[i]) for i in eachindex(p_mdbc_bf.ID) if p_mdbc_bf.Type[i] == Fixed) > 0.0f0
-
-        # GPUWorkspace reuse across two runs
-        cs = make_tank_2d(; dx = 0.04f0)
-        ws = GPUWorkspace()
-        p1, r1 = run_case(cs; bf = false, partitioned = true, fuse_corrector = true, workspace = ws)
-        p2, r2 = run_case(cs; bf = false, partitioned = true, fuse_corrector = true, workspace = ws)
-        @test r1.performance.steps == r2.performance.steps
-        d_ws = max_diffs(p1, p2)
-        @test d_ws.dx_f == 0.0f0
-        @test d_ws.dv_f == 0.0f0
-        @test d_ws.dr_f == 0.0f0
-        @test d_ws.dr_w == 0.0f0
     end
 
     @testset "3D WallRowMask (R=1 UInt16, R=2 UInt32), PTX cleanliness, and 3D parity" begin

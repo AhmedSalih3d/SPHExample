@@ -63,15 +63,7 @@ The aim is to identify which changes help this PC and which workloads benefit.
    free-surface motion and relevant forces/measurements, including difficult
    wall and floating-body cases. Record tolerances before evaluating results.
 
-9. **Extend workspace reuse.** Use `GPUWorkspace()` for supported same-shape
-   sweeps, supplying fresh particles and metadata to every run. Next investigate
-   reusable output staging and auxiliary storage, with explicit compatibility
-   and ownership checks. Drain old work, restore input order, rebuild boundary
-   maps and invalidate graph dependencies before reuse. Include failure,
-   interruption and fixed-grid reset tests. Report setup/allocation benefits
-   separately from timestep throughput and allocator reservations.
-
-10. **Reduce output overhead.** Measure file writing, device downloads, pinned
+9. **Reduce output overhead.** Measure file writing, device downloads, pinned
     staging and queue backpressure separately. Tune asynchronous queue budgets
     while tracking host/device memory and peak live frames. Download only the
     requested fields and choose an output cadence that meets measurement needs.
@@ -102,12 +94,6 @@ counter is not a peak-VRAM measurement, and auxiliary-buffer savings are not
 whole-solver memory savings.
 
 ## Current evidence and next step
-
-The [workspace measurements](workspace_reuse.md) used a 51-particle synthetic
-case on this PC. Requested CUDA allocation bytes fell from 31,100 to 364 per run;
-the median paired upload/setup ratio was 1.687. The complete-run ratio was 1.006
-with a middle-half interval of 0.988 to 1.075. This supports setup/allocation reuse;
-it does not establish improved pair throughput or a complete-solver speedup.
 
 Start with profiling one representative 2D and one representative 3D case.
 Choose the next experiment from their measured dominant costs, then retain only

@@ -297,7 +297,7 @@ using LinearAlgebra
             end
         end
 
-        @testset "End-to-end 2D Symplectic, SingleNeighbor, Acceleration output, and GPUWorkspace reuse" begin
+        @testset "End-to-end 2D Symplectic, SingleNeighbor, and Acceleration output" begin
             T = Float32
             consts = SimulationConstants{T}(dx = 0.02, c₀ = 42.48576250492629, δᵩ = 0.1, CFL = 0.5)
             kern = SPHKernelInstance{2, T}(WendlandC2(); dx = consts.dx)
@@ -330,7 +330,6 @@ using LinearAlgebra
                 parts = AllocateDataStructures(geom, meta)
                 logger = SimulationLogger(dir)
                 res = RunSimulation(;
-                    SimWorkspace = workspace,
                     SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
                     SimKernel = kern, SimLogger = logger, SimParticles = parts,
                     SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
@@ -361,15 +360,6 @@ using LinearAlgebra
                 @test maximum(k -> norm(pb.Position[ib[k]] - ps.Position[is[k]]), eachindex(ib)) < 5e-4
                 @test maximum(k -> abs(pb.Density[ib[k]] - ps.Density[is[k]]), eachindex(ib)) < 0.05f0
             end
-
-            # GPUWorkspace reuse with GPUSymmetricInteractions = true
-            ws = GPUWorkspace()
-            r1 = run_case(true, SymplecticTimeStepping(); workspace = ws, sim_time = 0.05)
-            r2 = run_case(true, SymplecticTimeStepping(); workspace = ws, sim_time = 0.05)
-            @test r1.diagnostics.workspace_reused == false
-            @test r2.diagnostics.workspace_reused == true
-            @test ws.runs == 2 && ws.reuses == 1
-            empty!(ws)
         end
     end
 end

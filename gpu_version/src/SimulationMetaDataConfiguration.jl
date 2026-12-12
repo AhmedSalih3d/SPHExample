@@ -171,8 +171,8 @@ shifting modes (`NoShifting`, `PlanarShifting`, `ConsistentShifting`),
 `GPUTensileInstabilityControl`, `Periodicity` (translated and periodic images),
 prescribed motion/rotation (`SimMotion`, `SimRotation`, `MotionDetails`),
 2D/3D floating rigid bodies (with constraints and springs), `SimDamping`,
-`SimExternalForces`, `SimOpenBoundaries`, `SimDivergenceCleaning`, and
-`GPUWorkspace`. Uses running weighted-sum accumulators (`20` B/particle in 2D
+`SimExternalForces`, `SimOpenBoundaries`, and `SimDivergenceCleaning`.
+Uses running weighted-sum accumulators (`20` B/particle in 2D
 `Float32`, `28` B/particle in 3D `Float32`, `0` B when unused) and executes
 inside CUDA graph step batching.
 """

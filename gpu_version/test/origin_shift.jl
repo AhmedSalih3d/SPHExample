@@ -199,7 +199,7 @@ end
         res = RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = kw.SimConstants,
             SimKernel = kw.SimKernel, SimLogger = logger, SimParticles = host,
             SimViscosity = kw.SimViscosity, SimDensityDiffusion = kw.SimDensityDiffusion,
-            SimTimeStepping = kw.SimTimeStepping, ParticleNormalsPath = npath, SimWorkspace = ws)
+            SimTimeStepping = kw.SimTimeStepping, ParticleNormalsPath = npath)
         return res, dir
     end
 
@@ -239,15 +239,6 @@ end
         @test minimum(gpts[1, :]) > 49_990.0
         @test minimum(gpts[2, :]) > 119_990.0
     end
-
-    # Verify GPUWorkspace reuse with GPUOriginShift = true
-    ws = GPUWorkspace()
-    r1, _ = run_wedge_shifted(; origin_shift = true, ws)
-    r2, _ = run_wedge_shifted(; origin_shift = true, ws)
-    @test ws.runs == 2 && ws.reuses == 1
-    p1, v1, d1, _ = sort_by_id(r1.final_state.particles)
-    p2, v2, d2, _ = sort_by_id(r2.final_state.particles)
-    @test p1 == p2 && v1 == v2 && d1 == d2
 
     # 3D DamBreak shifted by (100_000, -80_000, 25_000) m
     offset3 = SVector{3, Float64}(100_000.0, -80_000.0, 25_000.0)

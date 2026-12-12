@@ -252,8 +252,8 @@ using StructArrays
             end
         end
 
-        # 5. Periodic domain + ConsistentShifting + GPUTensileInstabilityControl + DivergenceCleaning + ExternalForce + GPUWorkspace.
-        @testset "Periodic ConsistentShifting+TIC, DivergenceCleaning, ExternalForce, and GPUWorkspace" begin
+        # 5. Periodic domain + ConsistentShifting + GPUTensileInstabilityControl + DivergenceCleaning + ExternalForce.
+        @testset "Periodic ConsistentShifting+TIC, DivergenceCleaning, and ExternalForce" begin
             dx = 0.1
             c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 15.0, δᵩ = 0.1, CFL = 0.3)
             k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.3 * dx))
@@ -307,28 +307,6 @@ using StructArrays
                 end
                 @test all(isfinite, host.Density)
                 @test all(p -> all(isfinite, p), host.Position)
-            end
-
-            # GPUWorkspace reuse with RK4TimeStepping
-            mktempdir() do save
-                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
-                    SimulationName = "RK4WS", SaveLocation = save, SimulationTime = 0.02,
-                    OutputTimes = 0.02, OutputVariables = String[], ExportSingleVTKHDF = true,
-                    VisualizeInParaview = false, OpenLogFile = false,
-                )
-                host = AllocateDataStructures(geom, meta); logger = SimulationLogger(save)
-                ws = GPUWorkspace()
-                try
-                    redirect_stdout(devnull) do
-                        RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
-                            SimLogger = logger, SimParticles = host, SimViscosity = ArtificialViscosity(α = 0.02),
-                            SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = RK4TimeStepping(),
-                            SimWorkspace = ws)
-                    end
-                finally
-                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
-                end
-                @test all(isfinite, host.Density)
             end
         end
 

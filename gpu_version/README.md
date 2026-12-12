@@ -4144,7 +4144,7 @@ Setting `GPUSparseGrid = true` activates a **Sparse 2-Level Brick Grid** for 3D 
 
 - **Level 1 (coarse brick directory):** groups fine `(H/Rx, H/R, H/R)` subcells into power-of-two `4H × 2H × 2H` bricks (`Bx = nextpow(2, 4*Rx)`, `By = Bz = nextpow(2, 2*R)`, e.g. `16 × 4 × 4 = 256` subcells at `R = 2, Rx = 4` — `256×` smaller than the dense fine grid so it fits in GPU L1/L2 cache). Each directory entry packs the Morton-ordered brick ID (`bits 0..29`) together with per-brick `BRICK_FLUID_BIT` (`bit 30`) and `BRICK_WALL_BIT` (`bit 31` sign bit), allowing interior fluid threads to skip pure-fluid `WallCellStart` lookups in a single register test and wall/mDBC threads to skip pure-wall bricks without touching Level 2.
 - **Level 2 (compact Morton-ordered active brick pool):** allocates `CellStart`, `Counts`, and active brick coordinates only for occupied bricks, sorted on the GPU along a 3D Morton (Z-order) curve via a deterministic 8-bit LSB radix sort (`morton_radix_sort!`). Within each brick, x-subcells remain strictly contiguous and `Bx >= 4*Rx` keeps at least half of all subcells strictly interior with zero x-brick splits; when a row does cross a brick boundary, a fused center-first single-`while` loop transitions directly from the center brick to the side brick without per-piece warp barriers.
-- **Full solver integration:** works with partitioned and unpartitioned cell lists, `GPUSphericalRowClip`, `GPUNetDisplacementRebuild`, `GPUOriginShift`, `GPUDoublePosition` (`PosCell`), `GPUPackVelRho`, `GPUFusePredictor`, `SimpleMDBC` (including `GhostQueryCache`), `UpdatedMDBC`/`DBCPlus`, 3D floating bodies, `GPUFixedGrid`, `ExportGridCells`, `GPUWorkspace`, and CUDA graphs.
+- **Full solver integration:** works with partitioned and unpartitioned cell lists, `GPUSphericalRowClip`, `GPUNetDisplacementRebuild`, `GPUOriginShift`, `GPUDoublePosition` (`PosCell`), `GPUPackVelRho`, `GPUFusePredictor`, `SimpleMDBC` (including `GhostQueryCache`), `UpdatedMDBC`/`DBCPlus`, 3D floating bodies, `GPUFixedGrid`, `ExportGridCells`, and CUDA graphs.
 
 Paired warmed alternating timings and alias-aware live GPU buffer accounting (`gpu + support + cells`, excluding output staging, reductions and CUDA allocator pool) on an `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, `Float32` + `GPUOriginShift = true`, CUDA graphs, 3 rounds; `benchmark/sparse_brick_grid.jl`):
 
@@ -4568,58 +4568,6 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
       bit-exact on 2D `Floating + NoMDBC + Antuono + RK4`; gating out
       periodic/3D-cloned/`UpdatedMDBC`-floating RK4 fusion where register
       pressure regresses).
-
-### Reusing GPU workspaces for parameter sweeps
-
-Pass one `GPUWorkspace()` to successive same-shape runs:
-
-```julia
-function run_sweep(inputs)
-    workspace = GPUWorkspace()
-    results = [RunSimulation(; run..., SimWorkspace = workspace) for run in inputs]
-    empty!(workspace)
-    return results
-end
-```
-
-Each element of `inputs` is a named tuple of the usual `RunSimulation` keywords.
-Supply fresh initial host particles, fresh metadata (`TotalTime = Iteration = 0`),
-and a distinct output directory for each run. The workspace copies those initial
-values into its current device buffers, including after earlier runs reordered
-particles. Initial positions, density, velocity, physical constants, kernel
-spacing and output settings can change. Host layout, particle/ghost-owner counts,
-precision, kernel family, CUDA context, metadata mode types, allocation/grid
-settings and interaction launch geometry must match. Incompatible requests throw; `empty!(workspace)` permits a
-new shape. Failed/interrupted runs discard cached storage, so the next valid call
-allocates fresh buffers. Concurrent use is rejected.
-
-The initial supported scope is stationary fixed/fluid geometry, nonperiodic
-`NoMDBC` or `SimpleMDBC`, no shifting, and ordinary symplectic or single-neighbor
-stepping. Diagnostics, motion, floating bodies, variable resolution, external
-forces, damping, cleaning and stage/state callbacks are rejected. Particle,
-predictor/cache, reduction, pair-signal, timestep and grid/scan storage is reused.
-Output staging and empty motion/body structures remain per-run allocations.
-Each run resets device controls/counters and reconstructs
-grid occupancy and fixed-grid bounds, retaining provisioned buffer capacity.
-Graphs are recaptured with the new constants and pointers, then dropped before
-per-run auxiliary data goes out of scope. Result diagnostics retain the observed
-graph counts.
-
-`result.diagnostics.workspace_reused` reports whether storage was reused;
-`workspace.runs` and `workspace.reuses` count completed runs. Results retain their
-separate host particle arrays. `empty!` releases cached references; it does not
-force CUDA allocator reservations to return to the driver.
-
-```sh
-julia --project=. test/workspace_reuse.jl
-julia --project=. benchmark/workspace_reuse.jl
-```
-
-The benchmark alternates warmed fresh/reused runs, checks exact particle/output
-values and matching accepted work, and measures allocation bytes separately from
-unprofiled setup/full-run timings. See [measurement notes](benchmark/workspace_reuse.md).
-This targets setup and allocation churn, not neighbor-pair throughput; requested
-allocation bytes are not peak or reserved VRAM.
 
 ### Compact GPU buffers
 
@@ -5462,7 +5410,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
 - **Universal simulation support:** Works across uniform-resolution, two-level
   and nested `VariableResolution`, `PeriodicBoundary`, `PeriodicBox`,
   `DampingZone`/`DampingBox`/`DampingCylinder`/`UniformFlowZone`, `OpenBoundaries`,
-  `RK4TimeStepping`, `DualSPHysicsSymplectic`, `ISPHTimeStepping`, `GPUWorkspace`,
+  `RK4TimeStepping`, `DualSPHysicsSymplectic`, `ISPHTimeStepping`,
   micro-scale domains, slim `OutputVariables`, and all 11 SPHERIC validation cases.
 - **Matrix-free GPU Incompressible SPH (`ISPHTimeStepping`):** First-class
   `TimeSteppingMode` solving the Pressure Poisson Equation directly on

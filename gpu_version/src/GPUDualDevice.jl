@@ -3838,8 +3838,7 @@ function _validate_dual_gpu_run(SimDualGPU::DualGPUConfig, SimGeometry,
                                 SimMetaData::SimulationMetaData{D, T, SMode, KMode, BMode, LMode},
                                 SimParticles, SimTimeStepping, SimRigidBodyDynamics,
                                 SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
-                                SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
-                                SimWorkspace) where {D, T, SMode, KMode, BMode, LMode}
+                                SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion) where {D, T, SMode, KMode, BMode, LMode}
     D in (2, 3) || throw(ArgumentError("DualGPU requires 2D or 3D simulation, got D=$D"))
     SimTimeStepping isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping} ||
         throw(ArgumentError("DualGPU currently supports SymplecticTimeStepping and SingleNeighborTimeStepping; got $(typeof(SimTimeStepping))"))
@@ -3859,8 +3858,6 @@ function _validate_dual_gpu_run(SimDualGPU::DualGPUConfig, SimGeometry,
         throw(ArgumentError("DualGPU does not yet support floating or native rigid bodies"))
     SimRotation === nothing && SimMotion === nothing ||
         throw(ArgumentError("DualGPU currently supports MotionDetails on SPHGeometry, not SimRotation/SimMotion"))
-    SimWorkspace === nothing ||
-        throw(ArgumentError("DualGPU manages its own dual-device pools and does not use SimWorkspace"))
     SimDensityObserver === nothing ||
         throw(ArgumentError("DualGPU does not support SimDensityObserver"))
     SimStateSampling === nothing ||
@@ -3880,7 +3877,7 @@ function SPHCellList.run_dual_gpu(;
         SimMeasurements = nothing, SimExternalForces = nothing, SimRigidBodyDynamics = nothing,
         SimOpenBoundaries = nothing, SimDamping = nothing, SimDivergenceCleaning = nothing,
         SimDensityObserver = nothing, SimStateSampling = nothing, SimOutputClipTimes = nothing,
-        SimRotation = nothing, SimMotion = nothing, SimWorkspace = nothing,
+        SimRotation = nothing, SimMotion = nothing,
         ParaviewPressureRange = nothing, SimL2Policy = nothing,
         SimLiveViewer = nothing, SimRestart = nothing)
 
@@ -3893,7 +3890,7 @@ function SPHCellList.run_dual_gpu(;
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     _validate_dual_gpu_run(SimDualGPU, SimGeometry, SimMetaData, SimParticles, SimTimeStepping,
         SimRigidBodyDynamics, SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
-        SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion, SimWorkspace)
+        SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion)
 
     dev_info = _resolve_dual_devices(SimDualGPU)
     dev0, dev1 = dev_info.devs

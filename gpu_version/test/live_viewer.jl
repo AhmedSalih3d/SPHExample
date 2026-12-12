@@ -1370,7 +1370,7 @@ end
             @test isfile(static_path)
         end
 
-        @testset "OpenBoundaries (Frozen reserves), DualSPHysicsSymplectic, GPUWorkspace & Floating VTKHDF replay" begin
+        @testset "OpenBoundaries (Frozen reserves), DualSPHysicsSymplectic, & Floating VTKHDF replay" begin
             T = Float32
 
             # 1. OpenChannel with Frozen reserve particles -> finite non-exploding bounds
@@ -1451,24 +1451,7 @@ end
                 close(v_ds)
             end
 
-            # 3. GPUWorkspace reuse with SimLiveViewer
-            ws_gpu = GPUWorkspace()
-            v_ws = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
-            try
-                for run_idx in 1:2
-                    dir_w = mktempdir()
-                    kw_w = _make_tiny_box_case(2, dir_w; sim_time = 0.005, output_times = 0.005)
-                    kw_w.SimMetaData.ExportGridCells = false
-                    res_w = RunSimulation(; kw_w..., SimWorkspace = ws_gpu, SimLiveViewer = v_ws)
-                    @test res_w.termination_reason == :completed
-                end
-                @test ws_gpu.runs == 2
-                @test ws_gpu.reuses == 1
-            finally
-                close(v_ws)
-            end
-
-            # 4. FloatingBodies block extraction in VTKHDF replay
+            # 3. FloatingBodies block extraction in VTKHDF replay
             dir_fl = mktempdir()
             dx = T(0.02)
             consts_fl = SimulationConstants{T}(2; dx = dx, c₀ = T(30.0), CFL = T(0.2))

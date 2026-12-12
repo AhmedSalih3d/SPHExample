@@ -1,8 +1,0 @@
-round,particles,sound_speed,fresh_seconds,reused_seconds,fresh_setup_seconds,reused_setup_seconds,fresh_device_allocation_bytes,reused_device_allocation_bytes,steps,rebuilds,step_state_readbacks,graph_batches,direct_batches,fresh_grid_status_readbacks,reused_grid_status_readbacks,fresh_bbox_readbacks,reused_bbox_readbacks,fresh_grid_growths,reused_grid_growths,exact_state_and_output
-1,51,19.0,0.0192909,0.0196181,0.0010733,0.0007716,31100,364,36,1,4,9,0,0,0,0,0,1,0,true
-2,51,20.0,0.0192346,0.0191197,0.0009813,0.000759,31100,364,39,1,4,8,0,0,0,0,0,1,0,true
-3,51,21.0,0.0206443,0.0234804,0.000835,0.0011804,31100,364,42,1,4,6,0,0,0,0,0,1,0,true
-4,51,22.0,0.0206352,0.0187126,0.0009141,0.0005418,31100,364,42,1,4,8,0,0,0,0,0,1,0,true
-5,51,23.0,0.0200001,0.0201312,0.0012757,0.0006026,31100,364,45,1,4,7,0,0,0,0,0,1,0,true
-6,51,24.0,0.0221082,0.0204512,0.0013316,0.0006399,31100,364,48,1,4,4,0,0,0,0,0,1,0,true
-7,51,25.0,0.0188947,0.0176884,0.0009902,0.0005596,31100,364,48,1,4,6,0,0,0,0,0,1,0,true

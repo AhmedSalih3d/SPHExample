@@ -145,7 +145,6 @@ using LinearAlgebra
                 parts = AllocateDataStructures(geom, meta)
                 logger = SimulationLogger(dir)
                 res = RunSimulation(;
-                    SimWorkspace = workspace,
                     SimGeometry = geom, SimMetaData = meta, SimConstants = consts, SimKernel = kern,
                     SimLogger = logger, SimParticles = parts,
                     SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
@@ -178,15 +177,6 @@ using LinearAlgebra
                 @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 0.05f0
                 @test maximum(k -> norm(pb.Velocity[ib[k]] - pf.Velocity[if_[k]]), eachindex(ib)) < 5e-3
             end
-
-            # GPUWorkspace reuse with GPUFuseCorrector = true
-            ws = GPUWorkspace()
-            r1 = run_2d(true; workspace = ws, sim_time = 0.05)
-            r2 = run_2d(true; workspace = ws, sim_time = 0.05)
-            @test r1.diagnostics.workspace_reused == false
-            @test r2.diagnostics.workspace_reused == true
-            @test ws.runs == 2 && ws.reuses == 1
-            empty!(ws)
         end
 
         @testset "3D partitioned end-to-end parity (canonical VelRho4 + AccRate)" begin

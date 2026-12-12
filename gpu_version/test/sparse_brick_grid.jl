@@ -91,7 +91,7 @@ function run_sparse_bench_case(build, ::Type{T}; R = 2, Rx = 4, sparse = true,
         logger = SimulationLogger(save)
         res = try
             redirect_stdout(devnull) do
-                RunSimulation(; merge(kw, (; SimTimeStepping = scheme, SimWorkspace = workspace))...,
+                RunSimulation(; merge(kw, (; SimTimeStepping = scheme))...,
                     SimParticles = host, SimLogger = logger)
             end
         finally
@@ -385,7 +385,7 @@ end
         @test c3p.effective.sparse_grid == false
     end
 
-    @testset "Full 3D DamBreak DBC simulation: Sparse vs Dense parity (OriginShift, DoublePos, Partitioned/Unpartitioned, Cells download, GPUWorkspace)" begin
+    @testset "Full 3D DamBreak DBC simulation: Sparse vs Dense parity (OriginShift, DoublePos, Partitioned/Unpartitioned, Cells download)" begin
         case = find_bench_case("DamBreak3D_dp0.02")
         # 1) Default OriginShift Float32, R=2, Rx=4, SphClip=true, Partitioned=true, FusePredictor=true
         ref = run_sparse_bench_case(case.build, Float32; R = 2, Rx = 4, sparse = false, sim_time = 0.008)
@@ -417,13 +417,6 @@ end
         @test sp_up.cfg.partitioned_cell_list == false
         @test maximum(norm.(sp_up.pos .- ref_up.pos)) < 1e-5
         @test maximum(abs.(sp_up.rho .- ref_up.rho)) < 1e-2
-
-        # 4) GPUWorkspace sequential reuse with sparse grid
-        ws = GPUWorkspace()
-        r1 = run_sparse_bench_case(case.build, Float32; R = 2, Rx = 4, sparse = true, sim_time = 0.004, workspace = ws)
-        r2 = run_sparse_bench_case(case.build, Float32; R = 2, Rx = 4, sparse = true, sim_time = 0.004, workspace = ws)
-        @test ws.runs == 2 && ws.reuses == 1
-        @test r1.pos == r2.pos && r1.vel == r2.vel && r1.rho == r2.rho
     end
 
     @testset "3D SimpleMDBC (stationary GhostQueryCache), UpdatedMDBC (moving), and Floating parity" begin
