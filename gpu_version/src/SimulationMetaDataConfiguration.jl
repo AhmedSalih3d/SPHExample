@@ -225,7 +225,10 @@ viscosity models (`ZeroViscosity`, `Laminar`, `MonaghanGingold`,
 `SimMotion` / `SimRotation`, `GPUFloating` rigid bodies, `Periodicity`,
 `SimOpenBoundaries` (`OpenChannel` 2D/3D and `ImpingingJet` 2D with inlet
 injection/recycling, prescribed inlet velocity, Neumann inlet pressure, and
-Dirichlet outlet pressure `OutletPressure`), `SimMeasurements` (including direct
+Dirichlet outlet pressure `OutletPressure`), `StoreKernelOutput` (`Kernel` and
+`KernelGradient`), `GPUTimestepDiagnosticsEvery` (`<SimulationName>_Timestep.csv`
+with ISPH CFL limits and per-step PCG telemetry), `SimulationLogger` and
+`SimulationResult.diagnostics.pcg` telemetry, `SimMeasurements` (including direct
 PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 
 # Keywords
@@ -523,7 +526,11 @@ radius must fit inside the interval. Fixed boundaries remain stationary.
 criterion and stable particle ID every `N` output intervals in
 `<SimulationName>_Timestep.csv`. The default `0` disables diagnostics. Positive
 values retain integer IDs alongside the existing timestep reduction without
-changing its arithmetic. Sampling follows `OutputTimes` and works with `NoLog`.
+changing its arithmetic. Under `ISPHTimeStepping`, this works directly with the
+default `GPULegacyTimestep = false` and records convective, viscous, force and
+`max_dt` limits alongside the accepted step's PCG iterations, relative residual
+and free-surface particle count. Sampling follows `OutputTimes` and works with
+`NoLog`.
 
 `GPUCellSubdivision = R` subdivides the neighbor-search grid isotropically into
 cells of edge `H / R` per axis (`1` by default: edge `H` and `(2R+1)^(D-1)`

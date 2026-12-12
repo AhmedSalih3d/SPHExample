@@ -343,15 +343,49 @@ module SimulationLoggerConfiguration
     end
 
 
+    function _pcg_step_suffix(@nospecialize(pcg))
+        pcg === nothing && return ""
+        mean_it = Float64(pcg.mean_iterations)
+        mean_str = isfinite(mean_it) ? @sprintf("%.2f", mean_it) : "n/a"
+        max_res = Float64(pcg.max_residual)
+        res_str = isfinite(max_res) ? @sprintf("%.3e", max_res) : "n/a"
+        fs = Int(pcg.free_surface_particles)
+        return " | PCG mean_iter=$(mean_str), max_res=$(res_str), free_surface=$(fs)"
+    end
+
     """
-        step_log_line(SimLogger, SimMetaData, HourGlass) -> String
+        pcg_summary_line(pcg) -> String
+
+    Format a single-line run-wide ISPH PCG telemetry summary from a telemetry
+    named tuple (`solves`, `total_iterations`, `mean_iterations`,
+    `max_residual`, `free_surface_particles`, `mean_free_surface_particles`,
+    `max_free_surface_particles`).
+    """
+    function pcg_summary_line(@nospecialize(pcg))
+        solves = Int(pcg.solves)
+        total_it = Int(pcg.total_iterations)
+        mean_it = Float64(pcg.mean_iterations)
+        mean_str = isfinite(mean_it) ? @sprintf("%.2f", mean_it) : "n/a"
+        max_res = Float64(pcg.max_residual)
+        res_str = isfinite(max_res) ? @sprintf("%.3e", max_res) : "n/a"
+        fs_last = Int(pcg.free_surface_particles)
+        fs_mean = Float64(pcg.mean_free_surface_particles)
+        fs_mean_str = isfinite(fs_mean) ? @sprintf("%.1f", fs_mean) : "n/a"
+        fs_max = Int(pcg.max_free_surface_particles)
+        return "ISPH PCG telemetry: $(solves) solves, mean $(mean_str) iters/solve ($(total_it) total), max residual = $(res_str), free-surface particles = $(fs_last) (mean $(fs_mean_str), max $(fs_max))"
+    end
+
+    """
+        step_log_line(SimLogger, SimMetaData, HourGlass; pcg = nothing) -> String
 
     The log line of one output ("Part_0001 ..."), formatted from the current
     meta data and elapsed wall time from the run's monotonic clock. Formatting is separate from the
     emission (`log_line`). Progress is emitted by the simulation thread while
     the values belong to the current frame, independently of disk output.
+    When `pcg` is supplied (ISPH runs), interval PCG telemetry (mean iterations,
+    max residual, free-surface particle count) is appended.
     """
-    function step_log_line(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass)
+    function step_log_line(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass; @nospecialize(pcg = nothing))
         output_counter           = Int(SimMetaData.OutputIterationCounter)
         total_time               = Float64(SimMetaData.TotalTime)
         iteration                = Int(SimMetaData.Iteration)
@@ -378,7 +412,7 @@ module SimulationLoggerConfiguration
             ExpectedFinishTimeString = Dates.format(ExpectedFinishTime, _LOG_DATE_FORMAT)
         end
 
-        return Printf.format(
+        base = Printf.format(
             SimLogger.Format,
             PartNumber,
             PartTime,
@@ -388,6 +422,7 @@ module SimulationLoggerConfiguration
             TimePerPhysicalSecond,
             ExpectedFinishTimeString,
         )
+        return pcg === nothing ? base : base * _pcg_step_suffix(pcg)
     end
 
     """
@@ -404,22 +439,24 @@ module SimulationLoggerConfiguration
     end
 
     """
-        LogStep(SimLogger, SimMetaData, HourGlass)
+        LogStep(SimLogger, SimMetaData, HourGlass; pcg = nothing)
 
     Format and emit the log line of the current output (see `step_log_line`).
     """
-    LogStep(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass) = log_line(SimLogger, step_log_line(SimLogger, SimMetaData, HourGlass))
+    LogStep(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass; @nospecialize(pcg = nothing)) =
+        log_line(SimLogger, step_log_line(SimLogger, SimMetaData, HourGlass; pcg))
     
 
     """
-        LogFinal(logger, timer; status="finished")
+        LogFinal(logger, timer; status="finished", pcg=nothing)
 
     Print the simulation status, elapsed wall time and collected [`TimerOutput`]
     information when output is finalized.
     """
-    function LogFinal(SimLogger, HourGlass; status::String = "finished")
+    function LogFinal(SimLogger, HourGlass; status::String = "finished", @nospecialize(pcg = nothing))
         elapsed = elapsed_wall_time(SimLogger)
         with_logger(SimLogger.Logger) do
+            pcg === nothing || @info pcg_summary_line(pcg)
             # Get the current date and time
             current_time = now()
             # Format the current date and time

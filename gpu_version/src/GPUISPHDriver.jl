@@ -58,6 +58,7 @@ end
     isph_state::ISPHRuntimeState{D, T};
     open_boundary = nothing,
     logger = nothing,
+    diagnostics = nothing,
     sample_deadline::Float64 = Inf,
 ) where {D, T}
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
@@ -71,6 +72,11 @@ end
     has_open = open_boundary !== nothing
     open_cfg = has_open ? open_boundary.configuration : nothing
     boundary_forces = meta.GPUBoundaryForces
+    store_kernel = typeof(meta).parameters[4] === StoreKernelOutput
+    if store_kernel
+        require_particle_field(gpu, :Kernel)
+        require_particle_field(gpu, :KernelGradient)
+    end
     boundary_mode = typeof(meta).parameters[5]()
     use_visc_mirror = mirror_wall_viscosity(boundary_mode) || free_slip_wall_viscosity(boundary_mode)
     has_ghosts = !isempty(gpu.GhostIndex)
@@ -115,12 +121,22 @@ end
     do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
     use_adami = scheme.boundary_pressure_bc === :adami
     last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
+    has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
+    did_step = false
 
     while isph_state.time < stop_deadline
-        dt_base = GPUPPE.compute_isph_dt(
-            isph_state.ppe, gpu.Velocity, gpu.Acceleration, gpu.Type,
-            kernel, constants, viscosity, scheme; threads,
-        )
+        if has_dt_diag
+            dt_base, dt_info = GPUPPE.compute_isph_dt_with_diagnostics(
+                isph_state.ppe, diagnostics, gpu.Velocity, gpu.Acceleration, gpu.Type, gpu.ID,
+                kernel, constants, viscosity, scheme; threads,
+            )
+        else
+            dt_base = GPUPPE.compute_isph_dt(
+                isph_state.ppe, gpu.Velocity, gpu.Acceleration, gpu.Type,
+                kernel, constants, viscosity, scheme; threads,
+            )
+            dt_info = nothing
+        end
         rem = stop_deadline - isph_state.time
         dt = (meta.GPUClipTimeStepToOutput || sample_deadline < frame_deadline) ? min(dt_base, rem) : dt_base
         if dt <= 0.0
@@ -394,6 +410,20 @@ end
         meta.TotalTime = isph_state.time
         meta.CurrentTimeStep = dt_T
         meta.Iteration += 1
+        did_step = true
+        if has_dt_diag
+            clipped = dt < dt_base * (1.0 - 1e-12)
+            crit = clipped ? :output : dt_info.criterion
+            has_p = !clipped && dt_info.has_particle
+            GPUPPE.record_isph_timestep_diagnostic!(
+                diagnostics, Int(meta.Iteration), t_cur, dt, crit,
+                dt_info.particle_id, has_p,
+                dt_info.dt_conv, dt_info.dt_visc, dt_info.dt_force, dt_info.dt_max,
+                isph_state.ppe.last_pcg_iters,
+                isph_state.ppe.last_rel_res,
+                isph_state.ppe.last_free_surface_count,
+            )
+        end
         state.graph_batches = isph_state.ppe.graph_batches
         state.direct_batches = isph_state.ppe.direct_batches
         state.graph_capture_failures = isph_state.ppe.graph_capture_failures
@@ -402,6 +432,19 @@ end
             isph_state.time = stop_deadline
             meta.TotalTime = stop_deadline
             break
+        end
+    end
+
+    if store_kernel && did_step
+        @timeit HourGlass "05 ISPH Kernel Output" begin
+            GPUPPE.launch_isph_kernel_output!(
+                gpu.Kernel, gpu.KernelGradient, gpu.Position, gpu.Type,
+                cl.CellStart, cl.grid_dev, kernel;
+                periodicity = per,
+                WallCellStart = cl.partitioned ? cl.WallCellStart : nothing,
+                always_inline,
+                threads,
+            )
         end
     end
 

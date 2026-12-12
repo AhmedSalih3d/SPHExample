@@ -1926,5 +1926,527 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test sqrt(mean(abs2, p1.Pressure[o1[k]] - p2.Pressure[o2[k]] for k in fl)) < 15.0
         end
     end
+
+    @testset "ISPH Diagnostics & Output Polish (StoreKernelOutput, _Timestep.csv, PCG telemetry)" begin
+        function brute_kernel_sums(pos::Vector{SVector{D, TP}}, ptype, kernel::SPHKernelInstance{<:Any, D, T};
+                                   periodicity = nothing) where {D, T, TP}
+            n = length(pos)
+            wsum = zeros(T, n)
+            gwsum = zeros(SVector{D, T}, n)
+            shifts = if periodicity === nothing
+                [zero(SVector{D, TP})]
+            elseif periodicity isa PeriodicBox{3}
+                L = periodicity.lengths
+                [SVector{3, TP}(ox * L[1], oy * L[2], oz * L[3]) for oz in -1:1, oy in -1:1, ox in -1:1] |> vec
+            elseif periodicity isa PeriodicBox{2}
+                L = periodicity.lengths
+                [SVector{2, TP}(ox * L[1], oy * L[2]) for oy in -1:1, ox in -1:1] |> vec
+            else
+                tr = SVector{D, TP}(periodicity.translation)
+                [zero(SVector{D, TP}), -tr, tr]
+            end
+            for i in 1:n
+                ptype[i] == Frozen && continue
+                xi = pos[i]
+                wi = zero(T)
+                gwi = zero(SVector{D, T})
+                for sh in shifts
+                    xq = xi + sh
+                    same_img = iszero(sh)
+                    for j in 1:n
+                        (same_img && j == i) && continue
+                        ptype[j] == Frozen && continue
+                        xij = SVector{D, T}(xq - pos[j])
+                        d2 = sum(abs2, xij)
+                        (zero(T) < d2 < kernel.H²) || continue
+                        dij = sqrt(d2)
+                        q = dij * kernel.h⁻¹
+                        wi += Wᵢⱼ(kernel, q)
+                        gwi += ∇Wᵢⱼ(kernel, q, xij, dij)
+                    end
+                end
+                wsum[i] = wi
+                gwsum[i] = gwi
+            end
+            return wsum, gwsum
+        end
+
+        @testset "StoreKernelOutput in 2D Float32 (origin-shifted, partitioned, shifting, VTKHDF) & trajectory invariance" begin
+            dx = 0.05
+            h = 1.5 * dx
+            nx, ny = 8, 6
+            # Offset domain away from origin to exercise GPUOriginShift = true
+            offset = SVector(10.0, 20.0)
+            walls = SVector{2, Float64}[]
+            fluid = SVector{2, Float64}[]
+            for j in -2:(ny + 1), i in -2:(nx + 1)
+                p = offset + SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            scheme = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 150, free_surface = true,
+                boundary_pressure_bc = :adami, shifting_strength = 0.3, fixed_dt = 0.005,
+            )
+
+            function run_kmode(::Type{KMode}) where {KMode}
+                dir = mktempdir()
+                out_vars = KMode === StoreKernelOutput ?
+                    ["Pressure", "Velocity", "Kernel", "KernelGradient", "Type"] :
+                    ["Pressure", "Velocity", "Type"]
+                meta = SimulationMetaData{2, Float32, NoShifting, KMode, NoMDBC, NoLog}(
+                    SimulationName = "isph_kout", SaveLocation = dir,
+                    SimulationTime = 0.015, OutputTimes = 0.015,
+                    OutputVariables = out_vars, ExportSingleVTKHDF = true,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUClipTimeStepToOutput = true, GPUCompactBuffers = true,
+                    GPUOriginShift = true, GPUPartitionedCellList = true,
+                    TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = Laminar(ν₀ = 0.01),
+                            SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                vtk = joinpath(dir, "isph_kout.vtkhdf")
+                vtk_k, vtk_kg = if KMode === StoreKernelOutput
+                    h5open(vtk, "r") do f
+                        root = haskey(f, "VTKHDF/Particles") ? f["VTKHDF/Particles"] : f["VTKHDF"]
+                        n_last = Int(read(root["NumberOfPoints"])[end])
+                        off = Int(read(root["Steps/PointOffsets"])[end])
+                        cols = (off + 1):(off + n_last)
+                        (read(root["PointData/Kernel"])[cols], read(root["PointData/KernelGradient"])[:, cols])
+                    end
+                else
+                    (Float32[], zeros(Float32, 3, 0))
+                end
+                return (; res, sp, vtk_k, vtk_kg)
+            end
+
+            ref = run_kmode(NoKernelOutput)
+            krun = run_kmode(StoreKernelOutput)
+            @test !hasproperty(ref.sp, :Kernel)
+            @test hasproperty(krun.sp, :Kernel) && hasproperty(krun.sp, :KernelGradient)
+
+            # Bitwise trajectory & rebuild invariance
+            o_ref = sortperm(ref.sp.ID)
+            o_k = sortperm(krun.sp.ID)
+            @test krun.res.final_state.iteration == ref.res.final_state.iteration
+            @test krun.res.diagnostics.cell_list_rebuilds == ref.res.diagnostics.cell_list_rebuilds
+            @test krun.sp.Position[o_k] == ref.sp.Position[o_ref]
+            @test krun.sp.Velocity[o_k] == ref.sp.Velocity[o_ref]
+            @test krun.sp.Pressure[o_k] == ref.sp.Pressure[o_ref]
+
+            # Exact agreement with brute-force sums at final positions (both host and VTKHDF)
+            w_exp, gw_exp = brute_kernel_sums(krun.sp.Position, krun.sp.Type, kernel)
+            @test maximum(abs.(krun.sp.Kernel .- w_exp)) < 1e-3
+            @test maximum(norm.(krun.sp.KernelGradient .- gw_exp)) < 2e-2
+            @test all(>(0.0f0), krun.sp.Kernel)
+            @test krun.vtk_k == krun.sp.Kernel
+            for i in eachindex(krun.sp.KernelGradient)
+                @test krun.vtk_kg[1, i] == krun.sp.KernelGradient[i][1]
+                @test krun.vtk_kg[2, i] == krun.sp.KernelGradient[i][2]
+                @test krun.vtk_kg[3, i] == 0.0f0
+            end
+        end
+
+        @testset "StoreKernelOutput in 3D Float64 PeriodicBox + Frozen particle zeroing" begin
+            dx = 0.25
+            h = 1.5 * dx
+            nx = 7
+            L = nx * dx
+            fluid = [SVector((i + 0.5) * dx, (j + 0.5) * dx, (k + 0.5) * dx)
+                     for k in 0:(nx - 1), j in 0:(nx - 1), i in 0:(nx - 1)] |> vec
+            per = PeriodicBox{3}((0.0, 0.0, 0.0), (L, L, L))
+            geoms = [SPHGeometry{3, Float64}(fluid; Density = 1000.0, GroupMarker = 1, Type = Fluid)]
+            dir = mktempdir()
+            meta = SimulationMetaData{3, Float64, NoShifting, StoreKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_kout_3d", SaveLocation = dir,
+                SimulationTime = 0.01, OutputTimes = 0.01,
+                OutputVariables = ["Pressure", "Kernel", "KernelGradient"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true, GPUPartitionedCellList = false,
+                Periodicity = per,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 60, fixed_dt = 0.005),
+            )
+            consts = SimulationConstants{Float64}(3; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            kernel = SPHKernelInstance{3, Float64}(WendlandC2(); h = h)
+            sp = AllocateDataStructures(geoms, meta)
+            sp.Velocity .= [SVector(sin(2pi * p[1] / L), cos(2pi * p[2] / L), 0.0) for p in sp.Position]
+            logger = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = meta.TimeSteppingMode,
+                    )
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            @test res.final_state.complete
+            w_exp, gw_exp = brute_kernel_sums(sp.Position, sp.Type, kernel; periodicity = per)
+            @test maximum(abs.(sp.Kernel .- w_exp)) < 1e-11
+            @test maximum(norm.(sp.KernelGradient .- gw_exp)) < 1e-10
+
+            # Direct launch_isph_kernel_output! zeroes Frozen particles and excludes them as neighbors
+            CL = SPHExampleGPU.SPHCellList
+            sp_fz = AllocateDataStructures(geoms, meta)
+            sp_fz.Type[1] = Frozen
+            gpu_fz = upload_particles(sp_fz, meta)
+            cl_fz = CellListWorkspace{3, Float64}(length(gpu_fz); periodicity = per, partitioned = false)
+            CL.rebuild_cell_list!(gpu_fz, cl_fz, kernel.H⁻¹)
+            CUDA.fill!(gpu_fz.Kernel, 999.0)
+            CUDA.fill!(gpu_fz.KernelGradient, SVector(9.0, 9.0, 9.0))
+            launch_isph_kernel_output!(
+                gpu_fz.Kernel, gpu_fz.KernelGradient, gpu_fz.Position, gpu_fz.Type,
+                cl_fz.CellStart, cl_fz.grid_dev, kernel; periodicity = per,
+            )
+            hpos = Array(gpu_fz.Position); htype = Array(gpu_fz.Type)
+            hk = Array(gpu_fz.Kernel); hkg = Array(gpu_fz.KernelGradient)
+            fz_i = only(findall(==(Frozen), htype))
+            @test hk[fz_i] == 0.0
+            @test hkg[fz_i] == zero(SVector{3, Float64})
+            w_fz, gw_fz = brute_kernel_sums(hpos, htype, kernel; periodicity = per)
+            @test maximum(abs.(hk .- w_fz)) < 1e-11
+            @test maximum(norm.(hkg .- gw_fz)) < 1e-10
+        end
+
+        @testset "GPUTimestepDiagnosticsEvery (_Timestep.csv) & criteria + Int64 IDs + trajectory invariance" begin
+            expected_header = "OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ConvectiveTimeStep,ViscousTimeStep,ForceTimeStep,MaxTimeStep,PCGIterations,PCGRelResidual,FreeSurfaceParticles"
+            dx = 0.05
+            h = 1.5 * dx
+            nx, ny = 8, 6
+            walls = SVector{2, Float64}[]
+            fluid = SVector{2, Float64}[]
+            for j in -2:(ny + 1), i in -2:(nx + 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+
+            function run_dt_diag(; every = 0, scheme, visc = Laminar(ν₀ = 0.01),
+                                 output_times = [0.004, 0.008, 0.012, 0.016],
+                                 clip = false, init_vel_fn = nothing, id_offset = Int64(2)^54)
+                dir = mktempdir()
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "isph_dt", SaveLocation = dir,
+                    SimulationTime = last(output_times), OutputTimes = output_times,
+                    OutputVariables = ["Pressure", "Velocity", "Type"],
+                    ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                    GPUTimestepDiagnosticsEvery = every,
+                    GPULegacyTimestep = false,
+                    GPUOriginShift = true,
+                    GPUClipTimeStepToOutput = clip,
+                    GPUCompactBuffers = false,
+                    TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                # Assign Int64 IDs above 2^54 (outside exact Float32/Float64 range) in reverse order
+                n = length(sp)
+                sp.ID .= [id_offset + (n + 1 - i) for i in 1:n]
+                if init_vel_fn !== nothing
+                    init_vel_fn(sp)
+                end
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = visc, SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                csv_path = joinpath(dir, "isph_dt_Timestep.csv")
+                rows = isfile(csv_path) ? readlines(csv_path) : String[]
+                ord = sortperm(sp.ID)
+                st = (; iter = res.final_state.iteration, time = res.final_state.time, dt = res.final_state.timestep,
+                      pos = sp.Position[ord], vel = sp.Velocity[ord], p = sp.Pressure[ord])
+                return (; res, rows, st, sp)
+            end
+
+            # 1. Adaptive convective-limited run (fast interior fluid particle): every=0 vs 1 vs 2 invariance
+            scheme_conv = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 150, free_surface = true, free_surface_threshold = 0.85,
+                boundary_pressure_bc = :adami, cfl_convective = 0.05, cfl_viscous = 0.25, cfl_force = 0.8,
+            )
+            r0 = run_dt_diag(; every = 0, scheme = scheme_conv, visc = ZeroViscosity(),
+                             init_vel_fn = sp -> begin
+                                 fidx = findall(==(Fluid), sp.Type)
+                                 sp.Velocity[fidx[5]] = SVector(5.0f0, 0.0f0)
+                             end)
+            r1 = run_dt_diag(; every = 1, scheme = scheme_conv, visc = ZeroViscosity(),
+                             init_vel_fn = sp -> begin
+                                 fidx = findall(==(Fluid), sp.Type)
+                                 sp.Velocity[fidx[5]] = SVector(5.0f0, 0.0f0)
+                             end)
+            r2 = run_dt_diag(; every = 2, scheme = scheme_conv, visc = ZeroViscosity(),
+                             init_vel_fn = sp -> begin
+                                 fidx = findall(==(Fluid), sp.Type)
+                                 sp.Velocity[fidx[5]] = SVector(5.0f0, 0.0f0)
+                             end)
+            @test isempty(r0.rows)
+            @test r1.st == r0.st == r2.st
+            @test length(r1.rows) == 5
+            @test r1.rows[1] == expected_header
+            @test r2.rows == r1.rows[[1, 3, 5]]
+            for line in r1.rows[2:end]
+                cols = split(line, ',')
+                @test length(cols) == 13
+                @test cols[5] == "convective"
+                pid = parse(Int64, cols[6])
+                @test pid > Int64(2)^54
+                @test parse(Float64, cols[4]) ≈ parse(Float64, cols[7])
+                @test parse(Float64, cols[1]) ≈ parse(Float64, cols[3]) + parse(Float64, cols[4]) atol = 1e-6
+                @test parse(Int, cols[11]) >= 0
+                @test parse(Float64, cols[12]) <= 1e-4 + 1e-9
+                @test parse(Int, cols[13]) > 0
+            end
+            # Final row matches last_iterations / last_residual / free_surface_particles in diagnostics.pcg
+            last_cols = split(r1.rows[end], ',')
+            @test parse(Int, last_cols[2]) == r1.res.final_state.iteration
+            @test parse(Int, last_cols[11]) == r1.res.diagnostics.pcg.last_iterations
+            @test parse(Float64, last_cols[12]) ≈ r1.res.diagnostics.pcg.last_residual
+            @test parse(Int, last_cols[13]) == r1.res.diagnostics.pcg.free_surface_particles
+
+            # 2. Direct unit test of compute_isph_dt_with_diagnostics criteria & lowest-ID tie-breaking
+            let
+                CL = SPHExampleGPU.SPHCellList
+                T = Float32
+                n = 6
+                vel = fill(SVector{2, T}(0, 0), n)
+                acc = fill(SVector{2, T}(0, 0), n)
+                vel[2] = SVector{2, T}(10, 0)
+                vel[5] = SVector{2, T}(10, 0) # tie -> lowest stable ID wins
+                acc[3] = SVector{2, T}(0, 1e6)
+                acc[4] = SVector{2, T}(0, 1e6) # tie -> lowest stable ID wins
+                ptype = ParticleType[Fluid, Fluid, Fluid, Fluid, Moving, Fixed]
+                ids = Int64[Int64(2)^54 + k for k in (6, 5, 4, 2, 1, 3)]
+                ws_d = PPEWorkspace{T}(n)
+                diag_d = GPUPPE.ISPHTimestepDiagnostics{T, Int64}(n)
+                d_v = CuArray(vel); d_a = CuArray(acc); d_t = CuArray(ptype); d_id = CuArray(ids)
+                # Force-limited (huge acc) -> ties at index 3 (id +4) and index 4 (id +2) -> +2 wins
+                dt_f, info_f = GPUPPE.compute_isph_dt_with_diagnostics(
+                    ws_d, diag_d, d_v, d_a, d_t, d_id, kernel, consts, ZeroViscosity(),
+                    ISPHTimeStepping(cfl_convective = 0.25, cfl_force = 0.25))
+                @test info_f.criterion === :force
+                @test info_f.has_particle && info_f.particle_id == Int64(2)^54 + 2
+                @test dt_f == GPUPPE.compute_isph_dt(ws_d, d_v, d_a, d_t, kernel, consts, ZeroViscosity(),
+                    ISPHTimeStepping(cfl_convective = 0.25, cfl_force = 0.25))
+                # Convective-limited -> ties at index 2 (Fluid, id +5) and index 5 (Moving, id +1) -> +1 wins
+                d_a0 = CUDA.zeros(SVector{2, T}, n)
+                dt_c, info_c = GPUPPE.compute_isph_dt_with_diagnostics(
+                    ws_d, diag_d, d_v, d_a0, d_t, d_id, kernel, consts, ZeroViscosity(),
+                    ISPHTimeStepping(cfl_convective = 0.25, cfl_force = 0.25))
+                @test info_c.criterion === :convective
+                @test info_c.has_particle && info_c.particle_id == Int64(2)^54 + 1
+                # Viscous-limited (large ν₀) -> blank particle ID
+                dt_v, info_v = GPUPPE.compute_isph_dt_with_diagnostics(
+                    ws_d, diag_d, d_v, d_a0, d_t, d_id, kernel, consts, Laminar(ν₀ = 10.0),
+                    ISPHTimeStepping(cfl_convective = 0.25, cfl_viscous = 0.125))
+                @test info_v.criterion === :viscous && !info_v.has_particle
+                # max_dt-limited -> blank particle ID
+                dt_m, info_m = GPUPPE.compute_isph_dt_with_diagnostics(
+                    ws_d, diag_d, d_v, d_a0, d_t, d_id, kernel, consts, ZeroViscosity(),
+                    ISPHTimeStepping(max_dt = 1e-6))
+                @test info_m.criterion === :max_dt && !info_m.has_particle && dt_m == 1e-6
+            end
+
+            # 3. Fixed dt (exact multiple -> "fixed") vs clipped irregular output deadline ("output")
+            r_fix = run_dt_diag(; every = 1,
+                scheme = ISPHTimeStepping(rtol = 1e-4, maxiter = 100, free_surface = true, fixed_dt = 0.005),
+                output_times = [0.010, 0.013], clip = true)
+            @test length(r_fix.rows) == 3
+            cols_exact = split(r_fix.rows[2], ',')
+            cols_clip = split(r_fix.rows[3], ',')
+            @test cols_exact[5] == "fixed" && cols_exact[6] == ""
+            @test cols_clip[5] == "output" && cols_clip[6] == ""
+            @test parse(Float64, cols_clip[4]) ≈ 0.003 atol = 1e-6
+        end
+
+        @testset "PCG telemetry in SimulationLogger (StoreLog), SimulationResult.diagnostics.pcg, OpenChannel & Report" begin
+            dx = 0.05
+            h = 1.5 * dx
+            nx, ny = 8, 6
+            walls = SVector{2, Float64}[]
+            fluid = SVector{2, Float64}[]
+            for j in -2:(ny + 1), i in -2:(nx + 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            scheme_fs = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 150, free_surface = true, free_surface_threshold = 0.85,
+                boundary_pressure_bc = :adami, fixed_dt = 0.005,
+            )
+
+            function run_logged(::Type{LMode}, scheme) where {LMode}
+                dir = mktempdir()
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, LMode}(
+                    SimulationName = "isph_log", SaveLocation = dir,
+                    SimulationTime = 0.02, OutputTimes = [0.01, 0.02],
+                    OutputVariables = ["Pressure", "Velocity", "Type"],
+                    ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                    GPUClipTimeStepToOutput = true, TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = Laminar(ν₀ = 0.01),
+                            SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                log_text = read(joinpath(dir, "SimulationOutput.log"), String)
+                return (; dir, meta, res, log_text)
+            end
+
+            r_store = run_logged(StoreLog, scheme_fs)
+            r_nolog = run_logged(NoLog, scheme_fs)
+            pcg = r_store.res.diagnostics.pcg
+            @test pcg == r_nolog.res.diagnostics.pcg
+            @test pcg.solves == r_store.res.performance.steps == 4
+            @test pcg.total_iterations > 0
+            @test pcg.mean_iterations ≈ pcg.total_iterations / pcg.solves
+            @test 0.0 <= pcg.max_residual <= 1e-4 + 1e-9
+            @test pcg.last_iterations >= 0
+            @test pcg.last_residual <= pcg.max_residual + 1e-12
+            @test pcg.free_surface_particles > 0
+            @test pcg.mean_free_surface_particles > 0.0
+            @test pcg.max_free_surface_particles >= pcg.free_surface_particles
+
+            # Check SimulationLogger per-interval and final summary PCG telemetry lines
+            @test occursin(r"Part_0000\b[^\n]*missing\s*$"m, r_store.log_text)
+            @test !occursin(r"Part_0000[^\n]*PCG mean_iter=", r_store.log_text)
+            part_pcg_lines = collect(eachmatch(r"^Part_000[12]\b[^\n]*\| PCG mean_iter=\d+\.\d{2}, max_res=\d+\.\d{3}e[+-]\d+, free_surface=(\d+)"m, r_store.log_text))
+            @test length(part_pcg_lines) == 2
+            @test parse(Int, part_pcg_lines[end].captures[1]) == pcg.free_surface_particles
+            @test occursin(r"^ISPH PCG telemetry: 4 solves, mean \d+\.\d{2} iters/solve \(\d+ total\), max residual = \d+\.\d{3}e[+-]\d+, free-surface particles = \d+ \(mean \d+\.\d, max \d+\)"m, r_store.log_text)
+
+            # Typst report generation works with ISPH StoreLog and includes PCG rows
+            rep = write_simulation_report(
+                r_store.res, consts;
+                output_dir = r_store.dir, simulation_time = 0.02,
+                metadata = r_store.meta, geometry = geoms, kernel = kernel,
+                viscosity = Laminar(ν₀ = 0.01), density_diffusion = ZeroDensityDiffusion(),
+                compile_pdf = false,
+            )
+            typ_src = read(rep.typ_path, String)
+            @test occursin("ISPH PCG solves", typ_src)
+            @test occursin("ISPH PCG mean iterations", typ_src)
+            @test occursin("ISPH PCG max residual", typ_src)
+            @test occursin("ISPH free-surface particles", typ_src)
+
+            # Geometric free-surface detector also reports exact free-surface particle count
+            scheme_geo = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 150, free_surface = true,
+                free_surface_detection = :geometric,
+                boundary_pressure_bc = :adami, fixed_dt = 0.005,
+            )
+            r_geo = run_logged(NoLog, scheme_geo)
+            @test r_geo.res.diagnostics.pcg.solves == 4
+            @test r_geo.res.diagnostics.pcg.free_surface_particles >= nx - 2
+            @test r_geo.res.diagnostics.pcg.max_free_surface_particles >= r_geo.res.diagnostics.pcg.free_surface_particles
+
+            # Closed domain (free_surface = false) reports 0 free-surface particles
+            scheme_closed = ISPHTimeStepping(rtol = 1e-4, maxiter = 100, free_surface = false, fixed_dt = 0.005)
+            r_closed = run_logged(NoLog, scheme_closed)
+            @test r_closed.res.diagnostics.pcg.solves == 4
+            @test r_closed.res.diagnostics.pcg.free_surface_particles == 0
+            @test r_closed.res.diagnostics.pcg.mean_free_surface_particles == 0.0
+            @test r_closed.res.diagnostics.pcg.max_free_surface_particles == 0
+
+            # OpenChannel (outlet Dirichlet UInt8(2), free_surface = false) must NOT count outlet buffers as free-surface
+            let
+                dx_o = 0.02; h_o = 0.04
+                water = [SVector(Float64(x), Float64(y)) for x in 0.01:0.02:0.39 for y in 0.02:0.02:0.16]
+                inlet = [SVector(-0.01, Float64(y)) for y in 0.02:0.02:0.16]
+                outlet = [SVector(0.41, Float64(y)) for y in 0.02:0.02:0.16]
+                geom0 = [SPHGeometry{2, Float32}(pts; Density = 1000, Type = Fluid, GroupMarker = m)
+                         for (m, pts) in enumerate((water, inlet, outlet))]
+                flow = OpenChannel{Float32}(Inlet = -0.01, Outlet = 0.41, WaterLevel = 0.16, Velocity = 1.0,
+                    Spacing = dx_o, Duration = 0.01, OutletLayers = 5)
+                geoms_o = open_channel_geometry(geom0, flow)
+                dir_o = mktempdir()
+                meta_o = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "isph_open_fs0", SaveLocation = dir_o,
+                    SimulationTime = 0.01, OutputTimes = 0.01,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUClipTimeStepToOutput = true,
+                    TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 100, free_surface = false,
+                        shifting_strength = 0.0, fixed_dt = 0.005),
+                )
+                consts_o = SimulationConstants{Float32}(2; dx = dx_o, g = 0.0, c₀ = 20.0)
+                kernel_o = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h_o))
+                sp_o = AllocateDataStructures(geoms_o, meta_o)
+                logger_o = SimulationLogger(dir_o)
+                res_o = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms_o, SimMetaData = meta_o, SimConstants = consts_o,
+                            SimParticles = sp_o, SimLogger = logger_o, SimKernel = kernel_o,
+                            SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = meta_o.TimeSteppingMode, SimOpenBoundaries = flow,
+                        )
+                    end
+                finally
+                    isopen(logger_o.LoggerIo) && close(logger_o.LoggerIo)
+                end
+                @test res_o.diagnostics.pcg.solves >= 2
+                @test res_o.diagnostics.pcg.free_surface_particles == 0
+                @test res_o.diagnostics.pcg.max_free_surface_particles == 0
+            end
+        end
+    end
 end
 

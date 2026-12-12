@@ -23,7 +23,11 @@ using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_a
 export PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
        launch_isph_viscous!, launch_isph_wall_velocity!, launch_adami_wall_pressure!, launch_isph_shift!,
        launch_isph_predictor_update!, launch_isph_corrector_update!, compute_isph_dt,
-       launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!
+       launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!,
+       launch_isph_kernel_output!,
+       ISPHTimestepDiagnostics, compute_isph_dt_with_diagnostics, record_isph_timestep_diagnostic!,
+       write_isph_timestep_diagnostic_header!, write_isph_timestep_diagnostic!,
+       consume_pcg_interval_telemetry!, pcg_telemetry_summary
 
 # Device-resident PCG scalar/flag bank slots (double-buffered parity banks 0 & 1
 # allow fixed even-length chunks to execute with zero host syncs and replay as a
@@ -46,7 +50,8 @@ const FL_ITERS   = Int32(2)
 const FL_MAXITER = Int32(3)
 const FL_N_DIR   = Int32(4)
 const FL_N_FLUID = Int32(5)
-const PCG_NUM_FLAGS = 5
+const FL_N_FS    = Int32(6)   # free-surface (p=0) fluid particles only (excludes outlet buffers)
+const PCG_NUM_FLAGS = 6
 
 const PCG_SCALAR_BYTES = PCG_NUM_SCALARS * sizeof(Float64)
 const PCG_FLAG_BYTES   = PCG_NUM_FLAGS * sizeof(Int32)
@@ -223,6 +228,14 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     total_pcg_iters::Int
     total_steps::Int
     max_rel_res::Float64
+    last_pcg_iters::Int
+    last_rel_res::Float64
+    last_free_surface_count::Int
+    total_free_surface_count::Int
+    max_free_surface_count::Int
+    interval_pcg_iters::Int
+    interval_steps::Int
+    interval_max_rel_res::Float64
 end
 
 function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
@@ -268,6 +281,40 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         0,
         0.0,
+        0,
+        0.0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+    )
+end
+
+function consume_pcg_interval_telemetry!(ws::PPEWorkspace)
+    steps = ws.interval_steps
+    mean_iterations = steps > 0 ? ws.interval_pcg_iters / steps : NaN
+    max_residual = steps > 0 ? ws.interval_max_rel_res : 0.0
+    free_surface_particles = ws.last_free_surface_count
+    ws.interval_pcg_iters = 0
+    ws.interval_steps = 0
+    ws.interval_max_rel_res = 0.0
+    return (; steps, mean_iterations, max_residual, free_surface_particles)
+end
+
+function pcg_telemetry_summary(ws::PPEWorkspace)
+    solves = ws.total_steps
+    return (;
+        solves,
+        total_iterations = ws.total_pcg_iters,
+        mean_iterations = solves > 0 ? ws.total_pcg_iters / solves : NaN,
+        max_residual = solves > 0 ? ws.max_rel_res : 0.0,
+        last_iterations = ws.last_pcg_iters,
+        last_residual = ws.last_rel_res,
+        free_surface_particles = ws.last_free_surface_count,
+        mean_free_surface_particles = solves > 0 ? ws.total_free_surface_count / solves : 0.0,
+        max_free_surface_particles = ws.max_free_surface_count,
     )
 end
 
@@ -370,7 +417,7 @@ end
     return s1, s2
 end
 
-@inline function _block_sum_rhs_stats(bsum::Float64, ndir::Int32, nfl::Int32)
+@inline function _block_sum_rhs_stats(bsum::Float64, ndir::Int32, nfl::Int32, nfs::Int32)
     tid = threadIdx().x
     lane = (tid - Int32(1)) & Int32(31)
     warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
@@ -378,24 +425,29 @@ end
     shb = CuStaticSharedArray(Float64, 32)
     shd = CuStaticSharedArray(Int32, 32)
     shf = CuStaticSharedArray(Int32, 32)
+    shs = CuStaticSharedArray(Int32, 32)
     sb = _warp_sum_f64(bsum)
     sd = _warp_sum_i32(ndir)
     sf = _warp_sum_i32(nfl)
+    ss = _warp_sum_i32(nfs)
     if lane == Int32(0)
         @inbounds shb[warp] = sb
         @inbounds shd[warp] = sd
         @inbounds shf[warp] = sf
+        @inbounds shs[warp] = ss
     end
     sync_threads()
     if warp == Int32(1)
         sb = lane < nwarps ? (@inbounds shb[lane + Int32(1)]) : 0.0
         sd = lane < nwarps ? (@inbounds shd[lane + Int32(1)]) : Int32(0)
         sf = lane < nwarps ? (@inbounds shf[lane + Int32(1)]) : Int32(0)
+        ss = lane < nwarps ? (@inbounds shs[lane + Int32(1)]) : Int32(0)
         sb = _warp_sum_f64(sb)
         sd = _warp_sum_i32(sd)
         sf = _warp_sum_i32(sf)
+        ss = _warp_sum_i32(ss)
     end
-    return sb, sd, sf
+    return sb, sd, sf, ss
 end
 
 @inline function _warp_sum_T(v::T) where {T<:Union{Float32, Float64}}
@@ -1638,6 +1690,7 @@ function ppe_rhs_kernel!(
     b_contrib = 0.0
     ndir_contrib = Int32(0)
     nfl_contrib = Int32(0)
+    nfs_contrib = Int32(0)
 
     if i <= n_lim
         @inbounds begin
@@ -1839,6 +1892,7 @@ function ppe_rhs_kernel!(
                     b[i] = zero(T)
                     diag[i] = one(T)
                     ndir_contrib = Int32(1)
+                    nfs_contrib = Int32(1)
                 else
                     rhs = -(rho0 * inv_dt) * div_v + dirichlet_rhs
                     if density_inv
@@ -1855,11 +1909,12 @@ function ppe_rhs_kernel!(
     end
 
     if stats_scalars !== nothing && stats_flags !== nothing
-        sb, sd, sf = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib)
+        sb, sd, sf, ss = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
         if threadIdx().x == Int32(1)
             sb != 0.0 && CUDA.atomic_add!(pointer(stats_scalars, SC_SUM), sb)
             sd != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_DIR), sd)
             sf != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FLUID), sf)
+            ss != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FS), ss)
         end
     end
     return nothing
@@ -2103,6 +2158,7 @@ function ppe_reset_state_kernel!(
         flags[FL_MAXITER]   = maxiter
         flags[FL_N_DIR]     = Int32(0)
         flags[FL_N_FLUID]   = Int32(0)
+        flags[FL_N_FS]      = Int32(0)
     end
     return nothing
 end
@@ -3949,6 +4005,73 @@ end
 @inline _cfl_max_op(a::SVector{2, T}, b::SVector{2, T}) where {T} =
     SVector{2, T}(max(a[1], b[1]), max(a[2], b[2]))
 
+struct ISPHTimestepLimit{T, I}
+    speed2::T
+    acc2::T
+    speed_id::I
+    acc_id::I
+    speed_valid::Bool
+    acc_valid::Bool
+end
+
+@inline _neutral_isph_limit(::Type{T}, ::Type{I}) where {T, I} =
+    ISPHTimestepLimit(zero(T), zero(T), zero(I), zero(I), false, false)
+
+@inline function _cfl_limit_map(i::Int32, Velocity, Acc, ParticleType, ids)
+    T = eltype(eltype(Velocity))
+    I = eltype(ids)
+    @inbounds begin
+        pt = Int32(ParticleType[i])
+        if pt == Int32(Fluid)
+            id = ids[i]
+            return ISPHTimestepLimit(sum(abs2, Velocity[i]), sum(abs2, Acc[i]), id, id, true, true)
+        elseif pt == Int32(Moving) || pt == Int32(Floating)
+            id = ids[i]
+            return ISPHTimestepLimit(sum(abs2, Velocity[i]), zero(T), id, zero(I), true, false)
+        end
+        return _neutral_isph_limit(T, I)
+    end
+end
+
+@inline function _cfl_limit_reduce(a::ISPHTimestepLimit{T, I}, b::ISPHTimestepLimit{T, I}) where {T, I}
+    use_b_speed = !a.speed_valid || (b.speed_valid && (b.speed2 > a.speed2 || (b.speed2 == a.speed2 && b.speed_id < a.speed_id)))
+    use_b_acc   = !a.acc_valid   || (b.acc_valid   && (b.acc2 > a.acc2     || (b.acc2 == a.acc2     && b.acc_id < a.acc_id)))
+    return ISPHTimestepLimit{T, I}(
+        use_b_speed ? b.speed2 : a.speed2,
+        use_b_acc ? b.acc2 : a.acc2,
+        use_b_speed ? b.speed_id : a.speed_id,
+        use_b_acc ? b.acc_id : a.acc_id,
+        a.speed_valid || b.speed_valid,
+        a.acc_valid || b.acc_valid,
+    )
+end
+
+struct ISPHTimestepRecord{I}
+    iteration::Int
+    time::Float64
+    dt::Float64
+    criterion::Symbol
+    particle_id::I
+    has_particle::Bool
+    convective_dt::Float64
+    viscous_dt::Float64
+    force_dt::Float64
+    max_dt::Float64
+    pcg_iterations::Int
+    pcg_rel_residual::Float64
+    free_surface_particles::Int
+end
+
+mutable struct ISPHTimestepDiagnostics{T, I}
+    reduction::ReductionWorkspace{ISPHTimestepLimit{T, I}}
+    record::ISPHTimestepRecord{I}
+end
+
+function ISPHTimestepDiagnostics{T, I}(n::Integer) where {T, I}
+    initial = ISPHTimestepRecord{I}(0, 0.0, 0.0, :none, zero(I), false, Inf, Inf, Inf, Inf, 0, 0.0, 0)
+    return ISPHTimestepDiagnostics{T, I}(ReductionWorkspace{ISPHTimestepLimit{T, I}}(max(1, Int(n))), initial)
+end
+
 @inline _effective_nu(::ZeroViscosity, ::Any, ::Any) = 0.0
 @inline _effective_nu(v::Laminar, ::Any, ::Any) = Float64(v.ν₀)
 @inline _effective_nu(v::MonaghanGingold, ::Any, ::Any) = Float64(v.ν₀)
@@ -3987,6 +4110,278 @@ function compute_isph_dt(
     dt_force = a_eff > 1e-12 ? (scheme.cfl_force * sqrt(h / a_eff)) : Inf
     dt = min(dt_conv, dt_visc, dt_force, Float64(scheme.max_dt))
     return isfinite(dt) && dt > 0.0 ? dt : (0.1 * dx)
+end
+
+function compute_isph_dt_with_diagnostics(
+    ws::PPEWorkspace{T},
+    diagnostics::ISPHTimestepDiagnostics{T, I},
+    Velocity,
+    Acc,
+    ParticleType,
+    ids,
+    SimKernel::SPHKernelInstance,
+    SimConstants,
+    visc::SPHViscosity,
+    scheme;
+    threads::Int = 128,
+) where {T, I}
+    dt_max = Float64(scheme.max_dt)
+    if scheme.fixed_dt !== nothing
+        dt_fixed = Float64(scheme.fixed_dt)
+        info = (;
+            criterion = :fixed,
+            particle_id = zero(I),
+            has_particle = false,
+            dt_conv = Inf,
+            dt_visc = Inf,
+            dt_force = Inf,
+            dt_max,
+        )
+        return dt_fixed, info
+    end
+    n = length(Velocity)
+    lim = reduce_svector(
+        diagnostics.reduction, _cfl_limit_map, _cfl_limit_reduce, _neutral_isph_limit(T, I), n,
+        Velocity, Acc, ParticleType, ids,
+    )
+    u_max = sqrt(Float64(lim.speed2))
+    a_max = sqrt(Float64(lim.acc2))
+    dx = Float64(SimConstants.dx)
+    h = Float64(SimKernel.h)
+    g = abs(Float64(SimConstants.g))
+    u_floor_min = g > 0.0 ? sqrt(g * h) : 1.0
+    u_floor = max(u_max, u_floor_min)
+    dt_conv = scheme.cfl_convective * dx / max(u_floor, 1e-6)
+    nu_eff = _effective_nu(visc, h, SimConstants.c₀)
+    dt_visc = nu_eff > 0.0 ? (scheme.cfl_viscous * h * h / nu_eff) : Inf
+    a_eff = max(a_max, g)
+    dt_force = a_eff > 1e-12 ? (scheme.cfl_force * sqrt(h / a_eff)) : Inf
+    dt_raw = min(dt_conv, dt_visc, dt_force, dt_max)
+    if !(isfinite(dt_raw) && dt_raw > 0.0)
+        info = (;
+            criterion = :fallback,
+            particle_id = zero(I),
+            has_particle = false,
+            dt_conv,
+            dt_visc,
+            dt_force,
+            dt_max,
+        )
+        return 0.1 * dx, info
+    end
+    if dt_conv <= dt_visc && dt_conv <= dt_force && dt_conv <= dt_max
+        criterion = :convective
+        has_particle = lim.speed_valid && u_max >= u_floor_min && u_max > 0.0
+        particle_id = lim.speed_id
+    elseif dt_visc <= dt_force && dt_visc <= dt_max
+        criterion = :viscous
+        has_particle = false
+        particle_id = zero(I)
+    elseif dt_force <= dt_max
+        criterion = :force
+        has_particle = lim.acc_valid && a_max >= g && a_max > 1e-12
+        particle_id = lim.acc_id
+    else
+        criterion = :max_dt
+        has_particle = false
+        particle_id = zero(I)
+    end
+    info = (; criterion, particle_id, has_particle, dt_conv, dt_visc, dt_force, dt_max)
+    return dt_raw, info
+end
+
+function record_isph_timestep_diagnostic!(
+    diagnostics::ISPHTimestepDiagnostics{T, I},
+    iteration::Int,
+    time::Float64,
+    dt::Float64,
+    criterion::Symbol,
+    particle_id::I,
+    has_particle::Bool,
+    convective_dt::Float64,
+    viscous_dt::Float64,
+    force_dt::Float64,
+    max_dt::Float64,
+    pcg_iterations::Int,
+    pcg_rel_residual::Float64,
+    free_surface_particles::Int,
+) where {T, I}
+    diagnostics.record = ISPHTimestepRecord{I}(
+        iteration, time, dt, criterion, particle_id, has_particle,
+        convective_dt, viscous_dt, force_dt, max_dt,
+        pcg_iterations, pcg_rel_residual, free_surface_particles,
+    )
+    return nothing
+end
+
+function write_isph_timestep_diagnostic_header!(io::IO)
+    println(io, "OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ConvectiveTimeStep,ViscousTimeStep,ForceTimeStep,MaxTimeStep,PCGIterations,PCGRelResidual,FreeSurfaceParticles")
+    return nothing
+end
+
+function write_isph_timestep_diagnostic!(io::IO, diagnostics::ISPHTimestepDiagnostics, output_time)
+    rec = diagnostics.record
+    rec.iteration == 0 && return nothing
+    println(io, join((
+        output_time,
+        rec.iteration,
+        rec.time,
+        rec.dt,
+        string(rec.criterion),
+        rec.has_particle ? rec.particle_id : "",
+        rec.convective_dt,
+        rec.viscous_dt,
+        rec.force_dt,
+        rec.max_dt,
+        rec.pcg_iterations,
+        rec.pcg_rel_residual,
+        rec.free_surface_particles,
+    ), ","))
+    flush(io)
+    return nothing
+end
+
+# -----------------------------------------------------------------------------
+# 8b. StoreKernelOutput Evaluation Kernel (Kernel & KernelGradient Sums)
+# -----------------------------------------------------------------------------
+
+function isph_kernel_output_kernel!(
+    KernelOut::CuDeviceVector{T},
+    KernelGradOut::CuDeviceVector{SVector{D, T}},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    CellStart::CuDeviceVector{Int32},
+    WallCellStart,
+    gridarg,
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    per,
+) where {D, T, TP}
+    i = _thread_id()
+    i <= length(Position) || return nothing
+    @inbounds pti = Int32(ParticleType[i])
+    if pti == Int32(Frozen)
+        @inbounds begin
+            KernelOut[i] = zero(T)
+            KernelGradOut[i] = zero(SVector{D, T})
+        end
+        return nothing
+    end
+    Partitioned = WallCellStart !== nothing
+    grid = load_grid(gridarg)
+    R = typeof(grid).parameters[2]
+    Rx = typeof(grid).parameters[3]
+    @inbounds begin
+        xi = Position[i]
+        fz_start = Partitioned ? Int32(1) : (CellStart[Int32(2)] + Int32(1))
+    end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
+    inv_s = bin_scale(grid, Hinv_p)
+    nx = grid.dims[1]
+    ny = grid.dims[2]
+    nz = D == 3 ? grid.dims[3] : Int32(1)
+    # Clamp a ±1 cell safety pad around (Rx, R) so post-step positions (after
+    # corrector projection, shifting, or floating updates) capture every
+    # neighbor in the Step-2 cell list without forcing an extra rebuild.
+    x_pad = Int32(Rx + 1)
+    yz_pad = Int32(R + 1)
+    wsum = zero(T)
+    gwsum = zero(SVector{D, T})
+    nimg = _periodic_shift_count(per)
+    @inbounds for img in Int32(1):nimg
+        ok, sh = _periodic_shift(xi, H_p, per, img)
+        ok || continue
+        xq = xi + sh
+        cg = cell_coords(xq, inv_s)
+        l1 = cg[1] - grid.origin[1]
+        l2 = cg[2] - grid.origin[2]
+        l1_lo = max(Int32(0), l1 - x_pad)
+        l1_hi = min(nx - Int32(1), l1 + x_pad)
+        l2_lo = max(Int32(0), l2 - yz_pad)
+        l2_hi = min(ny - Int32(1), l2 + yz_pad)
+        l3_lo = D == 3 ? max(Int32(0), cg[3] - grid.origin[3] - yz_pad) : Int32(0)
+        l3_hi = D == 3 ? min(nz - Int32(1), cg[3] - grid.origin[3] + yz_pad) : Int32(0)
+        (l1_lo <= l1_hi && l2_lo <= l2_hi && l3_lo <= l3_hi) || continue
+
+        for l3 in l3_lo:l3_hi
+            zoff = l3 * ny
+            for l2c in l2_lo:l2_hi
+                base = Int32(1) + nx * (l2c + zoff)
+                jlo = CellStart[base + l1_lo] + Int32(1)
+                Partitioned || (jlo = max(jlo, fz_start))
+                jhi = CellStart[base + l1_hi + Int32(1)]
+                for j in jlo:jhi
+                    (img == Int32(1) && j == i) && continue
+                    Int32(ParticleType[j]) == Int32(Frozen) && continue
+                    xij = SVector{D, T}(xq - Position[j])
+                    d2 = sum(abs2, xij)
+                    (zero(T) < d2 < SimKernel.H²) || continue
+                    dij = sqrt(d2)
+                    q = dij * SimKernel.h⁻¹
+                    w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
+                    wsum += w
+                    gwsum += gW
+                end
+            end
+        end
+
+        if Partitioned
+            WallStart = resolve_wall_cell_start(WallCellStart, grid)
+            wfz = WallStart[Int32(2)] + Int32(1)
+            for l3 in l3_lo:l3_hi
+                zoff = l3 * ny
+                for l2c in l2_lo:l2_hi
+                    base = Int32(1) + nx * (l2c + zoff)
+                    wlo = max(WallStart[base + l1_lo] + Int32(1), wfz)
+                    whi = WallStart[base + l1_hi + Int32(1)]
+                    for j in wlo:whi
+                        (img == Int32(1) && j == i) && continue
+                        Int32(ParticleType[j]) == Int32(Frozen) && continue
+                        xij = SVector{D, T}(xq - Position[j])
+                        d2 = sum(abs2, xij)
+                        (zero(T) < d2 < SimKernel.H²) || continue
+                        dij = sqrt(d2)
+                        q = dij * SimKernel.h⁻¹
+                        w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
+                        wsum += w
+                        gwsum += gW
+                    end
+                end
+            end
+        end
+    end
+    @inbounds begin
+        KernelOut[i] = wsum
+        KernelGradOut[i] = gwsum
+    end
+    return nothing
+end
+
+"""
+    launch_isph_kernel_output!(KernelOut, KernelGradOut, Position, ParticleType,
+                               CellStart, grid, SimKernel;
+                               periodicity = nothing, WallCellStart = nothing,
+                               always_inline = true, threads = 128)
+
+Populate `KernelOut[i] = ∑_{j≠i} W(qᵢⱼ)` and `KernelGradOut[i] = ∑_{j≠i} ∇W(qᵢⱼ, xᵢ - xⱼ)`
+for every active (non-frozen) particle when `StoreKernelOutput` is enabled under
+`ISPHTimeStepping`. Frozen particles receive zero.
+"""
+function launch_isph_kernel_output!(
+    KernelOut, KernelGradOut, Position, ParticleType, CellStart, grid,
+    SimKernel::SPHKernelInstance{<:Any, D, T};
+    periodicity = nothing,
+    WallCellStart = nothing,
+    always_inline::Bool = true,
+    threads::Int = 128,
+) where {D, T}
+    n = length(Position)
+    n == 0 && return nothing
+    @cuda always_inline=always_inline threads=threads blocks=cld(n, threads) isph_kernel_output_kernel!(
+        KernelOut, KernelGradOut, Position, ParticleType, CellStart, WallCellStart,
+        grid, SimKernel, periodicity,
+    )
+    return nothing
 end
 
 # -----------------------------------------------------------------------------
@@ -5054,6 +5449,7 @@ function solve_ppe!(
     status = ws.pcg_flags_host[FL_STATUS]
     iter = Int(ws.pcg_flags_host[FL_ITERS])
     has_dirichlet = ws.pcg_flags_host[FL_N_DIR] > Int32(0)
+    n_fs = Int(ws.pcg_flags_host[FL_N_FS])
     b2 = ws.pcg_scalars_host[SC_B2]
     r2 = ws.pcg_scalars_host[SC_LAST_R2]
 
@@ -5064,7 +5460,13 @@ function solve_ppe!(
                 open_cfg, rho0, g_T,
             )
         end
+        ws.last_pcg_iters = 0
+        ws.last_rel_res = 0.0
+        ws.last_free_surface_count = n_fs
         ws.total_steps += 1
+        ws.total_free_surface_count += n_fs
+        ws.max_free_surface_count = max(ws.max_free_surface_count, n_fs)
+        ws.interval_steps += 1
         return (0, 0.0)
     end
 
@@ -5086,9 +5488,17 @@ function solve_ppe!(
     end
 
     rel = (b2 > 0.0 && isfinite(b2) && isfinite(r2)) ? sqrt(max(0.0, r2) / b2) : 0.0
+    ws.last_pcg_iters = iter
+    ws.last_rel_res = rel
+    ws.last_free_surface_count = n_fs
     ws.total_pcg_iters += iter
     ws.total_steps += 1
     ws.max_rel_res = max(ws.max_rel_res, rel)
+    ws.total_free_surface_count += n_fs
+    ws.max_free_surface_count = max(ws.max_free_surface_count, n_fs)
+    ws.interval_pcg_iters += iter
+    ws.interval_steps += 1
+    ws.interval_max_rel_res = max(ws.interval_max_rel_res, rel)
     return (iter, rel)
 end
 

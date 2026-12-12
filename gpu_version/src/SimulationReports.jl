@@ -496,6 +496,15 @@ function write_simulation_report(
         ("Steps since last output", _format_value(metadata.StepsTakenForLastOutput)),
         ("Index counter", _format_value(metadata.IndexCounter)),
     ]
+    if hasproperty(result.diagnostics, :pcg) && result.diagnostics.pcg !== nothing
+        pcg = result.diagnostics.pcg
+        append!(diagnostic_rows, [
+            ("ISPH PCG solves", _format_value(pcg.solves)),
+            ("ISPH PCG mean iterations", _format_value(pcg.mean_iterations)),
+            ("ISPH PCG max residual", _format_value(pcg.max_residual)),
+            ("ISPH free-surface particles", _format_value(pcg.free_surface_particles)),
+        ])
+    end
     summary_rows = [
         ("Requested simulation duration", "$(_format_number(simulation_time)) s"),
         ("Final solver time", "$(_format_number(result.final_state.time)) s"),

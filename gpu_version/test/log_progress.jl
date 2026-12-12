@@ -110,4 +110,35 @@ end
     end
 end
 
+@testset "ISPH PCG telemetry formatting in SimulationLogger" begin
+    mktempdir() do directory
+        logger = SimulationLogger(directory)
+        metadata = SimulationMetaData{2, Float64}(SimulationName = "ISPHLog",
+            SaveLocation = directory, TotalTime = 1.0, SimulationTime = 2.0,
+            Iteration = 10, StepsTakenForLastOutput = 5, OutputIterationCounter = 1)
+        timer = metadata.HourGlass
+        try
+            LOGGER.start_runtime!(logger, 0.0)
+            base_line = step_log_line(logger, metadata, timer)
+            pcg_int = (; steps = 5, mean_iterations = 12.4, max_residual = 8.5e-5, free_surface_particles = 17)
+            pcg_line = step_log_line(logger, metadata, timer; pcg = pcg_int)
+            @test startswith(pcg_line, base_line[1:20])
+            @test occursin("| PCG mean_iter=12.40, max_res=8.500e-05, free_surface=17", pcg_line)
+
+            pcg_sum = (; solves = 10, total_iterations = 124, mean_iterations = 12.4, max_residual = 9.1e-5,
+                       free_surface_particles = 17, mean_free_surface_particles = 16.5, max_free_surface_particles = 19)
+            summary = LOGGER.pcg_summary_line(pcg_sum)
+            @test summary == "ISPH PCG telemetry: 10 solves, mean 12.40 iters/solve (124 total), max residual = 9.100e-05, free-surface particles = 17 (mean 16.5, max 19)"
+
+            redirect_stdout(devnull) do
+                LogFinal(logger, timer; status = "finished", pcg = pcg_sum)
+            end
+        finally
+            close(logger.LoggerIo)
+        end
+        output = read(joinpath(directory, "SimulationOutput.log"), String)
+        @test occursin("ISPH PCG telemetry: 10 solves, mean 12.40 iters/solve (124 total)", output)
+    end
+end
+
 end

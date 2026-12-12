@@ -70,7 +70,8 @@ module SPHExampleGPU
     using .GPUPPE
     export GPUPPE, PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
            launch_isph_viscous!, launch_isph_wall_velocity!, launch_adami_wall_pressure!, launch_isph_shift!,
-           launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!
+           launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!,
+           launch_isph_kernel_output!
 
     using .SPHKernels
     export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction

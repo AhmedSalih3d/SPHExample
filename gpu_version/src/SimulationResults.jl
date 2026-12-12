@@ -35,6 +35,10 @@ and files have closed. Its fields are:
   source statistics use two additional scalar downloads after simulation
   completion. The build counter records active evaluations, including graph
   replay, and excludes stopped graph preparation and excess queued steps.
+  Under `ISPHTimeStepping`, `diagnostics.pcg` records matrix-free PPE PCG
+  telemetry (`solves`, `total_iterations`, `mean_iterations`, `max_residual`,
+  `last_iterations`, `last_residual`, `free_surface_particles`,
+  `mean_free_surface_particles`, and `max_free_surface_particles`).
 - `termination_reason`: `:completed` when the requested simulation time has
   been reached (possibly overshot), or `:interrupted` for a caught
   `InterruptException`. Other errors still propagate after output cleanup;

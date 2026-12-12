@@ -51,7 +51,9 @@ fluid-only linear diffusion, including their radial forms.
 Set `GPULegacyTimestep = true` in `SimulationMetaData` to reproduce the previous
 ordinary criterion. Historical SPHERIC comparison scripts explicitly select it.
 The optional `GPUTimestepDiagnosticsEvery` provenance recorder currently requires
-this legacy setting; requesting it with the new criterion fails explicitly.
+this legacy setting for WCSPH runs; requesting it with the WCSPH pairwise
+criterion fails explicitly (`ISPHTimeStepping` supports it directly with
+`GPULegacyTimestep = false`).
 See the [StillWedge timing comparison](benchmark/still_wedge_timestep.md)
 for measurements from the original rollout.
 
@@ -3739,6 +3741,17 @@ the most restrictive step in the interval. Diagnostics retain the original
 timestep calculation and trajectories, with extra GPU reduction work while
 enabled and a small result download at sampled outputs.
 
+Under `ISPHTimeStepping`, `GPUTimestepDiagnosticsEvery > 0` works directly with
+the default `GPULegacyTimestep = false` (keeping `GPUOriginShift = true`) and
+writes `OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ConvectiveTimeStep,ViscousTimeStep,ForceTimeStep,MaxTimeStep,PCGIterations,PCGRelResidual,FreeSurfaceParticles`
+where `Criterion` is `convective`, `viscous`, `force`, `max_dt`, `fixed`, or
+`output` and `ParticleID` holds the stable integer ID of the limiting particle
+when a particle speed or fluid acceleration governs the step. In addition,
+ISPH runs report per-interval and run-wide PCG telemetry (mean iterations, max
+relative residual, and free-surface particle count) in `SimulationLogger`
+(`StoreLog`) and expose structured run-wide totals on
+`SimulationResult.diagnostics.pcg`.
+
 ### Logging CUDA and particle memory
 
 With the `StoreLog` mode, the simulation log includes CUDA runtime, driver and
@@ -5447,9 +5460,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `FreeSlipMDBC` zero-shear ghost-velocity wall viscosity, free-surface-safe 2nd-order
   Lind et al. (2012) Fickian shifting (Taylor velocity remap
   `vᵢ += (∇vᵢ) ⋅ δxᵢ` with Bonet-Lok renormalized gradients and clearance-aware
-  wall-normal projection near boundaries), direct VTKHDF `Pressure` export, checkpoint/VTKHDF
-  restart pressure warm-start, and `SimMeasurements`
-  pressure probes — with zero WCSPH memory overhead. On SPHERIC Test 06
+  wall-normal projection near boundaries), `StoreKernelOutput` (`Kernel` and
+  `KernelGradient` sums), `GPUTimestepDiagnosticsEvery` (`_Timestep.csv` with
+  ISPH CFL limits, stable particle IDs, and per-step PCG stats), PCG telemetry
+  in `SimulationLogger` and `SimulationResult.diagnostics.pcg`, direct VTKHDF
+  `Pressure` export, checkpoint/VTKHDF restart pressure warm-start, and
+  `SimMeasurements` pressure probes — with zero WCSPH memory overhead. On
+  SPHERIC Test 06
   (`MovingSquare`, `Re = 100`, `dx = 0.025 m`), `ISPHTimeStepping` reaches
   `1.63%` total drag NRMSE (`1.72%` pressure, `2.01%` viscous) vs `19.84%` in
   WCSPH (`c₀ = 160 m/s`). On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`,

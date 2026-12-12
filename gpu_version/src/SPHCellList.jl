@@ -3791,7 +3791,7 @@ end
         st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity) : isph_state
         return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
             gpu, cl, sup, motion, rotation, floating, external_forces, damping,
-            state, st; open_boundary, logger, sample_deadline)
+            state, st; open_boundary, logger, diagnostics, sample_deadline)
     end
     HourGlass = SimMetaData.HourGlass
     h = SimKernel.h
@@ -4455,8 +4455,12 @@ function _run_finalize_output!(os::_RunOutputState, status::String, exit_finaliz
         cl.fixed_grid && push!(log_lines, "Fixed-grid frozen particles (total): $(cl.frozen_total)")
         push!(log_lines, "Device grid status reads: $(cl.grid_status_readbacks), capacity growths: $(cl.capacity_growths), " *
               "bounding-box host partial reads: $(cl.bbox_host_readbacks)")
+        captured_graphs_count = length(state.graphs) + (os.isph_state === nothing ? 0 : length(os.isph_state.ppe.graphs))
         push!(log_lines, "Host read backs of the step state: $(state.readbacks) for $(SimMetaData.Iteration) steps, " *
-              "captured step graphs: $(length(state.graphs))")
+              "captured step graphs: $(captured_graphs_count)")
+        os.isph_state === nothing ||
+            push!(log_lines, SimulationLoggerConfiguration.pcg_summary_line(
+                GPUPPE.pcg_telemetry_summary(os.isph_state.ppe)))
         pipeline === nothing ||
             push!(log_lines, "Pipelined batches: $(pipeline.frames) output frames queued behind their batch, " *
                   "$(pipeline.discarded) queued downloads discarded")
@@ -4630,7 +4634,7 @@ end
             SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} ||
             throw(ArgumentError("Density observer requires direct one-lane unfused uncached reference DBC/NoShifting symplectic stepping with no additional physics"))
     end
-    !SimMetaData.GPULegacyTimestep && SimMetaData.GPUTimestepDiagnosticsEvery > 0 &&
+    !(SimTimeStepping isa ISPHTimeStepping) && !SimMetaData.GPULegacyTimestep && SimMetaData.GPUTimestepDiagnosticsEvery > 0 &&
         throw(ArgumentError("Pairwise timestep limiter provenance is not implemented; set GPULegacyTimestep=true for the legacy diagnostic"))
     validate_cleaning(SimDivergenceCleaning,SimMetaData,SimKernel,SimTimeStepping;
         open_boundary=SimOpenBoundaries,floating=any(g -> g.Type == Floating,SimGeometry))
@@ -4859,8 +4863,13 @@ end
         gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin)
         red    = ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
         divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
-        diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery == 0 ? nothing :
+        diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
+            nothing
+        elseif SimTimeStepping isa ISPHTimeStepping
+            GPUPPE.ISPHTimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
+        else
             GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
+        end
         symmetric_pre = SimMetaData.GPUSymmetricInteractions && !SimMetaData.GPUTensileInstabilityControl && SimMetaData.GPURadialInteractions &&
             radial_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
             symmetric_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
@@ -5287,7 +5296,11 @@ end
         diagnostic_path = joinpath(SimMetaData.SaveLocation, SimMetaData.SimulationName * "_Timestep.csv")
         if diagnostics !== nothing
             open(diagnostic_path, "w") do io
-                println(io, "OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ForceTimeStep,AcousticViscousTimeStep")
+                if diagnostics isa GPUPPE.ISPHTimestepDiagnostics
+                    GPUPPE.write_isph_timestep_diagnostic_header!(io)
+                else
+                    println(io, "OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ForceTimeStep,AcousticViscousTimeStep")
+                end
             end
         end
         sample_times = SimStateSampling === nothing ? () : SimStateSampling.times
@@ -5330,7 +5343,12 @@ end
 
             # Publish progress immediately, independently of the queued disk writes.
             if StoreLogOutput
-                LogStep(SimLogger, SimMetaData, HourGlass)
+                if isph_state !== nothing
+                    LogStep(SimLogger, SimMetaData, HourGlass;
+                        pcg = GPUPPE.consume_pcg_interval_telemetry!(isph_state.ppe))
+                else
+                    LogStep(SimLogger, SimMetaData, HourGlass)
+                end
                 SimMetaData.StepsTakenForLastOutput = SimMetaData.Iteration
             end
 
@@ -5341,7 +5359,11 @@ end
             grid    = cl.grid
             if diagnostics !== nothing && (counter - 1) % SimMetaData.GPUTimestepDiagnosticsEvery == 0
                 open(diagnostic_path, "a") do io
-                    GPUKernels.write_timestep_diagnostic!(io, diagnostics, t_out)
+                    if diagnostics isa GPUPPE.ISPHTimestepDiagnostics
+                        GPUPPE.write_isph_timestep_diagnostic!(io, diagnostics, t_out)
+                    else
+                        GPUKernels.write_timestep_diagnostic!(io, diagnostics, t_out)
+                    end
                 end
             end
 
@@ -5459,6 +5481,9 @@ end
         run_diagnostics = merge(run_diagnostics,(; timestep_criteria = (;
             proposed_limit_ratio_max = clock.proposed_limit_ratio,
             accepted_limit_ratio_max = clock.accepted_limit_ratio,timestep_retries = clock.timestep_retries)))
+    end
+    if isph_state !== nothing
+        run_diagnostics = merge(run_diagnostics, (; pcg = GPUPPE.pcg_telemetry_summary(isph_state.ppe)))
     end
     termination_reason = run_status == "finished" ? :completed : :interrupted
     result = SimulationResult(final_state, performance, run_diagnostics, termination_reason, configuration_snapshot(state))
