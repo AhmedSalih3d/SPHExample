@@ -37,7 +37,7 @@ let
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType((use_isph ? 1.5 : 2.0 * sqrt(2)) * dx),
+        h = FloatType(2.0 * sqrt(2) * dx),
     )
 
     nx, ny = round.(Int, tank_size ./ dx)

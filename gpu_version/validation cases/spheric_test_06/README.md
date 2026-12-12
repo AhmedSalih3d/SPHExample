@@ -7,6 +7,10 @@ filled with viscous fluid at Reynolds numbers `50`, `100`, or `150`.
 Official benchmark motion and finite-difference drag reference tables are stored
 in [reference/](reference/README.md).
 
+Both solver modes in `MovingSquare.jl` and the standalone ISPH runner use
+Wendland C2 with smoothing length `h = 2√2 × dx` and support radius `H = 2h`.
+The wall thickness is `ceil(H / dx) + 1` particle layers (seven layers).
+
 ## Run
 
 From the repository root with an NVIDIA GPU:

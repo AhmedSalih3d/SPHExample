@@ -200,7 +200,7 @@ function run_isph()
     rho0 = 1000.0f0
     T = Float32
 
-    h = T(2.0 * dx)
+    h = T(2.0 * sqrt(2) * dx)
     kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
     consts = SimulationConstants{T}(2; dx = T(dx), ρ₀ = rho0, c₀ = T(10.0))
 
