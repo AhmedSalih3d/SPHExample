@@ -20,6 +20,7 @@ const UNIFORM_BYTES = 336;
 const FIELD_CLONED_WALL_P = 32;
 const FIELD_ACCELERATION = 64;
 const FIELD_DIRECT_PRESSURE = 128;
+const FIELD_FREE_SURFACE = 256;
 const MAX_RING_BYTES = 160 * 1024 * 1024; // Cap browser frame ring buffer to 160 MiB
 const MAX_RING_FRAMES = 90;
 
@@ -34,6 +35,7 @@ const FIELD_META = [
   { name: "Particle Type", unit: "", short: "Particle Type", categorical: true },
   { name: "Group Marker", unit: "", short: "Group Marker", categorical: true },
   { name: "Acceleration ‖a‖", unit: "m/s²", short: "Accel ‖a‖ (m/s²)" },
+  { name: "Free Surface (ISPH)", unit: "", short: "Free Surface (ISPH)", categorical: true },
 ];
 
 // -----------------------------------------------------------------------------
@@ -2129,6 +2131,7 @@ function computeFluidSampleStats(frame, simInit, colorField) {
     else if (colorField === 5) v = vz;
     else if (colorField === 6) v = is3D ? pz : py;
     else if (colorField === 9) v = accF32 ? accF32[i] : 0;
+    else if (colorField === 10) v = (u32[base + 7] >>> 24) & 0xff;
     if (v < fieldMin) fieldMin = v;
     if (v > fieldMax) fieldMax = v;
   }
@@ -2152,6 +2155,7 @@ function computeFluidSampleStats(frame, simInit, colorField) {
       else if (colorField === 2) v = rho;
       else if (colorField === 6) v = is3D ? f32[base + 2] : f32[base + 1];
       else if (colorField === 9) v = accF32 ? accF32[i] : 0;
+      else if (colorField === 10) v = (u32[base + 7] >>> 24) & 0xff;
       if (v < fieldMin) fieldMin = v;
       if (v > fieldMax) fieldMax = v;
       if (spd > maxSpeed) maxSpeed = spd;

@@ -142,7 +142,10 @@
       rtol: 1e-3,
       maxiter: 150,
       free_surface: false,
+      free_surface_detection: "kernel_sum",
       free_surface_threshold: 0.75,
+      free_surface_lambda_low: 0.20,
+      free_surface_lambda_high: 0.75,
       density_invariant: false,
       density_relaxation: 0.01,
       boundary_pressure_bc: "neumann",
@@ -162,7 +165,10 @@
     if (isph.rtol == null) isph.rtol = d.rtol;
     if (isph.maxiter == null) isph.maxiter = isph.maxIter ?? d.maxiter;
     if (isph.free_surface == null) isph.free_surface = Boolean(isph.freeSurface ?? d.free_surface);
+    if (isph.free_surface_detection == null) isph.free_surface_detection = isph.freeSurfaceDetection ?? d.free_surface_detection;
     if (isph.free_surface_threshold == null) isph.free_surface_threshold = isph.freeSurfaceThreshold ?? d.free_surface_threshold;
+    if (isph.free_surface_lambda_low == null) isph.free_surface_lambda_low = isph.freeSurfaceLambdaLow ?? d.free_surface_lambda_low;
+    if (isph.free_surface_lambda_high == null) isph.free_surface_lambda_high = isph.freeSurfaceLambdaHigh ?? d.free_surface_lambda_high;
     if (isph.density_invariant == null) isph.density_invariant = Boolean(isph.densityInvariant ?? d.density_invariant);
     if (isph.density_relaxation == null) isph.density_relaxation = isph.densityRelaxation ?? d.density_relaxation;
     if (isph.boundary_pressure_bc == null) isph.boundary_pressure_bc = isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? d.boundary_pressure_bc;
@@ -4673,7 +4679,10 @@
     $("inpIsphRtol").value = isph.rtol ?? 1e-3;
     $("inpIsphMaxiter").value = isph.maxiter ?? isph.maxIter ?? 150;
     $("chkIsphFreeSurface").checked = Boolean(isph.free_surface ?? isph.freeSurface ?? false);
+    $("selIsphFsDetection").value = isph.free_surface_detection ?? isph.freeSurfaceDetection ?? "kernel_sum";
     $("inpIsphFsThreshold").value = isph.free_surface_threshold ?? isph.freeSurfaceThreshold ?? 0.75;
+    $("inpIsphFsLambdaLow").value = isph.free_surface_lambda_low ?? isph.freeSurfaceLambdaLow ?? 0.20;
+    $("inpIsphFsLambdaHigh").value = isph.free_surface_lambda_high ?? isph.freeSurfaceLambdaHigh ?? 0.75;
     $("chkIsphDensityInvariant").checked = Boolean(isph.density_invariant ?? isph.densityInvariant ?? false);
     $("inpIsphDensityRelax").value = isph.density_relaxation ?? isph.densityRelaxation ?? 0.01;
     $("inpIsphShiftStrength").value = isph.shifting_strength ?? isph.shiftingStrength ?? 0.5;
@@ -4774,8 +4783,12 @@
 
   function updateTimeSteppingFieldsVisibility() {
     const isIsph = $("selTimeStepping").value === "ISPHTimeStepping";
+    const fsOn = isIsph && $("chkIsphFreeSurface").checked;
+    const isGeo = fsOn && $("selIsphFsDetection").value === "geometric";
     $("isphFields").classList.toggle("hidden", !isIsph);
-    $("rowIsphFsThreshold").classList.toggle("hidden", !(isIsph && $("chkIsphFreeSurface").checked));
+    $("rowIsphFsDetection").classList.toggle("hidden", !fsOn);
+    $("rowIsphFsThreshold").classList.toggle("hidden", !(fsOn && !isGeo));
+    $("rowIsphFsLambda").classList.toggle("hidden", !isGeo);
     $("rowIsphDensityRelax").classList.toggle("hidden", !(isIsph && $("chkIsphDensityInvariant").checked));
   }
 
@@ -4913,7 +4926,13 @@
       ensureIsphSpec().free_surface = e.checked;
       updateTimeSteppingFieldsVisibility();
     }, false);
+    wire("selIsphFsDetection", (e) => {
+      ensureIsphSpec().free_surface_detection = e.value;
+      updateTimeSteppingFieldsVisibility();
+    }, false);
     wire("inpIsphFsThreshold", (e) => { ensureIsphSpec().free_surface_threshold = parsePos(e.value, 0.75); }, false);
+    wire("inpIsphFsLambdaLow", (e) => { ensureIsphSpec().free_surface_lambda_low = parseNonNeg(e.value, 0.20); }, false);
+    wire("inpIsphFsLambdaHigh", (e) => { ensureIsphSpec().free_surface_lambda_high = parsePos(e.value, 0.75); }, false);
     wire("chkIsphDensityInvariant", (e) => {
       ensureIsphSpec().density_invariant = e.checked;
       updateTimeSteppingFieldsVisibility();

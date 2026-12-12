@@ -823,8 +823,17 @@ function _parse_isph_spec(spec::AbstractDict)
     gauge >= 0.0 || throw(ArgumentError("ISPH gauge must be nonnegative, got $gauge"))
 
     free_surface = _get_bool_any(d, ("free_surface", "freeSurface"), false)
+    free_surface_detection = _parse_isph_symbol(
+        _get_str_any(d, ("free_surface_detection", "freeSurfaceDetection"), "kernel_sum"),
+        "free_surface_detection",
+        (:kernel_sum, :geometric),
+    )
     free_surface_threshold = _get_f64_any(d, ("free_surface_threshold", "freeSurfaceThreshold"), 0.75)
     free_surface_threshold > 0.0 || throw(ArgumentError("ISPH free_surface_threshold must be positive, got $free_surface_threshold"))
+    free_surface_lambda_low = _get_f64_any(d, ("free_surface_lambda_low", "freeSurfaceLambdaLow"), 0.20)
+    free_surface_lambda_high = _get_f64_any(d, ("free_surface_lambda_high", "freeSurfaceLambdaHigh"), 0.75)
+    (0.0 <= free_surface_lambda_low < free_surface_lambda_high <= 1.5) ||
+        throw(ArgumentError("ISPH free_surface_lambda_low ($free_surface_lambda_low) must satisfy 0 <= low < high <= 1.5 (high=$free_surface_lambda_high)"))
 
     density_invariant = _get_bool_any(d, ("density_invariant", "densityInvariant"), false)
     density_relaxation = _get_f64_any(d, ("density_relaxation", "densityRelaxation"), 0.01)
@@ -873,7 +882,8 @@ function _parse_isph_spec(spec::AbstractDict)
 
     return (;
         rtol, maxiter, gauge,
-        free_surface, free_surface_threshold,
+        free_surface, free_surface_detection, free_surface_threshold,
+        free_surface_lambda_low, free_surface_lambda_high,
         density_invariant, density_relaxation,
         shifting_strength, max_shift_fraction,
         cfl_convective, cfl_viscous, cfl_force,
@@ -896,7 +906,10 @@ function _build_time_stepping(root, spec::AbstractDict)
             maxiter = p.maxiter,
             gauge = p.gauge,
             free_surface = p.free_surface,
+            free_surface_detection = p.free_surface_detection,
             free_surface_threshold = p.free_surface_threshold,
+            free_surface_lambda_low = p.free_surface_lambda_low,
+            free_surface_lambda_high = p.free_surface_lambda_high,
             density_invariant = p.density_invariant,
             density_relaxation = p.density_relaxation,
             shifting_strength = p.shifting_strength,
@@ -922,8 +935,14 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         "maxiter = $(p.maxiter)",
         "free_surface = $(p.free_surface)",
     ]
+    p.free_surface_detection !== :kernel_sum &&
+        push!(lines, "free_surface_detection = :$(p.free_surface_detection)")
     abs(p.free_surface_threshold - 0.75) > 1e-12 &&
         push!(lines, "free_surface_threshold = $(_fmt_num(p.free_surface_threshold))")
+    abs(p.free_surface_lambda_low - 0.20) > 1e-12 &&
+        push!(lines, "free_surface_lambda_low = $(_fmt_num(p.free_surface_lambda_low))")
+    abs(p.free_surface_lambda_high - 0.75) > 1e-12 &&
+        push!(lines, "free_surface_lambda_high = $(_fmt_num(p.free_surface_lambda_high))")
     push!(lines, "density_invariant = $(p.density_invariant)")
     abs(p.density_relaxation - 0.01) > 1e-12 &&
         push!(lines, "density_relaxation = $(_fmt_num(p.density_relaxation))")

@@ -668,10 +668,13 @@ function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, 
 end
 
 function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = nothing,
-                        gpu_grid::Bool = false, extra_pressure = nothing) where {D}
+                        gpu_grid::Bool = false, extra_pressure = nothing,
+                        extra_free_surface = nothing) where {D}
     names = Symbol[:Position, fields...]
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
-    foreach(f -> (f === :Pressure && extra_pressure !== nothing) || require_particle_field(gpu, f), fields)
+    foreach(f -> (f === :Pressure && extra_pressure !== nothing) ||
+                 (f === :FreeSurface && extra_free_surface !== nothing) ||
+                 require_particle_field(gpu, f), fields)
     stage_pos4 = has_canonical_pos4(gpu)
     stage_vr = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), names)
     stage_ar = has_canonical_acc_rate(gpu) && (:Acceleration in names)
@@ -702,6 +705,8 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             AccRateAccView(acc_rate)
         elseif f === :Pressure && extra_pressure !== nothing
             pinned(eltype(extra_pressure), length(extra_pressure))
+        elseif f === :FreeSurface && extra_free_surface !== nothing
+            pinned(eltype(extra_free_surface), length(extra_free_surface))
         else
             pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f)))
         end
@@ -790,7 +795,8 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
                            H = nothing, export_scale = nothing,
                            export_grid::Bool = false,
                            async_output::Bool = false,
-                           extra_pressure = nothing) where {D}
+                           extra_pressure = nothing,
+                           extra_free_surface = nothing) where {D}
     dl.floating !== nothing && floating === nothing &&
         throw(ArgumentError("This output frame requires floating-body state when enqueuing its download."))
     reuse_order = rebuild_count !== nothing && dl.rebuild_count === rebuild_count
@@ -801,6 +807,8 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
         f = dl.fields[i]
         if f === :Pressure && extra_pressure !== nothing
             copy_async!(dl.buffers[i], extra_pressure)
+        elseif f === :FreeSurface && extra_free_surface !== nothing
+            copy_async!(dl.buffers[i], extra_free_surface)
         elseif (dl.pos4 === nothing || f !== :Position) &&
                 (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) &&
                 (dl.acc_rate === nothing || f !== :Acceleration)
@@ -4250,7 +4258,8 @@ function _run_enqueue_frame!(os::_RunOutputState, @nospecialize(dl))
         occ_ws = os.occ_ws, grid = os.cl.grid, H = os.SimKernel.H,
         export_scale = os.export_scale, export_grid = os.current_grid_due,
         async_output = os.SimMetaData.GPUAsyncOutput,
-        extra_pressure = os.isph_state === nothing ? nothing : os.isph_state.pressure)
+        extra_pressure = os.isph_state === nothing ? nothing : os.isph_state.pressure,
+        extra_free_surface = os.isph_state === nothing ? nothing : os.isph_state.ppe.free_surface)
 end
 
 @inline function _live_publish_collector!(os::_RunOutputState, @nospecialize(dl), @nospecialize(job::OutputFrameJob))
@@ -4302,7 +4311,7 @@ end
         grid_dims = cl.grid.dims,
         frozen_particles = cl.frozen_total,
         readbacks = st.readbacks,
-        captured_graphs = length(st.graphs),
+        captured_graphs = length(st.graphs) + (os.isph_state === nothing ? 0 : length(os.isph_state.ppe.graphs)),
         execution_path = exec_path,
         floating_state = dl.floating,
         floating_markers = os.floating_markers,
@@ -4635,8 +4644,8 @@ end
     end
     if SimOpenBoundaries !== nothing
         is_isph_open = SimTimeStepping isa ISPHTimeStepping
-        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC)))) ||
-            (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode === NoMDBC)))
+        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
+            (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
         supported_open_mode && (SimOpenBoundaries isa OpenChannel ? Dimensions in (2,3) : Dimensions == 2) && SMode === NoShifting &&
             SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing && !SimMetaData.GPUFixedGrid &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.TotalTime == 0 && SimMetaData.Iteration == 0 &&
@@ -4792,8 +4801,8 @@ end
 
     if BMode <: ClonedPressureBoundary
         if any(==(Floating), SimParticles.Type)
-            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration) ||
-                throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC mode"))
+            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC) ||
+                throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC or FreeSlipMDBC mode"))
             SimRigidBodyDynamics === nothing && SimMetaData.Periodicity === nothing ||
                 throw(ArgumentError("Floating cloned-pressure boundaries currently require nonperiodic ordinary rigid bodies"))
             supports_constraints(c) = c === nothing || !c.active ||
@@ -4867,9 +4876,8 @@ end
             !any(g -> g.Type == Floating, SimGeometry)
         partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) &&
-            !(SimTimeStepping isa ISPHTimeStepping) &&
             !(Dimensions == 2 && symmetric_pre) &&
-            !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
+            !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces && !(SimTimeStepping isa ISPHTimeStepping)) &&
             SimDensityObserver === nothing &&
             (SimRigidBodyDynamics === nothing || any(==(Fluid), SimParticles.Type))
         device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
@@ -5124,6 +5132,7 @@ end
                              if hasproperty(gpu, f) && !isempty(getproperty(gpu, f))]
         if isph_state !== nothing
             push!(live_extras, :Pressure)
+            push!(live_extras, :FreeSurface)
         end
         download_fields = Tuple(unique(vcat(collect(download_fields), live_extras)))
     end
@@ -5134,7 +5143,8 @@ end
     # before any HDF5 work; backpressure occurs only when the host queue fills.
     staging = OutputDownload{Dimensions}[OutputDownload(gpu, download_fields; cells = false,
                                          gpu_grid = SimMetaData.ExportGridCells, floating,
-                                         extra_pressure = isph_state === nothing ? nothing : isph_state.pressure)
+                                         extra_pressure = isph_state === nothing ? nothing : isph_state.pressure,
+                                         extra_free_surface = isph_state === nothing ? nothing : isph_state.ppe.free_surface)
                                          for _ in 1:(SimMetaData.GPUAsyncOutput ? OUTPUT_STAGING_FRAMES : 1)]
     prototype = first(staging)
     measurement_fields = isempty(measurement_raw) ?
@@ -5442,7 +5452,8 @@ end
         periodic_source_count,
         frozen_particles = open_boundary === nothing ? cl.frozen_total : count(==(Frozen),SimParticles.Type), step_state_readbacks = state.readbacks,
         grid_status_readbacks = cl.grid_status_readbacks, capacity_growths = cl.capacity_growths,
-        bbox_host_readbacks = cl.bbox_host_readbacks, captured_graphs = length(state.graphs))
+        bbox_host_readbacks = cl.bbox_host_readbacks,
+        captured_graphs = length(state.graphs) + (isph_state === nothing ? 0 : length(isph_state.ppe.graphs)))
     if sup.dual_state !== nothing && SimTimeStepping.respect_stability_limits
         clock = sup.dual_state
         run_diagnostics = merge(run_diagnostics,(; timestep_criteria = (;

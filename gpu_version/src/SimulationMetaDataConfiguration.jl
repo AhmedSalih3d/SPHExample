@@ -233,10 +233,25 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `maxiter = 150`: Maximum PCG iterations per timestep.
 - `gauge = 1e-6`: Small SPD diagonal shift for closed all-Neumann domains.
 - `free_surface = false`: Enable Dirichlet `p = 0` free-surface detection
-  (`∑ Vⱼ Wᵢⱼ < free_surface_threshold`) for open-surface flows (dam breaks,
-  sloshing, waves). Keep `false` for closed-tank flows (moving square, cavity).
+  for open-surface flows (dam breaks, sloshing, waves). Keep `false` for
+  closed-tank flows (moving square, cavity).
+- `free_surface_detection = :kernel_sum`: Free-surface classifier when
+  `free_surface = true`: `:kernel_sum` uses normalized kernel-sum thresholding
+  (`∑ Vⱼ Wᵢⱼ < free_surface_threshold`); `:geometric` uses the two-step
+  Marrone et al. (2010) / Lind et al. (2012) detector (Step 1: minimum
+  eigenvalue `λ_min` of the renormalization matrix `Bᵢ`; Step 2: 45° cone +
+  radius-`h` umbrella scan along the renormalized outward normal for candidate
+  particles `free_surface_lambda_low < λ_min < free_surface_lambda_high`).
 - `free_surface_threshold = 0.75`: Normalized kernel-sum threshold for
-  free-surface classification when `free_surface = true`.
+  free-surface classification when `free_surface = true` and
+  `free_surface_detection = :kernel_sum`.
+- `free_surface_lambda_low = 0.20`: Lower `λ_min` threshold for
+  `free_surface_detection = :geometric` (particles with `λ_min ≤ λ_low` are
+  immediately classified as free-surface droplets/jets).
+- `free_surface_lambda_high = 0.75`: Upper `λ_min` threshold for
+  `free_surface_detection = :geometric` (particles with `λ_min ≥ λ_high` are
+  immediately classified as interior; particles in `(λ_low, λ_high)` undergo
+  the geometric cone-umbrella scan).
 - `density_invariant = false`: Add Asai et al. (2012) density-error source term
   `-α (ρ₀ - ρ*) / Δt²` to the PPE RHS to prevent long-term volume drift.
 - `density_relaxation = 0.01`: Blending factor `α` when `density_invariant = true`.
@@ -253,15 +268,29 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `pressure_gradient = :symmetric`: Pressure gradient operator (`:symmetric`
   uses `pᵢ + pⱼ` for exact Newton's 3rd law; `:difference` uses `pⱼ - pᵢ`).
 - `boundary_pressure_bc = :neumann`: Wall pressure condition (`:neumann` sets
-  `p_wall = p_fluid`; `:adami` extrapolates fluid pressure + hydrostatic/wall
-  acceleration per Adami et al. 2012).
+  `p_wall = p_fluid`; `:adami` extrapolates fluid pressure plus hydrostatic and
+  moving/floating wall-acceleration balance `ρ₀ (g - a_w) ⋅ x_wf` per Adami et
+  al. 2012). Viscous wall interactions respect `UpdatedMDBC` (mirrored no-slip
+  ghost velocity) and `FreeSlipMDBC` (free-slip zero tangential shear ghost
+  velocity) when selected as the metadata boundary mode.
+- `preconditioner = :jacobi`: Matrix-free SPD PCG preconditioner (`:jacobi`
+  diagonal scaling, `:chebyshev` polynomial preconditioner using the exact
+  Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
+  Galerkin `A_c = Pᵀ A P` preconditioner).
+- `pcg_check_every = 8`: Pipelined PCG convergence-check interval and CUDA
+  graph replay chunk size when `GPUUseGraph = true`. Checks convergence/breakdown
+  once per chunk instead of synchronizing CPU↔GPU every iteration while
+  preserving exact device-side early termination.
 """
 Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     rtol::Float64 = 1e-3
     maxiter::Int = 150
     gauge::Float64 = 1e-6
     free_surface::Bool = false
+    free_surface_detection::Symbol = :kernel_sum
     free_surface_threshold::Float64 = 0.75
+    free_surface_lambda_low::Float64 = 0.20
+    free_surface_lambda_high::Float64 = 0.75
     density_invariant::Bool = false
     density_relaxation::Float64 = 0.01
     shifting_strength::Float64 = 0.5
@@ -273,6 +302,8 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     max_dt::Float64 = Inf
     pressure_gradient::Symbol = :symmetric
     boundary_pressure_bc::Symbol = :neumann
+    preconditioner::Symbol = :jacobi
+    pcg_check_every::Int = 8
 end
 
 """

@@ -71,6 +71,15 @@ end
     has_open = open_boundary !== nothing
     open_cfg = has_open ? open_boundary.configuration : nothing
     boundary_forces = meta.GPUBoundaryForces
+    boundary_mode = typeof(meta).parameters[5]()
+    use_visc_mirror = mirror_wall_viscosity(boundary_mode) || free_slip_wall_viscosity(boundary_mode)
+    has_ghosts = !isempty(gpu.GhostIndex)
+    compact_ghosts = Val(gpu.BoundarySlot !== nothing)
+    fastmath = meta.GPUInteractionFastMath
+    always_inline = meta.GPUInteractionAlwaysInline
+    use_graph = meta.GPUUseGraph && !meta.GPUSyncTimers
+    use_sph_clip = D == 3 && meta.GPUSphericalRowClip && per === nothing && meta.GPUCellSubdivision >= 2
+    has_active_walls = boundary_forces || floats || motion.active || rotation !== nothing
 
     if cl.nrebuilds == 0
         @timeit HourGlass "00 ISPH Init CellList" begin
@@ -83,7 +92,8 @@ end
             if has_open
                 GPUPPE.launch_isph_open_boundary_values!(
                     gpu.Velocity, isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
-                    cl.CellStart, cl.grid_dev, kernel, constants, open_cfg; threads,
+                    cl.CellStart, cl.grid_dev, kernel, constants, open_cfg;
+                    partitioned = cl.partitioned, fastmath, always_inline, threads,
                 )
             end
         end
@@ -122,11 +132,33 @@ end
 
         # 1. Viscous + gravity + external-force predictor (also accumulates fluid-on-wall viscous forces)
         @timeit HourGlass "01 ISPH Predictor" begin
+            wcs_pre = cl.partitioned ? cl.WallCellStart : nothing
+            wrm_pre = (cl.partitioned && !isempty(cl.WallRowMask)) ? cl.WallRowMask : nothing
+            nf_dev_pre = cl.partitioned ? cl.n_fluid_dev : nothing
+            nf_host_pre = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
+            flt_state_pre = floats ? floating_mdbc_state((; gpu, floating), false; fraction = 0.0) : nothing
             GPUPPE.launch_isph_viscous!(
                 gpu.Acceleration, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
                 cl.CellStart, cl.grid_dev, kernel, constants, viscosity;
                 boundary_forces, GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
-                periodicity = per, threads,
+                periodicity = per,
+                WallCellStart = wcs_pre, WallRowMask = wrm_pre,
+                n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre,
+                has_active_walls, fastmath, always_inline,
+                boundary_mode = boundary_mode,
+                boundary_data = use_visc_mirror ? sup.boundary_data : nothing,
+                GhostPoints = has_ghosts ? gpu.GhostPoints : nothing,
+                GhostNormals = has_ghosts ? gpu.GhostNormals : nothing,
+                GhostIndex = has_ghosts ? gpu.GhostIndex : nothing,
+                BoundarySlot = gpu.BoundarySlot,
+                compact_ghosts = compact_ghosts,
+                prescribed_motion = rotation,
+                prepared = false,
+                coefficient_slot = 1,
+                fraction = 0.0,
+                step = step,
+                floating_state = flt_state_pre,
+                threads,
             )
             if has_ext
                 launch_external_forces!(
@@ -137,7 +169,7 @@ end
             GPUPPE.launch_isph_predictor_update!(
                 gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Type, dt_T;
                 GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
-                periodicity = per, threads,
+                periodicity = per, n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre, threads,
             )
             # Advance prescribed moving/rotating bodies to t + dt
             if rotation !== nothing
@@ -153,6 +185,12 @@ end
                     motion, HostStep(T(2.0 * dt), t_cur + 0.5 * dt),
                 )
             end
+            if has_ghosts && (rotation !== nothing || motion.active)
+                GPUPPE.launch_isph_refresh_moving_ghosts!(
+                    gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Position, gpu.Type, gpu.GroupMarker;
+                    prescribed_motion = rotation, coefficient_slot = 1, compact_ghosts, threads,
+                )
+            end
         end
 
         # 2. Rebuild cell list at intermediate positions x* (and reorder ISPH pressure!)
@@ -165,6 +203,12 @@ end
             _reorder_isph_pressure!(isph_state, cl.Perm)
         end
 
+        # Refresh partitioned handles after rebuild (CellStart/WallCellStart may have grown)
+        wcs = cl.partitioned ? cl.WallCellStart : nothing
+        wrm = (cl.partitioned && !isempty(cl.WallRowMask)) ? cl.WallRowMask : nothing
+        nf_dev = cl.partitioned ? cl.n_fluid_dev : nothing
+        nf_host = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
+
         # 3. Matrix-free GPU PPE solve (warm-started from reordered pressure)
         @timeit HourGlass "03 ISPH PPE Solve" begin
             GPUPPE.solve_ppe!(
@@ -174,7 +218,10 @@ end
                 maxiter = scheme.maxiter,
                 gauge = scheme.gauge,
                 free_surface = scheme.free_surface,
+                free_surface_detection = scheme.free_surface_detection,
                 free_surface_threshold = scheme.free_surface_threshold,
+                free_surface_lambda_low = scheme.free_surface_lambda_low,
+                free_surface_lambda_high = scheme.free_surface_lambda_high,
                 density_invariant = scheme.density_invariant,
                 density_relaxation = scheme.density_relaxation,
                 Density = gpu.Density,
@@ -182,6 +229,19 @@ end
                 GroupMarker = gpu.GroupMarker,
                 open_boundary = open_cfg,
                 periodicity = per,
+                WallCellStart = wcs,
+                WallRowMask = wrm,
+                CellID = gpu.CellID,
+                n_fluid_dev = nf_dev,
+                n_fluid = nf_host,
+                host_grid = cl.grid,
+                sph_clip = use_sph_clip,
+                fastmath,
+                always_inline,
+                use_graph,
+                graph_generation = Int(cl.generation),
+                preconditioner = scheme.preconditioner,
+                check_every = scheme.pcg_check_every,
                 threads,
             )
             # Extrapolate inlet buffer pressure (Neumann + hydrostatic) before wall extrapolation
@@ -190,15 +250,31 @@ end
                     isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
                     cl.CellStart, cl.grid_dev, kernel, constants, open_cfg;
                     clamp_negative = scheme.free_surface,
-                    threads,
+                    n_fluid_dev = nf_dev, n_fluid = nf_host, partitioned = cl.partitioned,
+                    fastmath, always_inline, threads,
                 )
             end
-            # Extrapolate wall pressure for Adami BC (or smooth boundary Pressure visualization)
+            # Extrapolate wall pressure for Adami BC (or smooth boundary Pressure visualization),
+            # including moving/floating wall-acceleration term -ρ₀ a_w ⋅ x_wf.
+            # Build `flt_state_post` after the Step 2 cell-list rebuild so `pose.groups` points
+            # to the freshly swapped sorted `gpu.GroupMarker`.
+            flt_state_post = floats ? floating_mdbc_state((; gpu, floating), false; fraction = 0.0) : nothing
             GPUPPE.launch_adami_wall_pressure!(
                 isph_state.pressure, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev,
                 kernel, constants;
                 clamp_negative = scheme.free_surface && use_adami,
                 periodicity = per,
+                Velocity = gpu.Velocity,
+                GroupMarker = gpu.GroupMarker,
+                step = step,
+                motion = motion.active ? motion : nothing,
+                prescribed_motion = rotation,
+                prepared = true,
+                coefficient_slot = 1,
+                floating_state = flt_state_post,
+                CellID = gpu.CellID,
+                n_fluid_dev = nf_dev, n_fluid = nf_host, partitioned = cl.partitioned,
+                sph_clip = use_sph_clip, fastmath, always_inline,
                 threads,
             )
         end
@@ -216,23 +292,39 @@ end
                 GroupMarker = gpu.GroupMarker,
                 open_boundary = open_cfg,
                 periodicity = per,
+                WallCellStart = wcs,
+                WallRowMask = wrm,
+                CellID = gpu.CellID,
+                n_fluid_dev = nf_dev,
+                n_fluid = nf_host,
+                has_active_walls,
+                sph_clip = use_sph_clip,
+                fastmath,
+                always_inline,
                 threads,
             )
             GPUPPE.launch_isph_corrector_update!(
                 gpu.Position, gpu.Velocity, isph_state.acc_proj, gpu.Type, dt_T;
                 GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
-                periodicity = per, threads,
+                periodicity = per, n_fluid_dev = nf_dev, n_fluid = nf_host, threads,
             )
             if has_damp
                 launch_damping!(damping, gpu.Position, gpu.Velocity, gpu.Type, step)
             end
             if floats
+                # `launch_floating_update!(..., false)` consumes and clears `floating.force`,
+                # so re-accumulate the step's hydrodynamic force before the corrector update
+                # (`final = true`) to preserve buoyancy, load logs, and cached `floating.acceleration`.
+                launch_floating_forces!(
+                    floating, gpu.Acceleration, gpu.Position, gpu.Type, gpu.GroupMarker,
+                    floating.center, constants.m₀, step,
+                )
+                launch_floating_update!(floating, step, constants.g, false; cache_derivative = true)
                 launch_floating_forces!(
                     floating, gpu.Acceleration, gpu.Position, gpu.Type, gpu.GroupMarker,
                     floating.center, constants.m₀, step,
                 )
                 prepare_rigid_stage!(floating, step)
-                launch_floating_update!(floating, step, constants.g, false)
                 launch_floating_update!(floating, step, constants.g, true)
                 solve_rigid_stage!(floating, gpu, cl, kernel, step, true)
                 launch_floating_particles!(
@@ -240,6 +332,11 @@ end
                     gpu.Type, gpu.GroupMarker, step, true;
                     particle_ids = gpu.ID,
                 )
+                if has_ghosts
+                    GPUKernels.launch_refresh_floating_ghosts!(
+                        gpu, floating_mdbc_pose((; gpu, floating), false), step,
+                    )
+                end
             end
             if do_shift
                 # Reuse `isph_state.acc_proj` as the Taylor velocity-remap scratch buffer
@@ -253,6 +350,12 @@ end
                     GroupMarker = gpu.GroupMarker,
                     open_boundary = open_cfg,
                     periodicity = per,
+                    WallCellStart = wcs,
+                    WallRowMask = wrm,
+                    n_fluid_dev = nf_dev,
+                    n_fluid = nf_host,
+                    fastmath,
+                    always_inline,
                     threads,
                 )
             end
@@ -267,18 +370,21 @@ end
                         inactive_particles = true, sort_inactive = false,
                     )
                     _reorder_isph_pressure!(isph_state, cl.Perm)
+                    nf_dev_open = cl.partitioned ? cl.n_fluid_dev : nothing
                     GPUPPE.launch_isph_open_inlet_pressure!(
                         isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
                         cl.CellStart, cl.grid_dev, kernel, constants, open_cfg;
                         clamp_negative = scheme.free_surface,
-                        threads,
+                        n_fluid_dev = nf_dev_open, n_fluid = -1, partitioned = cl.partitioned,
+                        fastmath, always_inline, threads,
                     )
                     last_emitted = emitted_now
                 end
                 # Enforce prescribed inlet velocity, extrapolate outlet velocity, and sync Dirichlet p_out.
                 GPUPPE.launch_isph_open_boundary_values!(
                     gpu.Velocity, isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
-                    cl.CellStart, cl.grid_dev, kernel, constants, open_cfg; threads,
+                    cl.CellStart, cl.grid_dev, kernel, constants, open_cfg;
+                    partitioned = cl.partitioned, fastmath, always_inline, threads,
                 )
             end
         end
@@ -288,7 +394,10 @@ end
         meta.TotalTime = isph_state.time
         meta.CurrentTimeStep = dt_T
         meta.Iteration += 1
-        state.direct_batches += 1
+        state.graph_batches = isph_state.ppe.graph_batches
+        state.direct_batches = isph_state.ppe.direct_batches
+        state.graph_capture_failures = isph_state.ppe.graph_capture_failures
+        state.readbacks = isph_state.ppe.readbacks
         if meta.GPUClipTimeStepToOutput && abs(stop_deadline - isph_state.time) <= 1e-12 * max(1.0, abs(stop_deadline))
             isph_state.time = stop_deadline
             meta.TotalTime = stop_deadline

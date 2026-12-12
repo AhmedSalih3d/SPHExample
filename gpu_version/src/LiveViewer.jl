@@ -51,6 +51,7 @@ const FIELD_GRID_CELLS      = UInt32(1) << 4
 const FIELD_CLONED_WALL_P   = UInt32(1) << 5
 const FIELD_ACCELERATION    = UInt32(1) << 6
 const FIELD_DIRECT_PRESSURE = UInt32(1) << 7
+const FIELD_FREE_SURFACE    = UInt32(1) << 8
 
 const FRAME_FLAG_FINAL    = UInt32(1) << 0
 const FRAME_FLAG_INITIAL  = UInt32(1) << 1
@@ -1753,11 +1754,13 @@ function _pack_particles_typed!(
     origin::SVector{D, Float64},
     stride::Int,
     out_count::Int,
+    free_surface = nothing,
 ) where {D, TP}
     has_vel = velocities !== nothing
     has_rho = densities !== nothing
     has_type = types !== nothing
     has_group = groups !== nothing
+    has_fs = free_surface !== nothing
     ox = origin[1]
     oy = origin[2]
     oz = D == 3 ? origin[3] : 0.0
@@ -1827,7 +1830,8 @@ function _pack_particles_typed!(
                 vx = 0.0f0; vy = 0.0f0; vz = 0.0f0
             end
             rho = has_rho ? Float32(densities[idx]) : 1000.0f0
-            meta = (tcode & UInt32(0xff)) | (gcode << 8)
+            fscode = has_fs ? (UInt32(free_surface[idx]) & UInt32(0xff)) : UInt32(0)
+            meta = (tcode & UInt32(0xff)) | (gcode << 8) | (fscode << 24)
             unsafe_store!(dst, LiveParticleRecord(px, py, pz, rho, vx, vy, vz, meta), out_i)
             idx += stride
         end
@@ -2855,6 +2859,7 @@ end
     grp_idx = _find_field_idx(fields, :GroupMarker)
     acc_idx = _find_field_idx(fields, :Acceleration)
     prs_idx = _find_field_idx(fields, :Pressure)
+    fs_idx  = _find_field_idx(fields, :FreeSurface)
 
     velocities    = vel_idx > 0 ? buffers[vel_idx] : nothing
     densities     = rho_idx > 0 ? buffers[rho_idx] : nothing
@@ -2862,6 +2867,7 @@ end
     groups        = grp_idx > 0 ? buffers[grp_idx] : nothing
     accelerations = (acc_idx > 0 && length(buffers[acc_idx]) >= total_n) ? buffers[acc_idx] : nothing
     pressures     = (prs_idx > 0 && length(buffers[prs_idx]) >= total_n) ? buffers[prs_idx] : nothing
+    free_surface  = (fs_idx > 0 && length(buffers[fs_idx]) >= total_n) ? buffers[fs_idx] : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -2903,7 +2909,7 @@ end
     buf = _ensure_slot_capacity!(slot, payload_bytes)
 
     bmin, bmax, max_speed = _pack_particles_typed!(
-        buf, positions, velocities, densities, types, groups, dl.origin, stride, out_n,
+        buf, positions, velocities, densities, types, groups, dl.origin, stride, out_n, free_surface,
     )
 
     grid_n = 0
@@ -2930,6 +2936,7 @@ end
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
     accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
     pressures  !== nothing    && (field_mask |= FIELD_DIRECT_PRESSURE)
+    free_surface !== nothing  && (field_mask |= FIELD_FREE_SURFACE)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,
@@ -2988,6 +2995,7 @@ end
     groups        = hasproperty(SimParticles, :GroupMarker) ? SimParticles.GroupMarker : nothing
     accelerations = (hasproperty(SimParticles, :Acceleration) && length(SimParticles.Acceleration) >= total_n) ? SimParticles.Acceleration : nothing
     pressures     = (hasproperty(SimParticles, :Pressure) && length(SimParticles.Pressure) >= total_n) ? SimParticles.Pressure : nothing
+    free_surface  = (hasproperty(SimParticles, :FreeSurface) && length(SimParticles.FreeSurface) >= total_n) ? SimParticles.FreeSurface : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -3012,7 +3020,7 @@ end
 
     zero_origin = zero(SVector{D, Float64})
     bmin, bmax, max_speed = _pack_particles_typed!(
-        buf, positions, velocities, densities, types, groups, zero_origin, stride, out_n,
+        buf, positions, velocities, densities, types, groups, zero_origin, stride, out_n, free_surface,
     )
 
     grid_n = 0
@@ -3039,6 +3047,7 @@ end
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
     accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
     pressures  !== nothing    && (field_mask |= FIELD_DIRECT_PRESSURE)
+    free_surface !== nothing  && (field_mask |= FIELD_FREE_SURFACE)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,

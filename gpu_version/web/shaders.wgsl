@@ -10,7 +10,7 @@ struct Particle {
     pos: vec3<f32>,
     rho: f32,
     vel: vec3<f32>,
-    packedMeta: u32, // bits 0..7 = ParticleType, bits 8..23 = GroupMarker
+    packedMeta: u32, // bits 0..7 = ParticleType, bits 8..23 = GroupMarker, bits 24..31 = FreeSurface
 };
 
 struct Uniforms {
@@ -408,6 +408,17 @@ fn vs_particle(
         col = categorical_type_color(ptype);
     } else if (colorField == 8u) {
         col = categorical_group_color(group_id);
+    } else if (colorField == 10u) {
+        let fs_flag = (p.packedMeta >> 24u) & 0xffu;
+        if (ptype != 1u) {
+            col = vec3<f32>(0.36, 0.43, 0.52);
+        } else if (fs_flag == 1u) {
+            col = vec3<f32>(0.15, 0.92, 0.98);
+        } else if (fs_flag == 2u) {
+            col = vec3<f32>(0.98, 0.68, 0.18);
+        } else {
+            col = vec3<f32>(0.08, 0.28, 0.58);
+        }
     } else if (neutralWalls && isFixedWall) {
         col = vec3<f32>(0.36, 0.43, 0.52);
     } else {

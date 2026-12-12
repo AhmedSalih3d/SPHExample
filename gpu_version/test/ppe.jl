@@ -1,6 +1,6 @@
 using Test
 using CUDA
-using LinearAlgebra: norm
+using LinearAlgebra: norm, dot, cross
 using Random: MersenneTwister
 using Statistics: mean
 using StaticArrays
@@ -847,6 +847,879 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test minimum(p.Position[k][2] for k in int_i) > 0.0
             @test maximum(abs(p.Position[k][1]) for k in int_i) > 0.05
             @test maximum(p.Pressure[wall_c]) > 50_000.0f0
+        end
+    end
+
+    @testset "Adami wall pressure moving/floating wall-acceleration term (-ρ₀ a_w ⋅ x_wf)" begin
+        CL = SPHExampleGPU.SPHCellList
+        PM = SPHExampleGPU.PrescribedMotions
+        PR = SPHExampleGPU.PrescribedRotation
+
+        # 1. Exact analytical check across 2D/3D, Float32/Float64, and GPUDoublePosition (TP != T)
+        for D in (2, 3), (T, TP) in ((Float32, Float32), (Float32, Float64), (Float64, Float64))
+            dx = T(0.05)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+            V = SVector{D, TP}
+            W = SVector{D, T}
+            wall_x = V(ntuple(d -> d == D ? zero(TP) : TP(0.5), D))
+            fluid_pts = if D == 2
+                [V(TP(0.5) + TP(ix) * TP(dx), TP(iy) * TP(dx)) for ix in -3:3 for iy in 1:3]
+            else
+                [V(TP(0.5) + TP(ix) * TP(dx), TP(0.5) + TP(iy) * TP(dx), TP(iz) * TP(dx)) for ix in -2:2 for iy in -2:2 for iz in 1:3]
+            end
+            P0 = T(1000.0)
+            pos = vcat([wall_x], fluid_pts)
+            ptype = vcat([Int32(Moving)], fill(Int32(Fluid), length(fluid_pts)))
+            press = vcat([zero(T)], fill(P0, length(fluid_pts)))
+            n = length(pos)
+            gws = CellListWorkspace{D, TP}(n)
+            dp0 = CuArray(pos); dpt0 = CuArray(ptype); dpr0 = CuArray(press)
+            dps = similar(dp0); dpts = similar(dpt0); dprs = similar(dpr0)
+            update_cell_list!(gws, dp0, kernel.H⁻¹, (dp0, dpt0, dpr0), (dps, dpts, dprs))
+            w_idx = only(findall(==(Int32(Moving)), Array(dpts)))
+            hp = Array(dps); hpt = Array(dpts)
+            # Compute exact weighted mean x_wf = x_w - x_f over fluid neighbors
+            x_num = zero(W); w_den = zero(T)
+            for j in eachindex(hp)
+                hpt[j] == Int32(Fluid) || continue
+                xij = W(hp[w_idx] - hp[j])
+                d2 = sum(abs2, xij)
+                (zero(T) < d2 < kernel.H²) || continue
+                w = Wᵢⱼ(kernel, sqrt(d2) * kernel.h⁻¹)
+                x_num += xij * w
+                w_den += w
+            end
+            xwf_bar = x_num / w_den
+            grav = W(ntuple(d -> d == D ? -consts.g : zero(T), D))
+            tol = T === Float32 ? T(5e-3) : T(1e-10)
+
+            # Advancing upward (+e_D, into fluid): increases wall pressure
+            a_adv = W(ntuple(d -> d == D ? T(6.0) : zero(T), D))
+            d_aw = CuArray(fill(a_adv, n))
+            launch_adami_wall_pressure!(dprs, dps, dpts, gws.CellStart, gws.grid_dev, kernel, consts; WallAcceleration = d_aw)
+            p_adv = Array(dprs)[w_idx]
+            p_adv_ref = P0 + consts.ρ₀ * dot(grav - a_adv, xwf_bar)
+            p_hydro_ref = P0 + consts.ρ₀ * dot(grav, xwf_bar)
+            @test isapprox(p_adv, p_adv_ref; atol = tol, rtol = tol)
+            @test p_adv > p_hydro_ref
+
+            # Free-fall equivalence (a_w == g): cancels gravity term identically
+            d_aw_ff = CuArray(fill(grav, n))
+            launch_adami_wall_pressure!(dprs, dps, dpts, gws.CellStart, gws.grid_dev, kernel, consts; WallAcceleration = d_aw_ff)
+            @test isapprox(Array(dprs)[w_idx], P0; atol = tol, rtol = tol)
+
+            # Strongly receding downward (-e_D): lowers wall pressure (negative) and clamps when requested
+            a_rec = W(ntuple(d -> d == D ? -T(35.0) : zero(T), D))
+            d_aw_rec = CuArray(fill(a_rec, n))
+            launch_adami_wall_pressure!(dprs, dps, dpts, gws.CellStart, gws.grid_dev, kernel, consts;
+                WallAcceleration = d_aw_rec, clamp_negative = false)
+            p_rec = Array(dprs)[w_idx]
+            @test isapprox(p_rec, P0 + consts.ρ₀ * dot(grav - a_rec, xwf_bar); atol = tol, rtol = tol)
+            @test p_rec < zero(T)
+            launch_adami_wall_pressure!(dprs, dps, dpts, gws.CellStart, gws.grid_dev, kernel, consts;
+                WallAcceleration = d_aw_rec, clamp_negative = true)
+            @test Array(dprs)[w_idx] == zero(T)
+
+            # DimensionMismatch guard on bad WallAcceleration length
+            @test_throws DimensionMismatch launch_adami_wall_pressure!(
+                dprs, dps, dpts, gws.CellStart, gws.grid_dev, kernel, consts;
+                WallAcceleration = CUDA.zeros(W, n + 1),
+            )
+        end
+
+        # 2. PrescribedMotion (translation + rotation), RotationMotion (centripetal), and MotionDetails
+        let
+            T = Float64
+            dx = 0.05; h = 1.5 * dx
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            w_mov = SVector(0.5, 0.0)
+            w_fix = SVector(0.5, 0.5)
+            fluid_m = [SVector(0.5 + ix * dx, iy * dx) for ix in -3:3 for iy in 1:3]
+            fluid_f = [SVector(0.5 + ix * dx, 0.5 - iy * dx) for ix in -3:3 for iy in 1:3]
+            geoms = [
+                SPHGeometry{2, T}([w_mov]; Density = 1000.0, GroupMarker = 3, Type = Moving),
+                SPHGeometry{2, T}([w_fix]; Density = 1000.0, GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, T}(vcat(fluid_m, fluid_f); Density = 1000.0, GroupMarker = 1, Type = Fluid),
+            ]
+            host = AllocateDataStructures(geoms)
+            gpu = upload_particles(host)
+            cl = CellListWorkspace{2, T}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            d_p = CuArray([t == Fluid ? 500.0 : 0.0 for t in Array(gpu.Type)])
+            hp = Array(gpu.Position); hpt = Array(gpu.Type)
+            im = only(findall(==(Moving), hpt))
+            ifx = only(findall(==(Fixed), hpt))
+            # Exact weighted x_wf for the moving wall particle
+            xnum = zero(SVector{2, T}); wden = 0.0
+            for j in eachindex(hp)
+                hpt[j] == Fluid || continue
+                xij = hp[im] - hp[j]
+                d2 = sum(abs2, xij)
+                (0.0 < d2 < kernel.H²) || continue
+                w = Wᵢⱼ(kernel, sqrt(d2) * kernel.h⁻¹)
+                xnum += xij * w; wden += w
+            end
+            xwf_bar = xnum / wden
+
+            # (a) PrescribedMotion with combined translation + rotation (Euler + centripetal acceleration)
+            pm = PrescribedMotion(3;
+                center = (0.2, -0.1),
+                translation = MotionSequence([KinematicSegment(1.0; velocity = (0.0, 0.0), acceleration = (2.0, 4.0))]),
+                rotation = MotionSequence([KinematicSegment(1.0; velocity = 2.0, acceleration = 3.0)]),
+            )
+            prep_pm = PM.prepare_prescribed_motion(pm, geoms, host)
+            CL.update_rotation_indices!(prep_pm, cl)
+            step_t = HostStep(0.01, 0.0)
+            @test_throws ArgumentError launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                GroupMarker = gpu.GroupMarker, prescribed_motion = prep_pm, prepared = false,
+            )
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                GroupMarker = gpu.GroupMarker, step = step_t, prescribed_motion = prep_pm,
+                prepared = false, fraction = 0.0,
+            )
+            a_exact = motion_acceleration(pm, w_mov, 0.0)
+            @test Array(d_p)[im] ≈ 500.0 - 1000.0 * dot(a_exact, xwf_bar) atol = 1e-10
+            @test Array(d_p)[ifx] ≈ 500.0 atol = 1e-10 # Fixed wall unaffected
+
+            # (b) Legacy RotationMotion centripetal acceleration -ω² (x_w - center)
+            rm = RotationMotion(3; times = [0.0, 1.0], angles = [0.0, 4.0], center = (0.5, -0.25))
+            prep_rm = PR.prepare_rotation(rm, geoms, host)
+            CL.update_rotation_indices!(prep_rm, cl)
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                GroupMarker = gpu.GroupMarker, step = step_t, prescribed_motion = prep_rm,
+                prepared = false, fraction = 0.0,
+            )
+            a_cent = -(4.0^2) * (w_mov - SVector(0.5, -0.25))
+            @test Array(d_p)[im] ≈ 500.0 - 1000.0 * dot(a_cent, xwf_bar) atol = 1e-10
+
+            # (c) MotionDetails startup impulse vs constant velocity vs velocity-only (MoveParticles = false)
+            geoms_md = [
+                SPHGeometry{2, T}([w_mov]; Density = 1000.0, GroupMarker = 3, Type = Moving,
+                    Motion = MotionDetails{2, T}(Velocity = 0.5, StartTime = 0.0, Duration = 1.0, Direction = SVector(0.0, 1.0))),
+                SPHGeometry{2, T}([w_fix]; Density = 1000.0, GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, T}(vcat(fluid_m, fluid_f); Density = 1000.0, GroupMarker = 1, Type = Fluid),
+            ]
+            m_arr = CL.MotionArrays(geoms_md, host)
+            h_vel = Array(gpu.Velocity); h_vel[im] = SVector(0.0, 0.5); copyto!(gpu.Velocity, h_vel)
+            # At t=0, previous_time = -dt < StartTime -> startup impulse a = (0, 0.5 / 0.01) = (0, 50)
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                Velocity = gpu.Velocity, GroupMarker = gpu.GroupMarker, step = HostStep(0.01, 0.0), motion = m_arr,
+            )
+            @test Array(d_p)[im] ≈ 500.0 - 1000.0 * dot(SVector(0.0, 50.0), xwf_bar) atol = 1e-10
+            # At t=0.05, previous_time = 0.04 in [0, 1] -> constant velocity, a = 0
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                Velocity = gpu.Velocity, GroupMarker = gpu.GroupMarker, step = HostStep(0.01, 0.05), motion = m_arr,
+            )
+            @test Array(d_p)[im] ≈ 500.0 atol = 1e-10
+            # Velocity-only (MoveParticles = false) -> zero normal wall acceleration
+            geoms_vo = [
+                SPHGeometry{2, T}([w_mov]; Density = 1000.0, GroupMarker = 3, Type = Moving,
+                    Motion = MotionDetails{2, T}(Velocity = 0.5, StartTime = 0.0, Duration = 1.0, Direction = SVector(0.0, 1.0), MoveParticles = false)),
+                SPHGeometry{2, T}([w_fix]; Density = 1000.0, GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, T}(vcat(fluid_m, fluid_f); Density = 1000.0, GroupMarker = 1, Type = Fluid),
+            ]
+            m_vo = CL.MotionArrays(geoms_vo, host)
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                Velocity = gpu.Velocity, GroupMarker = gpu.GroupMarker, step = HostStep(0.01, 0.0), motion = m_vo,
+            )
+            @test Array(d_p)[im] ≈ 500.0 atol = 1e-10
+        end
+
+        # 3. Floating rigid-body linear + angular + centripetal acceleration (2D & 3D) and pause hold
+        for D in (2, 3)
+            T = Float64
+            dx = 0.05; h = 1.5 * dx
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            V = SVector{D, T}
+            xw = V(ntuple(d -> d == D ? 0.0 : 0.5, D))
+            center = xw - V(ntuple(d -> d == 1 ? 0.15 : 0.0, D))
+            fluid_pts = if D == 2
+                [V(0.5 + ix * dx, iy * dx) for ix in -3:3 for iy in 1:3]
+            else
+                [V(0.5 + ix * dx, 0.5 + iy * dx, iz * dx) for ix in -2:2 for iy in -2:2 for iz in 1:3]
+            end
+            geoms = [
+                SPHGeometry{D, T}([xw]; Density = 1000.0, GroupMarker = 3, Type = Floating,
+                    Floating = FloatingDetails{T}(RelativeWeight = 1.0)),
+                SPHGeometry{D, T}(fluid_pts; Density = 1000.0, GroupMarker = 1, Type = Fluid),
+            ]
+            host = AllocateDataStructures(geoms)
+            gpu = upload_particles(host)
+            cl = CellListWorkspace{D, T}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            d_p = CuArray([t == Fluid ? 800.0 : 0.0 for t in Array(gpu.Type)])
+            hp = Array(gpu.Position); hpt = Array(gpu.Type)
+            ifl = only(findall(==(Floating), hpt))
+            xnum = zero(V); wden = 0.0
+            for j in eachindex(hp)
+                hpt[j] == Fluid || continue
+                xij = hp[ifl] - hp[j]
+                d2 = sum(abs2, xij)
+                (0.0 < d2 < kernel.H²) || continue
+                w = Wᵢⱼ(kernel, sqrt(d2) * kernel.h⁻¹)
+                xnum += xij * w; wden += w
+            end
+            xwf_bar = xnum / wden
+            a_cm = V(ntuple(d -> 0.5 * d, D))
+            omega = D == 2 ? 2.5 : SVector(0.5, -1.0, 2.0)
+            alpha = D == 2 ? 3.0 : SVector(-0.7, 1.2, 2.5)
+            body = CuArray(Int32[0, 0, 1])
+            pose = (; groups = gpu.GroupMarker, body)
+            flt_state = (; pose, center = CuArray([center]),
+                omega = CuArray([omega]), acceleration = CuArray([a_cm]),
+                angular_acceleration = CuArray([alpha]), pause = CuArray([0.0]))
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                step = HostStep(0.01, 0.1), floating_state = flt_state,
+            )
+            r = xw - center
+            aw_ref = D == 2 ?
+                (a_cm + SVector(-alpha * r[2], alpha * r[1]) - (omega^2) * r) :
+                (a_cm + cross(alpha, r) + cross(omega, cross(omega, r)))
+            grav = V(ntuple(d -> d == D ? -consts.g : 0.0, D))
+            @test Array(d_p)[ifl] ≈ 800.0 + 1000.0 * dot(grav - aw_ref, xwf_bar) atol = 1e-10
+            # Holding the body via pause > t zeroes wall acceleration (leaves pure hydrostatic term)
+            copyto!(flt_state.pause, [1.0])
+            launch_adami_wall_pressure!(
+                d_p, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev, kernel, consts;
+                step = HostStep(0.01, 0.1), floating_state = flt_state,
+            )
+            @test Array(d_p)[ifl] ≈ 800.0 + 1000.0 * dot(grav, xwf_bar) atol = 1e-10
+        end
+
+        # 4. End-to-end RunSimulation: accelerating SimMotion piston + buoyant Floating body
+        let
+            dx = 0.05; h = 1.5 * dx
+            nx, ny = 10, 6
+            walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]; piston = SVector{2, Float64}[]
+            for j in -3:(ny + 2), i in -3:(nx + 2)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if i < 0 && 0 <= j < ny
+                    push!(piston, p)
+                elseif !(0 <= i < nx && 0 <= j < ny)
+                    push!(walls, p)
+                else
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, Float32}(piston; Density = 1000.0f0, GroupMarker = 3, Type = Moving),
+            ]
+            # Piston accelerates into the fluid along +x at 10 m/s² (g = 0)
+            pm = PrescribedMotion(3; translation = MotionSequence([KinematicSegment(0.2; velocity = (0.0, 0.0), acceleration = (10.0, 0.0))]))
+            save_dir = mktempdir()
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_piston_aw", SaveLocation = save_dir,
+                SimulationTime = 0.015, OutputTimes = 0.015,
+                OutputVariables = ["Pressure", "Velocity", "Type"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+            )
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(save_dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(
+                    SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                    SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimMotion = pm,
+                    SimTimeStepping = ISPHTimeStepping(
+                        rtol = 1e-4, maxiter = 150, boundary_pressure_bc = :adami,
+                        shifting_strength = 0.0, fixed_dt = 0.005,
+                    ),
+                )
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            @test res.final_state.complete
+            p_final = res.final_state.particles
+            # Inner piston face (closest to fluid) has higher pressure than adjacent first fluid column
+            mov_x_max = maximum(p_final.Position[k][1] for k in eachindex(p_final.Type) if p_final.Type[k] == Moving)
+            p_piston_face = mean(p_final.Pressure[k] for k in eachindex(p_final.Type) if p_final.Type[k] == Moving &&
+                p_final.Position[k][1] > mov_x_max - 0.5 * dx && 0.1 <= p_final.Position[k][2] <= 0.2)
+            p_fluid_adj = mean(p_final.Pressure[k] for k in eachindex(p_final.Type) if p_final.Type[k] == Fluid &&
+                p_final.Position[k][1] < mov_x_max + 1.5 * dx && 0.1 <= p_final.Position[k][2] <= 0.2)
+            @test isfinite(p_piston_face) && isfinite(p_fluid_adj)
+            @test p_piston_face > p_fluid_adj + 200.0f0 # -ρ₀ a_w ⋅ x_wf ≈ +1000 * 10 * 0.05 = +500 Pa
+        end
+
+        # Buoyant submerged light floating block (RelativeWeight = 0.5): must receive positive upward load_force
+        let
+            dx = 0.05; h = 1.5 * dx
+            nx, ny = 12, 10
+            walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]; flt = SVector{2, Float64}[]
+            for j in -3:(ny + 2), i in -3:(nx + 2)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif 5 <= i <= 6 && 3 <= j <= 4
+                    push!(flt, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, Float32}(flt; Density = 500.0f0, GroupMarker = 3, Type = Floating,
+                    Floating = FloatingDetails(RelativeWeight = 0.5f0)),
+            ]
+            save_dir = mktempdir()
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_buoyant_flt", SaveLocation = save_dir,
+                SimulationTime = 0.025, OutputTimes = 0.025,
+                OutputVariables = ["Pressure", "Velocity", "Type"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+            )
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(save_dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(
+                    SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = ISPHTimeStepping(
+                        rtol = 1e-4, maxiter = 150, free_surface = true,
+                        boundary_pressure_bc = :adami, fixed_dt = 0.005,
+                    ),
+                )
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            @test res.final_state.complete
+            fs = res.final_state.floating
+            @test fs !== nothing
+            # Hydrodynamic upward buoyancy force must be recorded and exceed block weight (v_y > 0)
+            @test fs.load_force[1][2] > 0.0
+            @test fs.velocity[1][2] > 0.0
+        end
+    end
+
+    @testset "FreeSlipMDBC & UpdatedMDBC ghost-velocity mirroring in isph_viscous_kernel!" begin
+        CL = SPHExampleGPU.SPHCellList
+
+        # 1. Uniform tangential flow & Couette shear across 2D/3D, Float32/Float64, compact/non-compact
+        for D in (2, 3), T in (Float32, Float64), compact in (true, false)
+            dx = T(0.05)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), g = zero(T), c₀ = T(10.0))
+            V = SVector{D, T}
+            # Physical wall surface at x_D = 0; 3 wall layers at -0.5, -1.5, -2.5 dx with reflected ghosts
+            nx = D == 2 ? 10 : 6
+            ny = D == 2 ? 6 : 6
+            wall_pos = V[]; wall_gp = V[]; wall_gn = V[]
+            fluid_pos = V[]
+            if D == 2
+                for j in -3:(ny - 1), i in 0:(nx - 1)
+                    x = V((i + T(0.5)) * dx, (j + T(0.5)) * dx)
+                    if j < 0
+                        gp = V(x[1], -x[2])
+                        push!(wall_pos, x); push!(wall_gp, gp); push!(wall_gn, gp - x)
+                    else
+                        push!(fluid_pos, x)
+                    end
+                end
+            else
+                for k in -3:4, j in 0:(nx - 1), i in 0:(nx - 1)
+                    x = V((i + T(0.5)) * dx, (j + T(0.5)) * dx, (k + T(0.5)) * dx)
+                    if k < 0
+                        gp = V(x[1], x[2], -x[3])
+                        push!(wall_pos, x); push!(wall_gp, gp); push!(wall_gn, gp - x)
+                    else
+                        push!(fluid_pos, x)
+                    end
+                end
+            end
+            per = D == 2 ? PeriodicBoundary{2}(1, zero(T), T(nx) * dx) :
+                           PeriodicBox{3}((zero(T), zero(T), -T(10)), (T(nx) * dx, T(nx) * dx, T(10)))
+
+            # (a) Uniform tangential flow v_f = (1.5, 0[, 0]), stationary wall v_w = 0
+            U_tan = V(ntuple(d -> d == 1 ? T(1.5) : zero(T), D))
+            geoms_u = [
+                SPHGeometry{D, T}(Particles = particle_struct_array(wall_pos, T(1000);
+                    Velocity = fill(zero(V), length(wall_pos)), GhostPoints = wall_gp, GhostNormals = wall_gn),
+                    GroupMarker = 2, Type = Fixed),
+                SPHGeometry{D, T}(Particles = particle_struct_array(fluid_pos, T(1000);
+                    Velocity = fill(U_tan, length(fluid_pos))),
+                    GroupMarker = 1, Type = Fluid),
+            ]
+            host_u = AllocateDataStructures(geoms_u)
+            gpu_u = upload_particles(host_u; boundary_only = compact)
+            cl_u = CellListWorkspace{D, T}(length(gpu_u); periodicity = per)
+            CL.rebuild_cell_list!(gpu_u, cl_u, kernel.H⁻¹)
+            sup_u = GPUSupportArrays{D, T}(length(gpu_u); updated_mdbc = true,
+                boundary_slots = gpu_u.BoundarySlot,
+                boundary_count = compact ? length(gpu_u.GhostIndex) : length(gpu_u))
+            ws_u = PPEWorkspace{T}(length(gpu_u); sps = true)
+            tol = T === Float32 ? T(1e-4) : T(1e-11)
+
+            # FreeSlipMDBC -> zero tangential viscous acceleration across ALL viscosity models
+            for visc in (Laminar(ν₀ = T(0.05)), MonaghanGingold(ν₀ = T(0.05)),
+                         ArtificialViscosity(α = T(0.1)), LaminarSPS(ν₀ = T(0.05)))
+                launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                    cl_u.CellStart, cl_u.grid_dev, kernel, consts, visc;
+                    boundary_forces = true, periodicity = per,
+                    boundary_mode = FreeSlipMDBC(), boundary_data = sup_u.boundary_data,
+                    GhostPoints = gpu_u.GhostPoints, GhostNormals = gpu_u.GhostNormals,
+                    GhostIndex = gpu_u.GhostIndex, compact_ghosts = Val(compact))
+                @test maximum(norm, Array(gpu_u.Acceleration)) < tol
+                if visc isa LaminarSPS
+                    @test maximum(abs, Array(ws_u.strain_rate)) < tol
+                end
+            end
+            # Check FreeSlipMDBC tangent_velocity == U_tan on active wall slots
+            h_act = Array(sup_u.boundary_data.active)
+            h_tv = Array(sup_u.boundary_data.tangent_velocity)
+            owners = Array(gpu_u.GhostIndex)
+            for slot_idx in eachindex(owners)
+                ss = compact ? slot_idx : Int(owners[slot_idx])
+                @test h_act[ss]
+                @test norm(h_tv[ss] - U_tan) < tol
+            end
+
+            # Compare NoMDBC vs UpdatedMDBC vs DBCPlus on Laminar viscosity
+            launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_forces = true, periodicity = per, boundary_mode = NoMDBC())
+            acc_no = Array(gpu_u.Acceleration)
+            launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_forces = true, periodicity = per,
+                boundary_mode = DBCPlus(), boundary_data = sup_u.boundary_data)
+            @test Array(gpu_u.Acceleration) == acc_no # DBCPlus ignores stale boundary_data
+
+            launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_forces = true, periodicity = per,
+                boundary_mode = UpdatedMDBC(), boundary_data = sup_u.boundary_data,
+                GhostPoints = gpu_u.GhostPoints, GhostNormals = gpu_u.GhostNormals,
+                GhostIndex = gpu_u.GhostIndex, compact_ghosts = Val(compact))
+            acc_upd = Array(gpu_u.Acceleration)
+            hpt_u = Array(gpu_u.Type)
+            f_drag_no = sum(acc_no[k][1] for k in eachindex(hpt_u) if hpt_u[k] == Fluid)
+            f_drag_upd = sum(acc_upd[k][1] for k in eachindex(hpt_u) if hpt_u[k] == Fluid)
+            @test f_drag_no < -T(1.0)
+            @test f_drag_upd < T(1.5) * f_drag_no # mirrored velocity gives ~2× stronger drag
+            # Exact Newton's 3rd law (fluid + wall total acceleration sums to zero)
+            @test norm(sum(acc_upd)) <= (T === Float32 ? T(1e-3) : T(1e-10)) * max(one(T), sum(norm, acc_upd))
+            # Check UpdatedMDBC tangent_velocity == -U_tan on active wall slots
+            h_tv_upd = Array(sup_u.boundary_data.tangent_velocity)
+            for slot_idx in eachindex(owners)
+                ss = compact ? slot_idx : Int(owners[slot_idx])
+                @test norm(h_tv_upd[ss] + U_tan) < tol
+            end
+
+            # Missing boundary_data and GhostPoints for FreeSlipMDBC / UpdatedMDBC must fail explicitly
+            @test_throws ArgumentError launch_isph_viscous!(
+                gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_mode = FreeSlipMDBC(),
+            )
+
+            # (b) Linear Couette shear v_x = γ x_D (exact ∇²v = 0 with no-slip at x_D = 0):
+            # UpdatedMDBC mirrors every wall layer to v_x = γ x_D, giving near-zero viscous residual!
+            γ = T(4.0)
+            h_pos_c = Array(gpu_u.Position)
+            h_vel_c = [hpt_u[k] == Fluid ? V(ntuple(d -> d == 1 ? γ * h_pos_c[k][D] : zero(T), D)) : zero(V)
+                       for k in eachindex(hpt_u)]
+            copyto!(gpu_u.Velocity, h_vel_c)
+            launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_forces = true, periodicity = per, boundary_mode = NoMDBC())
+            acc_couette_no = Array(gpu_u.Acceleration)
+            launch_isph_viscous!(gpu_u.Acceleration, ws_u, gpu_u.Position, gpu_u.Velocity, gpu_u.Type,
+                cl_u.CellStart, cl_u.grid_dev, kernel, consts, Laminar(ν₀ = T(0.05));
+                boundary_forces = true, periodicity = per,
+                boundary_mode = UpdatedMDBC(), boundary_data = sup_u.boundary_data,
+                GhostPoints = gpu_u.GhostPoints, GhostNormals = gpu_u.GhostNormals,
+                GhostIndex = gpu_u.GhostIndex, compact_ghosts = Val(compact))
+            acc_couette_upd = Array(gpu_u.Acceleration)
+            h_tv_c = Array(sup_u.boundary_data.tangent_velocity)
+            for slot_idx in eachindex(owners)
+                k = Int(owners[slot_idx])
+                ss = compact ? slot_idx : k
+                # Mirrored wall velocity equals exact linear continuation γ * x_D at wall particle
+                expected_v = V(ntuple(d -> d == 1 ? γ * h_pos_c[k][D] : zero(T), D))
+                @test norm(h_tv_c[ss] - expected_v) < (T === Float32 ? T(5e-4) : T(1e-11))
+            end
+            # Near-wall fluid row (x_D = 0.5 dx) has dramatically smaller spurious Laplacian error under UpdatedMDBC
+            row0 = [k for k in eachindex(hpt_u) if hpt_u[k] == Fluid && h_pos_c[k][D] < dx]
+            err_no = mean(abs(acc_couette_no[k][1]) for k in row0)
+            err_upd = mean(abs(acc_couette_upd[k][1]) for k in row0)
+            @test err_no > T(0.1)
+            @test err_upd < T(0.02) * err_no
+            @test norm(sum(acc_couette_upd)) <= (T === Float32 ? T(1e-3) : T(1e-10)) * max(one(T), sum(norm, acc_couette_upd))
+        end
+
+        # 2. Galilean invariance, normal-velocity projection, dry-wall fallback & rotating co-moving affine flow
+        let
+            T = Float64
+            dx = 0.04; h = 1.5 * dx
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 20.0)
+            nvec = SVector(2 * dx, 0.0)
+            xw = SVector(0.0, 0.5)
+            xg = xw + nvec
+            fluid = [xg + SVector(dx * ix, dx * iy) for ix in 0:2, iy in -2:2] |> vec
+            Uw = SVector(0.75, -0.35)
+            du = SVector(0.12, 0.24) # normal (+x) + tangential (+y) relative perturbation
+            geoms = [
+                SPHGeometry{2, T}(Particles = particle_struct_array([xw], 1000.0;
+                    Velocity = [Uw], GhostPoints = [xg], GhostNormals = [nvec]), GroupMarker = 3, Type = Moving),
+                SPHGeometry{2, T}(Particles = particle_struct_array(fluid, 1000.0;
+                    Velocity = fill(Uw + du, length(fluid))), GroupMarker = 2, Type = Fluid),
+            ]
+            host = AllocateDataStructures(geoms)
+            gpu = upload_particles(host; boundary_only = true)
+            cl = CellListWorkspace{2, T}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            sup = GPUSupportArrays{2, T}(length(gpu); updated_mdbc = true,
+                boundary_slots = gpu.BoundarySlot, boundary_count = length(gpu.GhostIndex))
+
+            # UpdatedMDBC: tangential mirrors (Uw[2] - du[2]), normal stays physical Uw[1]
+            launch_isph_wall_velocity!(sup.boundary_data, gpu.Position, gpu.Velocity,
+                gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts;
+                boundary_mode = UpdatedMDBC(), compact_ghosts = Val(true))
+            @test only(Array(sup.boundary_data.velocity)) ≈ Uw atol = 1e-12
+            @test only(Array(sup.boundary_data.tangent_velocity)) ≈ SVector(Uw[1], Uw[2] - du[2]) atol = 1e-11
+
+            # FreeSlipMDBC: tangential matches fluid (Uw[2] + du[2]), normal stays physical Uw[1]
+            launch_isph_wall_velocity!(sup.boundary_data, gpu.Position, gpu.Velocity,
+                gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts;
+                boundary_mode = FreeSlipMDBC(), compact_ghosts = Val(true))
+            @test only(Array(sup.boundary_data.tangent_velocity)) ≈ SVector(Uw[1], Uw[2] + du[2]) atol = 1e-11
+
+            # Rotating floating body with co-rotating affine fluid -> zero false shear under UpdatedMDBC
+            center = xw - SVector(0.1, 0.0)
+            omega = 2.0
+            v_rot(p) = SVector(0.2, 0.2) + SVector(-omega * (p[2] - center[2]), omega * (p[1] - center[1]))
+            geoms_r = [
+                SPHGeometry{2, T}(Particles = particle_struct_array([xw], 1000.0;
+                    Velocity = [v_rot(xw)], GhostPoints = [xg], GhostNormals = [nvec]),
+                    GroupMarker = 3, Type = Floating, Floating = FloatingDetails{T}(RelativeWeight = 1.0)),
+                SPHGeometry{2, T}(Particles = particle_struct_array(fluid, 1000.0;
+                    Velocity = v_rot.(fluid)), GroupMarker = 2, Type = Fluid),
+            ]
+            host_r = AllocateDataStructures(geoms_r)
+            gpu_r = upload_particles(host_r; boundary_only = true)
+            CL.rebuild_cell_list!(gpu_r, cl, kernel.H⁻¹)
+            pose_r = (; groups = gpu_r.GroupMarker, body = CuArray(Int32[0, 0, 1]),
+                angle = CuArray([0.0]), turn = nothing)
+            flt_r = (; pose = pose_r, center = CuArray([center]), omega = CuArray([omega]),
+                acceleration = CuArray([zero(SVector{2, T})]), angular_acceleration = CuArray([0.0]),
+                pause = CuArray([0.0]))
+            launch_isph_wall_velocity!(sup.boundary_data, gpu_r.Position, gpu_r.Velocity,
+                gpu_r.GhostPoints, gpu_r.GhostNormals, gpu_r.GhostIndex, gpu_r.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts;
+                boundary_mode = UpdatedMDBC(), compact_ghosts = Val(true), floating_state = flt_r)
+            @test only(Array(sup.boundary_data.tangent_velocity)) ≈ v_rot(xw) atol = 1e-11
+
+            # Dry wall (fluid far away): active == false and tangent_velocity falls back to wall_velocity
+            fluid_dry = [p + SVector(10.0, 0.0) for p in fluid]
+            geoms_d = [
+                SPHGeometry{2, T}(Particles = particle_struct_array([xw], 1000.0;
+                    Velocity = [Uw], GhostPoints = [xg], GhostNormals = [nvec]), GroupMarker = 3, Type = Fixed),
+                SPHGeometry{2, T}(Particles = particle_struct_array(fluid_dry, 1000.0;
+                    Velocity = fill(Uw + du, length(fluid_dry))), GroupMarker = 2, Type = Fluid),
+            ]
+            gpu_d = upload_particles(AllocateDataStructures(geoms_d); boundary_only = true)
+            CL.rebuild_cell_list!(gpu_d, cl, kernel.H⁻¹)
+            launch_isph_wall_velocity!(sup.boundary_data, gpu_d.Position, gpu_d.Velocity,
+                gpu_d.GhostPoints, gpu_d.GhostNormals, gpu_d.GhostIndex, gpu_d.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts;
+                boundary_mode = FreeSlipMDBC(), compact_ghosts = Val(true))
+            @test !only(Array(sup.boundary_data.active))
+            @test only(Array(sup.boundary_data.tangent_velocity)) == Uw
+        end
+
+        # 3. End-to-end RunSimulation: Periodic 2D channel under FreeSlipMDBC vs UpdatedMDBC vs NoMDBC
+        let
+            dx = 0.05; h = 1.5 * dx
+            nx, ny = 8, 6
+            H_chan = ny * dx
+            U0 = 1.0f0
+            wall_pos = SVector{2, Float64}[]; wall_gp = SVector{2, Float64}[]; wall_gn = SVector{2, Float32}[]
+            fluid_pos = SVector{2, Float64}[]
+            for j in -3:(ny + 2), i in 0:(nx - 1)
+                x = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0
+                    gp = SVector(x[1], -x[2])
+                    push!(wall_pos, x); push!(wall_gp, gp); push!(wall_gn, SVector{2, Float32}(gp - x))
+                elseif j >= ny
+                    gp = SVector(x[1], 2.0 * H_chan - x[2])
+                    push!(wall_pos, x); push!(wall_gp, gp); push!(wall_gn, SVector{2, Float32}(gp - x))
+                else
+                    push!(fluid_pos, x)
+                end
+            end
+            function run_channel(::Type{BM}) where {BM <: MDBCMode}
+                geoms = [
+                    SPHGeometry{2, Float32}(Particles = particle_struct_array(fluid_pos, 1000.0f0;
+                        Velocity = fill(SVector{2, Float32}(U0, 0.0f0), length(fluid_pos))),
+                        GroupMarker = 1, Type = Fluid),
+                    SPHGeometry{2, Float32}(Particles = particle_struct_array(wall_pos, 1000.0f0;
+                        GhostPoints = wall_gp, GhostNormals = wall_gn),
+                        GroupMarker = 2, Type = Fixed),
+                ]
+                dir = mktempdir()
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, BM, NoLog}(
+                    SimulationName = "isph_chan_$(nameof(BM))", SaveLocation = dir,
+                    SimulationTime = 0.02, OutputTimes = 0.02,
+                    OutputVariables = ["Density", "Pressure", "Velocity", "Type"],
+                    ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                    GPUClipTimeStepToOutput = true,
+                    Periodicity = PeriodicBoundary{2}(1, 0.0, nx * dx),
+                )
+                consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+                kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+                logger = SimulationLogger(dir)
+                sp = AllocateDataStructures(geoms, meta)
+                res = redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = Laminar(ν₀ = 0.05), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = ISPHTimeStepping(
+                            rtol = 1e-4, maxiter = 120, shifting_strength = 0.0, fixed_dt = 0.005,
+                        ),
+                    )
+                end
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                @test res.final_state.complete
+                return res.final_state.particles
+            end
+            p_fs = run_channel(FreeSlipMDBC)
+            p_no = run_channel(NoMDBC)
+            p_up = run_channel(UpdatedMDBC)
+
+            fl_fs = findall(==(Fluid), p_fs.Type)
+            fl_no = findall(==(Fluid), p_no.Type)
+            fl_up = findall(==(Fluid), p_up.Type)
+            # FreeSlipMDBC preserves uniform plug flow with zero tangential wall drag
+            @test maximum(abs(p_fs.Velocity[k][1] - U0) for k in fl_fs) < 1e-3
+            @test maximum(abs(p_fs.Velocity[k][2]) for k in fl_fs) < 1e-3
+            # UpdatedMDBC enforces no-slip at the physical wall surface -> stronger near-wall retardation than NoMDBC
+            vx_wall_no = mean(p_no.Velocity[k][1] for k in fl_no if p_no.Position[k][2] < dx)
+            vx_wall_up = mean(p_up.Velocity[k][1] for k in fl_up if p_up.Position[k][2] < dx)
+            @test vx_wall_no < 0.95f0 * U0
+            @test vx_wall_up < vx_wall_no - 0.05f0 * U0
+            # ISPH ghost velocity kernel never corrupts wall Density with WCSPH EOS values
+            w_up = findall(==(Fixed), p_up.Type)
+            @test all(k -> p_up.Density[k] == 1000.0f0, w_up)
+        end
+
+        # 4. End-to-end RunSimulation: FreeSlipMDBC with Floating rigid body & SimMotion ghost tracking
+        let
+            dx = 0.05; h = 1.5 * dx
+            nx, ny = 10, 8
+            w_pos = SVector{2, Float64}[]; w_gp = SVector{2, Float64}[]; w_gn = SVector{2, Float32}[]
+            f_pos = SVector{2, Float64}[]
+            flt_pos = SVector{2, Float64}[]; flt_gp = SVector{2, Float64}[]; flt_gn = SVector{2, Float32}[]
+            for j in -2:(ny + 1), i in -2:(nx + 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    gp = SVector(clamp(p[1], 0.5 * dx, (nx - 0.5) * dx), max(p[2], 0.5 * dx))
+                    if norm(gp - p) < 1e-8
+                        gp = p + SVector(0.0, dx)
+                    end
+                    push!(w_pos, p); push!(w_gp, gp); push!(w_gn, SVector{2, Float32}(gp - p))
+                elseif 4 <= i <= 5 && 3 <= j <= 4
+                    n_out = SVector(i == 4 ? -dx : dx, j == 3 ? -dx : dx)
+                    push!(flt_pos, p); push!(flt_gp, p + n_out); push!(flt_gn, SVector{2, Float32}(n_out))
+                elseif j < ny
+                    push!(f_pos, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(f_pos; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(Particles = particle_struct_array(w_pos, 1000.0f0;
+                    GhostPoints = w_gp, GhostNormals = w_gn), GroupMarker = 2, Type = Fixed),
+                SPHGeometry{2, Float32}(Particles = particle_struct_array(flt_pos, 500.0f0;
+                    GhostPoints = flt_gp, GhostNormals = flt_gn), GroupMarker = 3, Type = Floating,
+                    Floating = FloatingDetails(RelativeWeight = 0.5f0)),
+            ]
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, FreeSlipMDBC, NoLog}(
+                SimulationName = "isph_flt_freeslip", SaveLocation = dir,
+                SimulationTime = 0.015, OutputTimes = 0.015,
+                OutputVariables = ["Pressure", "Velocity", "GhostPoints", "GhostNormals", "Type"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+            )
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(
+                    SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = ISPHTimeStepping(
+                        rtol = 1e-4, maxiter = 120, free_surface = true,
+                        boundary_pressure_bc = :adami, fixed_dt = 0.005,
+                    ),
+                )
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            @test res.final_state.complete
+            pf = res.final_state.particles
+            @test all(v -> all(isfinite, v), pf.Velocity)
+            @test all(isfinite, pf.Pressure)
+            flt_i = findall(==(Floating), pf.Type)
+            @test !isempty(flt_i)
+            # GhostPoints must track the moved floating body at exact rotated GhostNormals distance
+            for k in flt_i
+                @test norm(pf.GhostPoints[k] - pf.Position[k]) ≈ norm(pf.GhostNormals[k]) atol = 1e-5
+            end
+        end
+    end
+
+    @testset "Two-Step Geometric Free-Surface Detection (Marrone 2010 / Lind 2012)" begin
+        CL = SPHExampleGPU.SPHCellList
+
+        # 1. 2D hydrostatic tank + isolated splash droplet + thin 1-particle jet
+        let
+            T = Float32
+            dx = T(0.05)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(2; dx = dx, ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+            nx, ny = 10, 8
+            walls = SVector{2, T}[]
+            fluid = SVector{2, T}[]
+            for j in -3:(ny + 2), i in -3:(nx + 2)
+                p = SVector{2, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            # Isolated splash droplet well above the free surface
+            droplet = SVector{2, T}(T(5.0) * dx, T(ny + 5) * dx)
+            push!(fluid, droplet)
+            # Thin 1-particle-wide vertical jet rising from the surface
+            for k in 0:3
+                push!(fluid, SVector{2, T}(T(2.5) * dx, (ny + k + T(0.5)) * dx))
+            end
+
+            geoms = [
+                SPHGeometry{2, T}(fluid; Density = T(1000.0), GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, T}(walls; Density = T(1000.0), GroupMarker = 2, Type = Fixed),
+            ]
+            host = AllocateDataStructures(geoms)
+            gpu = upload_particles(host)
+            cl = CellListWorkspace{2, T}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            ws = PPEWorkspace{T}(length(gpu))
+            d_p = CUDA.zeros(T, length(gpu))
+
+            solve_ppe!(
+                d_p, ws, gpu.Position, gpu.Velocity, gpu.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts, T(0.005);
+                free_surface = true,
+                free_surface_detection = :geometric,
+                free_surface_lambda_low = 0.20,
+                free_surface_lambda_high = 0.75,
+                rtol = 1e-4, maxiter = 150,
+            )
+
+            hpos = Array(gpu.Position)
+            htype = Array(gpu.Type)
+            hfs = Array(ws.free_surface)
+            hlmin = Array(ws.lambda_min)
+            hp = Array(d_p)
+
+            # No unresolved candidate flags (3) may remain after Step 2
+            @test all(f -> f == UInt8(0) || f == UInt8(1), hfs)
+
+            # Deep interior fluid particles (well below free surface, away from jet) must be interior (0) with λ_min > 0.75
+            deep = [k for k in eachindex(htype) if htype[k] == Fluid && 2 * dx < hpos[k][1] < (nx - 2) * dx && dx < hpos[k][2] < (ny - 3) * dx]
+            @test !isempty(deep)
+            @test all(k -> hfs[k] == UInt8(0) && hlmin[k] >= T(0.75), deep)
+
+            # Top free-surface row (away from walls & jet) must be free surface (1) with p == 0
+            top_row = [k for k in eachindex(htype) if htype[k] == Fluid && 4 * dx < hpos[k][1] < (nx - 2) * dx && abs(hpos[k][2] - (ny - T(0.5)) * dx) < T(0.1) * dx]
+            @test !isempty(top_row)
+            @test all(k -> hfs[k] == UInt8(1) && hp[k] == zero(T), top_row)
+
+            # Isolated droplet must be free surface (1) with λ_min <= 0.20 and p == 0
+            drop_idx = only(findall(k -> htype[k] == Fluid && norm(hpos[k] - droplet) < T(1e-4), eachindex(htype)))
+            @test hfs[drop_idx] == UInt8(1)
+            @test hlmin[drop_idx] <= T(0.20)
+            @test hp[drop_idx] == zero(T)
+
+            # Thin jet particles strictly above the surface must all be classified as free surface (1)
+            jet_idx = [k for k in eachindex(htype) if htype[k] == Fluid && abs(hpos[k][1] - T(2.5) * dx) < T(0.1) * dx && hpos[k][2] > (ny + 1) * dx]
+            @test length(jet_idx) == 3
+            @test all(k -> hfs[k] == UInt8(1) && hp[k] == zero(T), jet_idx)
+        end
+
+        # 2. 3D free-surface tank + isolated droplet
+        let
+            T = Float32
+            dx = T(0.1)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{3, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(3; dx = dx, ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+            nx, ny, nz = 6, 6, 6
+            walls = SVector{3, T}[]
+            fluid = SVector{3, T}[]
+            for k in -2:(nz - 1), j in -2:(ny + 1), i in -2:(nx + 1)
+                p = SVector{3, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx, (k + T(0.5)) * dx)
+                if k < 0 || i < 0 || i >= nx || j < 0 || j >= ny
+                    push!(walls, p)
+                else
+                    push!(fluid, p)
+                end
+            end
+            droplet = SVector{3, T}(T(3.0) * dx, T(3.0) * dx, T(nz + 4) * dx)
+            push!(fluid, droplet)
+            geoms = [
+                SPHGeometry{3, T}(fluid; Density = T(1000.0), GroupMarker = 1, Type = Fluid),
+                SPHGeometry{3, T}(walls; Density = T(1000.0), GroupMarker = 2, Type = Fixed),
+            ]
+            host = AllocateDataStructures(geoms)
+            gpu = upload_particles(host)
+            cl = CellListWorkspace{3, T}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            ws = PPEWorkspace{T}(length(gpu))
+            d_p = CUDA.zeros(T, length(gpu))
+
+            solve_ppe!(
+                d_p, ws, gpu.Position, gpu.Velocity, gpu.Type,
+                cl.CellStart, cl.grid_dev, kernel, consts, T(0.005);
+                free_surface = true,
+                free_surface_detection = :geometric,
+                rtol = 1e-4, maxiter = 100,
+            )
+            hpos = Array(gpu.Position); htype = Array(gpu.Type); hfs = Array(ws.free_surface)
+            @test all(f -> f == UInt8(0) || f == UInt8(1), hfs)
+            drop_idx = only(findall(k -> htype[k] == Fluid && norm(hpos[k] - droplet) < T(1e-4), eachindex(htype)))
+            @test hfs[drop_idx] == UInt8(1)
+            top_mid = [k for k in eachindex(htype) if htype[k] == Fluid && 2 * dx <= hpos[k][1] <= 4 * dx && 2 * dx <= hpos[k][2] <= 4 * dx && abs(hpos[k][3] - (nz - T(0.5)) * dx) < T(0.1) * dx]
+            @test !isempty(top_mid) && all(k -> hfs[k] == UInt8(1), top_mid)
+            bot_mid = [k for k in eachindex(htype) if htype[k] == Fluid && 2 * dx <= hpos[k][1] <= 4 * dx && 2 * dx <= hpos[k][2] <= 4 * dx && hpos[k][3] < 2 * dx]
+            @test !isempty(bot_mid) && all(k -> hfs[k] == UInt8(0), bot_mid)
         end
     end
 end

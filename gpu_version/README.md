@@ -5370,9 +5370,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
 - **GPU-evaluated fields & colormaps:** Speed `‖v‖`, exact Tait/mDBC Pressure
   `P` (or direct per-particle PPE Pressure `P` via `FIELD_DIRECT_PRESSURE` for
   `ISPHTimeStepping` live runs and `.vtkhdf` replay), Density `ρ`, velocity
-  components, elevation, `ParticleType`, and `GroupMarker` across 6 colormaps
-  (`Turbo`, `Ocean`, `Viridis`, `Plasma`, `Cool-Warm`, `Inferno`) with
-  continuous or manual color ranging.
+  components, elevation, `ParticleType`, `GroupMarker`, Acceleration `‖a‖`, and
+  **Free Surface (ISPH)** (`FIELD_FREE_SURFACE`, `0` = interior, `1` = free
+  surface `p = 0`, `2` = outlet Dirichlet — supporting both `:kernel_sum` and
+  two-step Marrone 2010 / Lind 2012 `:geometric` `λ_min` + cone-umbrella
+  detection) across 6 colormaps (`Turbo`, `Ocean`, `Viridis`, `Plasma`,
+  `Cool-Warm`, `Inferno`) with continuous or manual color ranging.
 - **Cutaway & overlays:** Solid / Bayer-dithered Ghost / Hidden walls, per-type
   visibility toggles, 3D/2D axis slice box, domain bounds & reference grid,
   damping/uniform-flow boxes & cylinders, periodic boundary indicators,
@@ -5427,7 +5430,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   free-surface Dirichlet `p = 0`
   detection (`free_surface = true`), Asai et al. (2012) density-invariant hybrid
   RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
-  extrapolation (`boundary_pressure_bc = :adami`), free-surface-safe 2nd-order
+  extrapolation (`boundary_pressure_bc = :adami`, including moving/floating
+  wall-acceleration term `-ρ₀ a_w ⋅ x_wf`), `UpdatedMDBC` mirrored no-slip and
+  `FreeSlipMDBC` zero-shear ghost-velocity wall viscosity, free-surface-safe 2nd-order
   Lind et al. (2012) Fickian shifting (Taylor velocity remap
   `vᵢ += (∇vᵢ) ⋅ δxᵢ` with Bonet-Lok renormalized gradients and clearance-aware
   wall-normal projection near boundaries), direct VTKHDF `Pressure` export, checkpoint/VTKHDF

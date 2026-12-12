@@ -522,14 +522,31 @@
                     <input id="inpIsphMaxiter" type="number" step="10" min="1" value="150" />
                   </label>
                 </div>
-                <label class="check-row" title="Enable Dirichlet p = 0 free-surface detection (∑ Vⱼ Wᵢⱼ &lt; threshold) for open-surface flows (dam breaks, sloshing, waves)">
+                <label class="check-row" title="Enable Dirichlet p = 0 free-surface detection for open-surface flows (dam breaks, sloshing, waves)">
                   <input id="chkIsphFreeSurface" type="checkbox" />
                   <span>free_surface (Dirichlet p = 0)</span>
+                </label>
+                <label id="rowIsphFsDetection" class="mini-field hidden" title="Free-surface detector: kernel_sum (∑ Vⱼ Wᵢⱼ &lt; threshold) or geometric (Marrone 2010 / Lind 2012 λ_min + cone-umbrella scan)">
+                  <span>free_surface_detection</span>
+                  <select id="selIsphFsDetection">
+                    <option value="kernel_sum" selected>:kernel_sum (∑ Vⱼ Wᵢⱼ)</option>
+                    <option value="geometric">:geometric (λ_min + cone-umbrella)</option>
+                  </select>
                 </label>
                 <label id="rowIsphFsThreshold" class="mini-field hidden" title="Normalized kernel-sum threshold for free-surface classification">
                   <span>free_surface_threshold</span>
                   <input id="inpIsphFsThreshold" type="number" step="0.05" min="0.01" max="2" value="0.75" />
                 </label>
+                <div id="rowIsphFsLambda" class="mini-grid-2 hidden">
+                  <label class="mini-field" title="Lower λ_min threshold (≤ low → definite free surface / droplet)">
+                    <span>λ_min low</span>
+                    <input id="inpIsphFsLambdaLow" type="number" step="0.05" min="0" max="1" value="0.20" />
+                  </label>
+                  <label class="mini-field" title="Upper λ_min threshold (≥ high → definite interior; between low &amp; high → cone-umbrella scan)">
+                    <span>λ_min high</span>
+                    <input id="inpIsphFsLambdaHigh" type="number" step="0.05" min="0.05" max="1.5" value="0.75" />
+                  </label>
+                </div>
                 <label class="check-row" title="Add Asai et al. (2012) density-error RHS term -α (ρ₀ - ρ*) / Δt² to prevent long-term volume drift">
                   <input id="chkIsphDensityInvariant" type="checkbox" />
                   <span>density_invariant (Asai RHS)</span>
