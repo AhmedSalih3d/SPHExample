@@ -126,9 +126,9 @@ end
 end
 
 @inline _pow2_shift(s::Int32) = (s > Int32(0) && (s & (s - Int32(1))) == Int32(0)) ? Int32(trailing_zeros(s)) : Int32(-1)
-@inline _mg_sb_cap(::Type{Float32}) = Int32(2048)
-@inline _mg_sb_cap(::Type{Float64}) = Int32(1024)
-@inline _mg_sb_cap(::Type{T}) where {T} = Int32(1024)
+@inline _mg_sb_cap(::Type{Float32}) = Int32(3840)
+@inline _mg_sb_cap(::Type{Float64}) = Int32(1920)
+@inline _mg_sb_cap(::Type{T}) where {T} = Int32(1920)
 
 mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     capacity::Int
@@ -5264,8 +5264,17 @@ function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int) 
     ad1 = max(1, Int(g.dims[1]) - 2 * Rx)
     ad2 = max(1, Int(g.dims[2]) - 2 * R)
     if D == 2
+        cap = Int(_mg_sb_cap(T))
         nc1 = cld(ad1, Rx) * cld(ad2, R)
-        S = mg_stride > 0 ? mg_stride : (nc1 <= Int(_mg_sb_cap(T)) ? 1 : 2)
+        S = if mg_stride > 0
+            mg_stride
+        elseif nc1 <= cap
+            1
+        elseif cld(ad1, 2 * Rx) * cld(ad2, 2 * R) <= cap
+            2
+        else
+            4
+        end
         step = (Int32(S * Rx), Int32(S * R))
         sh = (_pow2_shift(step[1]), _pow2_shift(step[2]))
         dims = (Int32(cld(ad1, Int(step[1]))), Int32(cld(ad2, Int(step[2]))))
@@ -5642,11 +5651,16 @@ function solve_ppe!(
     end
 
     # 4. Initial residual r_0 = b - A p_0 and initial preconditioned direction d_0 = M^{-1} r_0
-    @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
-        ws.Ad, Pressure, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-        nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
-        ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-    )
+    if incremental
+        # Incremental Van Kan solve starts from p_0 = 0, so A p_0 = 0 identically.
+        fill!(ws.Ad, zero(T))
+    else
+        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+            ws.Ad, Pressure, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+            nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
+            ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+        )
+    end
     if precond_id == 1
         @cuda threads=thr blocks=fblocks pcg_init_rz_kernel!(
             Pressure, ws.b, ws.Ad, ws.r, ws.z, ws.d, ws.inv_diag, nf_dev,
