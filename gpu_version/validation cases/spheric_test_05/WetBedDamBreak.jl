@@ -17,6 +17,8 @@ let
 
     wet_depth_mm = 18          # Wet bed depth [mm]: 18, 38, or 0 (dry bed)
     dx = 0.002                 # Particle spacing [m] (2 mm default; 1 mm for fine resolution)
+    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    fs_detection = Symbol(get(ENV, "SPH_FS_DETECTION", "geometric")) # :geometric or :kernel_sum (ISPH only)
     boundary_mode = NoMDBC     # NoMDBC (default), SimpleMDBC, or UpdatedMDBC
     open_paraview = true       # Open animated dam break + Janosi experimental overlay in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
@@ -167,8 +169,18 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = ArtificialViscosity(α = 0.04)
-    SimDensityDiffusion = LinearDensityDiffusion()
+    SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : 0.04)
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1e-3, maxiter = 150,
+            free_surface = true, free_surface_detection = fs_detection,
+            density_invariant = false,
+            boundary_pressure_bc = :adami,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -187,7 +199,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
             SimMotion = GateMotion,
             SimLiveViewer = SimLiveViewer,
         )
@@ -198,10 +210,11 @@ let
         end
     end
 
+    solver_tag = use_isph ? "ISPH($(fs_detection))" : "WCSPH"
     # Extract simulated free-surface profiles at the experimental snapshot times and compare with Janosi et al. (2004).
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;
         color_variable = "Velocity", velocity_range = (0.0, 2.0),
-        run_annotation = "SPHERIC Test 05 | d = $(wet_depth_mm) mm | $(nameof(boundary_mode)) | dx = $(1000 * dx) mm")
+        run_annotation = "SPHERIC Test 05 | d = $(wet_depth_mm) mm | $(solver_tag) | $(nameof(boundary_mode)) | dx = $(1000 * dx) mm")
 
     ref_dir = joinpath(@__DIR__, "reference")
     has_profiles = wet_depth_mm in (18, 38) && isfile(joinpath(ref_dir, "d$(wet_depth_mm)_1"))

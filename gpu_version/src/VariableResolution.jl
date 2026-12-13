@@ -12,15 +12,17 @@ import ..SimulationLoggerConfiguration as LOGGER
 using ..SimulationGeometry
 using ..SimulationConstantsConfiguration
 using ..SimulationMetaDataConfiguration: DualSPHysicsSymplectic, SymplecticTimeStepping, SingleNeighborTimeStepping,
-    SimpleMDBC, NoMDBC, UpdatedMDBC, ClonedPressureBoundary
+    ISPHTimeStepping, SimpleMDBC, NoMDBC, UpdatedMDBC, ClonedPressureBoundary,
+    mirror_wall_viscosity, free_slip_wall_viscosity
 using ..VariableResolutionConfiguration: VariableResolutionBox, VariableResolutionConfig
 using ..SPHKernels
 using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AbstractFourtakasDiffusion
-using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity
+using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity, LaminarSPS
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step
 using ..GPUCellGrid
 using ..GPUKernels
+using ..GPUPPE
 using ..GPUStepState: HostStep
 import ..GPUStepState
 using ..GPUReductions
@@ -486,5 +488,6 @@ end
 
 include("VariableResolutionSolver.jl")
 include("VariableResolutionHierarchySolver.jl")
+include("GPUVariableResolutionISPH.jl")
 
 end

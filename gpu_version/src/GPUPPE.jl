@@ -1923,7 +1923,7 @@ function ppe_rhs_kernel!(
                     end
                 end
                 is_fs = if detect_fs
-                    precomputed_fs ? (free_surface[i] == UInt8(1)) : (w_sum < fs_thresh)
+                    (precomputed_fs ? (free_surface[i] == UInt8(1)) : (w_sum < fs_thresh)) || (d_ii <= T(1e-12))
                 else
                     false
                 end

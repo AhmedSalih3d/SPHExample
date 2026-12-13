@@ -57,6 +57,7 @@ using ..DampingZones: prepare_damping, shift_damping
 using ..GPUCellGrid
 using ..GPUCellGrid: cell_coords, bin_scale, axis_reach
 using ..GPUKernels
+using ..GPUPPE
 using ..GPUKernels: launch_updated_mdbc!, store_vel_rho_state!, store_pos_cell_overflow!, store_inverse_density!, store_pressure!,
     launch_renormalized_density_gradient!, step_reduce, choose_lanes,
     _load_partial4, step_reduce_max4, _nonneg_sqrt
@@ -77,7 +78,7 @@ using ..SPHCellList: GPUParticles, GPUSupportArrays, MotionArrays,
     next_output_time, output_deadline, GridExportSchedule, grid_export_due, advance_grid_export!,
     validate_shifting, resolve_pair_coordinates
 
-import StructArrays: StructArray
+import StructArrays: StructArray, components
 
 #---------------------------------------------------------------
 # Public configuration & hardware discovery API
@@ -3751,6 +3752,14 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Density, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)
+                elseif f === :Pressure && hasproperty(SimParticles, :Pressure)
+                    r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
+                    CUDA.stream!(r.compute_stream) do
+                        @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
+                            r.out_scalar, r.sup.dρdtI, r.owned_indices, Int32(n))
+                    end
+                    CUDA.synchronize(r.compute_stream)
+                    copyto!(SimParticles.Pressure, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)
                 elseif f === :Acceleration
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
@@ -3840,8 +3849,8 @@ function _validate_dual_gpu_run(SimDualGPU::DualGPUConfig, SimGeometry,
                                 SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
                                 SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion) where {D, T, SMode, KMode, BMode, LMode}
     D in (2, 3) || throw(ArgumentError("DualGPU requires 2D or 3D simulation, got D=$D"))
-    SimTimeStepping isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping} ||
-        throw(ArgumentError("DualGPU currently supports SymplecticTimeStepping and SingleNeighborTimeStepping; got $(typeof(SimTimeStepping))"))
+    SimTimeStepping isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping, ISPHTimeStepping} ||
+        throw(ArgumentError("DualGPU currently supports SymplecticTimeStepping, SingleNeighborTimeStepping, and ISPHTimeStepping; got $(typeof(SimTimeStepping))"))
     SimMetaData.VariableResolution === nothing ||
         throw(ArgumentError("DualGPU cannot be combined with VariableResolution"))
     SimMetaData.Periodicity === nothing ||
@@ -3881,13 +3890,17 @@ function SPHCellList.run_dual_gpu(;
         ParaviewPressureRange = nothing, SimL2Policy = nothing,
         SimLiveViewer = nothing, SimRestart = nothing)
 
+    Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
+    is_isph = SimTimeStepping isa ISPHTimeStepping
+    if is_isph && !hasproperty(SimParticles, :Pressure)
+        SimParticles = StructArray(merge(components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
+    end
     if SimRestart !== nothing
         checkpoint = SimRestart isa AbstractString ? load_restart_checkpoint(SimRestart) : SimRestart
         prepare_restart!(SimParticles, SimMetaData, checkpoint;
             SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
     end
     SimLiveViewer = resolve_live_viewer(SimLiveViewer)
-    Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     _validate_dual_gpu_run(SimDualGPU, SimGeometry, SimMetaData, SimParticles, SimTimeStepping,
         SimRigidBodyDynamics, SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
         SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion)
@@ -3962,8 +3975,12 @@ function SPHCellList.run_dual_gpu(;
         for v in vars
             sym = Symbol(v)
             if sym === :Pressure
-                push!(fs, :Density)
-                cloned_boundary && push!(fs, :Type)
+                if is_isph
+                    push!(fs, :Pressure)
+                else
+                    push!(fs, :Density)
+                    cloned_boundary && push!(fs, :Type)
+                end
             else
                 push!(fs, sym)
             end
@@ -3974,10 +3991,12 @@ function SPHCellList.run_dual_gpu(;
         Symbol[] : required_particle_fields(SimMeasurements)
     download_fields = Tuple(_device_fields_for(vcat(Symbol.(output_vars), measurement_raw)))
     if SimLiveViewer !== nothing
-        download_fields = Tuple(unique(vcat(collect(download_fields), [:Velocity, :Density, :Type, :GroupMarker])))
+        lv_req = is_isph ? [:Velocity, :Density, :Pressure, :Type, :GroupMarker] : [:Velocity, :Density, :Type, :GroupMarker]
+        download_fields = Tuple(unique(vcat(collect(download_fields), lv_req)))
     end
     all_final_fields = Tuple(unique(vcat(
         [:Velocity, :Density, :ID, :Type, :GroupMarker, :Acceleration],
+        is_isph ? [:Pressure] : Symbol[],
         KMode === StoreKernelOutput ? [:Kernel, :KernelGradient] : Symbol[],
         UseMDBC ? [:GhostPoints, :GhostNormals] : Symbol[],
     )))
@@ -3999,16 +4018,16 @@ function SPHCellList.run_dual_gpu(;
     has_motion_details = any(g -> g.Motion !== nothing, SimGeometry) && any(==(Moving), SimParticles.Type)
     motion_stub = (; active = has_motion_details)
     ext_stub = SimExternalForces === nothing ? () : (SimExternalForces,)
-    fuse_predictor = predictor_fusion_enabled(SimMetaData;
+    fuse_predictor = !is_isph && predictor_fusion_enabled(SimMetaData;
         motion = motion_stub, floating = nothing, external_forces = ext_stub,
         rotation = nothing, open_boundary = nothing, divergence_cleaning = nothing,
         symmetric_interactions = false, lanes = eff.lanes_per_particle, kernel = SimKernel)
-    fuse_corrector = corrector_fusion_enabled(SimMetaData;
+    fuse_corrector = !is_isph && corrector_fusion_enabled(SimMetaData;
         motion = motion_stub, floating = nothing, external_forces = ext_stub,
         rotation = nothing, open_boundary = nothing, damping = device_damping,
         divergence_cleaning = nothing, density_observer = nothing, diagnostics = nothing,
         symmetric_interactions = false, lanes = eff.lanes_per_particle, kernel = SimKernel)
-    use_graph = SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift
+    use_graph = !is_isph && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift
     kmax = SimMetaData.GPUSyncTimers ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
 
     dual_fallbacks = NamedTuple[base_cfg.fallbacks...]
@@ -4020,13 +4039,13 @@ function SPHCellList.run_dual_gpu(;
         req == eff_v || push!(dual_fallbacks, (; option = opt, requested = req, effective = eff_v, reason = :dual_gpu_backend))
     end
 
-    pack_pos4 = canonical_pos4_enabled(SimMetaData)
-    pack_vr = canonical_vel_rho_enabled(SimMetaData)
-    pack_vrp = canonical_vel_rho_p_enabled(SimMetaData)
-    use_pos_cells = PositionType !== FloatType
+    pack_pos4 = !is_isph && canonical_pos4_enabled(SimMetaData)
+    pack_vr = !is_isph && canonical_vel_rho_enabled(SimMetaData)
+    pack_vrp = !is_isph && canonical_vel_rho_p_enabled(SimMetaData)
+    use_pos_cells = !is_isph && PositionType !== FloatType
     partitioned = SimMetaData.GPUPartitionedCellList &&
-        !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces)
-    cache_fields = SimMetaData.GPUCacheInteractionFields
+        !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces && !is_isph)
+    cache_fields = !is_isph && SimMetaData.GPUCacheInteractionFields
     deterministic = SimMetaData.GPUDeterministicSort
     use_sph_clip = eff.spherical_row_clip
     use_net_disp_rebuild = eff.net_displacement_rebuild
@@ -4094,7 +4113,8 @@ function SPHCellList.run_dual_gpu(;
             zero(SVector{Dimensions, PositionType})
         end
         gn = UseMDBC && has_host_gn ? SVector{Dimensions, FloatType}(SimParticles.GhostNormals[i]) : zero(SVector{Dimensions, FloatType})
-        rec = RecT(x_dev, v, ρ, a, zero(FloatType), pid, pt, grp, gp, gn, zero(SVector{Dimensions, FloatType}))
+        init_drho_or_p = (is_isph && hasproperty(SimParticles, :Pressure)) ? FloatType(SimParticles.Pressure[i]) : zero(FloatType)
+        rec = RecT(x_dev, v, ρ, a, init_drho_or_p, pid, pt, grp, gp, gn, zero(SVector{Dimensions, FloatType}))
         if x_dev[split_axis] < cut_tp
             push!(recs1, rec)
         else
@@ -4314,42 +4334,47 @@ function SPHCellList.run_dual_gpu(;
     # Compute initial derivative (for SingleNeighbor, external forces, or pairwise signal) & initial timestep!
     sim_time = initial_time
     iteration = initial_steps
-    init_step = HostStep(zero(FloatType), sim_time, zero(FloatType))
-    need_init_deriv = SingleNeighbor || SimExternalForces !== nothing || !SimMetaData.GPULegacyTimestep
-    if need_init_deriv
-        @timeit HourGlass "00b Dual-GPU Initial Derivative" _dual_evaluate_forces!(
-            ranks, false, init_step, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-            FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
-            exchange_state = false, run_mdbc = UseMDBC,
-            include_gravity = Val(true), collect_pair_signal = !SimMetaData.GPULegacyTimestep)
-    end
-    # Initial reduction over owned particles on both GPUs.
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.stream!(r.compute_stream) do
-                launch_step_reduction!(r.red, r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration,
-                    r.gpu.Position, SimKernel; pair_signal = r.pair_signal,
-                    target_indices = r.owned_indices)
-            end
-        end
-    end
-    init_stats = _dual_global_reduce!(ranks, use_cell_overflow, telemetry)
-    u_max = SimMetaData.GPULegacyTimestep ? 0.0 : Float64(init_stats.visc)
+    isph_diag = nothing
+    u_max = 0.0
     dx_accum = 0.0
     disp_last = 0.0
     cumulative_d4 = 0.0
     rebuild_count = 1
     run_status = "finished"
-
-    # Compute first step's unclipped dt.
-    first_deadline = Float64(next_output_time(SimMetaData))
-    next_unclipped_dt = _dual_compute_timestep(init_stats, SimKernel, SimConstants,
-        SimMetaData.GPULegacyTimestep, sim_time, false, first_deadline)
-    current_dt = SimMetaData.GPUClipTimeStepToOutput ? min(next_unclipped_dt, first_deadline - sim_time) : next_unclipped_dt
-    SimMetaData.CurrentTimeStep = FloatType(current_dt)
-    # Initial halo state is already populated by `_dual_rebuild_and_migrate!`.
+    next_unclipped_dt = 0.0
+    current_dt = 0.0
     halo_accepted_fresh = true
+    if !is_isph
+        init_step = HostStep(zero(FloatType), sim_time, zero(FloatType))
+        need_init_deriv = SingleNeighbor || SimExternalForces !== nothing || !SimMetaData.GPULegacyTimestep
+        if need_init_deriv
+            @timeit HourGlass "00b Dual-GPU Initial Derivative" _dual_evaluate_forces!(
+                ranks, false, init_step, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                exchange_state = false, run_mdbc = UseMDBC,
+                include_gravity = Val(true), collect_pair_signal = !SimMetaData.GPULegacyTimestep)
+        end
+        # Initial reduction over owned particles on both GPUs.
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    launch_step_reduction!(r.red, r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration,
+                        r.gpu.Position, SimKernel; pair_signal = r.pair_signal,
+                        target_indices = r.owned_indices)
+                end
+            end
+        end
+        init_stats = _dual_global_reduce!(ranks, use_cell_overflow, telemetry)
+        u_max = SimMetaData.GPULegacyTimestep ? 0.0 : Float64(init_stats.visc)
+
+        # Compute first step's unclipped dt.
+        first_deadline = Float64(next_output_time(SimMetaData))
+        next_unclipped_dt = _dual_compute_timestep(init_stats, SimKernel, SimConstants,
+            SimMetaData.GPULegacyTimestep, sim_time, false, first_deadline)
+        current_dt = SimMetaData.GPUClipTimeStepToOutput ? min(next_unclipped_dt, first_deadline - sim_time) : next_unclipped_dt
+        SimMetaData.CurrentTimeStep = FloatType(current_dt)
+    end
 
     # Exact per-step halo byte accounting helper for multi-step batches.
     rec_state_bytes = sizeof(HaloStateRecord{Dimensions, FloatType, PositionType})
@@ -4382,6 +4407,22 @@ function SPHCellList.run_dual_gpu(;
     host_mem = 0
     fluid_counts = (0, 0)
     try
+        if is_isph
+            isph_res = _run_dual_gpu_isph_loop!(
+                ranks, SimDualGPU, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
+                SimViscosity, SimTimeStepping, boundary_mode, inter_opts, alloc_opts,
+                transfer_mode, origin, split_axis, cut_dev, halo_skin_actual,
+                output, grid_schedule, export_scale, grid_cells_scratch, grid_cells_seen,
+                download_fields, all_final_fields, telemetry, StoreLogOutput, SimLiveViewer,
+            )
+            sim_time = isph_res.sim_time
+            iteration = isph_res.iteration
+            cut_dev = isph_res.cut_dev
+            output_frames = isph_res.output_frames
+            write_time += isph_res.write_time
+            run_status = isph_res.run_status
+            isph_diag = isph_res.isph_diag
+        else
         while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
             SimLiveViewer !== nothing && wait_if_paused!(SimLiveViewer)
             t_out = Float64(next_output_time(SimMetaData))
@@ -4620,6 +4661,7 @@ function SPHCellList.run_dual_gpu(;
                 end
             end
         end
+        end
     catch e
         if e isa InterruptException
             @warn "Dual-GPU simulation interrupted; closing output files and returning latest state."
@@ -4751,6 +4793,9 @@ function SPHCellList.run_dual_gpu(;
         captured_graphs = telemetry.total_captured_graphs,
         dual_gpu = dual_diag,
     )
+    if isph_diag !== nothing
+        run_diagnostics = merge(run_diagnostics, (; isph = isph_diag))
+    end
     exec_path = telemetry.graph_batches > 0 ?
         (telemetry.direct_batches > 0 ? :dual_gpu_mixed : :dual_gpu_graph) :
         (telemetry.direct_batches > 0 ? :dual_gpu_direct : :not_run)
@@ -4782,5 +4827,7 @@ function SPHCellList.run_dual_gpu(;
     end
     return result
 end
+
+include("GPUDualISPH.jl")
 
 end # module

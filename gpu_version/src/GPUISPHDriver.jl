@@ -32,6 +32,20 @@ function allocate_isph_state(
     return ISPHRuntimeState{D, T}(ppe, pressure, pressure_scratch, acc_proj, shift, 0.0, 0.0, false)
 end
 
+function _isph_rigid_dt_kernel!(out::CuDeviceVector{Float64}, ctrl, dt_base::T) where {T}
+    @inbounds out[1] = Float64(GPUStepState.controlled_timestep(ctrl, dt_base))
+    return nothing
+end
+
+function _isph_clamp_negative_pressure_kernel!(pressure::CuDeviceVector{T}, n::Int32) where {T}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= n || return nothing
+    @inbounds if pressure[i] < zero(T)
+        pressure[i] = zero(T)
+    end
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
@@ -105,12 +119,26 @@ end
         end
     end
 
+    rigid_ctrl = floats ? rigid_timestep_controller(floating, constants) : nothing
+    rigid_dt_dev = rigid_ctrl === nothing ? nothing : CUDA.zeros(Float64, 1)
+    rigid_dt_host = rigid_ctrl === nothing ? nothing : Vector{Float64}(undef, 1)
+    spring_dt_lim = (floats && isfinite(floating.spring_dt)) ? Float64(floating.spring_dt) : Inf
+
     if !isph_state.initialized
         isph_state.time = Float64(meta.TotalTime)
-        isph_state.dt = GPUPPE.compute_isph_dt(
+        dt0 = GPUPPE.compute_isph_dt(
             isph_state.ppe, gpu.Velocity, gpu.Acceleration, gpu.Type,
             kernel, constants, viscosity, scheme; threads,
         )
+        dt0 = min(dt0, spring_dt_lim)
+        if rigid_ctrl !== nothing
+            @cuda threads=1 blocks=1 _isph_rigid_dt_kernel!(rigid_dt_dev, rigid_ctrl, T(dt0))
+            copyto!(rigid_dt_host, rigid_dt_dev)
+            if isfinite(rigid_dt_host[1]) && rigid_dt_host[1] > 0.0
+                dt0 = min(dt0, rigid_dt_host[1])
+            end
+        end
+        isph_state.dt = dt0
         isph_state.initialized = true
     end
 
@@ -136,6 +164,14 @@ end
                 kernel, constants, viscosity, scheme; threads,
             )
             dt_info = nothing
+        end
+        dt_base = min(dt_base, spring_dt_lim)
+        if rigid_ctrl !== nothing
+            @cuda threads=1 blocks=1 _isph_rigid_dt_kernel!(rigid_dt_dev, rigid_ctrl, T(dt_base))
+            copyto!(rigid_dt_host, rigid_dt_dev)
+            if isfinite(rigid_dt_host[1]) && rigid_dt_host[1] > 0.0
+                dt_base = min(dt_base, rigid_dt_host[1])
+            end
         end
         rem = stop_deadline - isph_state.time
         dt = (meta.GPUClipTimeStepToOutput || sample_deadline < frame_deadline) ? min(dt_base, rem) : dt_base
@@ -262,6 +298,14 @@ end
                 check_every = scheme.pcg_check_every,
                 threads,
             )
+            # Clamp unphysical tensile/cavitation fluid pressure in free-surface flows
+            # (Cummins & Rudman 1999; Lind et al. 2012) before wall extrapolation & projection.
+            if scheme.free_surface
+                n_p = Int32(length(isph_state.pressure))
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_clamp_negative_pressure_kernel!(
+                    isph_state.pressure, n_p,
+                )
+            end
             # Extrapolate inlet buffer pressure (Neumann + hydrostatic) before wall extrapolation
             if has_open
                 GPUPPE.launch_isph_open_inlet_pressure!(
@@ -339,7 +383,9 @@ end
                     floating, gpu.Acceleration, gpu.Position, gpu.Type, gpu.GroupMarker,
                     floating.center, constants.m₀, step,
                 )
+                prepare_rigid_stage!(floating, step)
                 launch_floating_update!(floating, step, constants.g, false; cache_derivative = true)
+                solve_rigid_stage!(floating, gpu, cl, kernel, step, false)
                 launch_floating_forces!(
                     floating, gpu.Acceleration, gpu.Position, gpu.Type, gpu.GroupMarker,
                     floating.center, constants.m₀, step,

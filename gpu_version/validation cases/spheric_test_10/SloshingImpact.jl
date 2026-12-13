@@ -19,6 +19,8 @@ let
     # Choose "lateral_water", "lateral_oil", "roof_water", or "roof_oil".
     case_name = "lateral_water"
     dx = 0.002                  # Particle spacing [m] (2 mm default; 1.5 mm or 1 mm for fine resolution)
+    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    fs_detection = Symbol(get(ENV, "SPH_FS_DETECTION", "geometric")) # :geometric or :kernel_sum (ISPH only)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC (rotating walls via PrescribedMotion)
     open_paraview = true        # Open animated sloshing tank + experimental sensor pressure chart in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
@@ -133,7 +135,17 @@ let
 
     # Water sloshing (Re ≈ 9.8e4) uses low-dissipation artificial viscosity; oil (Re ≈ 1748) uses physical LaminarSPS.
     SimViscosity = is_oil ? LaminarSPS(ν₀ = cfg.nu) : ArtificialViscosity(α = 0.02)
-    SimDensityDiffusion = ComplexDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ComplexDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1e-3, maxiter = 150, max_dt = 5e-4,
+            free_surface = true, free_surface_detection = fs_detection,
+            density_invariant = false,
+            boundary_pressure_bc = :adami,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -152,7 +164,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
             SimMotion = TankMotion,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,
@@ -164,10 +176,11 @@ let
         end
     end
 
+    solver_tag = use_isph ? "ISPH($(fs_detection))" : "WCSPH"
     # Extract simulated sensor pressure history and compare against CEHINAV-UPM experiment.
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;
         color_variable = "Pressure",
-        run_annotation = "SPHERIC Test 10 | $(case_name) | $(cfg.sensor) | $(nameof(boundary_mode)) | dx = $(1000 * dx) mm")
+        run_annotation = "SPHERIC Test 10 | $(case_name) | $(cfg.sensor) | $(solver_tag) | $(nameof(boundary_mode)) | dx = $(1000 * dx) mm")
 
     function interp1(xs, ys, x)
         x <= xs[1] && return ys[1]
@@ -183,8 +196,8 @@ let
         ts = Float64.(read(grp["Steps/Values"]))
         ps = [isnan(v) ? 0.0 : v for v in vec(Float64.(read(grp["PointData/Pressure"])))]
         p_wall = copy(ps)
-        if boundary_mode !== NoMDBC
-            # Average the 1st-layer mDBC wall pressure over the physical 19 mm circular transducer span.
+        if boundary_mode !== NoMDBC || use_isph
+            # Average the 1st-layer mDBC/Adami wall pressure over the physical 19 mm circular transducer span.
             root = file["VTKHDF/Particles"]
             offs = read(root["Steps/PointOffsets"])
             cnts = read(root["NumberOfPoints"])
@@ -223,7 +236,7 @@ let
 
     # Apply a 3-sample (15 ms at 200 Hz) moving average to suppress single-frame WCSPH acoustic spikes.
     nt = length(sim_times)
-    sim_p_raw = boundary_mode !== NoMDBC ? sim_p_wall : sim_p_probe
+    sim_p_raw = (boundary_mode !== NoMDBC || use_isph) ? sim_p_wall : sim_p_probe
     sim_p = [sum(sim_p_raw[max(1, i - 1):min(nt, i + 1)]) / length(max(1, i - 1):min(nt, i + 1)) for i in 1:nt]
 
     CSV.write(joinpath(SimMetaData.SaveLocation, "pressure_sim.csv"), (; time_s = sim_times, pressure_pa = sim_p))

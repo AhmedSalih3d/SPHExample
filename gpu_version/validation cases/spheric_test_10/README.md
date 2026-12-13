@@ -22,6 +22,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_10/Sloshi
 
 - `case_name`: `"lateral_water"` (default), `"lateral_oil"`, `"roof_water"`, or `"roof_oil"`.
 - `dx`: particle spacing in metres (`0.002` default).
+- `use_isph`: set `SPH_ISPH=true` to run with matrix-free GPU `ISPHTimeStepping` (`free_surface = true`, `boundary_pressure_bc = :adami` with rotating-wall acceleration, and `SPH_FS_DETECTION=geometric` or `kernel_sum`; defaults to WCSPH `SymplecticTimeStepping`).
 - `boundary_mode`: `UpdatedMDBC` (default, using rotating walls via `PrescribedMotion` and 19 mm sensor-diaphragm wall pressure sampling), `SimpleMDBC`, or `NoMDBC`.
 - `open_paraview`: opens the animated rolling sloshing tank above the synchronized experimental vs GPU sensor pressure chart (`SloshingComparison_<case>.py` via [paraview_sloshing.py](paraview_sloshing.py)). Set to `false` for headless runs (which still render the comparison PNG via `pvpython` when available).
 

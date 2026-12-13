@@ -5447,13 +5447,24 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   VRAM than `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity
   models (`ZeroViscosity`, `Laminar`, `MonaghanGingold`, `ArtificialViscosity`,
   `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`, `SimMotion` /
-  `SimRotation`, `GPUFloating`, `Periodicity`, `SimOpenBoundaries`
+  `SimRotation`, `GPUFloating`, `SimRigidBodyDynamics` (2D planar and 3D native
+  multibody joints, springs, and `RigidContacts` with midpoint predictor/corrector
+  constraint projection and `spring_dt`/`MaxTimeStep` timestep limiting),
+  `VariableResolution` (fixed-box two-domain MLS `(ρ, p, v)` buffer coupling,
+  inhomogeneous-Dirichlet Alternating Schwarz GPU PPE solve, and incompressible
+  interface mass-flux transfer in `GPUVariableResolutionISPH.jl`), `SimDualGPU`
+  (distributed 2D/3D dual-GPU ISPH in `GPUDualISPH.jl` with overlapped scalar
+  halo exchange of PCG search direction `d`, fluid/wall `Pressure`, and
+  geometric free-surface normals, distributed 2-scalar PCG dot products,
+  migration/rebalancing, and `10⁻¹⁵` `Float64` parity against single-GPU ISPH),
+  `Periodicity`, `SimOpenBoundaries`
   (`OpenChannel` 2D/3D and `ImpingingJet` 2D with inlet injection/recycling,
   prescribed inlet velocity, zero-gradient Neumann inlet pressure, and Dirichlet
   outlet pressure `p = OutletPressure` + hydrostatic head when `g ≠ 0`),
   free-surface Dirichlet `p = 0`
   detection (`free_surface = true`, `:kernel_sum` or two-step Marrone/Lind
-  `:geometric`), Asai et al. (2012) density-invariant hybrid
+  `:geometric`, with non-negative fluid cavitation clamping and zero-diagonal
+  disconnected-droplet Dirichlet safeguarding), Asai et al. (2012) density-invariant hybrid
   RHS (`density_invariant = true`), optional Bonet & Lok (1999) kernel-gradient
   renormalization (`kernel_gradient_renormalization = true`,
   `renormalization_min_eigenvalue = 0.25`) applying `∇̃ᵢWᵢⱼ = Lᵢ ∇ᵢWᵢⱼ`
@@ -5489,7 +5500,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `Hydrostatic 24³` 24.9k `R=1`/`R=2`: `287 → 81.4 ms` **3.52×** /
   `263 → 77.8 ms` **3.38×**; 3D `Cavity 32³` 54.9k `R=1`/`R=2`:
   `397 → 97.2 ms` **4.08×** / `364 → 79.0 ms` **4.61×**, matching baseline
-  `p_rms` and `v_rms` to 4–5 significant digits).
+  `p_rms` and `v_rms` to 4–5 significant digits). Dedicated free-surface SPHERIC
+  validation scripts support `SPH_ISPH=true` (with `SPH_FS_DETECTION=geometric`
+  or `kernel_sum`): at `dx = 6 mm`, SPHERIC Test 05 (`WetBedDamBreak.jl`, full
+  `0.56 s`, 1,536 steps) achieves `10.91 mm` overall free-surface MAE across all
+  7 Janosi et al. (2004) snapshots (`24.2` mean PCG iters/solve), and SPHERIC
+  Test 10 (`SloshingImpact.jl`, `lateral_water`, `UpdatedMDBC`, `1.8 s`, 6,139
+  steps) predicts `379.1 Pa` peak Sensor 1 pressure vs `357.7 Pa` experimental
+  CEHINAV-UPM (`85.0 Pa` MAE, `23.6` mean PCG iters/solve).
 - **Live dashboard & scrubbing:** Progress/ETA bar, solver KPIs (`Iteration`,
   `Δt`, `M particle-steps/s`, `ms/step`, cell-list rebuilds, grid dimensions,
   CUDA graph execution path), 4 live sparklines (`Δt`, throughput, max fluid
@@ -5584,6 +5602,14 @@ direct GPU launch):
 ```bash
 julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
+```
+
+Run the focused GPU ISPH multi-domain (`VariableResolution`), multi-GPU
+(`SimDualGPU`), free-surface SPHERIC (Tests 05 & 10 + disconnected-droplet
+guard), and `SimRigidBodyDynamics` 2D/3D joint & contact regression suite:
+
+```bash
+julia --project=gpu_version gpu_version/test/isph_multidomain_validation.jl
 ```
 
 Compare warmed, alternating **complete solver runs** (including particle/grid

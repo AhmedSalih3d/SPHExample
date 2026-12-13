@@ -52,7 +52,10 @@ function validate_resolution_solver(meta::SimulationMetaData{D,T,S,K,B},geometry
     config = meta.VariableResolution
     config.region isa VariableResolutionBox{D} && K === NoKernelOutput ||
         throw(ArgumentError("variable resolution requires a box matching the simulation dimension and NoKernelOutput"))
-    if D == 3
+    if scheme isa ISPHTimeStepping
+        D in (2, 3) && S === NoShifting && config.follow === nothing && config.child === nothing ||
+            throw(ArgumentError("variable-resolution ISPHTimeStepping requires a single fixed 2D/3D refinement box and NoShifting (use ISPHTimeStepping.shifting_strength for ISPH shifting)"))
+    elseif D == 3
         S === NoShifting && B === UpdatedMDBC && scheme isa SymplecticTimeStepping &&
             config.follow === nothing && config.child === nothing ||
             throw(ArgumentError("3D variable resolution requires one fixed box, NoShifting, UpdatedMDBC and SymplecticTimeStepping"))
@@ -60,7 +63,7 @@ function validate_resolution_solver(meta::SimulationMetaData{D,T,S,K,B},geometry
         D == 2 && S in (NoShifting,PlanarShifting) && B in (NoMDBC,SimpleMDBC) ||
             throw(ArgumentError("2D variable resolution requires NoShifting or PlanarShifting and NoMDBC or SimpleMDBC"))
     end
-    scheme isa Union{SymplecticTimeStepping,SingleNeighborTimeStepping,DualSPHysicsSymplectic} ||
+    scheme isa Union{SymplecticTimeStepping,SingleNeighborTimeStepping,DualSPHysicsSymplectic,ISPHTimeStepping} ||
         throw(ArgumentError("unsupported variable-resolution timestep scheme: $(typeof(scheme))"))
     S === PlanarShifting && scheme isa DualSPHysicsSymplectic &&
         throw(ArgumentError("variable-resolution PlanarShifting requires SymplecticTimeStepping or SingleNeighborTimeStepping"))
@@ -137,16 +140,17 @@ function resolution_geometry(particles,::Type{T}; normals_path=nothing,spacing) 
 end
 
 function _build_resolution_snapshot(x, v, rho, acc, types, ids, groups, ghosts, normals, domain, host_limits;
-        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine))
+        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine), pressure=nothing)
     c = domain.constants
     owned = [resolution_owned(position,host_limits,domain.fine) for position in x]
     keep = findall(i -> types[i] != Frozen && (include_buffers || owned[i]),eachindex(types))
     rho_k = rho[keep]
+    pressure_k = pressure !== nothing ? pressure[keep] : [scheme isa DualSPHysicsSymplectic ? eltype(rho_k)(Float64(c.Cb)*((Float64(r)/c.ρ₀)^c.γ-1)+Float64(c.BackgroundPressure)) :
+        GPUKernels.particle_pressure(r,types[i],c.c₀,c.ρ₀,domain.boundary_mode,inv(c.ρ₀),c.BackgroundPressure)
+        for (i,r) in zip(keep,rho_k)]
     return StructArray((;
         Position=x[keep],Velocity=v[keep],Density=rho_k,
-        Pressure=[scheme isa DualSPHysicsSymplectic ? eltype(rho_k)(Float64(c.Cb)*((Float64(r)/c.ρ₀)^c.γ-1)+Float64(c.BackgroundPressure)) :
-            GPUKernels.particle_pressure(r,types[i],c.c₀,c.ρ₀,domain.boundary_mode,inv(c.ρ₀),c.BackgroundPressure)
-            for (i,r) in zip(keep,rho_k)],
+        Pressure=pressure_k,
         Acceleration=acc[keep],Type=types[keep],ID=ids[keep],
         GroupMarker=groups[keep],GhostPoints=ghosts[keep],GhostNormals=normals[keep],
         Resolution=fill(resolution_level,length(keep)),Spacing=fill(c.dx,length(keep)),Mass=fill(c.m₀,length(keep)),
@@ -155,7 +159,7 @@ function _build_resolution_snapshot(x, v, rho, acc, types, ids, groups, ghosts, 
 end
 
 function solver_resolution_snapshot(domain,region,limits; include_buffers=false,scheme=DualSPHysicsSymplectic(),
-        resolution_level::Int8=Int8(domain.fine))
+        resolution_level::Int8=Int8(domain.fine), pressure=nothing)
     p = domain.particles
     x = Array(p.Position)
     if p.VelRho !== nothing
@@ -169,7 +173,7 @@ function solver_resolution_snapshot(domain,region,limits; include_buffers=false,
     acc = p.AccRate !== nothing ? [entry.acc for entry in Array(p.AccRate)] : Array(p.Acceleration)
     return _build_resolution_snapshot(x, v, rho, acc, Array(p.Type), Array(p.ID),
         Array(p.GroupMarker), Array(p.GhostPoints), Array(p.GhostNormals), domain, resolution_host_limits(limits);
-        include_buffers, scheme, resolution_level)
+        include_buffers, scheme, resolution_level, pressure)
 end
 
 struct ResolutionDomainStaging{P,VR,V,R,AR,A,ID,GM,GN}
@@ -374,6 +378,9 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
     T = eltype(SimParticles.Density)
     validate_resolution_solver(meta,SimGeometry,SimParticles,SimViscosity,SimDensityDiffusion,SimTimeStepping,
         SimMeasurements,SimExternalForces,SimRotation,SimMotion)
+    SimTimeStepping isa ISPHTimeStepping && return run_variable_resolution_isph(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
+        SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
+        SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimStateSampling,SimLiveViewer)
     config.child === nothing || return run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
         SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
         SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimLiveViewer)

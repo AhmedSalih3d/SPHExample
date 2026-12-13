@@ -21,5 +21,6 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_05/WetBed
 
 - `wet_depth_mm`: `18` (default), `38`, or `0` (dry bed).
 - `dx`: particle spacing in metres (`0.002` default; `0.001` for fine resolution).
+- `use_isph`: set `SPH_ISPH=true` to run with matrix-free GPU `ISPHTimeStepping` (`free_surface = true`, `boundary_pressure_bc = :adami`, and `SPH_FS_DETECTION=geometric` or `kernel_sum`; defaults to WCSPH `SymplecticTimeStepping`).
 - `boundary_mode`: `NoMDBC` (default), `SimpleMDBC`, or `UpdatedMDBC`.
 - `open_paraview`: opens the animated 2D dam break with a synchronized experimental free-surface overlay above three snapshot profile charts (`WetBedComparison_dXX.py` via [paraview_wet_bed.py](paraview_wet_bed.py)). Set to `false` for headless runs.
