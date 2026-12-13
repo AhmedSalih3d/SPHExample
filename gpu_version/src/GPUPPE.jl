@@ -14,7 +14,8 @@ using ..GPUStepState: HostStep
 using ..GPUReductions: ReductionWorkspace, reduce_svector
 using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_coords,
     cell_size, cell_anchor, row_range, clipped_row_range, load_grid, bin_scale, reach, x_reach,
-    resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite
+    resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
+    FastU32Div, fast_u32_div, fast_udiv
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
     prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!
@@ -63,7 +64,60 @@ struct CoarseGridMeta{D}
     step::NTuple{D, Int32}
     step_shift::NTuple{D, Int32}
     dims::NTuple{D, Int32}
+    inv_dims::NTuple{2, FastU32Div}   # inv_dims[1] = 1/nx, inv_dims[2] = 1/ny (or 1/(nx*ny))
     ncoarse::Int32
+end
+
+@inline function _make_coarse_meta(step::NTuple{2, Int32}, sh::NTuple{2, Int32}, dims::NTuple{2, Int32})
+    inv_d = (fast_u32_div(UInt32(max(Int32(1), dims[1]))), fast_u32_div(UInt32(1)))
+    return CoarseGridMeta{2}(step, sh, dims, inv_d, dims[1] * dims[2])
+end
+
+@inline function _make_coarse_meta(step::NTuple{3, Int32}, sh::NTuple{3, Int32}, dims::NTuple{3, Int32})
+    nx = UInt32(max(Int32(1), dims[1]))
+    ny = UInt32(max(Int32(1), dims[2]))
+    inv_d = (fast_u32_div(nx), fast_u32_div(ny))
+    return CoarseGridMeta{3}(step, sh, dims, inv_d, dims[1] * dims[2] * dims[3])
+end
+
+@inline function _coarse_coords_from_id(meta::CoarseGridMeta{2}, c::Int32)
+    c0 = reinterpret(UInt32, c - Int32(1))
+    nx = reinterpret(UInt32, meta.dims[1])
+    cy = fast_udiv(c0, meta.inv_dims[1])
+    cx = c0 - cy * nx
+    return (reinterpret(Int32, cx), reinterpret(Int32, cy))
+end
+
+@inline function _coarse_coords_from_id(meta::CoarseGridMeta{3}, c::Int32)
+    c0 = reinterpret(UInt32, c - Int32(1))
+    nx = reinterpret(UInt32, meta.dims[1])
+    ny = reinterpret(UInt32, meta.dims[2])
+    t = fast_udiv(c0, meta.inv_dims[1])
+    cx = c0 - t * nx
+    cz = fast_udiv(t, meta.inv_dims[2])
+    cy = t - cz * ny
+    return (reinterpret(Int32, cx), reinterpret(Int32, cy), reinterpret(Int32, cz))
+end
+
+@inline function _red_add_f32_ptr!(ptr::UInt64, val::Float32)
+    Base.llvmcall(
+        ("""
+         define void @entry(i64 %p, float %v) alwaysinline {
+             call void asm sideeffect "red.relaxed.gpu.global.add.f32 [\$0], \$1;", "l,f"(i64 %p, float %v)
+             ret void
+         }
+         """, "entry"),
+        Nothing, Tuple{UInt64, Float32}, ptr, val)
+    return nothing
+end
+
+@inline function _mg_atomic_add!(arr::CuDeviceVector{Float32}, idx::Int32, val::Float32)
+    _red_add_f32_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
+    return nothing
+end
+@inline function _mg_atomic_add!(arr::CuDeviceVector{Float64}, idx::Int32, val::Float64)
+    CUDA.atomic_add!(pointer(arr, idx), val)
+    return nothing
 end
 
 @inline _pow2_shift(s::Int32) = (s > Int32(0) && (s & (s - Int32(1))) == Int32(0)) ? Int32(trailing_zeros(s)) : Int32(-1)
@@ -91,7 +145,7 @@ function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) whe
     nst = D == 2 ? 8 : 26
     z = ntuple(_ -> Int32(1), Val(D))
     s = ntuple(_ -> Int32(0), Val(D))
-    m = CoarseGridMeta{D}(z, s, z, Int32(1))
+    m = _make_coarse_meta(z, s, z)
     return CoarseGridWorkspace{D, T}(
         cap,
         nst,
@@ -126,7 +180,7 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     return nothing
 end
 
-const PCGGraphKey = Tuple{UInt, UInt, UInt, Int, Int, Int, Int, Int, Int, Int}
+const PCGGraphKey = Tuple{UInt, UInt, UInt, Int, Int, Int, Int, Int, Int, Int, Int}
 
 """
     PPEWorkspace{T}(n)
@@ -364,11 +418,11 @@ end
         if c0 > Int32(0)
             s = _warp_sum_T(val)
             if ((threadIdx().x - Int32(1)) & Int32(31)) == Int32(0)
-                CUDA.atomic_add!(pointer(r_c, c0), s)
+                _mg_atomic_add!(r_c, c0, s)
             end
         end
     elseif ci > Int32(0)
-        CUDA.atomic_add!(pointer(r_c, ci), val)
+        _mg_atomic_add!(r_c, ci, val)
     end
     return nothing
 end
@@ -2546,6 +2600,48 @@ function mg_zero_rc_kernel!(
     return nothing
 end
 
+# Pre-pass assigning every active fluid particle's coarse cell ID (0 = Dirichlet
+# or non-interior) so `ppe_coarse_assemble_kernel!` can skip same-coarse-cell
+# pairs (`Cj == Ci`) BEFORE loading `Position[j]` or computing `sqrt`/kernel weights.
+function mg_assign_coarse_id_kernel!(
+    coarse_id::CuDeviceVector{Int32},
+    meta_dev::CuDeviceVector{CoarseGridMeta{D}},
+    free_surface::CuDeviceVector{UInt8},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    CellID,
+    n_fluid_dev,
+    gridarg,
+    Hinv_p::TP,
+    open_cfg,
+    flags::CuDeviceVector{Int32},
+    ::Val{Partitioned},
+) where {D, TP, Partitioned}
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        use_dir = flags[FL_N_DIR] > Int32(0)
+        if use_dir && free_surface[i] != UInt8(0)
+            coarse_id[i] = Int32(0)
+            return nothing
+        end
+        pti = Partitioned ? Int32(Fluid) : Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if !_is_interior_fluid(open_cfg, pti, grpi)
+            coarse_id[i] = Int32(0)
+            return nothing
+        end
+        grid = load_grid(gridarg)
+        meta = meta_dev[1]
+        ci_fine = CellID !== nothing ? CellID[i] : linear_cell(grid, cell_coords(Position[i], bin_scale(grid, Hinv_p)))
+        _, Ci = _coarse_coords_and_id(grid, meta, ci_fine)
+        coarse_id[i] = Ci
+    end
+    return nothing
+end
+
 function ppe_coarse_assemble_kernel!(
     coarse_id::CuDeviceVector{Int32},
     coarse_diag::CuDeviceVector{T},
@@ -2573,22 +2669,13 @@ function ppe_coarse_assemble_kernel!(
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
     i <= n_lim || return nothing
     @inbounds begin
+        Ci = coarse_id[i]
+        Ci > Int32(0) || return nothing
         use_dir = flags[FL_N_DIR] > Int32(0)
-        if use_dir && free_surface[i] != UInt8(0)
-            coarse_id[i] = Int32(0)
-            return nothing
-        end
-        pti = Partitioned ? Int32(Fluid) : Int32(ParticleType[i])
-        grpi = _group_at(GroupMarker, i)
-        if !_is_interior_fluid(open_cfg, pti, grpi)
-            coarse_id[i] = Int32(0)
-            return nothing
-        end
         grid = load_grid(gridarg)
         meta = meta_dev[1]
         R = typeof(grid).parameters[2]
         xi = Position[i]
-        H_p = TP(SimKernel.H)
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
@@ -2602,8 +2689,7 @@ function ppe_coarse_assemble_kernel!(
             rel = use_clip ? SVector{D, T}(xi - cell_anchor(cgi, s, TP)) : zero(SVector{D, T})
         end
         rel_ok = use_clip ? _rel_finite(rel) : false
-        ccoord_i, Ci = _coarse_coords_and_id(grid, meta, ci_fine)
-        coarse_id[i] = Ci
+        ccoord_i = _coarse_coords_from_id(meta, Ci)
 
         fz_start = Partitioned ? Int32(1) : (CellStart[Int32(2)] + Int32(1))
         nx = grid.dims[1]
@@ -2612,10 +2698,13 @@ function ppe_coarse_assemble_kernel!(
         dz_hi = D == 3 ? Int32(R) : Int32(0)
         g_reg = T(scalars[SC_GAUGE])
         d_loc = g_reg
+        last_slot = Int32(0)
+        last_w = zero(T)
 
         # Only img == 1 (non-wrapped) pairs enter A_c, guaranteeing exact 3^D
         # Galerkin stencil on non-periodic domains and exact SPD Neumann A_c
-        # on periodic domains.
+        # on periodic domains. Same-coarse-cell pairs (Cj == Ci) cancel
+        # identically in Pᵀ A P and are skipped before loading Position[j].
         for dz in dz_lo:dz_hi
             r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
             zoff = dz * ny
@@ -2630,48 +2719,69 @@ function ppe_coarse_assemble_kernel!(
                 end
                 Partitioned || (jlo = max(jlo, fz_start))
                 for j in jlo:jhi
-                    j == i && continue
-                    if !Partitioned
-                        Int32(ParticleType[j]) == Int32(Fluid) || continue
-                    end
-                    if open_cfg !== nothing && _is_inlet_buffer(open_cfg, _group_at(GroupMarker, j))
-                        continue
-                    end
-                    xj = Position[j]
-                    xij = SVector{D, T}(xi - xj)
-                    d2 = sum(abs2, xij)
-                    (zero(T) < d2 < SimKernel.H²) || continue
-                    w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
-                    if use_dir && free_surface[j] != UInt8(0)
-                        d_loc += w
+                    Cj = coarse_id[j]
+                    Cj == Ci && continue
+                    if Cj == Int32(0)
+                        (use_dir && free_surface[j] != UInt8(0)) || continue
+                        if !Partitioned
+                            Int32(ParticleType[j]) == Int32(Fluid) || continue
+                        end
+                        if open_cfg !== nothing && _is_inlet_buffer(open_cfg, _group_at(GroupMarker, j))
+                            continue
+                        end
+                        xij = SVector{D, T}(xi - Position[j])
+                        d2 = sum(abs2, xij)
+                        (zero(T) < d2 < SimKernel.H²) || continue
+                        d_loc += _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
                     else
-                        cj_fine = CellID !== nothing ? CellID[j] : linear_cell(grid, cell_coords(xj, inv_s))
-                        ccoord_j, _ = _coarse_coords_and_id(grid, meta, cj_fine)
+                        xij = SVector{D, T}(xi - Position[j])
+                        d2 = sum(abs2, xij)
+                        (zero(T) < d2 < SimKernel.H²) || continue
+                        w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
+                        ccoord_j = _coarse_coords_from_id(meta, Cj)
                         if D == 2
                             dcx = ccoord_j[1] - ccoord_i[1]
                             dcy = ccoord_j[2] - ccoord_i[2]
-                            if (dcx != Int32(0) || dcy != Int32(0)) && abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1)
+                            if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1)
                                 d_loc += w
                                 slot = _coarse_slot(dcx, dcy)
-                                CUDA.atomic_add!(pointer(coarse_off, (slot - Int32(1)) * off_stride + Ci), w)
+                                if slot == last_slot
+                                    last_w += w
+                                else
+                                    if last_slot != Int32(0)
+                                        _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+                                    end
+                                    last_slot = slot
+                                    last_w = w
+                                end
                             end
                         else
                             dcx = ccoord_j[1] - ccoord_i[1]
                             dcy = ccoord_j[2] - ccoord_i[2]
                             dcz = ccoord_j[3] - ccoord_i[3]
-                            if (dcx != Int32(0) || dcy != Int32(0) || dcz != Int32(0)) &&
-                               abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1) && abs(dcz) <= Int32(1)
+                            if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1) && abs(dcz) <= Int32(1)
                                 d_loc += w
                                 slot = _coarse_slot(dcx, dcy, dcz)
-                                CUDA.atomic_add!(pointer(coarse_off, (slot - Int32(1)) * off_stride + Ci), w)
+                                if slot == last_slot
+                                    last_w += w
+                                else
+                                    if last_slot != Int32(0)
+                                        _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+                                    end
+                                    last_slot = slot
+                                    last_w = w
+                                end
                             end
                         end
                     end
                 end
             end
         end
+        if last_slot != Int32(0)
+            _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+        end
         if d_loc > zero(T)
-            CUDA.atomic_add!(pointer(coarse_diag, Ci), d_loc)
+            _mg_atomic_add!(coarse_diag, Ci, d_loc)
         end
     end
     return nothing
@@ -2697,13 +2807,11 @@ function mg_coarse_finalize_kernel!(
 end
 
 @inline function _coarse_apply_at(
-    u, c::Int32, dims::NTuple{2, Int32}, diag_c, off_c, off_stride::Int32, ::Val{2},
+    u, c::Int32, meta::CoarseGridMeta{2}, diag_c, off_c, off_stride::Int32, ::Val{2},
 )
     @inbounds begin
-        nx, ny = dims[1], dims[2]
-        c0 = c - Int32(1)
-        cy = c0 ÷ nx
-        cx = c0 - cy * nx
+        nx, ny = meta.dims[1], meta.dims[2]
+        cx, cy = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
         for dy in Int32(-1):Int32(1)
             ny_c = cy + dy
@@ -2722,16 +2830,12 @@ end
 end
 
 @inline function _coarse_apply_at(
-    u, c::Int32, dims::NTuple{3, Int32}, diag_c, off_c, off_stride::Int32, ::Val{3},
+    u, c::Int32, meta::CoarseGridMeta{3}, diag_c, off_c, off_stride::Int32, ::Val{3},
 )
     @inbounds begin
-        nx, ny, nz = dims[1], dims[2], dims[3]
+        nx, ny, nz = meta.dims[1], meta.dims[2], meta.dims[3]
         nxy = nx * ny
-        c0 = c - Int32(1)
-        cz = c0 ÷ nxy
-        rem = c0 - cz * nxy
-        cy = rem ÷ nx
-        cx = rem - cy * nx
+        cx, cy, cz = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
         for dz in Int32(-1):Int32(1)
             nz_c = cz + dz
@@ -2772,7 +2876,6 @@ function mg_coarse_solve_singleblock_kernel!(
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     @inbounds meta = meta_dev[1]
     nc = meta.ncoarse
-    dims = meta.dims
     tid = threadIdx().x
     bdim = blockDim().x
 
@@ -2808,7 +2911,7 @@ function mg_coarse_solve_singleblock_kernel!(
         @inbounds while c <= nc
             invd = inv_diag_c[c]
             if invd != zero(T)
-                Au = _coarse_apply_at(sh_u, c, dims, diag_c, off_c, off_stride, Val(D))
+                Au = _coarse_apply_at(sh_u, c, meta, diag_c, off_c, off_stride, Val(D))
                 sh_p[c] = γ * sh_p[c] + ω * invd * (sh_r[c] - Au)
             else
                 sh_p[c] = zero(T)
@@ -2875,7 +2978,7 @@ function mg_cheb_step_p_kernel!(
     @inbounds begin
         invd = inv_diag_c[c]
         if invd != zero(T)
-            Au = _coarse_apply_at(u_c, c, meta.dims, diag_c, off_c, off_stride, Val(D))
+            Au = _coarse_apply_at(u_c, c, meta, diag_c, off_c, off_stride, Val(D))
             p_c[c] = γ * p_c[c] + ω * invd * (r_c[c] - Au)
         else
             p_c[c] = zero(T)
@@ -4122,12 +4225,13 @@ function launch_ppe_geometric_free_surface!(
     wm_part = partitioned ? WallRowMask : nothing
     nf_part = partitioned ? n_fluid_dev : nothing
     blocks = cld(launch_n, thr)
-    @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=blocks ppe_geometric_fs_step1_kernel!(
+    fm = _use_fastmath(fastmath, T)
+    @cuda always_inline=always_inline fastmath=fm threads=thr blocks=blocks ppe_geometric_fs_step1_kernel!(
         ws.free_surface, ws.lambda_min, ws.fs_normal, Position, ParticleType, GroupMarker,
         CellStart, ws_part, wm_part, CellID, nf_part, grid, SimKernel, vol0,
         T(lambda_low), T(lambda_high), open_cfg, periodicity, clip_val,
     )
-    @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=blocks ppe_geometric_fs_step2_kernel!(
+    @cuda always_inline=always_inline fastmath=fm threads=thr blocks=blocks ppe_geometric_fs_step2_kernel!(
         ws.free_surface, ws.fs_normal, Position, ParticleType,
         CellStart, ws_part, wm_part, CellID, nf_part, grid, SimKernel, periodicity, clip_val,
     )
@@ -4237,8 +4341,7 @@ function launch_isph_open_inlet_pressure!(
     launch_n == 0 && return nothing
     g_T = T(SimConstants.g)
     grav = _gravity_vec(Val(D), T, g_T)
-    fm = _use_fastmath(fastmath, T)
-    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_n, threads) isph_open_inlet_pressure_kernel!(
+    @cuda always_inline=always_inline threads=threads blocks=cld(launch_n, threads) isph_open_inlet_pressure_kernel!(
         Pressure, Position, ParticleType, GroupMarker, CellStart,
         partitioned ? n_fluid_dev : nothing, grid, SimKernel,
         T(SimConstants.ρ₀), g_T, grav, clamp_negative, flow, Val(partitioned),
@@ -4255,8 +4358,7 @@ function launch_isph_open_boundary_values!(
     open_boundary === nothing && return nothing
     flow = hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary
     n = length(Position)
-    fm = _use_fastmath(fastmath, T)
-    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n, threads) isph_open_boundary_values_kernel!(
+    @cuda always_inline=always_inline threads=threads blocks=cld(n, threads) isph_open_boundary_values_kernel!(
         Velocity, Pressure, Position, ParticleType, GroupMarker, CellStart, grid, SimKernel,
         T(SimConstants.ρ₀), T(SimConstants.g), flow, Val(partitioned),
     )
@@ -4463,15 +4565,17 @@ function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int) 
         step = (Int32(S * Rx), Int32(S * R))
         sh = (_pow2_shift(step[1]), _pow2_shift(step[2]))
         dims = (Int32(cld(ad1, Int(step[1]))), Int32(cld(ad2, Int(step[2]))))
-        return CoarseGridMeta{2}(step, sh, dims, dims[1] * dims[2])
+        return _make_coarse_meta(step, sh, dims)
     else
         ad3 = max(1, Int(g.dims[3]) - 2 * R)
         nc1 = cld(ad1, Rx) * cld(ad2, R) * cld(ad3, R)
-        S = mg_stride > 0 ? mg_stride : (nc1 <= Int(_mg_sb_cap(T)) ? 1 : 2)
+        # In 3D, S = 1 already aggregates ~27-64 particles/cell; keep S = 1 up to 8192
+        # coarse cells (covering ~250k-500k fluid particles) before switching to S = 2.
+        S = mg_stride > 0 ? mg_stride : (nc1 <= 8192 ? 1 : 2)
         step = (Int32(S * Rx), Int32(S * R), Int32(S * R))
         sh = (_pow2_shift(step[1]), _pow2_shift(step[2]), _pow2_shift(step[3]))
         dims = (Int32(cld(ad1, Int(step[1]))), Int32(cld(ad2, Int(step[2]))), Int32(cld(ad3, Int(step[3]))))
-        return CoarseGridMeta{3}(step, sh, dims, dims[1] * dims[2] * dims[3])
+        return _make_coarse_meta(step, sh, dims)
     end
 end
 
@@ -4516,11 +4620,13 @@ function _enqueue_mg_coarse_solve!(
     mg::CoarseGridWorkspace{D, T}, flags,
     mg_single_block::Bool, mg_blocks::Int,
     mg_coarse_iters::Int, alpha_c::T, beta_c::T,
+    fastmath::Bool = false,
 ) where {D, T}
     off_stride = Int32(mg.capacity)
+    fm = _use_fastmath(fastmath, T)
     if mg_single_block
         cap_val = Val(Int(_mg_sb_cap(T)))
-        @cuda threads=256 blocks=1 mg_coarse_solve_singleblock_kernel!(
+        @cuda always_inline=true fastmath=fm threads=512 blocks=1 mg_coarse_solve_singleblock_kernel!(
             mg.u_c, mg.r_c, mg.diag, mg.inv_diag, mg.off, mg.meta_dev, off_stride,
             alpha_c, beta_c, Int32(mg_coarse_iters), flags, cap_val,
         )
@@ -4538,7 +4644,7 @@ function _enqueue_mg_coarse_solve!(
             γ = rho_k * rho_prev
             ω = T(2) * rho_k / delta
             rho_prev = rho_k
-            @cuda threads=128 blocks=mg_blocks mg_cheb_step_p_kernel!(
+            @cuda always_inline=true fastmath=fm threads=128 blocks=mg_blocks mg_cheb_step_p_kernel!(
                 mg.p_c, mg.u_c, mg.r_c, mg.diag, mg.inv_diag, mg.off, mg.meta_dev, off_stride,
                 γ, ω, flags,
             )
@@ -4593,7 +4699,7 @@ function _enqueue_pcg_iter!(
             Pressure, ws.r, ws.z, nothing, ws.d, ws.Ad, ws.inv_diag,
             mg.coarse_id, mg.r_c, zero(T), nf_dev, scalars, flags, Val(CurBank), Val(2),
         )
-        _enqueue_mg_coarse_solve!(mg, flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta)
+        _enqueue_mg_coarse_solve!(mg, flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, fastmath)
         @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
             ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
             nf_dev, scalars, flags, nxt, Val(false),
@@ -4707,7 +4813,7 @@ function solve_ppe!(
     check_every::Int = 8,
     cheb_degree::Int = 4,
     mg_stride::Int = 0,
-    mg_coarse_iters::Int = 16,
+    mg_coarse_iters::Int = 0,
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
     precond_id = if preconditioner === :jacobi
@@ -4787,7 +4893,8 @@ function solve_ppe!(
     mg = nothing
     mg_single_block = false
     mg_blocks = 0
-    mg_alpha = T(0.02)
+    eff_mg_iters = mg_coarse_iters > 0 ? mg_coarse_iters : (D == 2 ? 16 : 10)
+    mg_alpha = D == 2 ? T(0.02) : T(0.04)
     mg_beta = T(2.0)
     if precond_id == 2
         _ensure_cheb_aux!(ws, n)
@@ -4798,11 +4905,19 @@ function solve_ppe!(
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
         mg.meta = cmeta
         @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
-        mg_single_block = ncoarse <= Int(_mg_sb_cap(T))
+        # In 3D with >512 coarse cells, multi-block spreads the 26-neighbor stencil
+        # across all SMs; for <=512 (3D) or <=sb_cap (2D), single-block shared-mem wins.
+        sb_limit = D == 3 ? min(Int(_mg_sb_cap(T)), 512) : Int(_mg_sb_cap(T))
+        mg_single_block = ncoarse <= sb_limit
         mg_blocks = mg_single_block ? 1 : cld(mg.capacity, 128)
         c_init_blocks = cld(ncoarse, 128)
         @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
             mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
+        )
+        TP = eltype(eltype(Position))
+        @cuda threads=thr blocks=fblocks mg_assign_coarse_id_kernel!(
+            mg.coarse_id, mg.meta_dev, ws.free_surface, Position, ParticleType, GroupMarker,
+            CellID, nf_dev, grid, TP(SimKernel.H⁻¹), open_cfg, ws.pcg_flags, part_val,
         )
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
             mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
@@ -4843,7 +4958,7 @@ function solve_ppe!(
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
             mg.coarse_id, mg.r_c, zero(T), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2),
         )
-        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta)
+        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
         @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
             ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
             nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
@@ -4857,6 +4972,7 @@ function solve_ppe!(
         chunk_size = min(check_every, maxiter)
         mg_gen = mg === nothing ? 0 : mg.generation
         mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
+        precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
         nchunks = cld(maxiter, chunk_size)
         for chunk_idx in 0:(nchunks - 1)
             start_parity = (chunk_idx * chunk_size) & 1
@@ -4864,7 +4980,7 @@ function solve_ppe!(
                 gkey = (
                     UInt(pointer(Position)), UInt(pointer(Pressure)), UInt(pointer(CellStart)),
                     graph_generation, launch_nf, chunk_size, precond_id, start_parity,
-                    mg_gen, mg_key_blocks,
+                    mg_gen, mg_key_blocks, precond_param,
                 )
                 exec = get(ws.graphs, gkey, nothing)
                 if exec === nothing
@@ -4878,7 +4994,7 @@ function solve_ppe!(
                                 ws.pcg_scalars, stopped_flags, chunk_size, start_parity,
                                 part_val, clip_val, fastmath, always_inline, thr, fblocks,
                                 precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                                mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta,
+                                mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta,
                             )
                         finally
                             CUDA.synchronize()
@@ -4893,7 +5009,7 @@ function solve_ppe!(
                             ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
                             part_val, clip_val, fastmath, always_inline, thr, fblocks,
                             precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                            mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta,
+                            mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta,
                         )
                     end
                     if graph === nothing
@@ -4905,7 +5021,7 @@ function solve_ppe!(
                             ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
                             part_val, clip_val, fastmath, always_inline, thr, fblocks,
                             precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                            mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta,
+                            mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta,
                         )
                     else
                         exec = CUDA.instantiate(graph)
@@ -4925,7 +5041,7 @@ function solve_ppe!(
                     ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
                     part_val, clip_val, fastmath, always_inline, thr, fblocks,
                     precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                    mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta,
+                    mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta,
                 )
             end
             _readback_pcg_state!(ws)

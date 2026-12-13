@@ -5417,18 +5417,30 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   micro-scale domains, slim `OutputVariables`, and all 11 SPHERIC validation cases.
 - **Matrix-free GPU Incompressible SPH (`ISPHTimeStepping`):** First-class
   `TimeSteppingMode` solving the Pressure Poisson Equation directly on
-  `GPUCellGrid` via warm-started Jacobi-PCG (`GPUPPE.jl` + `GPUISPHDriver.jl`).
-  Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true` baseline on
-  `Float32` (`2.1×–4.5×` faster and `28–40 B/particle` lower live VRAM than
-  `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity models
-  (`ZeroViscosity`, `Laminar`, `MonaghanGingold`, `ArtificialViscosity`,
+  `GPUCellGrid` via fused zero-allocation device-scalar PCG (`GPUPPE.jl` +
+  `GPUISPHDriver.jl`) with pipelined convergence checks (`pcg_check_every = 8`,
+  checking stop/breakdown once per chunk instead of synchronizing CPU↔GPU every
+  iteration while preserving exact device-side early termination), `Float32`
+  `fastmath` + scalar radial Laplacian pair weights, fluid-only
+  `GPUPartitionedCellList` launches (`FluidCellStart` + `WallRowMask`-gated
+  `WallCellStart`), exact `δ = 0` 3D `GPUSphericalRowClip` at `R ≥ 2` with
+  `CellID` reuse, batched `GPUUseGraph` CUDA graph replay of fixed PCG chunks
+  (2 cached graphs across ping-pong rebuild buffers), and selectable matrix-free
+  SPD preconditioners (`preconditioner = :jacobi`, `:chebyshev` using the exact
+  Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
+  Galerkin `A_c = Pᵀ A P` with `3^D` structured coarse stencil and SPD coarse
+  Chebyshev solver). Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true`
+  baseline on `Float32` (`2.1×–4.5×` faster and `28–40 B/particle` lower live
+  VRAM than `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity
+  models (`ZeroViscosity`, `Laminar`, `MonaghanGingold`, `ArtificialViscosity`,
   `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`, `SimMotion` /
   `SimRotation`, `GPUFloating`, `Periodicity`, `SimOpenBoundaries`
   (`OpenChannel` 2D/3D and `ImpingingJet` 2D with inlet injection/recycling,
   prescribed inlet velocity, zero-gradient Neumann inlet pressure, and Dirichlet
   outlet pressure `p = OutletPressure` + hydrostatic head when `g ≠ 0`),
   free-surface Dirichlet `p = 0`
-  detection (`free_surface = true`), Asai et al. (2012) density-invariant hybrid
+  detection (`free_surface = true`, `:kernel_sum` or two-step Marrone/Lind
+  `:geometric`), Asai et al. (2012) density-invariant hybrid
   RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
   extrapolation (`boundary_pressure_bc = :adami`, including moving/floating
   wall-acceleration term `-ρ₀ a_w ⋅ x_wf`), `UpdatedMDBC` mirrored no-slip and
@@ -5440,7 +5452,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   pressure probes — with zero WCSPH memory overhead. On SPHERIC Test 06
   (`MovingSquare`, `Re = 100`, `dx = 0.025 m`), `ISPHTimeStepping` reaches
   `1.63%` total drag NRMSE (`1.72%` pressure, `2.01%` viscous) vs `19.84%` in
-  WCSPH (`c₀ = 160 m/s`).
+  WCSPH (`c₀ = 160 m/s`). On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`,
+  paired 5-round warmed alternating benchmarks, `rtol = 1e-4`), the PPE/PCG
+  optimization stack delivers **1.50×–2.76×** speedup out of the box with
+  `:jacobi` and **3.38×–8.90×** total speedup with `preconditioner = :multigrid`
+  (2D `MovingSquare` 23.7k: `658 → 78.9 ms`, **8.34×**, `133.2 → 18.7` iters/step;
+  87.3k: `1371 → 154.1 ms`, **8.90×**, `291.1 → 31.9` iters/step; 3D
+  `Hydrostatic 24³` 24.9k `R=1`/`R=2`: `287 → 81.4 ms` **3.52×** /
+  `263 → 77.8 ms` **3.38×**; 3D `Cavity 32³` 54.9k `R=1`/`R=2`:
+  `397 → 97.2 ms` **4.08×** / `364 → 79.0 ms` **4.61×**, matching baseline
+  `p_rms` and `v_rms` to 4–5 significant digits).
 - **Live dashboard & scrubbing:** Progress/ETA bar, solver KPIs (`Iteration`,
   `Δt`, `M particle-steps/s`, `ms/step`, cell-list rebuilds, grid dimensions,
   CUDA graph execution path), 4 live sparklines (`Δt`, throughput, max fluid

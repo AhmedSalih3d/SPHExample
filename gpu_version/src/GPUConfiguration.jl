@@ -163,10 +163,10 @@ end
                 periodic_images=meta.TimeSteppingMode.periodic_images) : nothing,
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
-        partitioned_cell_list = !is_isph && meta.GPUPartitionedCellList &&
+        partitioned_cell_list = meta.GPUPartitionedCellList &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             !(D == 2 && use_symmetric) &&
-            !(meta.VariableResolution === nothing && D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
+            !(meta.VariableResolution === nothing && D == 2 && B === NoMDBC && meta.GPUBoundaryForces && !is_isph),
         pack_vel_rho = !is_isph && meta.GPUPackVelRho && D == 3 && T === Float32 &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_vel_rho_p = !is_isph && meta.GPUPackVelRhoP && D == 2 && T === Float32 &&

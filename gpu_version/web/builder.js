@@ -150,6 +150,8 @@
       density_relaxation: 0.01,
       boundary_pressure_bc: "neumann",
       pressure_gradient: "symmetric",
+      preconditioner: "jacobi",
+      pcg_check_every: 8,
       shifting_strength: 0.5,
       max_shift_fraction: 0.05,
     };
@@ -173,6 +175,8 @@
     if (isph.density_relaxation == null) isph.density_relaxation = isph.densityRelaxation ?? d.density_relaxation;
     if (isph.boundary_pressure_bc == null) isph.boundary_pressure_bc = isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? d.boundary_pressure_bc;
     if (isph.pressure_gradient == null) isph.pressure_gradient = isph.pressureGradient ?? d.pressure_gradient;
+    if (isph.preconditioner == null) isph.preconditioner = d.preconditioner;
+    if (isph.pcg_check_every == null) isph.pcg_check_every = isph.pcgCheckEvery ?? d.pcg_check_every;
     if (isph.shifting_strength == null) isph.shifting_strength = isph.shiftingStrength ?? d.shifting_strength;
     if (isph.max_shift_fraction == null) isph.max_shift_fraction = isph.maxShiftFraction ?? d.max_shift_fraction;
     return isph;
@@ -4687,6 +4691,8 @@
     $("inpIsphDensityRelax").value = isph.density_relaxation ?? isph.densityRelaxation ?? 0.01;
     $("inpIsphShiftStrength").value = isph.shifting_strength ?? isph.shiftingStrength ?? 0.5;
     $("inpIsphMaxShift").value = isph.max_shift_fraction ?? isph.maxShiftFraction ?? 0.05;
+    $("selIsphPreconditioner").value = isph.preconditioner ?? "jacobi";
+    $("inpIsphCheckEvery").value = isph.pcg_check_every ?? isph.pcgCheckEvery ?? 8;
     updateTimeSteppingFieldsVisibility();
 
     // GPU
@@ -4940,6 +4946,11 @@
     wire("inpIsphDensityRelax", (e) => { ensureIsphSpec().density_relaxation = parseNonNeg(e.value, 0.01); }, false);
     wire("inpIsphShiftStrength", (e) => { ensureIsphSpec().shifting_strength = parseNonNeg(e.value, 0.5); }, false);
     wire("inpIsphMaxShift", (e) => { ensureIsphSpec().max_shift_fraction = parseNonNeg(e.value, 0.05); }, false);
+    wire("selIsphPreconditioner", (e) => { ensureIsphSpec().preconditioner = e.value; }, false);
+    wire("inpIsphCheckEvery", (e) => {
+      const v = parsePos(e.value, 8);
+      ensureIsphSpec().pcg_check_every = Math.max(1, Math.round(v));
+    }, false);
 
     wire("inpCellSub", (e) => { state.spec.gpu.cellSubdivision = Math.max(1, Math.round(Number(e.value) || 1)); }, true);
     wire("inpXCellSub", (e) => { state.spec.gpu.xCellSubdivision = Math.max(1, Math.round(Number(e.value) || 4)); }, false);

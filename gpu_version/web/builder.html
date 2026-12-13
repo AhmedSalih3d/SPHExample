@@ -565,8 +565,22 @@
                     <input id="inpIsphMaxShift" type="number" step="0.01" min="0" value="0.05" />
                   </label>
                 </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Matrix-free SPD PCG preconditioner: :jacobi diagonal, :chebyshev polynomial, or :multigrid 2-level cell-grid exact Galerkin">
+                    <span>preconditioner</span>
+                    <select id="selIsphPreconditioner">
+                      <option value="jacobi" selected>jacobi</option>
+                      <option value="chebyshev">chebyshev</option>
+                      <option value="multigrid">multigrid</option>
+                    </select>
+                  </label>
+                  <label class="mini-field" title="Pipelined PCG convergence-check interval &amp; CUDA graph chunk size">
+                    <span>pcg_check_every</span>
+                    <input id="inpIsphCheckEvery" type="number" step="1" min="1" value="8" />
+                  </label>
+                </div>
                 <div class="muted" style="font-size:10px; line-height:1.3;">
-                  Solves matrix-free GPU PPE via Jacobi-PCG; uses built-in shifting instead of ShiftingMode / DensityDiffusion.
+                  Solves matrix-free GPU PPE via fused pipelined PCG; uses built-in shifting instead of ShiftingMode / DensityDiffusion.
                 </div>
               </div>
             </div>

@@ -879,6 +879,13 @@ function _parse_isph_spec(spec::AbstractDict)
         "boundary_pressure_bc",
         (:neumann, :adami),
     )
+    preconditioner = _parse_isph_symbol(
+        _get_str_any(d, ("preconditioner",), "jacobi"),
+        "preconditioner",
+        (:jacobi, :chebyshev, :multigrid),
+    )
+    pcg_check_every = _get_int_any(d, ("pcg_check_every", "pcgCheckEvery"), 8)
+    pcg_check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $pcg_check_every"))
 
     return (;
         rtol, maxiter, gauge,
@@ -889,6 +896,7 @@ function _parse_isph_spec(spec::AbstractDict)
         cfl_convective, cfl_viscous, cfl_force,
         fixed_dt, max_dt,
         pressure_gradient, boundary_pressure_bc,
+        preconditioner, pcg_check_every,
     )
 end
 
@@ -921,6 +929,8 @@ function _build_time_stepping(root, spec::AbstractDict)
             max_dt = p.max_dt,
             pressure_gradient = p.pressure_gradient,
             boundary_pressure_bc = p.boundary_pressure_bc,
+            preconditioner = p.preconditioner,
+            pcg_check_every = p.pcg_check_every,
         )
     end
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
@@ -949,6 +959,10 @@ function _format_time_stepping_code(spec::AbstractDict)::String
     push!(lines, "boundary_pressure_bc = :$(p.boundary_pressure_bc)")
     p.pressure_gradient !== :symmetric &&
         push!(lines, "pressure_gradient = :$(p.pressure_gradient)")
+    p.preconditioner !== :jacobi &&
+        push!(lines, "preconditioner = :$(p.preconditioner)")
+    p.pcg_check_every != 8 &&
+        push!(lines, "pcg_check_every = $(p.pcg_check_every)")
     abs(p.shifting_strength - 0.5) > 1e-12 &&
         push!(lines, "shifting_strength = $(_fmt_num(p.shifting_strength))")
     abs(p.max_shift_fraction - 0.05) > 1e-12 &&

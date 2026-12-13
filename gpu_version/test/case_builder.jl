@@ -311,6 +311,8 @@ end
         @test built_def.sim_ts.density_invariant === false
         @test built_def.sim_ts.boundary_pressure_bc === :neumann
         @test built_def.sim_ts.pressure_gradient === :symmetric
+        @test built_def.sim_ts.preconditioner === :jacobi
+        @test built_def.sim_ts.pcg_check_every == 8
         sp_def = SPHExampleGPU.AllocateDataStructures(built_def.sim_geometries, built_def.sim_meta)
         @test hasproperty(sp_def, :Pressure)
 
@@ -326,6 +328,8 @@ end
             "density_relaxation" => 0.02,
             "boundary_pressure_bc" => "adami",
             "pressure_gradient" => "difference",
+            "preconditioner" => "multigrid",
+            "pcg_check_every" => 4,
             "shifting_strength" => 0.25,
             "max_shift_fraction" => 0.03,
         )
@@ -340,6 +344,8 @@ end
         @test ts.density_relaxation ≈ 0.02
         @test ts.boundary_pressure_bc === :adami
         @test ts.pressure_gradient === :difference
+        @test ts.preconditioner === :multigrid
+        @test ts.pcg_check_every == 4
         @test ts.shifting_strength ≈ 0.25
         @test ts.max_shift_fraction ≈ 0.03
 
@@ -374,6 +380,8 @@ end
         @test occursin("density_relaxation = 0.02", s_isph)
         @test occursin("boundary_pressure_bc = :adami", s_isph)
         @test occursin("pressure_gradient = :difference", s_isph)
+        @test occursin("preconditioner = :multigrid", s_isph)
+        @test occursin("pcg_check_every = 4", s_isph)
         @test occursin("shifting_strength = 0.25", s_isph)
         @test occursin("max_shift_fraction = 0.03", s_isph)
         @test occursin("SimMetaData.TimeSteppingMode = SimTimeStepping", s_isph)
@@ -392,6 +400,8 @@ end
             ("maxiter", 0),
             ("boundary_pressure_bc", "invalid_bc"),
             ("pressure_gradient", "invalid_grad"),
+            ("preconditioner", "invalid_prec"),
+            ("pcg_check_every", 0),
             ("free_surface_threshold", 0.0),
             ("density_relaxation", -0.1),
             ("shifting_strength", -0.5),
@@ -410,6 +420,7 @@ end
         js_src   = read(normpath(joinpath(@__DIR__, "..", "web", "builder.js")), String)
         @test occursin("value=\"ISPHTimeStepping\"", html_src)
         for id in ("isphFields", "selIsphBoundaryBC", "selIsphPressureGrad",
+                   "selIsphPreconditioner", "inpIsphCheckEvery",
                    "inpIsphRtol", "inpIsphMaxiter", "chkIsphFreeSurface",
                    "inpIsphFsThreshold", "chkIsphDensityInvariant",
                    "inpIsphDensityRelax", "inpIsphShiftStrength", "inpIsphMaxShift")
