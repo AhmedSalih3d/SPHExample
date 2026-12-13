@@ -3584,12 +3584,24 @@ function mg_coarse_solve_singleblock_kernel!(
     if D == 2 && nact <= bdim
         # Register-cached 2D fast path: each active thread holds its cell's diag, invd, r, p,
         # and all 8 off-diagonal weights in registers across all Chebyshev sweeps (0 global reads per sweep).
-        @inbounds if tid <= nact
+        active = tid <= nact
+        c = Int32(1)
+        invd = zero(T)
+        rc = zero(T)
+        dc = zero(T)
+        p_reg = zero(T)
+        u_reg = zero(T)
+        w1 = zero(T); w2 = zero(T); w3 = zero(T); w4 = zero(T)
+        w5 = zero(T); w6 = zero(T); w7 = zero(T); w8 = zero(T)
+        n1 = Int32(1); n2 = Int32(1); n3 = Int32(1); n4 = Int32(1)
+        n5 = Int32(1); n6 = Int32(1); n7 = Int32(1); n8 = Int32(1)
+        @inbounds if active
             c = sh_act[tid]
             invd = inv_diag_c[c]
             rc = r_c[c]
             dc = diag_c[c]
             p_reg = sh_p[c]
+            u_reg = sh_u[c]
             cx0, cy0 = _coarse_coords_from_id(meta, c)
             nb1 = _coarse_neighbor_id(meta, cx0, cy0, Int32(-1), Int32(-1))
             nb2 = _coarse_neighbor_id(meta, cx0, cy0, Int32(0),  Int32(-1))
@@ -3615,28 +3627,28 @@ function mg_coarse_solve_singleblock_kernel!(
             n6 = nb6 > Int32(0) ? nb6 : Int32(1)
             n7 = nb7 > Int32(0) ? nb7 : Int32(1)
             n8 = nb8 > Int32(0) ? nb8 : Int32(1)
-            u_reg = sh_u[c]
-            for _ in Int32(1):(n_sweeps - Int32(1))
-                rho_k = inv(T(2) * sigma1 - rho_prev)
-                γ = rho_k * rho_prev
-                ω = T(2) * rho_k / delta
-                rho_prev = rho_k
+        end
+        for _ in Int32(1):(n_sweeps - Int32(1))
+            rho_k = inv(T(2) * sigma1 - rho_prev)
+            γ = rho_k * rho_prev
+            ω = T(2) * rho_k / delta
+            rho_prev = rho_k
+            @inbounds if active
                 Au = dc * u_reg -
                     w1 * sh_u[n1] - w2 * sh_u[n2] - w3 * sh_u[n3] - w4 * sh_u[n4] -
                     w5 * sh_u[n5] - w6 * sh_u[n6] - w7 * sh_u[n7] - w8 * sh_u[n8]
                 p_reg = γ * p_reg + ω * invd * (rc - Au)
                 u_reg += p_reg
-                sync_threads()
-                sh_u[c] = u_reg
-                sync_threads()
             end
+            sync_threads()
+            @inbounds if active
+                sh_u[c] = u_reg
+            end
+            sync_threads()
+        end
+        @inbounds if active
             u_c[c] = u_reg
             r_c[c] = zero(T)
-        else
-            for _ in Int32(1):(n_sweeps - Int32(1))
-                sync_threads()
-                sync_threads()
-            end
         end
         return nothing
     end
