@@ -5414,6 +5414,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   with full-range scrubbing, Play/Pause, speed control (`0.25×`–`Max`), loop,
   LRU frame caching, and full measurement/probe integration.
 - **Interactive GUI Case Builder (`/builder.html` / `launch_case_builder()`):**
+  Under **ISPH (PPE) Parameters**, choose **Internal** for closed flows
+  (surface detection off, Neumann walls, shifting strength 0.5) or **Free-surface**
+  for dam breaks and sloshing (geometric detection, Adami walls, shifting
+  strength 0.2). **Free-surface** enables `density_invariant` to limit volume
+  drift, as in `example/Periodicity2d.jl`. **Internal** disables it.
+  Both buttons preserve PCG settings and leave the fields editable.
   Draw rectangles, polygons, thick polyline walls, circles, and measurement
   probes on a snap-to-grid metric canvas; inspect real-time Julia particle
   discretization (`PolygonDrawing` + `ParticleGenerator`), hydrostatic pressure,

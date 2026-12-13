@@ -4951,6 +4951,22 @@
       const v = parsePos(e.value, 150);
       ensureIsphSpec().maxiter = Math.max(1, Math.round(v));
     }, false);
+    function applyIsphFlowPreset(freeSurface) {
+      pushUndo();
+      const defaults = defaultIsphSpec();
+      // Match Periodicity2d.jl for free surfaces without resetting PCG tuning.
+      Object.assign(ensureIsphSpec(), {
+        free_surface: freeSurface,
+        free_surface_detection: freeSurface ? "geometric" : defaults.free_surface_detection,
+        density_invariant: freeSurface,
+        boundary_pressure_bc: freeSurface ? "adami" : defaults.boundary_pressure_bc,
+        shifting_strength: freeSurface ? 0.2 : defaults.shifting_strength,
+      });
+      syncAllUIFromSpec();
+    }
+    $("btnIsphInternal").addEventListener("click", () => applyIsphFlowPreset(false));
+    $("btnIsphFreeSurface").addEventListener("click", () => applyIsphFlowPreset(true));
+
     wire("chkIsphFreeSurface", (e) => {
       const isph = ensureIsphSpec();
       isph.free_surface = e.checked;

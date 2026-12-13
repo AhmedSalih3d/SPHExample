@@ -52,6 +52,28 @@ change("selSolver", "ISPHTimeStepping");
 assert.equal(context.spec.isph.maxiter, 212);
 assert.equal(control("inpIsphMaxiter").value, 212);
 
+for (const [button, surface, detector, wall, strength] of [
+    ["btnIsphFreeSurface", true, "geometric", "adami", 0.2],
+    ["btnIsphInternal", false, "kernel_sum", "neumann", 0.5],
+]) {
+    assert.ok(html.includes('id="' + button + '"'));
+    control(button).click();
+    const isph = context.spec.isph;
+    assert.equal(isph.free_surface, surface);
+    assert.equal(isph.free_surface_detection, detector);
+    assert.equal(isph.boundary_pressure_bc, wall);
+    assert.equal(isph.shifting_strength, strength);
+    assert.equal(isph.density_invariant, surface);
+    assert.equal(control("chkIsphDensityInvariant").checked, surface);
+    assert.equal(isph.maxiter, 212);
+    assert.equal(control("chkIsphFreeSurface").checked, surface);
+    assert.equal(control("selIsphFsDetection").value, detector);
+    assert.equal(control("selIsphBoundaryBC").value, wall);
+    assert.equal(control("inpIsphShiftStrength").value, strength);
+    change("inpIsphShiftStrength", "0.3");
+    assert.equal(isph.shifting_strength, 0.3);
+}
+
 control("chkDualGPU").checked = true;
 control("chkDualGPU").change();
 assert.equal(context.spec.gpu.dualGPU, true);

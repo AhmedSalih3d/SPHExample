@@ -505,6 +505,10 @@
               </label>
               <div id="isphFields" class="sub-card hidden">
                 <div class="sub-card-title">ISPH (PPE) Parameters</div>
+                <div style="display:flex; gap:4px;">
+                  <button id="btnIsphInternal" type="button" class="btn-mini" title="Closed flows. Disable surface detection and density correction, use Neumann walls and shifting strength 0.5.">Internal</button>
+                  <button id="btnIsphFreeSurface" type="button" class="btn-mini" title="Enable density invariance with geometric detection, Adami walls and shifting strength 0.2.">Free-surface</button>
+                </div>
                 <div class="grid-2">
                   <label class="mini-field" title="Wall pressure condition: :neumann sets p_wall = p_fluid; :adami extrapolates fluid pressure + hydrostatic/wall acceleration (Adami et al. 2012)">
                     <span>boundary_pressure_bc</span>
