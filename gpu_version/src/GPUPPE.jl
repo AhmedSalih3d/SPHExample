@@ -71,18 +71,26 @@ struct CoarseGridMeta{D}
     dims::NTuple{D, Int32}
     inv_dims::NTuple{2, FastU32Div}   # inv_dims[1] = 1/nx, inv_dims[2] = 1/ny (or 1/(nx*ny))
     ncoarse::Int32
+    periodic::NTuple{D, Bool}
+    seam_shift::NTuple{D, Int32}
 end
 
-@inline function _make_coarse_meta(step::NTuple{2, Int32}, sh::NTuple{2, Int32}, dims::NTuple{2, Int32})
+@inline function _make_coarse_meta(
+    step::NTuple{2, Int32}, sh::NTuple{2, Int32}, dims::NTuple{2, Int32},
+    periodic::NTuple{2, Bool} = (false, false), seam_shift::NTuple{2, Int32} = (Int32(0), Int32(0)),
+)
     inv_d = (fast_u32_div(UInt32(max(Int32(1), dims[1]))), fast_u32_div(UInt32(1)))
-    return CoarseGridMeta{2}(step, sh, dims, inv_d, dims[1] * dims[2])
+    return CoarseGridMeta{2}(step, sh, dims, inv_d, dims[1] * dims[2], periodic, seam_shift)
 end
 
-@inline function _make_coarse_meta(step::NTuple{3, Int32}, sh::NTuple{3, Int32}, dims::NTuple{3, Int32})
+@inline function _make_coarse_meta(
+    step::NTuple{3, Int32}, sh::NTuple{3, Int32}, dims::NTuple{3, Int32},
+    periodic::NTuple{3, Bool} = (false, false, false), seam_shift::NTuple{3, Int32} = (Int32(0), Int32(0), Int32(0)),
+)
     nx = UInt32(max(Int32(1), dims[1]))
     ny = UInt32(max(Int32(1), dims[2]))
     inv_d = (fast_u32_div(nx), fast_u32_div(ny))
-    return CoarseGridMeta{3}(step, sh, dims, inv_d, dims[1] * dims[2] * dims[3])
+    return CoarseGridMeta{3}(step, sh, dims, inv_d, dims[1] * dims[2] * dims[3], periodic, seam_shift)
 end
 
 @inline function _coarse_coords_from_id(meta::CoarseGridMeta{2}, c::Int32)
@@ -3066,75 +3074,149 @@ function ppe_coarse_assemble_kernel!(
         last_slot = Int32(0)
         last_w = zero(T)
 
-        # Only img == 1 (non-wrapped) pairs enter A_c, guaranteeing exact 3^D
-        # Galerkin stencil on non-periodic domains and exact SPD Neumann A_c
-        # on periodic domains. Same-coarse-cell pairs (Cj == Ci) cancel
+        # Include periodic image pairs (img = 1:nimg) and wrap coarse deltas across
+        # periodic seams (including transverse shift for PeriodicBoundary) so the
+        # coarse Galerkin operator A_c = Pᵀ A P remains exact SPD and couples smooth
+        # modes across the periodic boundary. Same-coarse-cell pairs (Cj == Ci) cancel
         # identically in Pᵀ A P and are skipped before loading Position[j].
-        for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
-            zoff = dz * ny
-            for dy in Int32(-R):Int32(R)
-                rowoff = (dy + zoff) * nx
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, ci_fine + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, ci_fine, rowoff)
-                end
-                Partitioned || (jlo = max(jlo, fz_start))
-                for j in jlo:jhi
-                    Cj = coarse_id[j]
-                    Cj == Ci && continue
-                    if Cj == Int32(0)
-                        (use_dir && free_surface[j] != UInt8(0)) || continue
-                        if !Partitioned
-                            Int32(ParticleType[j]) == Int32(Fluid) || continue
-                        end
-                        if open_cfg !== nothing && _is_inlet_buffer(open_cfg, _group_at(GroupMarker, j))
-                            continue
-                        end
-                        xij = SVector{D, T}(xi - Position[j])
-                        d2 = sum(abs2, xij)
-                        (zero(T) < d2 < SimKernel.H²) || continue
-                        d_loc += _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
+        H_p = TP(SimKernel.H)
+        nimg = _periodic_shift_count(per)
+        for img in Int32(1):nimg
+            ok, sh = _periodic_shift(xi, H_p, per, img)
+            ok || continue
+            xq = xi + sh
+            if img == Int32(1)
+                ci_q = ci_fine
+                rel_q = rel
+                rel_q_ok = rel_ok
+            else
+                cg_q = cell_coords(xq, inv_s)
+                ci_q = linear_cell(grid, cg_q)
+                rel_q = zero(SVector{D, T})
+                rel_q_ok = false
+            end
+            for dz in dz_lo:dz_hi
+                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel_q, rel_q_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                zoff = dz * ny
+                for dy in Int32(-R):Int32(R)
+                    rowoff = (dy + zoff) * nx
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel_q, rel_q_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, ci_q + rowoff, dx_lo, dx_hi)
                     else
-                        xij = SVector{D, T}(xi - Position[j])
-                        d2 = sum(abs2, xij)
-                        (zero(T) < d2 < SimKernel.H²) || continue
-                        w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
-                        ccoord_j = _coarse_coords_from_id(meta, Cj)
-                        if D == 2
-                            dcx = ccoord_j[1] - ccoord_i[1]
-                            dcy = ccoord_j[2] - ccoord_i[2]
-                            if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1)
-                                d_loc += w
-                                slot = _coarse_slot(dcx, dcy)
-                                if slot == last_slot
-                                    last_w += w
-                                else
-                                    if last_slot != Int32(0)
-                                        _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
-                                    end
-                                    last_slot = slot
-                                    last_w = w
-                                end
+                        jlo, jhi = row_range(grid, CellStart, ci_q, rowoff)
+                    end
+                    Partitioned || (jlo = max(jlo, fz_start))
+                    for j in jlo:jhi
+                        Cj = coarse_id[j]
+                        Cj == Ci && continue
+                        if Cj == Int32(0)
+                            (use_dir && free_surface[j] != UInt8(0)) || continue
+                            if !Partitioned
+                                Int32(ParticleType[j]) == Int32(Fluid) || continue
                             end
+                            if open_cfg !== nothing && _is_inlet_buffer(open_cfg, _group_at(GroupMarker, j))
+                                continue
+                            end
+                            xij = SVector{D, T}(xq - Position[j])
+                            d2 = sum(abs2, xij)
+                            (zero(T) < d2 < SimKernel.H²) || continue
+                            d_loc += _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
                         else
-                            dcx = ccoord_j[1] - ccoord_i[1]
-                            dcy = ccoord_j[2] - ccoord_i[2]
-                            dcz = ccoord_j[3] - ccoord_i[3]
-                            if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1) && abs(dcz) <= Int32(1)
-                                d_loc += w
-                                slot = _coarse_slot(dcx, dcy, dcz)
-                                if slot == last_slot
-                                    last_w += w
-                                else
-                                    if last_slot != Int32(0)
-                                        _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+                            xij = SVector{D, T}(xq - Position[j])
+                            d2 = sum(abs2, xij)
+                            (zero(T) < d2 < SimKernel.H²) || continue
+                            w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
+                            ccoord_j = _coarse_coords_from_id(meta, Cj)
+                            if D == 2
+                                dcx = ccoord_j[1] - ccoord_i[1]
+                                dcy = ccoord_j[2] - ccoord_i[2]
+                                if meta.periodic[1]
+                                    m1 = meta.dims[1] - Int32(1)
+                                    if dcx == m1
+                                        dcx = Int32(-1)
+                                        dcy += meta.seam_shift[2]
+                                    elseif dcx == -m1
+                                        dcx = Int32(1)
+                                        dcy -= meta.seam_shift[2]
                                     end
-                                    last_slot = slot
-                                    last_w = w
+                                end
+                                if meta.periodic[2]
+                                    m2 = meta.dims[2] - Int32(1)
+                                    if dcy == m2
+                                        dcy = Int32(-1)
+                                        dcx += meta.seam_shift[1]
+                                    elseif dcy == -m2
+                                        dcy = Int32(1)
+                                        dcx -= meta.seam_shift[1]
+                                    end
+                                end
+                                if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1)
+                                    d_loc += w
+                                    slot = _coarse_slot(dcx, dcy)
+                                    if slot == last_slot
+                                        last_w += w
+                                    else
+                                        if last_slot != Int32(0)
+                                            _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+                                        end
+                                        last_slot = slot
+                                        last_w = w
+                                    end
+                                end
+                            else
+                                dcx = ccoord_j[1] - ccoord_i[1]
+                                dcy = ccoord_j[2] - ccoord_i[2]
+                                dcz = ccoord_j[3] - ccoord_i[3]
+                                if meta.periodic[1]
+                                    m1 = meta.dims[1] - Int32(1)
+                                    if dcx == m1
+                                        dcx = Int32(-1)
+                                        dcy += meta.seam_shift[2]
+                                        dcz += meta.seam_shift[3]
+                                    elseif dcx == -m1
+                                        dcx = Int32(1)
+                                        dcy -= meta.seam_shift[2]
+                                        dcz -= meta.seam_shift[3]
+                                    end
+                                end
+                                if meta.periodic[2]
+                                    m2 = meta.dims[2] - Int32(1)
+                                    if dcy == m2
+                                        dcy = Int32(-1)
+                                        dcx += meta.seam_shift[1]
+                                        dcz += meta.seam_shift[3]
+                                    elseif dcy == -m2
+                                        dcy = Int32(1)
+                                        dcx -= meta.seam_shift[1]
+                                        dcz -= meta.seam_shift[3]
+                                    end
+                                end
+                                if meta.periodic[3]
+                                    m3 = meta.dims[3] - Int32(1)
+                                    if dcz == m3
+                                        dcz = Int32(-1)
+                                        dcx += meta.seam_shift[1]
+                                        dcy += meta.seam_shift[2]
+                                    elseif dcz == -m3
+                                        dcz = Int32(1)
+                                        dcx -= meta.seam_shift[1]
+                                        dcy -= meta.seam_shift[2]
+                                    end
+                                end
+                                if abs(dcx) <= Int32(1) && abs(dcy) <= Int32(1) && abs(dcz) <= Int32(1)
+                                    d_loc += w
+                                    slot = _coarse_slot(dcx, dcy, dcz)
+                                    if slot == last_slot
+                                        last_w += w
+                                    else
+                                        if last_slot != Int32(0)
+                                            _mg_atomic_add!(coarse_off, (last_slot - Int32(1)) * off_stride + Ci, last_w)
+                                        end
+                                        last_slot = slot
+                                        last_w = w
+                                    end
                                 end
                             end
                         end
@@ -3171,6 +3253,78 @@ function mg_coarse_finalize_kernel!(
     return nothing
 end
 
+@inline function _coarse_neighbor_id(meta::CoarseGridMeta{2}, cx::Int32, cy::Int32, dx::Int32, dy::Int32)
+    nx, ny = meta.dims[1], meta.dims[2]
+    nx_c = cx + dx
+    ny_c = cy + dy
+    if nx_c < Int32(0)
+        meta.periodic[1] || return Int32(0)
+        nx_c = nx - Int32(1)
+        ny_c -= meta.seam_shift[2]
+    elseif nx_c >= nx
+        meta.periodic[1] || return Int32(0)
+        nx_c = Int32(0)
+        ny_c += meta.seam_shift[2]
+    end
+    if ny_c < Int32(0)
+        meta.periodic[2] || return Int32(0)
+        ny_c = ny - Int32(1)
+        nx_c -= meta.seam_shift[1]
+        (Int32(0) <= nx_c < nx) || return Int32(0)
+    elseif ny_c >= ny
+        meta.periodic[2] || return Int32(0)
+        ny_c = Int32(0)
+        nx_c += meta.seam_shift[1]
+        (Int32(0) <= nx_c < nx) || return Int32(0)
+    end
+    return Int32(1) + nx_c + ny_c * nx
+end
+
+@inline function _coarse_neighbor_id(meta::CoarseGridMeta{3}, cx::Int32, cy::Int32, cz::Int32, dx::Int32, dy::Int32, dz::Int32)
+    nx, ny, nz = meta.dims[1], meta.dims[2], meta.dims[3]
+    nx_c = cx + dx
+    ny_c = cy + dy
+    nz_c = cz + dz
+    if nx_c < Int32(0)
+        meta.periodic[1] || return Int32(0)
+        nx_c = nx - Int32(1)
+        ny_c -= meta.seam_shift[2]
+        nz_c -= meta.seam_shift[3]
+    elseif nx_c >= nx
+        meta.periodic[1] || return Int32(0)
+        nx_c = Int32(0)
+        ny_c += meta.seam_shift[2]
+        nz_c += meta.seam_shift[3]
+    end
+    if ny_c < Int32(0)
+        meta.periodic[2] || return Int32(0)
+        ny_c = ny - Int32(1)
+        nx_c -= meta.seam_shift[1]
+        nz_c -= meta.seam_shift[3]
+        (Int32(0) <= nx_c < nx) || return Int32(0)
+    elseif ny_c >= ny
+        meta.periodic[2] || return Int32(0)
+        ny_c = Int32(0)
+        nx_c += meta.seam_shift[1]
+        nz_c += meta.seam_shift[3]
+        (Int32(0) <= nx_c < nx) || return Int32(0)
+    end
+    if nz_c < Int32(0)
+        meta.periodic[3] || return Int32(0)
+        nz_c = nz - Int32(1)
+        nx_c -= meta.seam_shift[1]
+        ny_c -= meta.seam_shift[2]
+        (Int32(0) <= nx_c < nx && Int32(0) <= ny_c < ny) || return Int32(0)
+    elseif nz_c >= nz
+        meta.periodic[3] || return Int32(0)
+        nz_c = Int32(0)
+        nx_c += meta.seam_shift[1]
+        ny_c += meta.seam_shift[2]
+        (Int32(0) <= nx_c < nx && Int32(0) <= ny_c < ny) || return Int32(0)
+    end
+    return Int32(1) + nx_c + (ny_c + nz_c * ny) * nx
+end
+
 @inline function _coarse_apply_at(
     u, c::Int32, meta::CoarseGridMeta{2}, diag_c, off_c, off_stride::Int32, ::Val{2},
 )
@@ -3178,15 +3332,23 @@ end
         nx, ny = meta.dims[1], meta.dims[2]
         cx, cy = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
+        if cx > Int32(0) && cx < nx - Int32(1) && cy > Int32(0) && cy < ny - Int32(1)
+            acc -= off_c[Int32(0) * off_stride + c] * u[c - nx - Int32(1)]
+            acc -= off_c[Int32(1) * off_stride + c] * u[c - nx]
+            acc -= off_c[Int32(2) * off_stride + c] * u[c - nx + Int32(1)]
+            acc -= off_c[Int32(3) * off_stride + c] * u[c - Int32(1)]
+            acc -= off_c[Int32(4) * off_stride + c] * u[c + Int32(1)]
+            acc -= off_c[Int32(5) * off_stride + c] * u[c + nx - Int32(1)]
+            acc -= off_c[Int32(6) * off_stride + c] * u[c + nx]
+            acc -= off_c[Int32(7) * off_stride + c] * u[c + nx + Int32(1)]
+            return acc
+        end
         for dy in Int32(-1):Int32(1)
-            ny_c = cy + dy
-            (Int32(0) <= ny_c < ny) || continue
             for dx in Int32(-1):Int32(1)
                 (dx == Int32(0) && dy == Int32(0)) && continue
-                nx_c = cx + dx
-                (Int32(0) <= nx_c < nx) || continue
+                nb = _coarse_neighbor_id(meta, cx, cy, dx, dy)
+                nb > Int32(0) || continue
                 slot = _coarse_slot(dx, dy)
-                nb = c + dx + dy * nx
                 acc -= off_c[(slot - Int32(1)) * off_stride + c] * u[nb]
             end
         end
@@ -3198,22 +3360,15 @@ end
     u, c::Int32, meta::CoarseGridMeta{3}, diag_c, off_c, off_stride::Int32, ::Val{3},
 )
     @inbounds begin
-        nx, ny, nz = meta.dims[1], meta.dims[2], meta.dims[3]
-        nxy = nx * ny
         cx, cy, cz = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
         for dz in Int32(-1):Int32(1)
-            nz_c = cz + dz
-            (Int32(0) <= nz_c < nz) || continue
             for dy in Int32(-1):Int32(1)
-                ny_c = cy + dy
-                (Int32(0) <= ny_c < ny) || continue
                 for dx in Int32(-1):Int32(1)
                     (dx == Int32(0) && dy == Int32(0) && dz == Int32(0)) && continue
-                    nx_c = cx + dx
-                    (Int32(0) <= nx_c < nx) || continue
+                    nb = _coarse_neighbor_id(meta, cx, cy, cz, dx, dy, dz)
+                    nb > Int32(0) || continue
                     slot = _coarse_slot(dx, dy, dz)
-                    nb = c + dx + dy * nx + dz * nxy
                     acc -= off_c[(slot - Int32(1)) * off_stride + c] * u[nb]
                 end
             end
@@ -3244,9 +3399,15 @@ function mg_coarse_solve_singleblock_kernel!(
     tid = threadIdx().x
     bdim = blockDim().x
 
-    sh_r = CuStaticSharedArray(T, CAP)
     sh_u = CuStaticSharedArray(T, CAP)
     sh_p = CuStaticSharedArray(T, CAP)
+    sh_act = CuStaticSharedArray(Int32, CAP)
+    sh_nact = CuStaticSharedArray(Int32, 1)
+
+    if tid == Int32(1)
+        @inbounds sh_nact[1] = Int32(0)
+    end
+    sync_threads()
 
     theta = T(0.5) * (beta_c + alpha_c)
     delta = T(0.5) * (beta_c - alpha_c)
@@ -3257,14 +3418,84 @@ function mg_coarse_solve_singleblock_kernel!(
     c = tid
     @inbounds while c <= nc
         rc = r_c[c]
-        r_c[c] = zero(T)
-        sh_r[c] = rc
-        u1 = inv_theta * inv_diag_c[c] * rc
-        sh_u[c] = u1
-        sh_p[c] = u1
+        invd = inv_diag_c[c]
+        if invd != zero(T)
+            pos = CUDA.atomic_add!(pointer(sh_nact, 1), Int32(1)) + Int32(1)
+            sh_act[pos] = c
+            u1 = inv_theta * invd * rc
+            sh_u[c] = u1
+            sh_p[c] = u1
+        else
+            sh_u[c] = zero(T)
+            sh_p[c] = zero(T)
+            u_c[c] = zero(T)
+            r_c[c] = zero(T)
+        end
         c += bdim
     end
     sync_threads()
+
+    @inbounds nact = sh_nact[1]
+
+    if D == 2 && nact <= bdim
+        # Register-cached 2D fast path: each active thread holds its cell's diag, invd, r, p,
+        # and all 8 off-diagonal weights in registers across all Chebyshev sweeps (0 global reads per sweep).
+        @inbounds if tid <= nact
+            c = sh_act[tid]
+            invd = inv_diag_c[c]
+            rc = r_c[c]
+            dc = diag_c[c]
+            p_reg = sh_p[c]
+            cx0, cy0 = _coarse_coords_from_id(meta, c)
+            nb1 = _coarse_neighbor_id(meta, cx0, cy0, Int32(-1), Int32(-1))
+            nb2 = _coarse_neighbor_id(meta, cx0, cy0, Int32(0),  Int32(-1))
+            nb3 = _coarse_neighbor_id(meta, cx0, cy0, Int32(1),  Int32(-1))
+            nb4 = _coarse_neighbor_id(meta, cx0, cy0, Int32(-1), Int32(0))
+            nb5 = _coarse_neighbor_id(meta, cx0, cy0, Int32(1),  Int32(0))
+            nb6 = _coarse_neighbor_id(meta, cx0, cy0, Int32(-1), Int32(1))
+            nb7 = _coarse_neighbor_id(meta, cx0, cy0, Int32(0),  Int32(1))
+            nb8 = _coarse_neighbor_id(meta, cx0, cy0, Int32(1),  Int32(1))
+            w1 = nb1 > Int32(0) ? off_c[Int32(0) * off_stride + c] : zero(T)
+            w2 = nb2 > Int32(0) ? off_c[Int32(1) * off_stride + c] : zero(T)
+            w3 = nb3 > Int32(0) ? off_c[Int32(2) * off_stride + c] : zero(T)
+            w4 = nb4 > Int32(0) ? off_c[Int32(3) * off_stride + c] : zero(T)
+            w5 = nb5 > Int32(0) ? off_c[Int32(4) * off_stride + c] : zero(T)
+            w6 = nb6 > Int32(0) ? off_c[Int32(5) * off_stride + c] : zero(T)
+            w7 = nb7 > Int32(0) ? off_c[Int32(6) * off_stride + c] : zero(T)
+            w8 = nb8 > Int32(0) ? off_c[Int32(7) * off_stride + c] : zero(T)
+            n1 = nb1 > Int32(0) ? nb1 : Int32(1)
+            n2 = nb2 > Int32(0) ? nb2 : Int32(1)
+            n3 = nb3 > Int32(0) ? nb3 : Int32(1)
+            n4 = nb4 > Int32(0) ? nb4 : Int32(1)
+            n5 = nb5 > Int32(0) ? nb5 : Int32(1)
+            n6 = nb6 > Int32(0) ? nb6 : Int32(1)
+            n7 = nb7 > Int32(0) ? nb7 : Int32(1)
+            n8 = nb8 > Int32(0) ? nb8 : Int32(1)
+            u_reg = sh_u[c]
+            for _ in Int32(1):(n_sweeps - Int32(1))
+                rho_k = inv(T(2) * sigma1 - rho_prev)
+                γ = rho_k * rho_prev
+                ω = T(2) * rho_k / delta
+                rho_prev = rho_k
+                Au = dc * u_reg -
+                    w1 * sh_u[n1] - w2 * sh_u[n2] - w3 * sh_u[n3] - w4 * sh_u[n4] -
+                    w5 * sh_u[n5] - w6 * sh_u[n6] - w7 * sh_u[n7] - w8 * sh_u[n8]
+                p_reg = γ * p_reg + ω * invd * (rc - Au)
+                u_reg += p_reg
+                sync_threads()
+                sh_u[c] = u_reg
+                sync_threads()
+            end
+            u_c[c] = u_reg
+            r_c[c] = zero(T)
+        else
+            for _ in Int32(1):(n_sweeps - Int32(1))
+                sync_threads()
+                sync_threads()
+            end
+        end
+        return nothing
+    end
 
     for _ in Int32(1):(n_sweeps - Int32(1))
         rho_k = inv(T(2) * sigma1 - rho_prev)
@@ -3272,31 +3503,31 @@ function mg_coarse_solve_singleblock_kernel!(
         ω = T(2) * rho_k / delta
         rho_prev = rho_k
 
-        c = tid
-        @inbounds while c <= nc
+        idx = tid
+        @inbounds while idx <= nact
+            c = sh_act[idx]
             invd = inv_diag_c[c]
-            if invd != zero(T)
-                Au = _coarse_apply_at(sh_u, c, meta, diag_c, off_c, off_stride, Val(D))
-                sh_p[c] = γ * sh_p[c] + ω * invd * (sh_r[c] - Au)
-            else
-                sh_p[c] = zero(T)
-            end
-            c += bdim
+            Au = _coarse_apply_at(sh_u, c, meta, diag_c, off_c, off_stride, Val(D))
+            sh_p[c] = γ * sh_p[c] + ω * invd * (r_c[c] - Au)
+            idx += bdim
         end
         sync_threads()
 
-        c = tid
-        @inbounds while c <= nc
+        idx = tid
+        @inbounds while idx <= nact
+            c = sh_act[idx]
             sh_u[c] += sh_p[c]
-            c += bdim
+            idx += bdim
         end
         sync_threads()
     end
 
-    c = tid
-    @inbounds while c <= nc
+    idx = tid
+    @inbounds while idx <= nact
+        c = sh_act[idx]
         u_c[c] = sh_u[c]
-        c += bdim
+        r_c[c] = zero(T)
+        idx += bdim
     end
     return nothing
 end
@@ -5491,7 +5722,27 @@ function _store_mg_meta_kernel!(meta_dev::CuDeviceVector{CoarseGridMeta{D}}, met
     return nothing
 end
 
-function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int) where {D, R, Rx, T}
+function _compute_coarse_periodic(
+    g::CellGrid{D, R, Rx}, dims::NTuple{D, Int32}, step::NTuple{D, Int32}, per, H::Real,
+) where {D, R, Rx}
+    if per === nothing
+        return ntuple(_ -> false, Val(D)), ntuple(_ -> Int32(0), Val(D))
+    elseif per isa PeriodicBox{D}
+        p = ntuple(d -> dims[d] >= Int32(3), Val(D))
+        return p, ntuple(_ -> Int32(0), Val(D))
+    elseif per isa PeriodicBoundary{D}
+        ax = Int(per.axis)
+        p = ntuple(d -> d == ax && dims[d] >= Int32(3), Val(D))
+        # Fine cell sizes: H/Rx along x (d == 1), H/R along y,z (d >= 2).
+        coarse_h = ntuple(d -> Float64(H) * Float64(step[d]) / Float64(d == 1 ? Rx : R), Val(D))
+        sh = ntuple(d -> (d == ax || !p[ax]) ? Int32(0) : round(Int32, Float64(per.translation[d]) / coarse_h[d]), Val(D))
+        return p, sh
+    else
+        return ntuple(_ -> false, Val(D)), ntuple(_ -> Int32(0), Val(D))
+    end
+end
+
+function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int, per = nothing, H::Real = one(T)) where {D, R, Rx, T}
     ad1 = max(1, Int(g.dims[1]) - 2 * Rx)
     ad2 = max(1, Int(g.dims[2]) - 2 * R)
     if D == 2
@@ -5509,7 +5760,8 @@ function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int) 
         step = (Int32(S * Rx), Int32(S * R))
         sh = (_pow2_shift(step[1]), _pow2_shift(step[2]))
         dims = (Int32(cld(ad1, Int(step[1]))), Int32(cld(ad2, Int(step[2]))))
-        return _make_coarse_meta(step, sh, dims)
+        p_flags, s_shift = _compute_coarse_periodic(g, dims, step, per, H)
+        return _make_coarse_meta(step, sh, dims, p_flags, s_shift)
     else
         ad3 = max(1, Int(g.dims[3]) - 2 * R)
         nc1 = cld(ad1, Rx) * cld(ad2, R) * cld(ad3, R)
@@ -5519,7 +5771,8 @@ function _compute_coarse_meta(g::CellGrid{D, R, Rx}, ::Type{T}, mg_stride::Int) 
         step = (Int32(S * Rx), Int32(S * R), Int32(S * R))
         sh = (_pow2_shift(step[1]), _pow2_shift(step[2]), _pow2_shift(step[3]))
         dims = (Int32(cld(ad1, Int(step[1]))), Int32(cld(ad2, Int(step[2]))), Int32(cld(ad3, Int(step[3]))))
-        return _make_coarse_meta(step, sh, dims)
+        p_flags, s_shift = _compute_coarse_periodic(g, dims, step, per, H)
+        return _make_coarse_meta(step, sh, dims, p_flags, s_shift)
     end
 end
 
@@ -5861,7 +6114,7 @@ function solve_ppe!(
         _ensure_cheb_aux!(ws, n)
     elseif precond_id == 3
         g_host = host_grid === nothing ? only(Array(grid)) : host_grid
-        cmeta = _compute_coarse_meta(g_host, T, mg_stride)
+        cmeta = _compute_coarse_meta(g_host, T, mg_stride, periodicity, SimKernel.H)
         ncoarse = Int(cmeta.ncoarse)
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
         mg.meta = cmeta
