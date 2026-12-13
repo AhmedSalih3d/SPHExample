@@ -255,8 +255,9 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `free_surface_detection = :geometric` (particles with `λ_min ≥ λ_high` are
   immediately classified as interior; particles in `(λ_low, λ_high)` undergo
   the geometric cone-umbrella scan).
-- `density_invariant = false`: Add Asai et al. (2012) density-error source term
-  `-α (ρ₀ - ρ*) / Δt²` to the PPE RHS to prevent long-term volume drift.
+- `density_invariant = free_surface`: Add Asai et al. (2012) density-error source term
+  `-α (ρ₀ - ρ*) / Δt²` to the PPE RHS to prevent long-term volume drift (defaults to
+  `true` when `free_surface = true` and `false` for internal flows).
 - `density_relaxation = 0.01`: Blending factor `α` when `density_invariant = true`.
 - `shifting_strength = 0.5`: Free-surface-safe 2nd-order Lind et al. (2012)
   Fickian shifting coefficient (`δx = -strength * h² ∇C` with clearance-aware
@@ -303,7 +304,7 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     free_surface_threshold::Float64 = 0.75
     free_surface_lambda_low::Float64 = 0.20
     free_surface_lambda_high::Float64 = 0.75
-    density_invariant::Bool = false
+    density_invariant::Bool = free_surface
     density_relaxation::Float64 = 0.01
     shifting_strength::Float64 = 0.5
     max_shift_fraction::Float64 = 0.05

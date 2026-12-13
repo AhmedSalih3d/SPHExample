@@ -835,7 +835,7 @@ function _parse_isph_spec(spec::AbstractDict)
     (0.0 <= free_surface_lambda_low < free_surface_lambda_high <= 1.5) ||
         throw(ArgumentError("ISPH free_surface_lambda_low ($free_surface_lambda_low) must satisfy 0 <= low < high <= 1.5 (high=$free_surface_lambda_high)"))
 
-    density_invariant = _get_bool_any(d, ("density_invariant", "densityInvariant"), false)
+    density_invariant = _get_bool_any(d, ("density_invariant", "densityInvariant"), free_surface)
     density_relaxation = _get_f64_any(d, ("density_relaxation", "densityRelaxation"), 0.01)
     density_relaxation >= 0.0 || throw(ArgumentError("ISPH density_relaxation must be nonnegative, got $density_relaxation"))
 

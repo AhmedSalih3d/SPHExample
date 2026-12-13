@@ -173,7 +173,7 @@
     if (isph.free_surface_threshold == null) isph.free_surface_threshold = isph.freeSurfaceThreshold ?? d.free_surface_threshold;
     if (isph.free_surface_lambda_low == null) isph.free_surface_lambda_low = isph.freeSurfaceLambdaLow ?? d.free_surface_lambda_low;
     if (isph.free_surface_lambda_high == null) isph.free_surface_lambda_high = isph.freeSurfaceLambdaHigh ?? d.free_surface_lambda_high;
-    if (isph.density_invariant == null) isph.density_invariant = Boolean(isph.densityInvariant ?? d.density_invariant);
+    if (isph.density_invariant == null) isph.density_invariant = Boolean(isph.densityInvariant ?? isph.free_surface);
     if (isph.density_relaxation == null) isph.density_relaxation = isph.densityRelaxation ?? d.density_relaxation;
     if (isph.boundary_pressure_bc == null) isph.boundary_pressure_bc = isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? d.boundary_pressure_bc;
     if (isph.pressure_gradient == null) isph.pressure_gradient = isph.pressureGradient ?? d.pressure_gradient;
@@ -4686,12 +4686,13 @@
     $("selIsphPressureGrad").value = isph.pressure_gradient ?? isph.pressureGradient ?? "symmetric";
     $("inpIsphRtol").value = isph.rtol ?? 1e-3;
     $("inpIsphMaxiter").value = isph.maxiter ?? isph.maxIter ?? 150;
-    $("chkIsphFreeSurface").checked = Boolean(isph.free_surface ?? isph.freeSurface ?? false);
+    const fsChecked = Boolean(isph.free_surface ?? isph.freeSurface ?? false);
+    $("chkIsphFreeSurface").checked = fsChecked;
     $("selIsphFsDetection").value = isph.free_surface_detection ?? isph.freeSurfaceDetection ?? "kernel_sum";
     $("inpIsphFsThreshold").value = isph.free_surface_threshold ?? isph.freeSurfaceThreshold ?? 0.75;
     $("inpIsphFsLambdaLow").value = isph.free_surface_lambda_low ?? isph.freeSurfaceLambdaLow ?? 0.20;
     $("inpIsphFsLambdaHigh").value = isph.free_surface_lambda_high ?? isph.freeSurfaceLambdaHigh ?? 0.75;
-    $("chkIsphDensityInvariant").checked = Boolean(isph.density_invariant ?? isph.densityInvariant ?? false);
+    $("chkIsphDensityInvariant").checked = Boolean(isph.density_invariant ?? isph.densityInvariant ?? fsChecked);
     $("inpIsphDensityRelax").value = isph.density_relaxation ?? isph.densityRelaxation ?? 0.01;
     $("chkIsphKernelGradRenorm").checked = Boolean(isph.kernel_gradient_renormalization ?? isph.kernelGradientRenormalization ?? false);
     $("inpIsphRenormMinEig").value = isph.renormalization_min_eigenvalue ?? isph.renormalizationMinEigenvalue ?? 0.25;
@@ -4936,7 +4937,10 @@
       ensureIsphSpec().maxiter = Math.max(1, Math.round(v));
     }, false);
     wire("chkIsphFreeSurface", (e) => {
-      ensureIsphSpec().free_surface = e.checked;
+      const isph = ensureIsphSpec();
+      isph.free_surface = e.checked;
+      isph.density_invariant = e.checked;
+      $("chkIsphDensityInvariant").checked = e.checked;
       updateTimeSteppingFieldsVisibility();
     }, false);
     wire("selIsphFsDetection", (e) => {
