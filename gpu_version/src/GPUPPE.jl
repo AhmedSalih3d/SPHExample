@@ -2358,6 +2358,59 @@ function ppe_build_cache_kernel!(
     return nothing
 end
 
+function ppe_apply_cached_kernel!(
+    y::CuDeviceVector{T},
+    x::CuDeviceVector{T},
+    diag::CuDeviceVector{T},
+    nbr_count::CuDeviceVector{Int32},
+    nbr_j::CuDeviceVector{Int32},
+    nbr_w::CuDeviceVector{T},
+    stride::Int32,
+    free_surface::CuDeviceVector{UInt8},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    CellStart::CuDeviceVector{Int32},
+    CellID,
+    n_fluid_dev,
+    gridarg,
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    neg2_vol0::T,
+    open_cfg,
+    per,
+    scalars::CuDeviceVector{Float64},
+    flags::CuDeviceVector{Int32},
+    ::Val{Partitioned},
+    ::Val{SphClip},
+) where {D, T, TP, Partitioned, SphClip}
+    @inbounds flags[FL_STATUS] != Int32(0) && return nothing
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        cnt = nbr_count[i]
+        if cnt >= Int32(0)
+            g_reg = T(scalars[SC_GAUGE])
+            acc = (diag[i] + g_reg) * x[i]
+            for k in Int32(1):cnt
+                idx = (k - Int32(1)) * stride + i
+                acc -= nbr_w[idx] * x[nbr_j[idx]]
+            end
+            y[i] = acc
+        else
+            grid = load_grid(gridarg)
+            use_dir = flags[FL_N_DIR] > Int32(0)
+            g_reg = T(scalars[SC_GAUGE])
+            y[i] = _ppe_apply_at(
+                i, x, free_surface, Position, ParticleType, GroupMarker,
+                CellStart, CellID, grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
+                Val(Partitioned), Val(SphClip),
+            )
+        end
+    end
+    return nothing
+end
+
 function ppe_apply_dot_cached_kernel!(
     y::CuDeviceVector{T},
     x::CuDeviceVector{T},
@@ -2590,7 +2643,8 @@ function pcg_init_rz_kernel!(
     return nothing
 end
 
-# Non-Jacobi PCG init (Mode 1 = :chebyshev step 0, Mode 2 = :multigrid restriction)
+# Non-Jacobi PCG init (Mode 1 = :chebyshev step 0, Mode 2 = :multigrid restriction,
+# Mode 3 = :multigrid V-cycle damped Jacobi pre-smooth z = ω * inv_diag * r)
 function pcg_init_r_kernel!(
     Pressure::CuDeviceVector{T},
     b::CuDeviceVector{T},
@@ -2634,6 +2688,8 @@ function pcg_init_r_kernel!(
                 cheb_aux[i] = z1
             elseif Mode == 2
                 ci_val = coarse_id[i]
+            elseif Mode == 3
+                z[i] = inv_theta * inv_diag[i] * ri
             end
         end
     end
@@ -2753,6 +2809,8 @@ function pcg_update_pr_only_kernel!(
                 cheb_aux[i] = z1
             elseif Mode == 2
                 ci_val = coarse_id[i]
+            elseif Mode == 3
+                z[i] = inv_theta * inv_diag[i] * rn
             end
         end
     end
@@ -3594,6 +3652,91 @@ function mg_cheb_step_u_kernel!(
     nc = @inbounds meta_dev[1].ncoarse
     c <= nc || return nothing
     @inbounds u_c[c] += p_c[c]
+    return nothing
+end
+
+# Symmetric multiplicative V-cycle kernels (SPD for any fixed symmetric coarse Cheb):
+# 1. Restrict updated residual r_c = Pᵀ (r - A z_1) with warp-level aggregation
+function mg_vcycle_restrict_kernel!(
+    r_c::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    Az::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    n_fluid_dev,
+    flags::CuDeviceVector{Int32},
+) where {T}
+    @inbounds flags[FL_STATUS] != Int32(0) && return nothing
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(r)))
+    res = zero(T)
+    ci_val = Int32(0)
+    if i <= n_lim
+        @inbounds begin
+            ci_val = coarse_id[i]
+            if ci_val > Int32(0)
+                res = r[i] - Az[i]
+            end
+        end
+    end
+    _warp_add_coarse!(r_c, ci_val, res)
+    return nothing
+end
+
+# 2. Prolongate coarse correction: z_2 = z_1 + P u_c
+function mg_vcycle_prolong_kernel!(
+    z::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    u_c::CuDeviceVector{T},
+    n_fluid_dev,
+    flags::CuDeviceVector{Int32},
+) where {T}
+    @inbounds flags[FL_STATUS] != Int32(0) && return nothing
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        ci = coarse_id[i]
+        if ci > Int32(0)
+            z[i] += u_c[ci]
+        end
+    end
+    return nothing
+end
+
+# 3. Damped Jacobi post-smooth + ⟨r, z⟩ reduction:
+# z = z_2 + ω * inv_diag * (r - A z_2)
+function mg_vcycle_postsmooth_dot_kernel!(
+    z::CuDeviceVector{T},
+    d::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    Az::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    omega::T,
+    n_fluid_dev,
+    scalars::CuDeviceVector{Float64},
+    flags::CuDeviceVector{Int32},
+    ::Val{TargetBank},
+    ::Val{InitD},
+) where {T, TargetBank, InitD}
+    @inbounds flags[FL_STATUS] != Int32(0) && return nothing
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    rz_c = 0.0
+    if i <= n_lim
+        @inbounds begin
+            ri = r[i]
+            zi = z[i] + omega * inv_diag[i] * (ri - Az[i])
+            z[i] = zi
+            if InitD
+                d[i] = zi
+            end
+            rz_c = Float64(ri) * Float64(zi)
+        end
+    end
+    s_rz = _block_sum_f64(rz_c)
+    if threadIdx().x == Int32(1) && s_rz != 0.0
+        CUDA.atomic_add!(pointer(scalars, _bank_rz(Val(TargetBank))), s_rz)
+    end
     return nothing
 end
 
@@ -5897,17 +6040,52 @@ function _enqueue_pcg_iter!(
             fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
     else
-        # :multigrid — fused p/r update + warp-aggregated restriction -> coarse solve -> prolongate+dot
+        # :multigrid — symmetric multiplicative V-cycle (pre-smooth -> restrict -> coarse -> prolong -> post-smooth)
+        omega = T(2) / T(3)
         if !mg_single_block
             @cuda threads=128 blocks=mg_blocks mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, flags)
         end
         @cuda threads=thr blocks=fblocks pcg_update_pr_only_kernel!(
             Pressure, ws.r, ws.z, nothing, ws.d, ws.Ad, ws.inv_diag,
-            mg.coarse_id, mg.r_c, zero(T), nf_dev, scalars, flags, Val(CurBank), Val(2),
+            nothing, nothing, omega, nf_dev, scalars, flags, Val(CurBank), Val(3),
+        )
+        if cache_stride > Int32(0)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(Partitioned), Val(SphClip),
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
+                scalars, flags, Val(Partitioned), Val(SphClip),
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_restrict_kernel!(
+            mg.r_c, ws.r, ws.Ad, mg.coarse_id, nf_dev, flags,
         )
         _enqueue_mg_coarse_solve!(mg, flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, fastmath)
-        @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+        @cuda threads=thr blocks=fblocks mg_vcycle_prolong_kernel!(
+            ws.z, mg.coarse_id, mg.u_c, nf_dev, flags,
+        )
+        if cache_stride > Int32(0)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(Partitioned), Val(SphClip),
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
+                scalars, flags, Val(Partitioned), Val(SphClip),
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_postsmooth_dot_kernel!(
+            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
             nf_dev, scalars, flags, nxt, Val(false),
         )
     end
@@ -6197,13 +6375,48 @@ function solve_ppe!(
             fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
     else
+        omega = T(2) / T(3)
         @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
-            mg.coarse_id, mg.r_c, zero(T), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2),
+            nothing, nothing, omega, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(3),
+        )
+        if cache_stride > Int32(0)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_restrict_kernel!(
+            mg.r_c, ws.r, ws.Ad, mg.coarse_id, nf_dev, ws.pcg_flags,
         )
         _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
-        @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+        @cuda threads=thr blocks=fblocks mg_vcycle_prolong_kernel!(
+            ws.z, mg.coarse_id, mg.u_c, nf_dev, ws.pcg_flags,
+        )
+        if cache_stride > Int32(0)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_postsmooth_dot_kernel!(
+            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
             nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
         )
     end
