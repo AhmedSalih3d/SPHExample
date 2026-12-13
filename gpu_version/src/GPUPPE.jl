@@ -43,7 +43,10 @@ const SC_B0_RZ   = Int32(8)
 const SC_B1_DAD  = Int32(9)
 const SC_B1_R2   = Int32(10)
 const SC_B1_RZ   = Int32(11)
-const PCG_NUM_SCALARS = 11
+const SC_B2_DAD  = Int32(12)
+const SC_B2_R2   = Int32(13)
+const SC_B2_RZ   = Int32(14)
+const PCG_NUM_SCALARS = 14
 
 const FL_STATUS  = Int32(1)   # 0=active, 1=converged, 2=breakdown, 3=zero_rhs, 4=maxiter
 const FL_ITERS   = Int32(2)
@@ -59,10 +62,26 @@ const PCG_RAW_BYTES    = PCG_SCALAR_BYTES + PCG_FLAG_BYTES
 
 @inline _bank_dad(::Val{0}) = SC_B0_DAD
 @inline _bank_dad(::Val{1}) = SC_B1_DAD
+@inline _bank_dad(::Val{2}) = SC_B2_DAD
 @inline _bank_r2(::Val{0})  = SC_B0_R2
 @inline _bank_r2(::Val{1})  = SC_B1_R2
+@inline _bank_r2(::Val{2})  = SC_B2_R2
 @inline _bank_rz(::Val{0})  = SC_B0_RZ
 @inline _bank_rz(::Val{1})  = SC_B1_RZ
+@inline _bank_rz(::Val{2})  = SC_B2_RZ
+@inline _bank_next(::Val{0}) = Val(1)
+@inline _bank_next(::Val{1}) = Val(2)
+@inline _bank_next(::Val{2}) = Val(0)
+@inline _bank_prev(::Val{0}) = Val(2)
+@inline _bank_prev(::Val{1}) = Val(0)
+@inline _bank_prev(::Val{2}) = Val(1)
+
+struct _BetaVec{T, V}
+    z::V
+    d_prev::V
+    beta::T
+end
+@inline Base.getindex(bv::_BetaVec, idx::Integer) = @inbounds bv.z[idx] + bv.beta * bv.d_prev[idx]
 
 # 2-level cell-grid exact Galerkin coarse-grid metadata & scratch buffers
 struct CoarseGridMeta{D}
@@ -211,7 +230,8 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     inv_diag::CuVector{T}         # Precomputed (D_i + g_reg)^{-1} (0 on non-interior/Dirichlet)
     r::CuVector{T}                # PCG residual
     z::CuVector{T}                # Preconditioned residual M^{-1} r
-    d::CuVector{T}                # PCG search direction
+    d::CuVector{T}                # PCG search direction (even parity)
+    d_alt::CuVector{T}            # PCG search direction (odd parity, for fused d = z + β d)
     Ad::CuVector{T}               # Matrix-free operator output (-L) d
     cheb_aux::CuVector{T}         # Lazy scratch for :chebyshev preconditioner
     free_surface::CuVector{UInt8} # 1 = free-surface p=0, 2 = outlet Dirichlet p=p_out
@@ -263,6 +283,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
     pcg_scalars_host = unsafe_wrap(Vector{Float64}, Ptr{Float64}(pointer(raw_host)), PCG_NUM_SCALARS; own = false)
     pcg_flags_host = unsafe_wrap(Vector{Int32}, Ptr{Int32}(pointer(raw_host, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
     return PPEWorkspace{T}(
+        CUDA.zeros(T, n_int),
         CUDA.zeros(T, n_int),
         CUDA.zeros(T, n_int),
         CUDA.zeros(T, n_int),
@@ -2019,7 +2040,7 @@ end
 
 @inline function _ppe_apply_at(
     i::Int32,
-    x::CuDeviceVector{T},
+    x,
     free_surface::CuDeviceVector{UInt8},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,
@@ -2158,7 +2179,9 @@ end
 # stop checks (status, maxiter, and iter-0 warm-start convergence).
 function ppe_apply_dot_kernel!(
     y::CuDeviceVector{T},
-    x::CuDeviceVector{T},
+    d_cur::CuDeviceVector{T},
+    d_prev::CuDeviceVector{T},
+    z::CuDeviceVector{T},
     free_surface::CuDeviceVector{UInt8},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,
@@ -2177,14 +2200,40 @@ function ppe_apply_dot_kernel!(
     ::Val{Partitioned},
     ::Val{SphClip},
 ) where {D, T, TP, CurBank, Partitioned, SphClip}
+    beta = zero(T)
     @inbounds begin
         flags[FL_STATUS] != Int32(0) && return nothing
         iters = flags[FL_ITERS]
-        if iters == Int32(0) && scalars[SC_LAST_R2] <= scalars[SC_RTOL2] * scalars[SC_B2]
-            if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-                flags[FL_STATUS] = Int32(1)
+        if iters == Int32(0)
+            if scalars[SC_LAST_R2] <= scalars[SC_RTOL2] * scalars[SC_B2]
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    flags[FL_STATUS] = Int32(1)
+                end
+                return nothing
             end
-            return nothing
+        else
+            prev = _bank_prev(Val(CurBank))
+            r2 = scalars[_bank_r2(Val(CurBank))]
+            rz_new = scalars[_bank_rz(Val(CurBank))]
+            rz_old = scalars[_bank_rz(prev)]
+            if !_f64_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    scalars[SC_LAST_R2] = r2
+                    flags[FL_STATUS] = _f64_finite(r2) ? Int32(1) : Int32(2)
+                end
+                return nothing
+            end
+            if !(rz_new > 0.0 && _f64_finite(rz_new) && rz_old > 0.0 && _f64_finite(rz_old))
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    scalars[SC_LAST_R2] = r2
+                    flags[FL_STATUS] = Int32(2)
+                end
+                return nothing
+            end
+            if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                scalars[SC_LAST_R2] = r2
+            end
+            beta = T(rz_new / rz_old)
         end
         if iters >= flags[FL_MAXITER]
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
@@ -2193,7 +2242,7 @@ function ppe_apply_dot_kernel!(
             return nothing
         end
         if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-            nxt = Val(1 - CurBank)
+            nxt = _bank_next(Val(CurBank))
             scalars[_bank_dad(nxt)] = 0.0
             scalars[_bank_r2(nxt)]  = 0.0
             scalars[_bank_rz(nxt)]  = 0.0
@@ -2204,16 +2253,19 @@ function ppe_apply_dot_kernel!(
     contrib = 0.0
     if i <= n_lim
         @inbounds begin
+            di = z[i] + beta * d_prev[i]
+            d_cur[i] = di
+            bv = _BetaVec(z, d_prev, beta)
             use_dir = flags[FL_N_DIR] > Int32(0)
             g_reg = T(scalars[SC_GAUGE])
             grid = load_grid(gridarg)
             yi = _ppe_apply_at(
-                i, x, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                i, bv, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
                 grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
                 Val(Partitioned), Val(SphClip), Val(true),
             )
             y[i] = yi
-            contrib = Float64(x[i]) * Float64(yi)
+            contrib = Float64(di) * Float64(yi)
         end
     end
     blk_sum = _block_sum_f64(contrib)
@@ -2413,7 +2465,9 @@ end
 
 function ppe_apply_dot_cached_kernel!(
     y::CuDeviceVector{T},
-    x::CuDeviceVector{T},
+    d_cur::CuDeviceVector{T},
+    d_prev::CuDeviceVector{T},
+    z::CuDeviceVector{T},
     diag::CuDeviceVector{T},
     nbr_count::CuDeviceVector{Int32},
     nbr_j::CuDeviceVector{Int32},
@@ -2437,14 +2491,40 @@ function ppe_apply_dot_cached_kernel!(
     ::Val{Partitioned},
     ::Val{SphClip},
 ) where {D, T, TP, CurBank, Partitioned, SphClip}
+    beta = zero(T)
     @inbounds begin
         flags[FL_STATUS] != Int32(0) && return nothing
         iters = flags[FL_ITERS]
-        if iters == Int32(0) && scalars[SC_LAST_R2] <= scalars[SC_RTOL2] * scalars[SC_B2]
-            if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-                flags[FL_STATUS] = Int32(1)
+        if iters == Int32(0)
+            if scalars[SC_LAST_R2] <= scalars[SC_RTOL2] * scalars[SC_B2]
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    flags[FL_STATUS] = Int32(1)
+                end
+                return nothing
             end
-            return nothing
+        else
+            prev = _bank_prev(Val(CurBank))
+            r2 = scalars[_bank_r2(Val(CurBank))]
+            rz_new = scalars[_bank_rz(Val(CurBank))]
+            rz_old = scalars[_bank_rz(prev)]
+            if !_f64_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    scalars[SC_LAST_R2] = r2
+                    flags[FL_STATUS] = _f64_finite(r2) ? Int32(1) : Int32(2)
+                end
+                return nothing
+            end
+            if !(rz_new > 0.0 && _f64_finite(rz_new) && rz_old > 0.0 && _f64_finite(rz_old))
+                if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                    scalars[SC_LAST_R2] = r2
+                    flags[FL_STATUS] = Int32(2)
+                end
+                return nothing
+            end
+            if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+                scalars[SC_LAST_R2] = r2
+            end
+            beta = T(rz_new / rz_old)
         end
         if iters >= flags[FL_MAXITER]
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
@@ -2453,7 +2533,7 @@ function ppe_apply_dot_cached_kernel!(
             return nothing
         end
         if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-            nxt = Val(1 - CurBank)
+            nxt = _bank_next(Val(CurBank))
             scalars[_bank_dad(nxt)] = 0.0
             scalars[_bank_r2(nxt)]  = 0.0
             scalars[_bank_rz(nxt)]  = 0.0
@@ -2464,14 +2544,16 @@ function ppe_apply_dot_cached_kernel!(
     contrib = 0.0
     if i <= n_lim
         @inbounds begin
-            xi_val = x[i]
+            xi_val = z[i] + beta * d_prev[i]
+            d_cur[i] = xi_val
             cnt = nbr_count[i]
             if cnt >= Int32(0)
                 g_reg = T(scalars[SC_GAUGE])
                 acc = (diag[i] + g_reg) * xi_val
                 for k in Int32(1):cnt
                     idx = (k - Int32(1)) * stride + i
-                    acc -= nbr_w[idx] * x[nbr_j[idx]]
+                    jj = nbr_j[idx]
+                    acc -= nbr_w[idx] * (z[jj] + beta * d_prev[jj])
                 end
                 yi = acc
             elseif cnt == Int32(-2)
@@ -2479,11 +2561,12 @@ function ppe_apply_dot_cached_kernel!(
             elseif cnt == Int32(-3)
                 yi = zero(T)
             else
+                bv = _BetaVec(z, d_prev, beta)
                 use_dir = flags[FL_N_DIR] > Int32(0)
                 g_reg = T(scalars[SC_GAUGE])
                 grid = load_grid(gridarg)
                 yi = _ppe_apply_at(
-                    i, x, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                    i, bv, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
                     grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
                     Val(Partitioned), Val(SphClip), Val(true),
                 )
@@ -2523,6 +2606,9 @@ function ppe_reset_state_kernel!(
         scalars[SC_B1_DAD]  = 0.0
         scalars[SC_B1_R2]   = 0.0
         scalars[SC_B1_RZ]   = 0.0
+        scalars[SC_B2_DAD]  = 0.0
+        scalars[SC_B2_R2]   = 0.0
+        scalars[SC_B2_RZ]   = 0.0
         flags[FL_STATUS]    = Int32(0)
         flags[FL_ITERS]     = Int32(0)
         flags[FL_MAXITER]   = maxiter
@@ -2750,7 +2836,7 @@ function pcg_update_pr_z_kernel!(
     end
     s_r2, s_rz = _block_sum_2f64(r2_c, rz_c)
     if threadIdx().x == Int32(1)
-        nxt = Val(1 - CurBank)
+        nxt = _bank_next(Val(CurBank))
         s_r2 != 0.0 && CUDA.atomic_add!(pointer(scalars, _bank_r2(nxt)), s_r2)
         s_rz != 0.0 && CUDA.atomic_add!(pointer(scalars, _bank_rz(nxt)), s_rz)
     end
@@ -2819,7 +2905,7 @@ function pcg_update_pr_only_kernel!(
     end
     s_r2 = _block_sum_f64(r2_c)
     if threadIdx().x == Int32(1) && s_r2 != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_r2(Val(1 - CurBank))), s_r2)
+        CUDA.atomic_add!(pointer(scalars, _bank_r2(_bank_next(Val(CurBank)))), s_r2)
     end
     return nothing
 end
@@ -5999,24 +6085,26 @@ end
 function _enqueue_pcg_iter!(
     Pressure::CuVector{T}, ws::PPEWorkspace{T}, Position, ParticleType, GroupMarker,
     CellStart, CellID, nf_dev, grid, SimKernel, neg2_vol0::T, open_cfg, periodicity,
-    scalars, flags, ::Val{CurBank}, ::Val{Partitioned}, ::Val{SphClip},
+    scalars, flags, ::Val{CurBank}, ::Val{DParity}, ::Val{Partitioned}, ::Val{SphClip},
     fastmath::Bool, always_inline::Bool, thr::Int, fblocks::Int,
     precond_id::Int, cheb_degree::Int, cheb_alpha::T, cheb_beta::T,
     mg, mg_single_block::Bool, mg_blocks::Int, mg_coarse_iters::Int,
     mg_alpha::T, mg_beta::T, cache_stride::Int32,
-) where {T, CurBank, Partitioned, SphClip}
-    nxt = Val(1 - CurBank)
-    # 1. Fused SpMV + ⟨d, Ad⟩ + bank[nxt] zeroing + early exit checks
+) where {T, CurBank, DParity, Partitioned, SphClip}
+    nxt = _bank_next(Val(CurBank))
+    d_cur  = DParity == 0 ? ws.d     : ws.d_alt
+    d_prev = DParity == 0 ? ws.d_alt : ws.d
+    # 1. Fused convergence check + d = z + β d_prev + SpMV + ⟨d, Ad⟩ + bank[nxt] zeroing
     if cache_stride > Int32(0)
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_dot_cached_kernel!(
-            ws.Ad, ws.d, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
+            ws.Ad, d_cur, d_prev, ws.z, ws.diag, ws.nbr_count, ws.nbr_j, ws.nbr_w, cache_stride,
             ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
             nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
             scalars, flags, Val(CurBank), Val(Partitioned), Val(SphClip),
         )
     else
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_dot_kernel!(
-            ws.Ad, ws.d, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+            ws.Ad, d_cur, d_prev, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
             nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
             scalars, flags, Val(CurBank), Val(Partitioned), Val(SphClip),
         )
@@ -6024,13 +6112,13 @@ function _enqueue_pcg_iter!(
     if precond_id == 1
         # :jacobi — fused p/r/z update + r2 & rz reductions
         @cuda threads=thr blocks=fblocks pcg_update_pr_z_kernel!(
-            Pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, nf_dev, scalars, flags, Val(CurBank),
+            Pressure, ws.r, ws.z, d_cur, ws.Ad, ws.inv_diag, nf_dev, scalars, flags, Val(CurBank),
         )
     elseif precond_id == 2
         # :chebyshev — fused p/r/z0 update + Chebyshev recurrence reusing ws.Ad
         inv_theta = inv(T(0.5) * (cheb_beta + cheb_alpha))
         @cuda threads=thr blocks=fblocks pcg_update_pr_only_kernel!(
-            Pressure, ws.r, ws.z, ws.cheb_aux, ws.d, ws.Ad, ws.inv_diag,
+            Pressure, ws.r, ws.z, ws.cheb_aux, d_cur, ws.Ad, ws.inv_diag,
             nothing, nothing, inv_theta, nf_dev, scalars, flags, Val(CurBank), Val(1),
         )
         _enqueue_chebyshev_apply!(
@@ -6046,7 +6134,7 @@ function _enqueue_pcg_iter!(
             @cuda threads=128 blocks=mg_blocks mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, flags)
         end
         @cuda threads=thr blocks=fblocks pcg_update_pr_only_kernel!(
-            Pressure, ws.r, ws.z, nothing, ws.d, ws.Ad, ws.inv_diag,
+            Pressure, ws.r, ws.z, nothing, d_cur, ws.Ad, ws.inv_diag,
             nothing, nothing, omega, nf_dev, scalars, flags, Val(CurBank), Val(3),
         )
         if cache_stride > Int32(0)
@@ -6085,21 +6173,17 @@ function _enqueue_pcg_iter!(
             )
         end
         @cuda threads=thr blocks=fblocks mg_vcycle_postsmooth_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
+            ws.z, d_cur, ws.r, ws.Ad, ws.inv_diag, omega,
             nf_dev, scalars, flags, nxt, Val(false),
         )
     end
-    # 3. Convergence check + d = z + β d
-    @cuda threads=thr blocks=fblocks pcg_update_d_kernel!(
-        ws.d, ws.z, nf_dev, scalars, flags, Val(CurBank),
-    )
     return nothing
 end
 
 function _enqueue_pcg_chunk!(
     Pressure::CuVector{T}, ws::PPEWorkspace{T}, Position, ParticleType, GroupMarker,
     CellStart, CellID, nf_dev, grid, SimKernel, neg2_vol0::T, open_cfg, periodicity,
-    scalars, flags, chunk_size::Int, start_parity::Int,
+    scalars, flags, chunk_size::Int, start_phase::Int,
     ::Val{Partitioned}, ::Val{SphClip},
     fastmath::Bool, always_inline::Bool, thr::Int, fblocks::Int,
     precond_id::Int, cheb_degree::Int, cheb_alpha::T, cheb_beta::T,
@@ -6107,12 +6191,48 @@ function _enqueue_pcg_chunk!(
     mg_alpha::T, mg_beta::T, cache_stride::Int32,
 ) where {T, Partitioned, SphClip}
     for s in 0:(chunk_size - 1)
-        cur = (start_parity + s) & 1
-        if cur == 0
+        ph = mod(start_phase + s, 6)
+        if ph == 0
             _enqueue_pcg_iter!(
                 Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                 nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                scalars, flags, Val(0), Val(Partitioned), Val(SphClip),
+                scalars, flags, Val(0), Val(0), Val(Partitioned), Val(SphClip),
+                fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
+            )
+        elseif ph == 1
+            _enqueue_pcg_iter!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(1), Val(1), Val(Partitioned), Val(SphClip),
+                fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
+            )
+        elseif ph == 2
+            _enqueue_pcg_iter!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(2), Val(0), Val(Partitioned), Val(SphClip),
+                fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
+            )
+        elseif ph == 3
+            _enqueue_pcg_iter!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(0), Val(1), Val(Partitioned), Val(SphClip),
+                fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
+            )
+        elseif ph == 4
+            _enqueue_pcg_iter!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                scalars, flags, Val(1), Val(0), Val(Partitioned), Val(SphClip),
                 fastmath, always_inline, thr, fblocks,
                 precond_id, cheb_degree, cheb_alpha, cheb_beta,
                 mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
@@ -6121,7 +6241,7 @@ function _enqueue_pcg_chunk!(
             _enqueue_pcg_iter!(
                 Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                 nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                scalars, flags, Val(1), Val(Partitioned), Val(SphClip),
+                scalars, flags, Val(2), Val(1), Val(Partitioned), Val(SphClip),
                 fastmath, always_inline, thr, fblocks,
                 precond_id, cheb_degree, cheb_alpha, cheb_beta,
                 mg, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, cache_stride,
@@ -6425,29 +6545,38 @@ function solve_ppe!(
     if maxiter <= 0
         _readback_pcg_state!(ws)
     else
-        chunk_size = min(check_every, maxiter)
+        base_chunk = min(check_every, maxiter)
+        # Adaptive first chunk: size the first graph replay to the previous step's
+        # iteration count (+2 margin, rounded up to a multiple of 4) so most steps
+        # converge in a single graph launch with a single host readback.
+        first_chunk = if use_graph && ws.last_pcg_iters > 0
+            min(maxiter, max(base_chunk, cld(ws.last_pcg_iters + 2, 4) * 4))
+        else
+            base_chunk
+        end
         mg_gen = mg === nothing ? 0 : mg.generation
         mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
         precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
-        nchunks = cld(maxiter, chunk_size)
-        for chunk_idx in 0:(nchunks - 1)
-            start_parity = (chunk_idx * chunk_size) & 1
+        enqueued = 0
+        while enqueued < maxiter
+            chunk_size = enqueued == 0 ? first_chunk : min(base_chunk, maxiter - enqueued)
+            start_phase = mod(enqueued, 6)
             if use_graph
                 gkey = (
                     UInt(pointer(Position)), UInt(pointer(Pressure)), UInt(pointer(CellStart)),
-                    graph_generation, launch_nf, chunk_size, precond_id, start_parity,
+                    graph_generation, launch_nf, chunk_size, precond_id, start_phase,
                     mg_gen, mg_key_blocks, precond_param, cache_stride, UInt(pointer(ws.nbr_w)),
                 )
                 exec = get(ws.graphs, gkey, nothing)
                 if exec === nothing
-                    prep_key = (precond_id, chunk_size, start_parity, partitioned, use_clip, fastmath, mg_single_block, use_cache)
+                    prep_key = (precond_id, chunk_size, start_phase, partitioned, use_clip, fastmath, mg_single_block, use_cache)
                     if !(prep_key in ws.graph_prepared)
                         stopped_flags = CUDA.fill(Int32(1), PCG_NUM_FLAGS)
                         try
                             _enqueue_pcg_chunk!(
                                 Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                                 nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                                ws.pcg_scalars, stopped_flags, chunk_size, start_parity,
+                                ws.pcg_scalars, stopped_flags, chunk_size, start_phase,
                                 part_val, clip_val, fastmath, always_inline, thr, fblocks,
                                 precond_id, cheb_degree, cheb_alpha, cheb_beta,
                                 mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_stride,
@@ -6462,7 +6591,7 @@ function solve_ppe!(
                         _enqueue_pcg_chunk!(
                             Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                             nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
+                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
                             part_val, clip_val, fastmath, always_inline, thr, fblocks,
                             precond_id, cheb_degree, cheb_alpha, cheb_beta,
                             mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_stride,
@@ -6474,7 +6603,7 @@ function solve_ppe!(
                         _enqueue_pcg_chunk!(
                             Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                             nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
+                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
                             part_val, clip_val, fastmath, always_inline, thr, fblocks,
                             precond_id, cheb_degree, cheb_alpha, cheb_beta,
                             mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_stride,
@@ -6494,15 +6623,29 @@ function solve_ppe!(
                 _enqueue_pcg_chunk!(
                     Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                     nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                    ws.pcg_scalars, ws.pcg_flags, chunk_size, start_parity,
+                    ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
                     part_val, clip_val, fastmath, always_inline, thr, fblocks,
                     precond_id, cheb_degree, cheb_alpha, cheb_beta,
                     mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_stride,
                 )
             end
+            enqueued += chunk_size
             _readback_pcg_state!(ws)
             status = ws.pcg_flags_host[FL_STATUS]
             iters_done = Int(ws.pcg_flags_host[FL_ITERS])
+            if status == Int32(0) && iters_done > 0
+                end_bank = mod(iters_done, 3)
+                r2_end = end_bank == 0 ? ws.pcg_scalars_host[SC_B0_R2] :
+                         end_bank == 1 ? ws.pcg_scalars_host[SC_B1_R2] :
+                                         ws.pcg_scalars_host[SC_B2_R2]
+                b2_h = ws.pcg_scalars_host[SC_B2]
+                rtol2_h = ws.pcg_scalars_host[SC_RTOL2]
+                if !isfinite(r2_end) || r2_end <= rtol2_h * b2_h
+                    ws.pcg_scalars_host[SC_LAST_R2] = r2_end
+                    status = isfinite(r2_end) ? Int32(1) : Int32(2)
+                    ws.pcg_flags_host[FL_STATUS] = status
+                end
+            end
             (status != Int32(0) || iters_done >= maxiter) && break
         end
     end
