@@ -1444,7 +1444,7 @@ function ppe_geometric_fs_step1_kernel!(
                     end
                     jlo = max(jlo, fz_start)
                     for j in jlo:jhi
-                        j == i && continue
+                        (img_k == Int32(1) && j == i) && continue
                         ptj = Partitioned ? Int32(Fluid) : Int32(ParticleType[j])
                         ptj == Int32(Frozen) && continue
                         xij = SVector{D, T}(xq - Position[j])
@@ -1460,8 +1460,8 @@ function ppe_geometric_fs_step1_kernel!(
             end
 
             if Partitioned
-                WallStart = WallCellStart
-                if WallRowMask === nothing || WallRowMask[c] != UInt8(0)
+                WallStart = resolve_wall_cell_start(WallCellStart, grid)
+                if WallRowMask === nothing || per !== nothing || WallRowMask[c] != zero(WallRowMask[c])
                     wfz = WallStart[Int32(2)] + Int32(1)
                     for dz in dz_lo:dz_hi
                         r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
@@ -1592,7 +1592,7 @@ function ppe_geometric_fs_step2_kernel!(
                     end
                     jlo = max(jlo, fz_start)
                     for j in jlo:jhi
-                        j == i && continue
+                        (img_k == Int32(1) && j == i) && continue
                         ptj = Partitioned ? Int32(Fluid) : Int32(ParticleType[j])
                         ptj == Int32(Frozen) && continue
                         dx = SVector{D, T}(Position[j] - xq)
@@ -1607,8 +1607,8 @@ function ppe_geometric_fs_step2_kernel!(
             end
 
             if !blocked && Partitioned
-                WallStart = WallCellStart
-                if WallRowMask === nothing || WallRowMask[c] != UInt8(0)
+                WallStart = resolve_wall_cell_start(WallCellStart, grid)
+                if WallRowMask === nothing || per !== nothing || WallRowMask[c] != zero(WallRowMask[c])
                     wfz = WallStart[Int32(2)] + Int32(1)
                     for dz in dz_lo:dz_hi
                         blocked && break

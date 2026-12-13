@@ -827,7 +827,10 @@ function _dual_isph_solve_ppe!(
             end
         end
     end
-    if scheme.free_surface && !use_geo_fs
+    if scheme.free_surface
+        # Always exchange authoritative owned free_surface flags after launch_ppe_rhs!
+        # (including :geometric mode, since ppe_rhs_kernel! also marks disconnected
+        # particles d_ii <= 1e-12 and halo-edge particles have truncated neighborhoods).
         _dual_isph_exchange_u8!(ranks, istates, (r, is) -> is.ppe.free_surface, transfer_mode, telemetry)
     end
 

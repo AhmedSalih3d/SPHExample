@@ -846,7 +846,8 @@ function _step_vr_isph!(
     shift_coeff_f = T(scheme.shifting_strength * Float64(vfine.base.kernel.h)^2)
     max_shift_f = T(scheme.max_shift_fraction * Float64(vfine.base.constants.dx))
     do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
-    clamp_neg_p = scheme.free_surface && use_adami
+    clamp_fluid_p = scheme.free_surface
+    clamp_wall_p = scheme.free_surface && use_adami
 
     # 1. Viscous + gravity predictor & advect to x*, v*
     for vd in vdomains
@@ -880,8 +881,8 @@ function _step_vr_isph!(
     for vd in vdomains
         _rebuild_vr_isph_domain!(vd)
     end
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
+    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
 
     # 3. Coupled Two-Domain Alternating-Schwarz Matrix-Free PPE Solve
     # 3a. Assemble base RHS, diagonal, and physical free-surface mask once per domain
@@ -936,14 +937,14 @@ function _step_vr_isph!(
         diff_c, norm_c = _vr_isph_exchange_buffers!(
             vcoarse, vfine, limits;
             update_vel_rho = false, update_pressure = true,
-            pressure_dst = vcoarse.p_buf, track_diff = true, clamp_neg_p,
+            pressure_dst = vcoarse.p_buf, track_diff = true, clamp_neg_p = clamp_fluid_p,
         )
         _solve_vr_isph_domain_ppe!(vcoarse, limits, scheme; fastmath, always_inline, use_graph, threads)
 
         diff_f, norm_f = _vr_isph_exchange_buffers!(
             vfine, vcoarse, limits;
             update_vel_rho = false, update_pressure = true,
-            pressure_dst = vfine.p_buf, track_diff = true, clamp_neg_p,
+            pressure_dst = vfine.p_buf, track_diff = true, clamp_neg_p = clamp_fluid_p,
         )
         _solve_vr_isph_domain_ppe!(vfine, limits, scheme; fastmath, always_inline, use_graph, threads)
 
@@ -966,8 +967,8 @@ function _step_vr_isph!(
     end
 
     # Final buffer pressure sync so walls straddling the interface see converged pressures
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p)
+    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
 
     # 3c. Adami wall pressure extrapolation on both domains
     for vd in vdomains
@@ -977,7 +978,7 @@ function _step_vr_isph!(
         nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
         GPUPPE.launch_adami_wall_pressure!(
             vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev, d.kernel, d.constants;
-            clamp_negative = clamp_neg_p, Velocity = p.Velocity, step,
+            clamp_negative = clamp_wall_p, Velocity = p.Velocity, step,
             CellID = p.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
             partitioned = c.partitioned, fastmath, always_inline, threads,
         )
@@ -1015,8 +1016,8 @@ function _step_vr_isph!(
 
     # Optional ISPH particle shifting (owned fluid particles only)
     if do_shift
-        _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
-        _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
+        _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+        _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
         for (vd, sc_val, ms_val) in ((vcoarse, shift_coeff_c, max_shift_c), (vfine, shift_coeff_f, max_shift_f))
             d = vd.base
             p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
@@ -1049,10 +1050,10 @@ function _step_vr_isph!(
         _vr_isph_retire_particles!(vd, limits)
         _rebuild_vr_isph_domain!(vd)
     end
-    created_c = _vr_isph_transfer_particles!(vcoarse, vfine, limits, dt; clamp_neg_p)
-    created_f = _vr_isph_transfer_particles!(vfine, vcoarse, limits, dt; clamp_neg_p)
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p)
+    created_c = _vr_isph_transfer_particles!(vcoarse, vfine, limits, dt; clamp_neg_p = clamp_fluid_p)
+    created_f = _vr_isph_transfer_particles!(vfine, vcoarse, limits, dt; clamp_neg_p = clamp_fluid_p)
+    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
     created_c && _rebuild_vr_isph_domain!(vcoarse)
     created_f && _rebuild_vr_isph_domain!(vfine)
     return nothing
@@ -1138,9 +1139,9 @@ function run_variable_resolution_isph(;
             foreach(vd -> _vr_isph_retire_particles!(vd, limits), vdomains)
             foreach(_rebuild_vr_isph_domain!, vdomains)
             _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true,
-                clamp_neg_p = scheme.free_surface && scheme.boundary_pressure_bc === :adami)
+                clamp_neg_p = scheme.free_surface)
             _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true,
-                clamp_neg_p = scheme.free_surface && scheme.boundary_pressure_bc === :adami)
+                clamp_neg_p = scheme.free_surface)
 
             state = GPUStepState.StepState{Float64}(; time = initial_time, iteration = initial_steps)
             state.configuration = cfg
