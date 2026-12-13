@@ -555,6 +555,14 @@
                   <span>density_relaxation</span>
                   <input id="inpIsphDensityRelax" type="number" step="0.005" min="0" max="1" value="0.01" />
                 </label>
+                <label class="check-row" title="Enable Bonet &amp; Lok (1999) kernel-gradient renormalization (∇̃Wᵢⱼ = Lᵢ ∇Wᵢⱼ) on PPE divergence and fluid pressure gradient for linear-field consistency near walls">
+                  <input id="chkIsphKernelGradRenorm" type="checkbox" />
+                  <span>kernel_gradient_renormalization (Bonet &amp; Lok)</span>
+                </label>
+                <label id="rowIsphRenormMinEig" class="mini-field hidden" title="Minimum λ_min(Bᵢ) conditioning floor for Bonet &amp; Lok Lᵢ = Bᵢ⁻¹ (falls back to Lᵢ = I below threshold)">
+                  <span>renormalization_min_eigenvalue</span>
+                  <input id="inpIsphRenormMinEig" type="number" step="0.05" min="0.01" max="1" value="0.25" />
+                </label>
                 <div class="grid-2">
                   <label class="mini-field" title="Lind et al. (2012) Fickian shifting coefficient (0 disables)">
                     <span>shifting_strength</span>

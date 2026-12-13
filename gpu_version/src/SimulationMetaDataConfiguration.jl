@@ -284,6 +284,15 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   graph replay chunk size when `GPUUseGraph = true`. Checks convergence/breakdown
   once per chunk instead of synchronizing CPU↔GPU every iteration while
   preserving exact device-side early termination.
+- `kernel_gradient_renormalization = false`: Enable Bonet & Lok (1999)
+  kernel-gradient renormalization (`∇̃ᵢWᵢⱼ = Lᵢ ∇ᵢWᵢⱼ`, with symmetric
+  `Lᵢ = Bᵢ⁻¹`, `Bᵢ = ∑ⱼ Vⱼ (xⱼ - xᵢ) ⊗ ∇ᵢWᵢⱼ`) on the PPE velocity divergence
+  and fluid pressure gradient for 1st-order linear-field consistency on
+  disordered particles and near walls, falling back smoothly to `Lᵢ = I` when
+  `λ_min(Bᵢ) < renormalization_min_eigenvalue`.
+- `renormalization_min_eigenvalue = 0.25`: Minimum eigenvalue threshold for
+  `Bᵢ` below which Bonet & Lok kernel-gradient renormalization falls back to
+  the unrenormalized kernel gradient (`Lᵢ = I`), bounding `‖Lᵢ‖₂ ≤ 1 / λ_min`.
 """
 Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     rtol::Float64 = 1e-3
@@ -307,6 +316,8 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     boundary_pressure_bc::Symbol = :neumann
     preconditioner::Symbol = :jacobi
     pcg_check_every::Int = 8
+    kernel_gradient_renormalization::Bool = false
+    renormalization_min_eigenvalue::Float64 = 0.25
 end
 
 """

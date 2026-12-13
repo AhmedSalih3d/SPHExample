@@ -5454,7 +5454,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   free-surface Dirichlet `p = 0`
   detection (`free_surface = true`, `:kernel_sum` or two-step Marrone/Lind
   `:geometric`), Asai et al. (2012) density-invariant hybrid
-  RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
+  RHS (`density_invariant = true`), optional Bonet & Lok (1999) kernel-gradient
+  renormalization (`kernel_gradient_renormalization = true`,
+  `renormalization_min_eigenvalue = 0.25`) applying `∇̃ᵢWᵢⱼ = Lᵢ ∇ᵢWᵢⱼ`
+  (`Lᵢ = Bᵢ⁻¹`, single-pass with automatic fallback to `Lᵢ = I` when
+  `λ_min(Bᵢ) < renormalization_min_eigenvalue`) on PPE velocity divergence and
+  fluid pressure gradient for exact 1st-order linear-field consistency on
+  disordered particles and near walls, Adami et al. (2012) wall pressure
   extrapolation (`boundary_pressure_bc = :adami`, including moving/floating
   wall-acceleration term `-ρ₀ a_w ⋅ x_wf`), `UpdatedMDBC` mirrored no-slip and
   `FreeSlipMDBC` zero-shear ghost-velocity wall viscosity, free-surface-safe 2nd-order
@@ -5469,7 +5475,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   SPHERIC Test 06
   (`MovingSquare`, `Re = 100`, `dx = 0.025 m`), `ISPHTimeStepping` reaches
   `1.63%` total drag NRMSE (`1.72%` pressure, `2.01%` viscous) vs `19.84%` in
-  WCSPH (`c₀ = 160 m/s`). On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`,
+  WCSPH (`c₀ = 160 m/s`); enabling Bonet & Lok renormalization
+  (`kernel_gradient_renormalization = true`, `pressure_gradient = :difference`)
+  further reduces NRMSE across smoothing lengths (`2.00% → 1.50%` at `h = 1.5 dx`,
+  `1.56% → 1.39%` at `h = 2.0 dx`, and `1.07% → 1.03%` total / `1.02%` solver
+  acceleration at `h = 2√2 dx`, `1.12%` pressure, `1.17%` viscous) with zero
+  extra GPU buffers. On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`,
   paired 5-round warmed alternating benchmarks, `rtol = 1e-4`), the PPE/PCG
   optimization stack delivers **1.50×–2.76×** speedup out of the box with
   `:jacobi` and **3.38×–8.90×** total speedup with `preconditioner = :multigrid`

@@ -1683,7 +1683,9 @@ function ppe_rhs_kernel!(
     stats_scalars,
     stats_flags,
     ::Val{SphClip} = Val(false),
-) where {D, T, TP, SphClip}
+    ::Val{Renorm} = Val(false),
+    renorm_min_eig::T = T(0.25),
+) where {D, T, TP, SphClip, Renorm}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
@@ -1720,6 +1722,8 @@ function ppe_rhs_kernel!(
                 vol0 = m0 / rho0
                 neg2_vol0 = -T(2) * vol0
                 div_v = zero(T)
+                B_renorm = _zero_sym_b(Val(D), T)
+                G_renorm = _zero_sym_b(Val(D), T)
                 d_ii = zero(T)
                 dirichlet_rhs = zero(T)
                 need_w = (detect_fs && !precomputed_fs) || density_inv || update_density
@@ -1779,9 +1783,16 @@ function ppe_rhs_kernel!(
                                         vj = vj + dt * _outlet_tangential_grav(open_cfg, grav)
                                     end
                                 end
+                                dv = vj - vi
                                 if has_radial_gradient(SimKernel)
                                     rf = radial_gradient_factor(SimKernel, q, dij)
-                                    div_v += (vol0 * rf) * dot(vj - vi, xij)
+                                    w_g = vol0 * rf
+                                    if Renorm
+                                        B_renorm = _accum_sym_b_radial(B_renorm, xij, -w_g)
+                                        G_renorm = _accum_sym_g_radial(G_renorm, dv, xij, w_g)
+                                    else
+                                        div_v += w_g * dot(dv, xij)
+                                    end
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * rf * (d2 / (d2 + SimKernel.η²))
                                         d_ii += w
@@ -1791,7 +1802,13 @@ function ppe_rhs_kernel!(
                                     end
                                 else
                                     gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                                    div_v += vol0 * dot(vj - vi, gW)
+                                    if Renorm
+                                        g_vol = vol0 * gW
+                                        B_renorm = _accum_sym_b(B_renorm, xij, g_vol)
+                                        G_renorm = _accum_sym_g(G_renorm, dv, g_vol)
+                                    else
+                                        div_v += vol0 * dot(dv, gW)
+                                    end
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
                                         d_ii += w
@@ -1833,12 +1850,25 @@ function ppe_rhs_kernel!(
                                     if need_w
                                         w_sum += vol0 * Wᵢⱼ(SimKernel, q)
                                     end
+                                    dv = Velocity[j] - vi
                                     if has_radial_gradient(SimKernel)
                                         rf = radial_gradient_factor(SimKernel, q, dij)
-                                        div_v += (vol0 * rf) * dot(Velocity[j] - vi, xij)
+                                        w_g = vol0 * rf
+                                        if Renorm
+                                            B_renorm = _accum_sym_b_radial(B_renorm, xij, -w_g)
+                                            G_renorm = _accum_sym_g_radial(G_renorm, dv, xij, w_g)
+                                        else
+                                            div_v += w_g * dot(dv, xij)
+                                        end
                                     else
                                         gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                                        div_v += vol0 * dot(Velocity[j] - vi, gW)
+                                        if Renorm
+                                            g_vol = vol0 * gW
+                                            B_renorm = _accum_sym_b(B_renorm, xij, g_vol)
+                                            G_renorm = _accum_sym_g(G_renorm, dv, g_vol)
+                                        else
+                                            div_v += vol0 * dot(dv, gW)
+                                        end
                                     end
                                 end
                             end
@@ -1866,12 +1896,25 @@ function ppe_rhs_kernel!(
                                         if need_w
                                             w_sum += vol0 * Wᵢⱼ(SimKernel, q)
                                         end
+                                        dv = Velocity[j] - vi
                                         if has_radial_gradient(SimKernel)
                                             rf = radial_gradient_factor(SimKernel, q, dij)
-                                            div_v += (vol0 * rf) * dot(Velocity[j] - vi, xij)
+                                            w_g = vol0 * rf
+                                            if Renorm
+                                                B_renorm = _accum_sym_b_radial(B_renorm, xij, -w_g)
+                                                G_renorm = _accum_sym_g_radial(G_renorm, dv, xij, w_g)
+                                            else
+                                                div_v += w_g * dot(dv, xij)
+                                            end
                                         else
                                             gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                                            div_v += vol0 * dot(Velocity[j] - vi, gW)
+                                            if Renorm
+                                                g_vol = vol0 * gW
+                                                B_renorm = _accum_sym_b(B_renorm, xij, g_vol)
+                                                G_renorm = _accum_sym_g(G_renorm, dv, g_vol)
+                                            else
+                                                div_v += vol0 * dot(dv, gW)
+                                            end
                                         end
                                     end
                                 end
@@ -1894,6 +1937,9 @@ function ppe_rhs_kernel!(
                     ndir_contrib = Int32(1)
                     nfs_contrib = Int32(1)
                 else
+                    if Renorm
+                        div_v = _sym_renorm_div(B_renorm, G_renorm, renorm_min_eig)
+                    end
                     rhs = -(rho0 * inv_dt) * div_v + dirichlet_rhs
                     if density_inv
                         rho_star = rho0 * w_sum
@@ -3485,7 +3531,9 @@ function ppe_project_kernel!(
     per,
     ::Val{TargetMode} = Val(0), # 0=all, 1=fluid-only (partitioned), 2=wall-only (partitioned)
     ::Val{SphClip} = Val(false),
-) where {D, T, TP, TargetMode, SphClip}
+    ::Val{Renorm} = Val(false),
+    renorm_min_eig::T = T(0.25),
+) where {D, T, TP, TargetMode, SphClip, Renorm}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_tot = Int32(length(Position))
@@ -3528,8 +3576,10 @@ function ppe_project_kernel!(
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
+    vol0 = m0 / rho0
     coeff = -m0 / (rho0 * rho0)
     ap = zero(SVector{D, T})
+    B_renorm = _zero_sym_b(Val(D), T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
         ok, sh = _periodic_shift(xi, H_p, per, img)
@@ -3582,9 +3632,15 @@ function ppe_project_kernel!(
                     if has_radial_gradient(SimKernel)
                         rf = radial_gradient_factor(SimKernel, q, dij)
                         ap += (coeff * p_term * rf) * xij
+                        if Renorm && is_fluid
+                            B_renorm = _accum_sym_b_radial(B_renorm, xij, -vol0 * rf)
+                        end
                     else
                         gW = ∇Wᵢⱼ(SimKernel, q, xij)
                         ap += (coeff * p_term) * gW
+                        if Renorm && is_fluid
+                            B_renorm = _accum_sym_b(B_renorm, xij, vol0 * gW)
+                        end
                     end
                 end
             end
@@ -3621,9 +3677,15 @@ function ppe_project_kernel!(
                         if has_radial_gradient(SimKernel)
                             rf = radial_gradient_factor(SimKernel, q, dij)
                             ap += (coeff * p_term * rf) * xij
+                            if Renorm
+                                B_renorm = _accum_sym_b_radial(B_renorm, xij, -vol0 * rf)
+                            end
                         else
                             gW = ∇Wᵢⱼ(SimKernel, q, xij)
                             ap += (coeff * p_term) * gW
+                            if Renorm
+                                B_renorm = _accum_sym_b(B_renorm, xij, vol0 * gW)
+                            end
                         end
                     end
                 end
@@ -3653,15 +3715,24 @@ function ppe_project_kernel!(
                             if has_radial_gradient(SimKernel)
                                 rf = radial_gradient_factor(SimKernel, q, dij)
                                 ap += (coeff * p_term * rf) * xij
+                                if Renorm
+                                    B_renorm = _accum_sym_b_radial(B_renorm, xij, -vol0 * rf)
+                                end
                             else
                                 gW = ∇Wᵢⱼ(SimKernel, q, xij)
                                 ap += (coeff * p_term) * gW
+                                if Renorm
+                                    B_renorm = _accum_sym_b(B_renorm, xij, vol0 * gW)
+                                end
                             end
                         end
                     end
                 end
             end
         end
+    end
+    if Renorm && is_fluid
+        ap = _sym_solve_or_fallback(B_renorm, ap, renorm_min_eig)
     end
     @inbounds begin
         AccProj[i] = ap
@@ -3696,6 +3767,99 @@ end
         B[5] - T(0.5) * (x[2] * g_vol[3] + x[3] * g_vol[2]),
         B[6] - x[3] * g_vol[3],
     )
+end
+
+@inline function _accum_sym_b_radial(B::SVector{3, T}, x::SVector{2, T}, w_b::T) where {T}
+    wx1 = w_b * x[1]
+    return SVector{3, T}(
+        B[1] + wx1 * x[1],
+        B[2] + wx1 * x[2],
+        B[3] + w_b * x[2] * x[2],
+    )
+end
+
+@inline function _accum_sym_b_radial(B::SVector{6, T}, x::SVector{3, T}, w_b::T) where {T}
+    wx1 = w_b * x[1]
+    wx2 = w_b * x[2]
+    return SVector{6, T}(
+        B[1] + wx1 * x[1],
+        B[2] + wx1 * x[2],
+        B[3] + wx1 * x[3],
+        B[4] + wx2 * x[2],
+        B[5] + wx2 * x[3],
+        B[6] + w_b * x[3] * x[3],
+    )
+end
+
+# Accumulate symmetric off-diagonal sums of Gᵢ = ∑ⱼ Vⱼ (vⱼ - vᵢ) ⊗ ∇ᵢWᵢⱼ so that
+# tr(Lᵢ Gᵢ) = L₁₁ G₁₁ + L₁₂ (G₁₂ + G₂₁) + ... recovers ∑ⱼ Vⱼ (vⱼ - vᵢ) ⋅ (Lᵢ ∇ᵢWᵢⱼ)
+# in a single neighbor pass when Lᵢ = Bᵢ⁻¹ is symmetric.
+@inline function _accum_sym_g(G::SVector{3, T}, dv::SVector{2, T}, g_vol::SVector{2, T}) where {T}
+    return SVector{3, T}(
+        G[1] + dv[1] * g_vol[1],
+        G[2] + dv[1] * g_vol[2] + dv[2] * g_vol[1],
+        G[3] + dv[2] * g_vol[2],
+    )
+end
+
+@inline function _accum_sym_g(G::SVector{6, T}, dv::SVector{3, T}, g_vol::SVector{3, T}) where {T}
+    return SVector{6, T}(
+        G[1] + dv[1] * g_vol[1],
+        G[2] + dv[1] * g_vol[2] + dv[2] * g_vol[1],
+        G[3] + dv[1] * g_vol[3] + dv[3] * g_vol[1],
+        G[4] + dv[2] * g_vol[2],
+        G[5] + dv[2] * g_vol[3] + dv[3] * g_vol[2],
+        G[6] + dv[3] * g_vol[3],
+    )
+end
+
+@inline function _accum_sym_g_radial(G::SVector{3, T}, dv::SVector{2, T}, x::SVector{2, T}, w_g::T) where {T}
+    wx1 = w_g * x[1]
+    wx2 = w_g * x[2]
+    return SVector{3, T}(
+        G[1] + dv[1] * wx1,
+        G[2] + dv[1] * wx2 + dv[2] * wx1,
+        G[3] + dv[2] * wx2,
+    )
+end
+
+@inline function _accum_sym_g_radial(G::SVector{6, T}, dv::SVector{3, T}, x::SVector{3, T}, w_g::T) where {T}
+    wx1 = w_g * x[1]
+    wx2 = w_g * x[2]
+    wx3 = w_g * x[3]
+    return SVector{6, T}(
+        G[1] + dv[1] * wx1,
+        G[2] + dv[1] * wx2 + dv[2] * wx1,
+        G[3] + dv[1] * wx3 + dv[3] * wx1,
+        G[4] + dv[2] * wx2,
+        G[5] + dv[2] * wx3 + dv[3] * wx2,
+        G[6] + dv[3] * wx3,
+    )
+end
+
+@inline function _sym_renorm_div(B::SVector{3, T}, G::SVector{3, T}, min_eig::T) where {T}
+    raw_div = G[1] + G[3]
+    _sym_min_eigenvalue(B) >= min_eig || return raw_div
+    detB = B[1] * B[3] - B[2] * B[2]
+    abs(detB) > T(1e-6) || return raw_div
+    inv_det = inv(detB)
+    return (B[3] * G[1] - B[2] * G[2] + B[1] * G[3]) * inv_det
+end
+
+@inline function _sym_renorm_div(B::SVector{6, T}, G::SVector{6, T}, min_eig::T) where {T}
+    raw_div = G[1] + G[4] + G[6]
+    _sym_min_eigenvalue(B) >= min_eig || return raw_div
+    b11, b12, b13, b22, b23, b33 = B[1], B[2], B[3], B[4], B[5], B[6]
+    c11 = b22 * b33 - b23 * b23
+    c12 = b13 * b23 - b12 * b33
+    c13 = b12 * b23 - b13 * b22
+    c22 = b11 * b33 - b13 * b13
+    c23 = b12 * b13 - b11 * b23
+    c33 = b11 * b22 - b12 * b12
+    detB = b11 * c11 + b12 * c12 + b13 * c13
+    abs(detB) > T(1e-6) || return raw_div
+    inv_det = inv(detB)
+    return (c11 * G[1] + c12 * G[2] + c13 * G[3] + c22 * G[4] + c23 * G[5] + c33 * G[6]) * inv_det
 end
 
 @inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
@@ -4639,6 +4803,8 @@ function launch_ppe_rhs!(
     Density = ws.b, free_surface::Bool = false, precomputed_fs::Bool = false,
     free_surface_threshold::Real = 0.75,
     density_invariant::Bool = false, density_relaxation::Real = 0.01,
+    kernel_gradient_renormalization::Bool = false,
+    renormalization_min_eigenvalue::Real = 0.25,
     update_density::Bool = false, g::Real = zero(T),
     GroupMarker = nothing, open_boundary = nothing,
     periodicity = nothing,
@@ -4648,6 +4814,8 @@ function launch_ppe_rhs!(
     accumulate_stats::Bool = false,
     threads::Int = 128,
 ) where {D, T}
+    (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
+        throw(ArgumentError("ISPH renormalization_min_eigenvalue must be finite and positive, got $renormalization_min_eigenvalue"))
     n = length(Position)
     partitioned = WallCellStart !== nothing && n_fluid_dev !== nothing
     launch_n = (partitioned && 0 <= n_fluid <= n) ? n_fluid : n
@@ -4658,6 +4826,8 @@ function launch_ppe_rhs!(
     open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     fm = _use_fastmath(fastmath, T)
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
+    renorm_val = Val(kernel_gradient_renormalization)
+    min_eig_T = T(renormalization_min_eigenvalue)
     @cuda always_inline=always_inline fastmath=fm threads=thr blocks=cld(launch_n, thr) ppe_rhs_kernel!(
         ws.b, ws.diag, ws.free_surface, Density, Position, Velocity, ParticleType, GroupMarker,
         CellStart, partitioned ? WallCellStart : nothing, partitioned ? WallRowMask : nothing,
@@ -4666,7 +4836,7 @@ function launch_ppe_rhs!(
         T(density_relaxation), update_density, open_cfg, periodicity,
         accumulate_stats ? ws.pcg_scalars : nothing,
         accumulate_stats ? ws.pcg_flags : nothing,
-        clip_val,
+        clip_val, renorm_val, min_eig_T,
     )
     return nothing
 end
@@ -4807,7 +4977,10 @@ function launch_ppe_project!(
     AccProj, Pressure, Position, ParticleType, CellStart, grid,
     SimKernel::SPHKernelInstance{<:Any, D, T}, m0::T, rho0::T;
     AccTotal = AccProj, pressure_gradient::Symbol = :symmetric,
-    boundary_pressure_bc::Symbol = :neumann, boundary_forces::Bool = false,
+    boundary_pressure_bc::Symbol = :neumann,
+    kernel_gradient_renormalization::Bool = false,
+    renormalization_min_eigenvalue::Real = 0.25,
+    boundary_forces::Bool = false,
     accumulate_total::Bool = false, GroupMarker = nothing, open_boundary = nothing,
     periodicity = nothing,
     WallCellStart = nothing, WallRowMask = nothing, CellID = nothing,
@@ -4816,11 +4989,15 @@ function launch_ppe_project!(
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     threads::Int = 128,
 ) where {D, T}
+    (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
+        throw(ArgumentError("ISPH renormalization_min_eigenvalue must be finite and positive, got $renormalization_min_eigenvalue"))
     n = length(Position)
     partitioned = WallCellStart !== nothing && n_fluid_dev !== nothing
     open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     fm = _use_fastmath(fastmath, T)
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
+    renorm_val = Val(kernel_gradient_renormalization)
+    min_eig_T = T(renormalization_min_eigenvalue)
     if partitioned
         launch_nf = (0 <= n_fluid <= n) ? n_fluid : n
         if launch_nf > 0
@@ -4829,7 +5006,7 @@ function launch_ppe_project!(
                 WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
                 SimKernel, m0, rho0, pressure_gradient === :difference,
                 boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                Val(1), clip_val,
+                Val(1), clip_val, renorm_val, min_eig_T,
             )
         end
         if has_active_walls || boundary_forces
@@ -4840,7 +5017,7 @@ function launch_ppe_project!(
                     WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
                     SimKernel, m0, rho0, pressure_gradient === :difference,
                     boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                    Val(2), clip_val,
+                    Val(2), clip_val, Val(false), min_eig_T,
                 )
             end
         end
@@ -4850,7 +5027,7 @@ function launch_ppe_project!(
             nothing, nothing, CellID, nothing, grid,
             SimKernel, m0, rho0, pressure_gradient === :difference,
             boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-            Val(0), clip_val,
+            Val(0), clip_val, renorm_val, min_eig_T,
         )
     end
     return nothing
@@ -5148,6 +5325,8 @@ end
                rtol = 1e-4, maxiter = 150, gauge = 1e-6,
                free_surface = false, free_surface_threshold = 0.75,
                density_invariant = false, density_relaxation = 0.01,
+               kernel_gradient_renormalization = false,
+               renormalization_min_eigenvalue = 0.25,
                Density = ws.b, update_density = false,
                GroupMarker = nothing, open_boundary = nothing,
                periodicity = nothing,
@@ -5188,6 +5367,8 @@ function solve_ppe!(
     free_surface_lambda_high::Real = 0.75,
     density_invariant::Bool = false,
     density_relaxation::Real = 0.01,
+    kernel_gradient_renormalization::Bool = false,
+    renormalization_min_eigenvalue::Real = 0.25,
     Density = ws.b,
     update_density::Bool = false,
     GroupMarker = nothing,
@@ -5268,6 +5449,7 @@ function solve_ppe!(
         ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
         Density, free_surface, precomputed_fs = use_geo_fs,
         free_surface_threshold, density_invariant, density_relaxation,
+        kernel_gradient_renormalization, renormalization_min_eigenvalue,
         update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity,
         WallCellStart = partitioned ? WallCellStart : nothing,
         WallRowMask = partitioned ? WallRowMask : nothing,

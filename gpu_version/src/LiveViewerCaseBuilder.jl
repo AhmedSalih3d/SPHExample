@@ -886,6 +886,14 @@ function _parse_isph_spec(spec::AbstractDict)
     )
     pcg_check_every = _get_int_any(d, ("pcg_check_every", "pcgCheckEvery"), 8)
     pcg_check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $pcg_check_every"))
+    kernel_gradient_renormalization = _get_bool_any(
+        d, ("kernel_gradient_renormalization", "kernelGradientRenormalization"), false,
+    )
+    renormalization_min_eigenvalue = _get_f64_any(
+        d, ("renormalization_min_eigenvalue", "renormalizationMinEigenvalue"), 0.25,
+    )
+    (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0.0) ||
+        throw(ArgumentError("ISPH renormalization_min_eigenvalue must be finite and positive, got $renormalization_min_eigenvalue"))
 
     return (;
         rtol, maxiter, gauge,
@@ -897,6 +905,7 @@ function _parse_isph_spec(spec::AbstractDict)
         fixed_dt, max_dt,
         pressure_gradient, boundary_pressure_bc,
         preconditioner, pcg_check_every,
+        kernel_gradient_renormalization, renormalization_min_eigenvalue,
     )
 end
 
@@ -931,6 +940,8 @@ function _build_time_stepping(root, spec::AbstractDict)
             boundary_pressure_bc = p.boundary_pressure_bc,
             preconditioner = p.preconditioner,
             pcg_check_every = p.pcg_check_every,
+            kernel_gradient_renormalization = p.kernel_gradient_renormalization,
+            renormalization_min_eigenvalue = p.renormalization_min_eigenvalue,
         )
     end
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
@@ -963,6 +974,10 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         push!(lines, "preconditioner = :$(p.preconditioner)")
     p.pcg_check_every != 8 &&
         push!(lines, "pcg_check_every = $(p.pcg_check_every)")
+    p.kernel_gradient_renormalization &&
+        push!(lines, "kernel_gradient_renormalization = true")
+    abs(p.renormalization_min_eigenvalue - 0.25) > 1e-12 &&
+        push!(lines, "renormalization_min_eigenvalue = $(_fmt_num(p.renormalization_min_eigenvalue))")
     abs(p.shifting_strength - 0.5) > 1e-12 &&
         push!(lines, "shifting_strength = $(_fmt_num(p.shifting_strength))")
     abs(p.max_shift_fraction - 0.05) > 1e-12 &&

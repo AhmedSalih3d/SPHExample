@@ -313,6 +313,8 @@ end
         @test built_def.sim_ts.pressure_gradient === :symmetric
         @test built_def.sim_ts.preconditioner === :jacobi
         @test built_def.sim_ts.pcg_check_every == 8
+        @test built_def.sim_ts.kernel_gradient_renormalization === false
+        @test built_def.sim_ts.renormalization_min_eigenvalue ≈ 0.25
         sp_def = SPHExampleGPU.AllocateDataStructures(built_def.sim_geometries, built_def.sim_meta)
         @test hasproperty(sp_def, :Pressure)
 
@@ -330,6 +332,8 @@ end
             "pressure_gradient" => "difference",
             "preconditioner" => "multigrid",
             "pcg_check_every" => 4,
+            "kernel_gradient_renormalization" => true,
+            "renormalization_min_eigenvalue" => 0.2,
             "shifting_strength" => 0.25,
             "max_shift_fraction" => 0.03,
         )
@@ -346,6 +350,8 @@ end
         @test ts.pressure_gradient === :difference
         @test ts.preconditioner === :multigrid
         @test ts.pcg_check_every == 4
+        @test ts.kernel_gradient_renormalization === true
+        @test ts.renormalization_min_eigenvalue ≈ 0.2
         @test ts.shifting_strength ≈ 0.25
         @test ts.max_shift_fraction ≈ 0.03
 
@@ -357,12 +363,16 @@ end
             "freeSurface" => true,
             "densityInvariant" => true,
             "boundaryPressureBC" => ":adami",
+            "kernelGradientRenormalization" => true,
+            "renormalizationMinEigenvalue" => 0.3,
         )
         ts_camel = CB._build_time_stepping(SPHExampleGPU, spec_camel)
         @test ts_camel.rtol ≈ 5e-4
         @test ts_camel.free_surface === true
         @test ts_camel.density_invariant === true
         @test ts_camel.boundary_pressure_bc === :adami
+        @test ts_camel.kernel_gradient_renormalization === true
+        @test ts_camel.renormalization_min_eigenvalue ≈ 0.3
 
         # Discretize accounts for ISPH VRAM and validates parameters
         disc_wcsph = CB.discretize_builder_case(by_id["dam_break_2d"])
@@ -382,6 +392,8 @@ end
         @test occursin("pressure_gradient = :difference", s_isph)
         @test occursin("preconditioner = :multigrid", s_isph)
         @test occursin("pcg_check_every = 4", s_isph)
+        @test occursin("kernel_gradient_renormalization = true", s_isph)
+        @test occursin("renormalization_min_eigenvalue = 0.2", s_isph)
         @test occursin("shifting_strength = 0.25", s_isph)
         @test occursin("max_shift_fraction = 0.03", s_isph)
         @test occursin("SimMetaData.TimeSteppingMode = SimTimeStepping", s_isph)
@@ -404,6 +416,8 @@ end
             ("pcg_check_every", 0),
             ("free_surface_threshold", 0.0),
             ("density_relaxation", -0.1),
+            ("renormalization_min_eigenvalue", 0.0),
+            ("renormalization_min_eigenvalue", -0.1),
             ("shifting_strength", -0.5),
             ("max_shift_fraction", -0.01),
         )
@@ -423,7 +437,8 @@ end
                    "selIsphPreconditioner", "inpIsphCheckEvery",
                    "inpIsphRtol", "inpIsphMaxiter", "chkIsphFreeSurface",
                    "inpIsphFsThreshold", "chkIsphDensityInvariant",
-                   "inpIsphDensityRelax", "inpIsphShiftStrength", "inpIsphMaxShift")
+                   "inpIsphDensityRelax", "chkIsphKernelGradRenorm",
+                   "inpIsphRenormMinEig", "inpIsphShiftStrength", "inpIsphMaxShift")
             @test occursin("id=\"$(id)\"", html_src)
             @test occursin("\"$(id)\"", js_src)
         end

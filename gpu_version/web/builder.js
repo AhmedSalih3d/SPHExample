@@ -152,6 +152,8 @@
       pressure_gradient: "symmetric",
       preconditioner: "jacobi",
       pcg_check_every: 8,
+      kernel_gradient_renormalization: false,
+      renormalization_min_eigenvalue: 0.25,
       shifting_strength: 0.5,
       max_shift_fraction: 0.05,
     };
@@ -177,6 +179,8 @@
     if (isph.pressure_gradient == null) isph.pressure_gradient = isph.pressureGradient ?? d.pressure_gradient;
     if (isph.preconditioner == null) isph.preconditioner = d.preconditioner;
     if (isph.pcg_check_every == null) isph.pcg_check_every = isph.pcgCheckEvery ?? d.pcg_check_every;
+    if (isph.kernel_gradient_renormalization == null) isph.kernel_gradient_renormalization = Boolean(isph.kernelGradientRenormalization ?? d.kernel_gradient_renormalization);
+    if (isph.renormalization_min_eigenvalue == null) isph.renormalization_min_eigenvalue = isph.renormalizationMinEigenvalue ?? d.renormalization_min_eigenvalue;
     if (isph.shifting_strength == null) isph.shifting_strength = isph.shiftingStrength ?? d.shifting_strength;
     if (isph.max_shift_fraction == null) isph.max_shift_fraction = isph.maxShiftFraction ?? d.max_shift_fraction;
     return isph;
@@ -4689,6 +4693,8 @@
     $("inpIsphFsLambdaHigh").value = isph.free_surface_lambda_high ?? isph.freeSurfaceLambdaHigh ?? 0.75;
     $("chkIsphDensityInvariant").checked = Boolean(isph.density_invariant ?? isph.densityInvariant ?? false);
     $("inpIsphDensityRelax").value = isph.density_relaxation ?? isph.densityRelaxation ?? 0.01;
+    $("chkIsphKernelGradRenorm").checked = Boolean(isph.kernel_gradient_renormalization ?? isph.kernelGradientRenormalization ?? false);
+    $("inpIsphRenormMinEig").value = isph.renormalization_min_eigenvalue ?? isph.renormalizationMinEigenvalue ?? 0.25;
     $("inpIsphShiftStrength").value = isph.shifting_strength ?? isph.shiftingStrength ?? 0.5;
     $("inpIsphMaxShift").value = isph.max_shift_fraction ?? isph.maxShiftFraction ?? 0.05;
     $("selIsphPreconditioner").value = isph.preconditioner ?? "jacobi";
@@ -4796,6 +4802,7 @@
     $("rowIsphFsThreshold").classList.toggle("hidden", !(fsOn && !isGeo));
     $("rowIsphFsLambda").classList.toggle("hidden", !isGeo);
     $("rowIsphDensityRelax").classList.toggle("hidden", !(isIsph && $("chkIsphDensityInvariant").checked));
+    $("rowIsphRenormMinEig").classList.toggle("hidden", !(isIsph && $("chkIsphKernelGradRenorm").checked));
   }
 
   function updateOutputVariablesUI() {
@@ -4944,6 +4951,11 @@
       updateTimeSteppingFieldsVisibility();
     }, false);
     wire("inpIsphDensityRelax", (e) => { ensureIsphSpec().density_relaxation = parseNonNeg(e.value, 0.01); }, false);
+    wire("chkIsphKernelGradRenorm", (e) => {
+      ensureIsphSpec().kernel_gradient_renormalization = e.checked;
+      updateTimeSteppingFieldsVisibility();
+    }, false);
+    wire("inpIsphRenormMinEig", (e) => { ensureIsphSpec().renormalization_min_eigenvalue = parsePos(e.value, 0.25); }, false);
     wire("inpIsphShiftStrength", (e) => { ensureIsphSpec().shifting_strength = parseNonNeg(e.value, 0.5); }, false);
     wire("inpIsphMaxShift", (e) => { ensureIsphSpec().max_shift_fraction = parseNonNeg(e.value, 0.05); }, false);
     wire("selIsphPreconditioner", (e) => { ensureIsphSpec().preconditioner = e.value; }, false);

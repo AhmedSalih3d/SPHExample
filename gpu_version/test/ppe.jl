@@ -2448,5 +2448,327 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             end
         end
     end
+
+    @testset "Bonet & Lok (1999) Kernel-Gradient Renormalization" begin
+        # 1. Exact 1st-order linear velocity divergence & pressure gradient on disordered
+        #    particles near walls across 2D/3D, Float32/Float64, unpartitioned & partitioned
+        #    (both WallRowMask and full-row wall walk), plus non-radial CubicSpline.
+        for (D, T, ktype, part, use_mask) in (
+            (2, Float32, WendlandC2(),     false, false),
+            (2, Float32, WendlandC2(),     true,  true),
+            (2, Float32, WendlandC2(),     true,  false),
+            (2, Float64, WendlandC2(),     false, false),
+            (2, Float64, WendlandC2(),     true,  true),
+            (2, Float64, CubicSpline(0.05), false, false),
+            (2, Float64, CubicSpline(0.05), true,  true),
+            (3, Float32, WendlandC2(),     false, false),
+            (3, Float32, WendlandC2(),     true,  true),
+            (3, Float64, WendlandC2(),     false, false),
+            (3, Float64, WendlandC2(),     true,  true),
+        )
+            rng = MersenneTwister(1999 + 17 * D + (T === Float64 ? 1 : 0))
+            dx = T(D == 2 ? 0.05 : 0.1)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{D, T}(ktype; h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), c₀ = T(10.0))
+
+            pos = SVector{D, T}[]
+            vel = SVector{D, T}[]
+            prs = T[]
+            ptype = ParticleType[]
+
+            if D == 2
+                A = @SMatrix T[1.7 -2.3; 0.9 -0.5] # true div = 1.2 (non-symmetric shear + expansion)
+                v0 = SVector{2, T}(0.4, -0.8)
+                c_p = SVector{2, T}(350.0, -210.0)
+                p0 = T(1200.0)
+                for j in -3:13, i in -3:13
+                    is_fl = (0 <= i <= 10) && (0 <= j <= 10)
+                    jit = is_fl ? SVector{2, T}(T(0.26 * (2 * rand(rng) - 1)) * dx,
+                                                T(0.26 * (2 * rand(rng) - 1)) * dx) : zero(SVector{2, T})
+                    x = SVector{2, T}(i * dx, j * dx) + jit
+                    push!(pos, x); push!(vel, v0 + A * x); push!(prs, p0 + dot(c_p, x))
+                    push!(ptype, is_fl ? Fluid : Fixed)
+                end
+                true_div = Float64(A[1, 1] + A[2, 2])
+                expected_ap = -SVector{2, Float64}(c_p) / Float64(consts.ρ₀)
+            else
+                A = @SMatrix T[1.3 -1.9 0.7; 0.6 -0.8 1.5; -1.1 0.4 0.9] # true div = 1.4
+                v0 = SVector{3, T}(0.2, -0.3, 0.5)
+                c_p = SVector{3, T}(250.0, -180.0, 410.0)
+                p0 = T(900.0)
+                for k in -3:7, j in -3:7, i in -3:7
+                    is_fl = (0 <= i <= 4) && (0 <= j <= 4) && (0 <= k <= 4)
+                    jit = is_fl ? SVector{3, T}(T(0.24 * (2 * rand(rng) - 1)) * dx,
+                                                T(0.24 * (2 * rand(rng) - 1)) * dx,
+                                                T(0.24 * (2 * rand(rng) - 1)) * dx) : zero(SVector{3, T})
+                    x = SVector{3, T}(i * dx, j * dx, k * dx) + jit
+                    push!(pos, x); push!(vel, v0 + A * x); push!(prs, p0 + dot(c_p, x))
+                    push!(ptype, is_fl ? Fluid : Fixed)
+                end
+                true_div = Float64(A[1, 1] + A[2, 2] + A[3, 3])
+                expected_ap = -SVector{3, Float64}(c_p) / Float64(consts.ρ₀)
+            end
+
+            n = length(pos)
+            d_pos = CuArray(pos); d_vel = CuArray(vel); d_prs = CuArray(prs); d_pt = CuArray(ptype)
+            d_pos_s = similar(d_pos); d_vel_s = similar(d_vel); d_prs_s = similar(d_prs); d_pt_s = similar(d_pt)
+            cl = CellListWorkspace{D, T}(n; partitioned = part)
+            if part
+                update_cell_list!(cl, d_pos, kernel.H⁻¹, (d_pos, d_vel, d_prs, d_pt),
+                                  (d_pos_s, d_vel_s, d_prs_s, d_pt_s); particle_types = d_pt)
+            else
+                update_cell_list!(cl, d_pos, kernel.H⁻¹, (d_pos, d_vel, d_prs, d_pt),
+                                  (d_pos_s, d_vel_s, d_prs_s, d_pt_s))
+            end
+            d_pos, d_vel, d_prs, d_pt = d_pos_s, d_vel_s, d_prs_s, d_pt_s
+
+            ws = PPEWorkspace{T}(n)
+            dt = T(0.01)
+            wcs = part ? cl.WallCellStart : nothing
+            wrm = (part && use_mask && !isempty(cl.WallRowMask)) ? cl.WallRowMask : nothing
+            nfd = part ? cl.n_fluid_dev : nothing
+            nfh = part ? Int(Array(cl.n_fluid_dev)[1]) : -1
+
+            launch_ppe_rhs!(ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                kernel_gradient_renormalization = false, WallCellStart = wcs, WallRowMask = wrm,
+                n_fluid_dev = nfd, n_fluid = nfh, fastmath = false)
+            b_raw = Array(ws.b)
+            launch_ppe_rhs!(ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                kernel_gradient_renormalization = true, WallCellStart = wcs, WallRowMask = wrm,
+                n_fluid_dev = nfd, n_fluid = nfh, fastmath = false)
+            b_ren = Array(ws.b)
+
+            h_pt = Array(d_pt)
+            fidx = findall(==(Fluid), h_pt)
+            widx = findall(==(Fixed), h_pt)
+            expected_rhs = -Float64(consts.ρ₀ / dt) * true_div
+            err_div_raw = maximum(abs.(Float64.(b_raw[fidx]) .- expected_rhs)) / abs(expected_rhs)
+            err_div_ren = maximum(abs.(Float64.(b_ren[fidx]) .- expected_rhs)) / abs(expected_rhs)
+            tol = T === Float32 ? 1e-5 : 1e-12
+            @test err_div_raw > 0.05
+            @test err_div_ren < tol
+
+            d_ap_raw = CUDA.zeros(SVector{D, T}, n)
+            d_ap_ren = CUDA.zeros(SVector{D, T}, n)
+            launch_ppe_project!(d_ap_raw, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                pressure_gradient = :difference, boundary_pressure_bc = :adami, boundary_forces = true,
+                kernel_gradient_renormalization = false, WallCellStart = wcs, WallRowMask = wrm,
+                n_fluid_dev = nfd, n_fluid = nfh, fastmath = false)
+            launch_ppe_project!(d_ap_ren, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                pressure_gradient = :difference, boundary_pressure_bc = :adami, boundary_forces = true,
+                kernel_gradient_renormalization = true, WallCellStart = wcs, WallRowMask = wrm,
+                n_fluid_dev = nfd, n_fluid = nfh, fastmath = false)
+            ap_raw = Array(d_ap_raw); ap_ren = Array(d_ap_ren)
+            err_p_raw = maximum(norm(SVector{D, Float64}(ap_raw[k]) - expected_ap) for k in fidx) / norm(expected_ap)
+            err_p_ren = maximum(norm(SVector{D, Float64}(ap_ren[k]) - expected_ap) for k in fidx) / norm(expected_ap)
+            @test err_p_raw > 0.05
+            @test err_p_ren < tol
+
+            # Wall/body surface pressure force must NOT be rescaled by half-space Bᵢ
+            @test ap_ren[widx] == ap_raw[widx]
+        end
+
+        # 2. Pure divergence-free wall shear v = (γ y, 0) on disordered particles + truncated
+        #    free-surface linear pressure + ill-conditioned fallback (Lᵢ = I) & validation
+        let
+            T = Float64
+            rng = MersenneTwister(2026)
+            dx = 0.05; h = 1.5 * dx
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(2; dx = dx, ρ₀ = 1000.0, c₀ = 10.0)
+            pos = SVector{2, T}[]; vel = SVector{2, T}[]; prs = T[]; ptype = ParticleType[]
+            # Open top (truncated support at y = 8*dx) + walls on bottom/sides
+            for j in -3:8, i in -3:11
+                is_fl = (0 <= i <= 8) && (0 <= j <= 8)
+                jit = is_fl ? SVector{2, T}(0.2 * (2 * rand(rng) - 1) * dx, 0.2 * (2 * rand(rng) - 1) * dx) : zero(SVector{2, T})
+                x = SVector{2, T}(i * dx, j * dx) + jit
+                push!(pos, x)
+                push!(vel, SVector{2, T}(3.0 * x[2], 0.0)) # pure Couette shear: exact div(v) = 0
+                push!(prs, 1000.0 * 9.81 * (0.45 - x[2]))  # exact hydrostatic linear pressure
+                push!(ptype, is_fl ? Fluid : Fixed)
+            end
+            # Add an isolated splash droplet (Bᵢ = 0 -> λ_min = 0 -> must safely fall back to Lᵢ = I)
+            droplet_pos = SVector{2, T}(0.2, 2.0)
+            push!(pos, droplet_pos); push!(vel, SVector{2, T}(1.0, -2.0)); push!(prs, 0.0); push!(ptype, Fluid)
+
+            n = length(pos)
+            d_pos = CuArray(pos); d_vel = CuArray(vel); d_prs = CuArray(prs); d_pt = CuArray(ptype)
+            d_pos_s = similar(d_pos); d_vel_s = similar(d_vel); d_prs_s = similar(d_prs); d_pt_s = similar(d_pt)
+            cl = CellListWorkspace{2, T}(n)
+            update_cell_list!(cl, d_pos, kernel.H⁻¹, (d_pos, d_vel, d_prs, d_pt), (d_pos_s, d_vel_s, d_prs_s, d_pt_s))
+            d_pos, d_vel, d_prs, d_pt = d_pos_s, d_vel_s, d_prs_s, d_pt_s
+            ws = PPEWorkspace{T}(n)
+            dt = 0.01
+
+            launch_ppe_rhs!(ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                kernel_gradient_renormalization = false, fastmath = false)
+            b_raw = Array(ws.b)
+            launch_ppe_rhs!(ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                kernel_gradient_renormalization = true, fastmath = false)
+            b_ren = Array(ws.b)
+            # High min_eigenvalue forces fallback Lᵢ = I everywhere -> exact match to unrenormalized
+            launch_ppe_rhs!(ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                kernel_gradient_renormalization = true, renormalization_min_eigenvalue = 10.0, fastmath = false)
+            b_fb = Array(ws.b)
+
+            h_pos = Array(d_pos); h_pt = Array(d_pt)
+            bulk_fl = [k for k in eachindex(h_pt) if h_pt[k] == Fluid && h_pos[k][2] < 1.0]
+            drop_k = only(findall(k -> h_pt[k] == Fluid && h_pos[k][2] > 1.5, eachindex(h_pt)))
+            @test maximum(abs.(b_raw[bulk_fl])) > 1e3 # raw shear produces large spurious RHS
+            @test maximum(abs.(b_ren[bulk_fl])) < 1e-8 # Bonet-Lok eliminates shear-to-divergence coupling
+            @test b_ren[drop_k] == 0.0 && isfinite(b_ren[drop_k])
+            @test maximum(abs.(b_fb[bulk_fl] .- b_raw[bulk_fl])) < 1e-10
+
+            # Truncated top free-surface layer still recovers exact hydrostatic -∇p/ρ₀ = (0, +9.81)
+            d_ap_raw = CUDA.zeros(SVector{2, T}, n)
+            d_ap_ren = CUDA.zeros(SVector{2, T}, n)
+            d_ap_fb  = CUDA.zeros(SVector{2, T}, n)
+            launch_ppe_project!(d_ap_raw, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                pressure_gradient = :difference, boundary_pressure_bc = :adami,
+                kernel_gradient_renormalization = false, fastmath = false)
+            launch_ppe_project!(d_ap_ren, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                pressure_gradient = :difference, boundary_pressure_bc = :adami,
+                kernel_gradient_renormalization = true, fastmath = false)
+            launch_ppe_project!(d_ap_fb, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                pressure_gradient = :difference, boundary_pressure_bc = :adami,
+                kernel_gradient_renormalization = true, renormalization_min_eigenvalue = 10.0, fastmath = false)
+            ap_raw = Array(d_ap_raw); ap_ren = Array(d_ap_ren); ap_fb = Array(d_ap_fb)
+            top_fl = [k for k in bulk_fl if h_pos[k][2] > 6.5 * dx]
+            @test !isempty(top_fl)
+            @test maximum(norm(ap_raw[k] - SVector(0.0, 9.81)) for k in top_fl) > 1.0 # severely truncated
+            @test maximum(norm(ap_ren[k] - SVector(0.0, 9.81)) for k in bulk_fl) < 1e-11 # exact even at truncated top!
+            @test ap_ren[drop_k] == zero(SVector{2, T})
+            @test ap_fb == ap_raw
+
+            # Validation rejects non-positive / non-finite renormalization_min_eigenvalue
+            for bad_eig in (0.0, -0.1, NaN, Inf)
+                @test_throws ArgumentError launch_ppe_rhs!(
+                    ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀, dt;
+                    kernel_gradient_renormalization = true, renormalization_min_eigenvalue = bad_eig)
+                @test_throws ArgumentError launch_ppe_project!(
+                    d_ap_ren, d_prs, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, consts.m₀, consts.ρ₀;
+                    kernel_gradient_renormalization = true, renormalization_min_eigenvalue = bad_eig)
+                @test_throws ArgumentError solve_ppe!(
+                    d_prs, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+                    kernel_gradient_renormalization = true, renormalization_min_eigenvalue = bad_eig)
+            end
+        end
+
+        # 3. End-to-end RunSimulation integration: 2D hydrostatic free-surface tank &
+        #    3D closed box with GPUSphericalRowClip + GPUCellSubdivision = 2 + Renorm
+        let
+            # 2D hydrostatic free-surface tank with :difference + :adami + Bonet-Lok renorm
+            dx = 0.05; h = 1.5 * dx; nx = 10; ny = 8
+            walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]
+            for j in -3:(ny + 2), i in -3:(nx + 2)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
+            dir = mktempdir()
+            scheme = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 150, free_surface = true,
+                pressure_gradient = :difference, boundary_pressure_bc = :adami,
+                kernel_gradient_renormalization = true, renormalization_min_eigenvalue = 0.25,
+                shifting_strength = 0.2, fixed_dt = 0.005,
+            )
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_bl_hydro", SaveLocation = dir,
+                SimulationTime = 0.025, OutputTimes = 0.025,
+                OutputVariables = ["Pressure", "Velocity", "Type"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true, TimeSteppingMode = scheme,
+            )
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            sp = AllocateDataStructures(geoms, meta)
+            logger = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = scheme,
+                    )
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            @test res.final_state.complete
+            fl = findall(==(Fluid), sp.Type)
+            @test all(isfinite, sp.Pressure[fl])
+            @test all(v -> all(isfinite, v), sp.Velocity[fl])
+            p_bot = mean(sp.Pressure[k] for k in fl if sp.Position[k][2] < 2 * dx)
+            p_top = mean(sp.Pressure[k] for k in fl if sp.Position[k][2] > (ny - 1.5) * dx)
+            @test p_bot > 2000.0f0 && p_bot > p_top
+            @test maximum(norm, sp.Velocity[fl]) < 0.25f0
+        end
+
+        let
+            # 3D closed box with GPUCellSubdivision = 2 + GPUSphericalRowClip = true + Renorm
+            dx = 0.1; h = 1.5 * dx; nx = 6
+            walls = SVector{3, Float64}[]; fluid = SVector{3, Float64}[]
+            for k in -2:(nx + 1), j in -2:(nx + 1), i in -2:(nx + 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx, (k + 0.5) * dx)
+                if 0 <= i < nx && 0 <= j < nx && 0 <= k < nx
+                    push!(fluid, p)
+                else
+                    push!(walls, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{3, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{3, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
+            dir = mktempdir()
+            scheme = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 100,
+                pressure_gradient = :difference, boundary_pressure_bc = :adami,
+                kernel_gradient_renormalization = true,
+                preconditioner = :multigrid, fixed_dt = 0.005,
+            )
+            meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_bl_3d", SaveLocation = dir,
+                SimulationTime = 0.015, OutputTimes = 0.015,
+                OutputVariables = ["Pressure", "Velocity", "Type"],
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true, GPUCellSubdivision = 2,
+                GPUSphericalRowClip = true, GPUPartitionedCellList = true,
+                TimeSteppingMode = scheme,
+            )
+            consts = SimulationConstants{Float32}(3; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(h))
+            sp = AllocateDataStructures(geoms, meta)
+            logger = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = scheme,
+                    )
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            @test res.final_state.complete
+            fl = findall(==(Fluid), sp.Type)
+            @test all(isfinite, sp.Pressure[fl])
+            @test all(v -> all(isfinite, v), sp.Velocity[fl])
+            p_bot = mean(sp.Pressure[k] for k in fl if sp.Position[k][3] < 1.5 * dx)
+            p_top = mean(sp.Pressure[k] for k in fl if sp.Position[k][3] > (nx - 1.5) * dx)
+            @test p_bot > p_top + 1000.0f0
+        end
+    end
 end
 
