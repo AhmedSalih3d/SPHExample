@@ -1,4 +1,4 @@
-# SPHERIC Test 22: 2D Taylor-Green vortex for Weakly-Compressible SPH schemes
+# 2D Taylor-Green vortex with I-SPH or SPHERIC Test 22 WCSPH (SPH_ISPH=false)
 # (Antuono & Marrone, Studies in Applied Mathematics, 2024).
 # Requires an NVIDIA GPU with CUDA.
 #
@@ -19,7 +19,9 @@ let
     Ma = 0.1                       # Mach number U₀ / c₀ (ε = Ma²)
     N = 100                        # Particles per side on [0, 1]² (dx = 1 / N)
     duration = 1.5                 # Physical simulation time [s] (t* = t U₀ / L)
-    weakly_compressible_ic = true  # true: Antuono & Marrone O(ε) WC IC; false: classic incompressible TG IC
+    use_isph = parse(Bool, get(ENV, "SPH_ISPH", "true"))
+    weakly_compressible_ic = !use_isph
+    stepping = use_isph ? ISPHTimeStepping(pressure_gradient = :difference) : RK4TimeStepping()
     lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
     relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
     open_paraview = get(ENV, "TGV_OPEN_PARAVIEW", "true") == "true" # Open animated vortex + analytical KE & center-pressure charts in ParaView
@@ -190,8 +192,8 @@ let
     densities = FloatType[]
     for pos in positions
         vel, p_init = tg_state(pos[1] / L, pos[2] / L, 0.0)
-        # Invert gamma-7 Tait EOS so initial GPU pressure matches p_init exactly.
-        rho_init = ρ0 * (1.0 + 7.0 * p_init / (ρ0 * c0^2))^(1.0 / 7.0)
+        # Only WCSPH encodes pressure through the inverse Tait EOS.
+        rho_init = use_isph ? ρ0 : ρ0 * (1.0 + 7.0 * p_init / (ρ0 * c0^2))^(1.0 / 7.0)
         push!(velocities, SVector{2, FloatType}(vel[1], vel[2]))
         push!(densities, FloatType(rho_init))
     end
@@ -205,9 +207,10 @@ let
 
     re_tag = isfinite(Re) ? "Re$(round(Int, Re))" : "inviscid"
     ic_tag = weakly_compressible_ic ? "WC" : "incomp"
-    # Stronger Sun et al. (2019) consistent ALE shifting keeps nearest-neighbor
-    # spacing isotropic across the hyperbolic stagnation points (no free surfaces).
-    ShiftingMode = typeof(ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false))
+    run_tag = use_isph ? "$(re_tag)_N$(N)_ISPH" : "$(re_tag)_Ma$(Ma)_N$(N)_$(ic_tag)"
+    title = use_isph ? "Taylor-Green I-SPH ($(re_tag), N=$(N))" : "SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC)"
+    # I-SPH applies its own shift after projection.
+    ShiftingMode = use_isph ? NoShifting : typeof(ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false))
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -217,20 +220,22 @@ let
         StoreLog,
     }(
         SimulationName = "TaylorGreenVortex",
-        SaveLocation = joinpath(@__DIR__, "runs", "$(re_tag)_Ma$(Ma)_N$(N)_$(ic_tag)"),
+        SaveLocation = joinpath(@__DIR__, "runs", run_tag),
+        TimeSteppingMode = stepping,
+        GPUPreloadInteractionTypes = false,
         SimulationTime = duration,
         OutputTimes = 0.005,
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
         GPUDoublePosition = true,
-        GPUTensileInstabilityControl = true,
+        GPUTensileInstabilityControl = !use_isph,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
     )
 
     SimViscosity = isfinite(Re) ? Laminar(ν₀ = ν) : ZeroViscosity()
-    SimDensityDiffusion = AntuonoDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(
         pressure_probes = [MeasurementProbe("center", (0.5 * L, 0.5 * L))],
     )
@@ -240,6 +245,11 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    if use_isph
+        for (i, pos) in enumerate(positions)
+            SimParticles.Pressure[i] = last(tg_state(pos[1] / L, pos[2] / L, 0.0))
+        end
+    end
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
@@ -252,7 +262,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = RK4TimeStepping(),
+            SimTimeStepping = stepping,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,
         )
@@ -266,7 +276,7 @@ let
     # Compare mean kinetic energy and domain-center pressure against SPHERIC Test 22 analytical curves.
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;
         color_variable = "Velocity", velocity_range = (0.0, U0),
-        run_annotation = "SPHERIC Test 22 | $(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC")
+        run_annotation = title)
 
     times, ke_sim, p_center_sim = h5open(joinpath(SimMetaData.SaveLocation, "TaylorGreenVortex.vtkhdf"), "r") do file
         pgrp = file["VTKHDF/Particles"]
@@ -274,15 +284,20 @@ let
         offs = read(pgrp["Steps/PointOffsets"])
         cnts = read(pgrp["NumberOfPoints"])
         kes = Float64[]
+        offsets = zeros(length(ts))
         for f in eachindex(ts)
             cols = offs[f] + 1 : offs[f] + cnts[f]
             vel = pgrp["PointData/Velocity"][:, cols]
             ek = 0.5 * sum(abs2, vel) / cnts[f]
             push!(kes, ek)
+            # Periodic PPE pressure is defined up to a constant. Match the zero-mean reference.
+            if use_isph
+                offsets[f] = sum(Float64, pgrp["PointData/Pressure"][cols]) / cnts[f]
+            end
         end
         mgrp = file["VTKHDF/PressureProbes"]
         p_probe = vec(Float64.(read(mgrp["PointData/Pressure"])))
-        ts, kes, p_probe
+        ts, kes, p_probe .- offsets
     end
 
     ke_exact = Float64[]
@@ -300,7 +315,7 @@ let
 
     CSV.write(joinpath(SimMetaData.SaveLocation, "taylor_green_comparison.csv"), (;
         time = times,
-        acoustic_time = times .* (c0 / L),
+        (use_isph ? (;) : (; acoustic_time = times .* (c0 / L)))...,
         ke_sim = ke_sim,
         ke_exact = ke_exact,
         p_center_sim = p_center_sim ./ (ρ0 * U0^2),
@@ -309,12 +324,13 @@ let
     ))
     CSV.write(joinpath(SimMetaData.SaveLocation, "ke_sim.csv"), (; time_s = times, ke_sim = ke_sim))
     CSV.write(joinpath(SimMetaData.SaveLocation, "ke_exact.csv"), (; time_s = times, ke_exact = ke_exact))
-    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_sim.csv"), (; acoustic_time = times .* (c0 / L), p_center_sim = p_center_sim ./ (ρ0 * U0^2)))
-    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_exact.csv"), (; acoustic_time = times .* (c0 / L), p_center_exact = p_center_exact))
+    pressure_time = use_isph ? (; time_s = times) : (; acoustic_time = times .* (c0 / L))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_sim.csv"), (; pressure_time..., p_center_sim = p_center_sim ./ (ρ0 * U0^2)))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_exact.csv"), (; pressure_time..., p_center_exact))
 
     ke_rmse = sqrt(sum(abs2, ke_sim .- ke_exact) / length(times))
     p_rmse = sqrt(sum(abs2, p_rel_err) / length(times))
-    println("\n=== SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC) ===")
+    println("\n=== $title ===")
     println("  KE(0) = $(round(ke_sim[1]; digits=5)) (exact $(round(ke_exact[1]; digits=5))), KE(end) = $(round(ke_sim[end]; digits=5)) (exact $(round(ke_exact[end]; digits=5)))")
     println("  KE RMSE = $(round(ke_rmse; digits=6)) m²/s², Center pressure RMSE = $(round(p_rmse; digits=5)) (max |ε_p| = $(round(maximum(abs, p_rel_err); digits=5)))")
 
@@ -329,7 +345,8 @@ args = SimpleNamespace(
     results=Path($(py_path(SimMetaData.SaveLocation))),
     output=Path($(py_path(SimMetaData.SaveLocation))),
     simulation_state=Path($(py_path(joinpath(SimMetaData.SaveLocation, "TaylorGreenVortex_SingleVTKHDFStateFile.py")))),
-    title=$(repr("SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC)")),
+    title=$(repr(title)),
+    isph=$(use_isph ? "True" : "False"),
     dx=$dx,
 )
 runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_taylor_green.py"))))["make_tg_plot"](args)

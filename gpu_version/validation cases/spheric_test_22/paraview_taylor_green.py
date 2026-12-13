@@ -28,14 +28,14 @@ from paraview.simple import (
 )
 
 
-def _ensure_two_col_csvs(results: Path):
+def _ensure_two_col_csvs(results: Path, pressure_time):
     """Split legacy combined taylor_green_comparison.csv into 2-column CSVs if needed."""
     combined = results / "taylor_green_comparison.csv"
     specs = (
         ("ke_sim.csv", "time_s", "time", "ke_sim"),
         ("ke_exact.csv", "time_s", "time", "ke_exact"),
-        ("p_center_sim.csv", "acoustic_time", "acoustic_time", "p_center_sim"),
-        ("p_center_exact.csv", "acoustic_time", "acoustic_time", "p_center_exact"),
+        ("p_center_sim.csv", *pressure_time, "p_center_sim"),
+        ("p_center_exact.csv", *pressure_time, "p_center_exact"),
     )
     if not combined.is_file():
         return
@@ -65,7 +65,10 @@ def make_tg_plot(args):
     results = Path(args.results)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    _ensure_two_col_csvs(results)
+    isph = getattr(args, "isph", False)
+    pressure_time = ("time_s", "time") if isph else ("acoustic_time", "acoustic_time")
+    reference = "Analytical (incompressible)" if isph else "Analytical (Antuono & Marrone, 2024)"
+    _ensure_two_col_csvs(results, pressure_time)
 
     sim_state = Path(args.simulation_state)
     particle_view = None
@@ -129,16 +132,16 @@ def make_tg_plot(args):
     ke_chart.ShowLeftAxisGrid = 1
     ke_chart.ShowLegend = 1
     add_curve(ke_chart, "ke_sim.csv", "ke_sim", "time_s", "ke_sim", "SPHExampleGPU", (0.12, 0.47, 0.71), "1")
-    add_curve(ke_chart, "ke_exact.csv", "ke_exact", "time_s", "ke_exact", "Analytical (Antuono & Marrone, 2024)", (0.10, 0.10, 0.10), "2")
+    add_curve(ke_chart, "ke_exact.csv", "ke_exact", "time_s", "ke_exact", reference, (0.10, 0.10, 0.10), "2")
 
     p_chart.ChartTitle = "Center pressure p(0.5L, 0.5L) / (ρ₀ U₀²)"
-    p_chart.BottomAxisTitle = "Acoustic time t c₀ / L"
+    p_chart.BottomAxisTitle = "Time t (s)" if isph else "Acoustic time t c₀ / L"
     p_chart.LeftAxisTitle = "Dimensionless pressure p*"
     p_chart.ShowBottomAxisGrid = 1
     p_chart.ShowLeftAxisGrid = 1
     p_chart.ShowLegend = 1
-    add_curve(p_chart, "p_center_sim.csv", "p_center_sim", "acoustic_time", "p_center_sim", "SPHExampleGPU", (0.12, 0.47, 0.71), "1")
-    add_curve(p_chart, "p_center_exact.csv", "p_center_exact", "acoustic_time", "p_center_exact", "Analytical (Antuono & Marrone, 2024)", (0.10, 0.10, 0.10), "2")
+    add_curve(p_chart, "p_center_sim.csv", "p_center_sim", pressure_time[0], "p_center_sim", "SPHExampleGPU", (0.12, 0.47, 0.71), "1")
+    add_curve(p_chart, "p_center_exact.csv", "p_center_exact", pressure_time[0], "p_center_exact", reference, (0.10, 0.10, 0.10), "2")
 
     is_headless = "pvpython" in Path(sys.executable).name.lower()
     if is_headless:
