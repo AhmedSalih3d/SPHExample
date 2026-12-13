@@ -1033,7 +1033,8 @@ function isph_viscous_kernel!(
     open_cfg,
     per,
     ::Val{TargetMode} = Val(0), # 0=all (unpartitioned), 1=fluid-only (partitioned), 2=wall-only (partitioned)
-) where {D, T, TP, TargetMode}
+    ::Val{SphClip} = Val(false),
+) where {D, T, TP, TargetMode, SphClip}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_tot = Int32(length(Position))
@@ -1069,6 +1070,9 @@ function isph_viscous_kernel!(
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
+    inv_s = bin_scale(grid, Hinv_p)
+    use_clip = SphClip && (D == 3) && (per === nothing)
+    s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     use_sps = visc isa LaminarSPS && length(nu_sps) == length(Position)
     nu_i = (use_sps && is_fluid) ? (@inbounds nu_sps[i]) : zero(T)
     nx = grid.dims[1]
@@ -1082,12 +1086,23 @@ function isph_viscous_kernel!(
         ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, Hinv_p)
+        cg = cell_coords(xq, inv_s)
+        c = linear_cell(grid, cg)
+        rel = use_clip ? SVector{D, T}(xq - cell_anchor(cg, s, TP)) : zero(SVector{D, T})
+        rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
+            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
-                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                rowoff = (dy + zoff) * nx
+                if use_clip
+                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo > dx_hi && continue
+                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                else
+                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                end
                 Partitioned || (jlo = max(jlo, fz_start))
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
@@ -1118,7 +1133,14 @@ function isph_viscous_kernel!(
                     bit = Int32(trailing_zeros(wmask))
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
-                    wlo, whi = row_range(grid, WallStart, c, row)
+                    if use_clip
+                        r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
+                    else
+                        wlo, whi = row_range(grid, WallStart, c, row)
+                    end
                     wlo = max(wlo, wfz)
                     for j in wlo:whi
                         ptj = Int32(ParticleType[j])
@@ -1135,9 +1157,17 @@ function isph_viscous_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
+                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
-                        wlo, whi = row_range(grid, WallStart, c, (dy + zoff) * nx)
+                        rowoff = (dy + zoff) * nx
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
+                        else
+                            wlo, whi = row_range(grid, WallStart, c, rowoff)
+                        end
                         wlo = max(wlo, wfz)
                         for j in wlo:whi
                             ptj = Int32(ParticleType[j])
@@ -1988,7 +2018,8 @@ end
     per,
     ::Val{Partitioned},
     ::Val{SphClip},
-) where {D, T, TP, R, Rx, Partitioned, SphClip}
+    ::Val{SkipDirNeighbor} = Val(false),
+) where {D, T, TP, R, Rx, Partitioned, SphClip, SkipDirNeighbor}
     @inbounds begin
         if use_dir && free_surface[i] != UInt8(0)
             return x[i]
@@ -2057,7 +2088,7 @@ end
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
                         w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
-                        pj = (use_dir && free_surface[j] != UInt8(0)) ? zero(T) : x[j]
+                        pj = (!SkipDirNeighbor && use_dir && free_surface[j] != UInt8(0)) ? zero(T) : x[j]
                         acc += w * (pi - pj)
                     end
                 end
@@ -2162,7 +2193,7 @@ function ppe_apply_dot_kernel!(
             yi = _ppe_apply_at(
                 i, x, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
                 grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
-                Val(Partitioned), Val(SphClip),
+                Val(Partitioned), Val(SphClip), Val(true),
             )
             y[i] = yi
             contrib = Float64(x[i]) * Float64(yi)
@@ -3948,7 +3979,8 @@ function isph_shift_kernel!(
     wall_normal_proj::Bool,
     open_cfg,
     per,
-) where {D, T, TP}
+    ::Val{SphClip} = Val(false),
+) where {D, T, TP, SphClip}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
@@ -3972,6 +4004,9 @@ function isph_shift_kernel!(
     vi = do_vel ? (@inbounds Velocity[i]) : zero(SVector{D, T})
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
+    inv_s = bin_scale(grid, Hinv_p)
+    use_clip = SphClip && (D == 3) && (per === nothing)
+    s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -3988,12 +4023,23 @@ function isph_shift_kernel!(
         ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, Hinv_p)
+        cg = cell_coords(xq, inv_s)
+        c = linear_cell(grid, cg)
+        rel = use_clip ? SVector{D, T}(xq - cell_anchor(cg, s, TP)) : zero(SVector{D, T})
+        rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
+            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
-                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                rowoff = (dy + zoff) * nx
+                if use_clip
+                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo > dx_hi && continue
+                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                else
+                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                end
                 Partitioned || (jlo = max(jlo, fz_start))
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
@@ -4002,20 +4048,39 @@ function isph_shift_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
-                    q = sqrt(d2) * SimKernel.h⁻¹
-                    g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
-                    gradC += g_vol
-                    if !Partitioned && wall_normal_proj && ptj != Int32(Fluid)
-                        wall_dir += g_vol
-                        if d2 < d2_wall_min
-                            d2_wall_min = d2
-                            xij_wall_min = xij
+                    dij = sqrt(d2)
+                    q = dij * SimKernel.h⁻¹
+                    if has_radial_gradient(SimKernel)
+                        w_g = vol0 * radial_gradient_factor(SimKernel, q, dij)
+                        g_vol = w_g * xij
+                        gradC += g_vol
+                        if !Partitioned && wall_normal_proj && ptj != Int32(Fluid)
+                            wall_dir += g_vol
+                            if d2 < d2_wall_min
+                                d2_wall_min = d2
+                                xij_wall_min = xij
+                            end
                         end
-                    end
-                    if do_vel
-                        B = _accum_sym_b(B, xij, g_vol)
-                        dv = Velocity[j] - vi
-                        G += dv * g_vol'
+                        if do_vel
+                            B = _accum_sym_b_radial(B, xij, -w_g)
+                            dv = Velocity[j] - vi
+                            G += dv * g_vol'
+                        end
+                    else
+                        g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
+                        gradC += g_vol
+                        if !Partitioned && wall_normal_proj && ptj != Int32(Fluid)
+                            wall_dir += g_vol
+                            if d2 < d2_wall_min
+                                d2_wall_min = d2
+                                xij_wall_min = xij
+                            end
+                        end
+                        if do_vel
+                            B = _accum_sym_b(B, xij, g_vol)
+                            dv = Velocity[j] - vi
+                            G += dv * g_vol'
+                        end
                     end
                 end
             end
@@ -4030,42 +4095,39 @@ function isph_shift_kernel!(
                     bit = Int32(trailing_zeros(wmask))
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
-                    wlo, whi = row_range(grid, WallStart, c, row)
+                    if use_clip
+                        r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
+                    else
+                        wlo, whi = row_range(grid, WallStart, c, row)
+                    end
                     wlo = max(wlo, wfz)
                     for j in wlo:whi
                         Int32(ParticleType[j]) == Int32(Frozen) && continue
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        q = sqrt(d2) * SimKernel.h⁻¹
-                        g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
-                        gradC += g_vol
-                        if wall_normal_proj
-                            wall_dir += g_vol
-                            if d2 < d2_wall_min
-                                d2_wall_min = d2
-                                xij_wall_min = xij
+                        dij = sqrt(d2)
+                        q = dij * SimKernel.h⁻¹
+                        if has_radial_gradient(SimKernel)
+                            w_g = vol0 * radial_gradient_factor(SimKernel, q, dij)
+                            g_vol = w_g * xij
+                            gradC += g_vol
+                            if wall_normal_proj
+                                wall_dir += g_vol
+                                if d2 < d2_wall_min
+                                    d2_wall_min = d2
+                                    xij_wall_min = xij
+                                end
                             end
-                        end
-                        if do_vel
-                            B = _accum_sym_b(B, xij, g_vol)
-                            dv = Velocity[j] - vi
-                            G += dv * g_vol'
-                        end
-                    end
-                end
-            else
-                for dz in dz_lo:dz_hi
-                    zoff = dz * ny
-                    for dy in Int32(-R):Int32(R)
-                        wlo, whi = row_range(grid, WallStart, c, (dy + zoff) * nx)
-                        wlo = max(wlo, wfz)
-                        for j in wlo:whi
-                            Int32(ParticleType[j]) == Int32(Frozen) && continue
-                            xij = SVector{D, T}(xq - Position[j])
-                            d2 = sum(abs2, xij)
-                            (zero(T) < d2 < SimKernel.H²) || continue
-                            q = sqrt(d2) * SimKernel.h⁻¹
+                            if do_vel
+                                B = _accum_sym_b_radial(B, xij, -w_g)
+                                dv = Velocity[j] - vi
+                                G += dv * g_vol'
+                            end
+                        else
                             g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
                             gradC += g_vol
                             if wall_normal_proj
@@ -4079,6 +4141,62 @@ function isph_shift_kernel!(
                                 B = _accum_sym_b(B, xij, g_vol)
                                 dv = Velocity[j] - vi
                                 G += dv * g_vol'
+                            end
+                        end
+                    end
+                end
+            else
+                for dz in dz_lo:dz_hi
+                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                    zoff = dz * ny
+                    for dy in Int32(-R):Int32(R)
+                        rowoff = (dy + zoff) * nx
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
+                        else
+                            wlo, whi = row_range(grid, WallStart, c, rowoff)
+                        end
+                        wlo = max(wlo, wfz)
+                        for j in wlo:whi
+                            Int32(ParticleType[j]) == Int32(Frozen) && continue
+                            xij = SVector{D, T}(xq - Position[j])
+                            d2 = sum(abs2, xij)
+                            (zero(T) < d2 < SimKernel.H²) || continue
+                            dij = sqrt(d2)
+                            q = dij * SimKernel.h⁻¹
+                            if has_radial_gradient(SimKernel)
+                                w_g = vol0 * radial_gradient_factor(SimKernel, q, dij)
+                                g_vol = w_g * xij
+                                gradC += g_vol
+                                if wall_normal_proj
+                                    wall_dir += g_vol
+                                    if d2 < d2_wall_min
+                                        d2_wall_min = d2
+                                        xij_wall_min = xij
+                                    end
+                                end
+                                if do_vel
+                                    B = _accum_sym_b_radial(B, xij, -w_g)
+                                    dv = Velocity[j] - vi
+                                    G += dv * g_vol'
+                                end
+                            else
+                                g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
+                                gradC += g_vol
+                                if wall_normal_proj
+                                    wall_dir += g_vol
+                                    if d2 < d2_wall_min
+                                        d2_wall_min = d2
+                                        xij_wall_min = xij
+                                    end
+                                end
+                                if do_vel
+                                    B = _accum_sym_b(B, xij, g_vol)
+                                    dv = Velocity[j] - vi
+                                    G += dv * g_vol'
+                                end
                             end
                         end
                     end
@@ -4632,6 +4750,7 @@ function launch_isph_viscous!(
     periodicity = nothing,
     WallCellStart = nothing, WallRowMask = nothing, n_fluid_dev = nothing, n_fluid::Int = -1,
     has_active_walls::Bool = true,
+    sph_clip::Bool = false,
     fastmath::Bool = true, always_inline::Bool = true,
     boundary_mode::MDBCMode = NoMDBC(),
     boundary_data = nothing,
@@ -4693,13 +4812,14 @@ function launch_isph_viscous!(
         )
     end
     grav = _gravity_vec(Val(D), T, T(SimConstants.g))
+    clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
     if partitioned
         if fluid_blocks > 0
             @cuda always_inline=always_inline fastmath=fm threads=threads blocks=fluid_blocks isph_viscous_kernel!(
                 Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                 WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
                 ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
-                grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(1),
+                grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(1), clip_val,
             )
         end
         if has_active_walls || boundary_forces
@@ -4709,7 +4829,7 @@ function launch_isph_viscous!(
                     Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                     WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
                     ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
-                    grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(2),
+                    grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(2), clip_val,
                 )
             end
         end
@@ -4718,7 +4838,7 @@ function launch_isph_viscous!(
             Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
             nothing, nothing, nothing, grid, SimKernel, visc,
             ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
-            grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(0),
+            grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(0), clip_val,
         )
     end
     return nothing
@@ -5066,6 +5186,7 @@ function launch_isph_shift!(
     WallRowMask = nothing,
     n_fluid_dev = nothing,
     n_fluid::Int = -1,
+    sph_clip::Bool = false,
     fastmath::Bool = true,
     always_inline::Bool = true,
     threads::Int = 128,
@@ -5081,12 +5202,13 @@ function launch_isph_shift!(
     vel_arg = (velocity_correction && Velocity !== nothing) ? Velocity : nothing
     vshift_arg = vel_arg === nothing ? nothing : (VelShift === nothing ? similar(Velocity) : VelShift)
     fm = _use_fastmath(fastmath, T)
+    clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
     @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks isph_shift_kernel!(
         Shift, vshift_arg, ws.free_surface, Position, vel_arg, ParticleType, GroupMarker, CellStart,
         partitioned ? WallCellStart : nothing, partitioned ? WallRowMask : nothing,
         partitioned ? n_fluid_dev : nothing, grid,
         SimKernel, m0, rho0, dx_nom, shift_coeff, max_shift, free_surface, wall_normal_projection,
-        open_cfg, periodicity,
+        open_cfg, periodicity, clip_val,
     )
     @cuda threads=threads blocks=blocks isph_apply_shift_kernel!(
         Position, vel_arg, Shift, vshift_arg, ParticleType, GroupMarker,
@@ -5111,6 +5233,7 @@ function launch_isph_shift!(
     WallRowMask = nothing,
     n_fluid_dev = nothing,
     n_fluid::Int = -1,
+    sph_clip::Bool = false,
     fastmath::Bool = true,
     always_inline::Bool = true,
     threads::Int = 128,
@@ -5119,7 +5242,7 @@ function launch_isph_shift!(
         Shift, VelShift, ws, Position, Velocity, ParticleType, CellStart, grid,
         SimKernel, m0, rho0, shift_coeff, max_shift;
         free_surface, velocity_correction, wall_normal_projection, GroupMarker, open_boundary,
-        periodicity, WallCellStart, WallRowMask, n_fluid_dev, n_fluid, fastmath, always_inline, threads,
+        periodicity, WallCellStart, WallRowMask, n_fluid_dev, n_fluid, sph_clip, fastmath, always_inline, threads,
     )
 end
 
