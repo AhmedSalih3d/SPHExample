@@ -155,7 +155,7 @@ function run_periodicity_2d(;
             SimKernel = SimKernel,
             SimLogger = SimLogger,
             SimTimeStepping = ISPHTimeStepping(
-                rtol = 1e-2, maxiter = 50, pcg_check_every = 5,
+                rtol = 1e-2, maxiter = 50, pcg_check_every = 10,
                 free_surface = true, free_surface_detection = :geometric,
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
