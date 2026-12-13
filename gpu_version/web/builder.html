@@ -40,6 +40,7 @@
         <button id="btnExportJl" class="btn" title="Generate runnable Julia validation-case script">
           <span>&lt;/&gt; Export .jl</span>
         </button>
+        <button id="btnCancelSimulation" class="btn" style="display:none" title="Stop after the current output interval">Cancel simulation</button>
         <button id="btnRunLive" class="btn btn-run" title="Launch simulation on NVIDIA GPU in LiveViewer">
           <span>▶ Run in LiveViewer</span>
         </button>
@@ -386,6 +387,15 @@
         <!-- Tab 2: Physics -->
         <div id="tab-physics" class="tab-pane">
           <section class="panel-section">
+            <label class="ctrl-row">
+              <span>SPH solver</span>
+              <select id="selSolver">
+                <option value="WCSPH" selected>WCSPH (weakly compressible)</option>
+                <option value="ISPHTimeStepping">ISPH (incompressible)</option>
+              </select>
+            </label>
+          </section>
+          <section class="panel-section">
             <div class="section-header">
               <h3>SimulationConstants</h3>
               <button id="btnAutoC0" class="btn-mini" title="Set c₀ from current water depth">Auto c₀</button>
@@ -484,14 +494,13 @@
                   <option value="ConsistentShifting">ConsistentShifting</option>
                 </select>
               </label>
-              <label class="ctrl-row">
-                <span>TimeStepping</span>
+              <label id="rowTimeStepping" class="ctrl-row">
+                <span>Time stepping</span>
                 <select id="selTimeStepping">
                   <option value="SymplecticTimeStepping" selected>Symplectic</option>
                   <option value="SingleNeighborTimeStepping">SingleNeighbor</option>
                   <option value="RK4TimeStepping">RK4</option>
                   <option value="DualSPHysicsSymplectic">DualSPHysicsSymplectic</option>
-                  <option value="ISPHTimeStepping">ISPH (PPE)</option>
                 </select>
               </label>
               <div id="isphFields" class="sub-card hidden">
@@ -600,6 +609,7 @@
           <section class="panel-section">
             <div class="section-header"><h3>CUDA Execution &amp; Grid</h3></div>
             <div class="field-grid">
+              <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor and ISPH."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU mode (CUDA devices 0 and 1)</span></label>
               <div class="grid-2">
                 <label class="mini-field"><span>GPUCellSubdivision</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
                 <label class="mini-field"><span>GPUXCellSubdivision</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>
@@ -656,15 +666,23 @@
           <section class="panel-section">
             <div class="section-header">
               <h3>Measurement Probes</h3>
-              <button id="btnAddProbe" class="btn-mini">+ Add Probe</button>
             </div>
             <div class="ctrl-row" style="margin-bottom:8px;">
-              <span>Default probe tool</span>
+              <span>Probe type</span>
               <select id="selProbeDefaultType">
                 <option value="pressure" selected>Pressure</option>
                 <option value="velocity">Velocity</option>
                 <option value="water_column">Water Column</option>
               </select>
+            </div>
+            <div class="field-grid">
+              <label class="ctrl-row"><span>Name / line prefix</span><input id="probePrefix" type="text" placeholder="Automatic" /></label>
+              <label class="ctrl-row"><span>Point / start (m)</span><input id="probeStart" type="text" placeholder="x, y" /></label>
+              <button id="btnAddProbe" class="btn-mini">+ Add Probe</button>
+              <label class="ctrl-row"><span>Line end (m)</span><input id="probeEnd" type="text" placeholder="x, y" /></label>
+              <label class="ctrl-row"><span>Samples incl. ends</span><input id="probeCount" type="number" min="2" max="512" step="1" value="11" /></label>
+              <button id="btnAddProbeLine" class="btn-mini">+ Add Probe Line</button>
+              <small class="muted">A line creates evenly spaced, individually editable probes. Undo removes the entire new line.</small>
             </div>
             <div id="probeList" class="field-grid"></div>
           </section>
@@ -734,6 +752,7 @@
     </div>
   </div>
 
+  <script src="/builder_probes.js"></script>
   <script src="/builder.js"></script>
 </body>
 </html>

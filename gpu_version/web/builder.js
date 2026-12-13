@@ -186,6 +186,15 @@
     return isph;
   }
 
+  function setTimeStepping(mode) {
+    if (mode === "ISPHTimeStepping") {
+      // Remember the inactive integrator across solver changes and undo/redo.
+      state.spec.wcsphTimeStepping = $("selTimeStepping").value;
+      ensureIsphSpec();
+    }
+    state.spec.timeStepping = mode;
+  }
+
   function makeDefaultSpec() {
     return {
       simulationName: "DamBreak2D",
@@ -219,6 +228,7 @@
       timeStepping: "SymplecticTimeStepping",
       isph: defaultIsphSpec(),
       gpu: {
+        dualGPU: false,
         cellSubdivision: 1,
         xCellSubdivision: 4,
         useGraph: true,
@@ -2773,6 +2783,7 @@
 
   function updateDimModePill() {
     const is3D = Number(state.spec.dimensions) === 3;
+    $("probeStart").placeholder = $("probeEnd").placeholder = is3D ? "x, y, z" : "x, y";
     if (!is3D) {
       $("dimModePill").textContent = "2D · X horizontal, Y vertical";
       return;
@@ -4679,7 +4690,10 @@
 
     $("selDensityDiff").value = (sp.densityDiffusion && sp.densityDiffusion.type) || "LinearDensityDiffusion";
     $("selShifting").value = sp.shiftingMode || "NoShifting";
-    $("selTimeStepping").value = sp.timeStepping || "SymplecticTimeStepping";
+    const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
+    const isIsph = stepping === "ISPHTimeStepping";
+    $("selSolver").value = isIsph ? stepping : "WCSPH";
+    $("selTimeStepping").value = isIsph ? (sp.wcsphTimeStepping || "SymplecticTimeStepping") : stepping;
 
     const isph = sp.isph || defaultIsphSpec();
     $("selIsphBoundaryBC").value = isph.boundary_pressure_bc ?? isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? "neumann";
@@ -4704,6 +4718,7 @@
 
     // GPU
     const g = sp.gpu || {};
+    $("chkDualGPU").checked = !!g.dualGPU;
     $("inpCellSub").value = g.cellSubdivision ?? 1;
     $("inpXCellSub").value = g.xCellSubdivision ?? 4;
     $("chkUseGraph").checked = g.useGraph !== false;
@@ -4795,7 +4810,8 @@
   }
 
   function updateTimeSteppingFieldsVisibility() {
-    const isIsph = $("selTimeStepping").value === "ISPHTimeStepping";
+    const isIsph = $("selSolver").value === "ISPHTimeStepping";
+    $("rowTimeStepping").classList.toggle("hidden", isIsph);
     const fsOn = isIsph && $("chkIsphFreeSurface").checked;
     const isGeo = fsOn && $("selIsphFsDetection").value === "geometric";
     $("isphFields").classList.toggle("hidden", !isIsph);
@@ -4912,11 +4928,10 @@
 
     wire("selDensityDiff", (e) => { state.spec.densityDiffusion = { type: e.value }; }, false);
     wire("selShifting", (e) => { state.spec.shiftingMode = e.value; }, true);
-    wire("selTimeStepping", (e) => {
-      state.spec.timeStepping = e.value;
-      if (e.value === "ISPHTimeStepping") ensureIsphSpec();
-      updateTimeSteppingFieldsVisibility();
+    wire("selSolver", (e) => {
+      setTimeStepping(e.value === "WCSPH" ? $("selTimeStepping").value : e.value);
     }, true);
+    wire("selTimeStepping", (e) => { setTimeStepping(e.value); }, true);
     const parseNonNeg = (raw, fallback) => {
       const s = String(raw).trim();
       if (s === "") return fallback;
@@ -4971,6 +4986,7 @@
     wire("inpCellSub", (e) => { state.spec.gpu.cellSubdivision = Math.max(1, Math.round(Number(e.value) || 1)); }, true);
     wire("inpXCellSub", (e) => { state.spec.gpu.xCellSubdivision = Math.max(1, Math.round(Number(e.value) || 4)); }, false);
     wire("chkUseGraph", (e) => { state.spec.gpu.useGraph = e.checked; }, false);
+    wire("chkDualGPU", (e) => { state.spec.gpu.dualGPU = e.checked; }, false);
     wire("chkDoublePos", (e) => { state.spec.gpu.doublePosition = e.checked; }, true);
     wire("chkOriginShift", (e) => { state.spec.gpu.originShift = e.checked; }, false);
     wire("chkTIC", (e) => { state.spec.gpu.tensileInstabilityControl = e.checked; }, false);
@@ -5013,25 +5029,32 @@
       applyOutputVariablePreset(all);
     });
 
-    $("btnAddProbe").addEventListener("click", () => {
+    function addProbes(line) {
+      let points;
+      try {
+        points = buildProbePoints(state.spec, {
+          type: $("selProbeDefaultType").value,
+          prefix: $("probePrefix").value,
+          start: $("probeStart").value,
+          end: line ? $("probeEnd").value : undefined,
+          samples: $("probeCount").value,
+        });
+      } catch (error) {
+        showToast(escapeHtml(error.message), "warn");
+        return;
+      }
       pushUndo();
-      const ptype = $("selProbeDefaultType").value || "pressure";
-      const prefix = ptype === "pressure" ? "P" : ptype === "velocity" ? "V" : "H";
-      const pr = {
-        id: makeId("probe"),
-        name: `${prefix}${state.spec.probes.length + 1}`,
-        probeType: ptype,
-        x: roundCoord(state.cam.cx),
-        y: roundCoord(state.cam.cy),
-        z: 0.0,
-        radius: null,
-      };
-      state.spec.probes.push(pr);
-      state.selection = { kind: "probe", id: pr.id };
+      for (const point of points) {
+        point.id = makeId("probe");
+        state.spec.probes.push(point);
+      }
+      state.selection = { kind: "probe", id: points[0].id };
       renderProbeList();
       renderInspector();
       renderCanvas();
-    });
+    }
+    $("btnAddProbe").addEventListener("click", () => addProbes(false));
+    $("btnAddProbeLine").addEventListener("click", () => addProbes(true));
   }
 
   // ---------------------------------------------------------------------------
@@ -5393,7 +5416,7 @@
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       state.liveRunning = true;
-      updateRunStatusPill(true, data.simulationName, null);
+      updateRunStatusPill({ ...data, running: true });
       showToast(
         `<strong>Launched ${escapeHtml(data.simulationName)}</strong> (${formatNumber(data.particleCount)} pts) on GPU!<br/>` +
         `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/">Switch to Live Viewer →</a>`,
@@ -5404,15 +5427,37 @@
     } catch (err) {
       showToast(`<strong>Launch failed:</strong> ${escapeHtml(err.message)}`, "error", 7000);
     } finally {
-      btn.disabled = false;
+      btn.disabled = state.liveRunning;
     }
   }
 
-  function updateRunStatusPill(running, simName, lastError) {
+  async function cancelSimulation() {
+    const btn = $("btnCancelSimulation");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/builder/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId: state.liveRunId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (state.liveRunning && data.runId === state.liveRunId) updateRunStatusPill(data);
+    } catch (err) {
+      btn.disabled = false;
+      showToast(escapeHtml(err.message), "error", 5000);
+    }
+  }
+
+  function updateRunStatusPill({ running, simulationName: simName, lastError, runId, cancelling, cancelled }) {
+    state.liveRunId = runId;
+    $("btnRunLive").disabled = running;
+    $("btnCancelSimulation").style.display = running ? "" : "none";
+    $("btnCancelSimulation").disabled = Boolean(cancelling);
     const pill = $("runStatePill");
     const dot = $("builderDot");
     if (running) {
-      pill.textContent = `Running: ${simName || "GPU"}`;
+      pill.textContent = cancelling ? "Cancelling…" : `Running: ${simName || "GPU"}`;
       pill.className = "pill pill-running";
       dot.className = "brand-dot running";
     } else if (lastError) {
@@ -5420,7 +5465,7 @@
       pill.className = "pill pill-error";
       dot.className = "brand-dot error";
     } else {
-      pill.textContent = "Ready";
+      pill.textContent = cancelled ? "Cancelled" : "Ready";
       pill.className = "pill pill-idle";
       dot.className = "brand-dot";
     }
@@ -5433,13 +5478,15 @@
         const resp = await fetch("/api/builder/status");
         if (!resp.ok) return;
         const st = await resp.json();
-        updateRunStatusPill(Boolean(st.running), st.simulationName, st.lastError);
+        updateRunStatusPill(st);
         if (!st.running) {
           clearInterval(state.statusPollTimer);
           state.statusPollTimer = null;
           if (state.liveRunning) {
             state.liveRunning = false;
-            if (st.lastError) {
+            if (st.cancelled) {
+              showToast("Simulation cancelled. Saved frames are available.", "success", 5000);
+            } else if (st.lastError) {
               showToast(`<strong>Simulation error:</strong> ${escapeHtml(st.lastError)}`, "error", 9000);
             } else {
               showToast(`<strong>${escapeHtml(st.simulationName)}</strong> finished! <a href="/">View final frame →</a>`, "success", 7000);
@@ -5477,6 +5524,7 @@
     $("btnDiscretize").addEventListener("click", () => scheduleDiscretize(true));
     $("btnExportJl").addEventListener("click", openExportScriptModal);
     $("btnRunLive").addEventListener("click", launchInLiveViewer);
+    $("btnCancelSimulation").addEventListener("click", cancelSimulation);
     $("btnDeleteSelected").addEventListener("click", deleteSelected);
 
     // Auto-Tune modal (Speed / Precision, <= 10s)
@@ -5503,10 +5551,9 @@
             onApply: (res) => {
               const sug = res?.suggestedParams || {};
               if (sug.timeStepping) {
-                state.spec.timeStepping = sug.timeStepping;
-                if (sug.timeStepping === "ISPHTimeStepping") ensureIsphSpec();
-                $("selTimeStepping").value = sug.timeStepping;
-                updateTimeSteppingFieldsVisibility();
+                setTimeStepping(sug.timeStepping);
+                syncAllUIFromSpec();
+                scheduleDiscretize();
               }
               state.spec.gpu = state.spec.gpu || {};
               if (sug.GPUCellSubdivision != null) {
@@ -5836,7 +5883,7 @@
       .then((st) => {
         if (st && st.running) {
           state.liveRunning = true;
-          updateRunStatusPill(true, st.simulationName, st.lastError);
+          updateRunStatusPill(st);
           startStatusPolling();
         }
       })

@@ -1,0 +1,85 @@
+// Run with node test/builder_solver.cjs. Exercise the sidebar without a GPU or browser.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const read = file => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
+const html = read("builder.html");
+const controls = new Map();
+function control(id) {
+    if (!controls.has(id)) {
+        controls.set(id, {
+            getContext() {},
+            addEventListener(event, callback) { this[event] = callback; },
+            querySelectorAll: () => [],
+            classList: { toggle(name, active) { this[name] = active; } },
+            style: {},
+        });
+    }
+    return controls.get(id);
+}
+const document = { getElementById: control, querySelectorAll: () => [], addEventListener() {} };
+const context = { document, window: { addEventListener() {} } };
+vm.runInNewContext(read("builder_probes.js"), context);
+// Replace the page startup with just the real control bindings and UI sync.
+vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
+    renderRegionsList = renderProbeList = renderInspector = renderCanvas = scheduleDiscretize = () => {};
+    state.spec = makeDefaultSpec();
+    globalThis.spec = state.spec;
+    globalThis.runStatus = updateRunStatusPill;
+    globalThis.cancel = cancelSimulation;
+    globalThis.builderState = state;
+    bindRightSidebarEvents();
+    syncAllUIFromSpec();
+`), context);
+function change(id, value) {
+    assert.ok(html.includes('id="' + id + '"'));
+    control(id).value = value;
+    control(id).change();
+}
+assert.equal(control("selSolver").value, "WCSPH");
+change("selTimeStepping", "RK4TimeStepping");
+change("selSolver", "ISPHTimeStepping");
+assert.equal(context.spec.timeStepping, "ISPHTimeStepping");
+assert.equal(control("isphFields").classList.hidden, false);
+assert.equal(control("rowTimeStepping").classList.hidden, true);
+change("inpIsphMaxiter", "212");
+change("selSolver", "WCSPH");
+assert.equal(context.spec.timeStepping, "RK4TimeStepping");
+assert.equal(control("isphFields").classList.hidden, true);
+assert.equal(control("rowTimeStepping").classList.hidden, false);
+change("selSolver", "ISPHTimeStepping");
+assert.equal(context.spec.isph.maxiter, 212);
+assert.equal(control("inpIsphMaxiter").value, 212);
+
+control("chkDualGPU").checked = true;
+control("chkDualGPU").change();
+assert.equal(context.spec.gpu.dualGPU, true);
+control("selProbeDefaultType").value = "velocity";
+control("probePrefix").value = "Line";
+control("probeStart").value = "0.2 0.1";
+control("probeEnd").value = "0.2 0.3";
+control("probeCount").value = "3";
+control("btnAddProbeLine").click();
+assert.equal(context.spec.probes.at(-2).name, "Line_2");
+assert.equal(context.spec.probes.at(-2).y, 0.2);
+
+async function checkCancel() {
+    context.builderState.liveRunning = true;
+    context.runStatus({ running: true, runId: 7 });
+    assert.equal(control("btnRunLive").disabled, true);
+    assert.equal(control("btnCancelSimulation").style.display, "");
+    context.fetch = async (url, opts) => {
+        assert.equal(url, "/api/builder/cancel");
+        assert.equal(opts.method, "POST");
+        assert.deepEqual(JSON.parse(opts.body), { runId: 7 });
+        return { ok: true, json: async () => ({ running: true, runId: 7, cancelling: true }) };
+    };
+    await context.cancel();
+    assert.equal(control("btnCancelSimulation").disabled, true);
+    assert.match(control("runStatePill").textContent, /Cancelling/);
+    context.runStatus({ running: false, runId: 7, cancelled: true });
+    assert.equal(control("btnRunLive").disabled, false);
+    assert.equal(control("runStatePill").textContent, "Cancelled");
+}
+checkCancel().catch(error => { console.error(error); process.exitCode = 1; });

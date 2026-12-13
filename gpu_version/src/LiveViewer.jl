@@ -949,6 +949,24 @@ calling solver thread on `v.pause_cond` until `resume_simulation!(v)` or
     return nothing
 end
 
+# Only the builder's solver task carries this token. Other viewer users keep
+# the usual pause semantics, even when sharing the same server.
+function wait_for_live_step!(v::LiveViewer)
+    token = get(task_local_storage(), :sph_builder_cancel, nothing)
+    if token === nothing
+        wait_if_paused!(v)
+        return true
+    end
+    if v.sim_paused[]
+        lock(v.pause_cond) do
+            while v.sim_paused[] && v.running[] && !token[]
+                wait(v.pause_cond)
+            end
+        end
+    end
+    return !token[]
+end
+
 @noinline function _wait_if_paused_slow!(v::LiveViewer)
     lock(v.pause_cond) do
         while v.sim_paused[] && v.running[]

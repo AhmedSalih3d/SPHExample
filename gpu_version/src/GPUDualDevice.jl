@@ -67,7 +67,7 @@ using ..SimulationResults: SimulationResult
 using ..SimulationRestart: RestartCheckpoint, load_restart_checkpoint, prepare_restart!
 using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!,
                           publish_measurement_sample!, end_simulation!, resolve_live_viewer,
-                          wait_if_paused!, build_simulation_metadata_json
+                          wait_for_live_step!, build_simulation_metadata_json
 using ..SPHCellList
 using ..SPHCellList: GPUParticles, GPUSupportArrays, MotionArrays,
     rebuild_cell_list!, predictor_arrays, predictor_density, predictor_vel_rho, accepted_vel_rho,
@@ -4424,7 +4424,10 @@ function SPHCellList.run_dual_gpu(;
             isph_diag = isph_res.isph_diag
         else
         while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
-            SimLiveViewer !== nothing && wait_if_paused!(SimLiveViewer)
+            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+                run_status = "cancelled"
+                break
+            end
             t_out = Float64(next_output_time(SimMetaData))
             clip_out = SimMetaData.GPUClipTimeStepToOutput
             dt_start = clip_out ? min(next_unclipped_dt, t_out - sim_time) : next_unclipped_dt
@@ -4807,7 +4810,7 @@ function SPHCellList.run_dual_gpu(;
             graph_capture_failures = telemetry.graph_capture_failures,
             graph_capture_error = telemetry.graph_capture_error),
     ))
-    termination_reason = run_status == "finished" ? :completed : :interrupted
+    termination_reason = run_status == "finished" ? :completed : Symbol(run_status)
     result = SimulationResult(final_state, performance, run_diagnostics, termination_reason, final_config)
 
     if SimLiveViewer !== nothing

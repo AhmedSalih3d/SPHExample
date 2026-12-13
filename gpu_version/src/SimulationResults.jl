@@ -40,7 +40,8 @@ and files have closed. Its fields are:
   `last_iterations`, `last_residual`, `free_surface_particles`,
   `mean_free_surface_particles`, and `max_free_surface_particles`).
 - `termination_reason`: `:completed` when the requested simulation time has
-  been reached (possibly overshot), or `:interrupted` for a caught
+  been reached (possibly overshot), `:cancelled` for a builder cancellation,
+  or `:interrupted` for a caught
   `InterruptException`. Other errors still propagate after output cleanup;
   they do not return a successful result.
 - `configuration`: host-only `requested`, `capabilities`, `effective`,

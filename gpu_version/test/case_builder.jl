@@ -1,4 +1,5 @@
 using Test
+using Base64
 using SPHExampleGPU
 using CUDA
 
@@ -609,7 +610,7 @@ end
         @test r_tpl.handled == true
         @test occursin("200 OK", r_tpl.status)
         tpl_json = CB.parse_json(r_tpl.body)
-        @test length(tpl_json["templates"]) == 9
+        @test [t["id"] for t in tpl_json["templates"]] == [t["id"] for t in CB.builder_templates()]
 
         # GET /api/builder/status
         r_st = _http_call("GET", "/api/builder/status")
@@ -801,7 +802,7 @@ endsolid unit_box
 
             # 5. Uppercase ASCII STL keywords (*.STL) + degenerate triangle fallback
             upper_degen = replace(stl_text, "vertex" => "VERTEX")
-            upper_degen = replace(upper_degen, "endsolid box" => """
+            upper_degen = replace(upper_degen, "endsolid unit_box" => """
               facet normal 0 0 0
                 outer loop
                   VERTEX 0.0 0.0 0.0
@@ -809,7 +810,7 @@ endsolid unit_box
                   VERTEX 0.1 0.0 0.0
                 endloop
               endfacet
-            endsolid box""")
+            endsolid unit_box""")
             r_up2 = _http_call("POST", "/api/builder/upload_stl",
                                CB._encode_json(Dict("filename" => "UPPER_BOX.STL",
                                                     "contentBase64" => Base64.base64encode(upper_degen))))

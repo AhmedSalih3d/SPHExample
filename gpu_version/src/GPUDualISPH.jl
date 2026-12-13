@@ -1055,7 +1055,10 @@ function _run_dual_gpu_isph_loop!(
 
     try
         while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
-            SimLiveViewer !== nothing && wait_if_paused!(SimLiveViewer)
+            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+                run_status = "cancelled"
+                break
+            end
             t_out = Float64(next_output_time(SimMetaData))
             clip_out = SimMetaData.GPUClipTimeStepToOutput
 

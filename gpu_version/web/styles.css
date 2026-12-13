@@ -177,6 +177,7 @@ html, body {
   font-weight: 600;
 }
 .btn-sim-resume:hover { background: rgba(34, 197, 94, 0.3); }
+.pill-cancelled,
 .pill-interrupted { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
 .pill-failed { background: rgba(239, 68, 68, 0.18); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
 .pill-exec { background: #1a2438; color: var(--accent); border: 1px solid var(--border); font-size: 10px; }

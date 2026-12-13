@@ -2624,7 +2624,7 @@ function setStatusBadge(status) {
   appState.status = status;
   const el = $("statusBadge");
   el.textContent = status;
-  el.className = "pill pill-" + (["running", "paused", "completed", "interrupted", "failed", "vtk"].includes(status) ? status : "idle");
+  el.className = "pill pill-" + (["running", "paused", "completed", "interrupted", "cancelled", "failed", "vtk"].includes(status) ? status : "idle");
   updateSimToggleButton(status);
 }
 

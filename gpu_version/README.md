@@ -5423,6 +5423,24 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
+  - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back
+    restores the previous WCSPH integrator. ISPH exposes the pressure
+    Poisson equation controls.
+  - Under **GPU**, enable **Dual-GPU mode** to use `DualGPUConfig()` for
+    live runs and exported scripts. This requires two visible CUDA devices
+    and Symplectic, SingleNeighbor or ISPH. Disable timestep diagnostics.
+    Floating bodies and prescribed trajectories require single-GPU mode.
+  - Under **Probes**, enter coordinates in metres as `x, y` or `x, y, z`.
+    Choose **Add Probe** for one point. For a profile, enter both endpoints
+    and choose **Add Probe Line**. For example, 11 velocity samples from
+    `0.5, 0` to `0.5, 1` give a vertical profile every 0.1 m. The 2–512
+    samples include both endpoints and become individually editable named
+    probes in the case, live measurements and exported script. Undo removes
+    the whole line in one action.
+  - **Cancel simulation** stops the active builder run at the next output
+    boundary, even when paused. Wait for **Cancelled** while the solver
+    closes its writers. Existing output stays on disk until another run
+    cleans the same output directory.
 - **Universal simulation support:** Works across uniform-resolution, two-level
   and nested `VariableResolution`, `PeriodicBoundary`, `PeriodicBox`,
   `DampingZone`/`DampingBox`/`DampingCylinder`/`UniformFlowZone`, `OpenBoundaries`,
@@ -5602,6 +5620,10 @@ direct GPU launch):
 ```bash
 julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
+node gpu_version/test/builder_probes.js
+node gpu_version/test/builder_solver.cjs
 ```
 
 Run the focused GPU ISPH multi-domain (`VariableResolution`), multi-GPU

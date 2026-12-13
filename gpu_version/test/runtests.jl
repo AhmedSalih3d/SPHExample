@@ -131,6 +131,8 @@ include(joinpath(@__DIR__, "vresolution_logging.jl"))
 include(joinpath(@__DIR__, "frozen_grid.jl"))
 include(joinpath(@__DIR__, "live_viewer.jl"))
 include(joinpath(@__DIR__, "case_builder.jl"))
+include(joinpath(@__DIR__, "case_builder_cancel.jl"))
+include(joinpath(@__DIR__, "case_builder_dual_gpu.jl"))
 include(joinpath(@__DIR__, "dual_gpu.jl"))
 include(joinpath(@__DIR__, "isph_multidomain_validation.jl"))
 

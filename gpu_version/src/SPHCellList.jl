@@ -57,7 +57,7 @@ using ..OpenBoundaries
 using ..SimulationRestart: RestartCheckpoint, load_restart_checkpoint, prepare_restart!
 using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!,
                           publish_measurement_sample!, end_simulation!, resolve_live_viewer,
-                          wait_if_paused!, build_simulation_metadata_json, AutoOpenLiveViewer, compute_moving_forces
+                          wait_for_live_step!, build_simulation_metadata_json, AutoOpenLiveViewer, compute_moving_forces
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -5309,7 +5309,10 @@ end
             SimStateSampling.sample(SimMetaData.TotalTime, SimParticles)
         end
         while true
-            SimLiveViewer !== nothing && wait_if_paused!(SimLiveViewer)
+            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+                run_status = "cancelled"
+                break
+            end
             frame_deadline = next_output_time(SimMetaData)
             sample_deadline = sample_index <= length(sample_times) ? sample_times[sample_index] : Inf
             os.current_grid_due = SimMetaData.ExportGridCells && grid_export_due(grid_schedule, Float64(frame_deadline))
@@ -5485,7 +5488,7 @@ end
     if isph_state !== nothing
         run_diagnostics = merge(run_diagnostics, (; pcg = GPUPPE.pcg_telemetry_summary(isph_state.ppe)))
     end
-    termination_reason = run_status == "finished" ? :completed : :interrupted
+    termination_reason = run_status == "finished" ? :completed : Symbol(run_status)
     result = SimulationResult(final_state, performance, run_diagnostics, termination_reason, configuration_snapshot(state))
     if SimLiveViewer !== nothing
         end_simulation!(SimLiveViewer, run_status == "finished" ? "completed" : run_status,
