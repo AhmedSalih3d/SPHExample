@@ -138,7 +138,7 @@ function run_periodicity_2d(;
     )
 
     SimViscosity = ArtificialViscosity(α = 0.2)
-    SimDensityDiffusion = ComplexDensityDiffusion()
+    SimDensityDiffusion = ZeroDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
 
@@ -154,7 +154,15 @@ function run_periodicity_2d(;
             SimConstants = case.constants,
             SimKernel = SimKernel,
             SimLogger = SimLogger,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = ISPHTimeStepping(
+                rtol = 1e-2, maxiter = 50, pcg_check_every = 5,
+                free_surface = true, free_surface_detection = :geometric,
+                density_invariant = true,
+                boundary_pressure_bc = :adami,
+                shifting_strength = 0.2, max_shift_fraction = 0.05,
+                preconditioner = :multigrid,
+                pressure_incremental = true,
+            ), # SymplecticTimeStepping(),
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimLiveViewer = SimLiveViewer,
