@@ -2576,10 +2576,34 @@ function drawColorbar() {
 // -----------------------------------------------------------------------------
 // Metadata & Telemetry UI Rendering
 // -----------------------------------------------------------------------------
+async function cancelLiveSimulation() {
+  const runId = appState.liveRunId;
+  if (!runId || vtkhdfPlayer.active || appState.cancelPending === runId ||
+      !["running", "paused"].includes(appState.status)) return;
+  appState.cancelPending = runId;
+  updateSimToggleButton(appState.status);
+  try {
+    const response = await fetch(`/api/sim/cancel?runId=${encodeURIComponent(runId)}`, { method: "POST" });
+    if (!response.ok) throw new Error(response.status === 409
+      ? "This simulation is no longer active." : "Cancellation failed. Please try again.");
+  } catch (error) {
+    if (appState.liveRunId !== runId) return;
+    appState.cancelPending = null;
+    updateSimToggleButton(appState.status);
+    if (!vtkhdfPlayer.active && ["running", "paused"].includes(appState.status)) window.alert(error.message);
+  }
+}
+
 function updateSimToggleButton(status) {
   const btn = $("btnSimToggle");
   if (!btn) return;
-  if (vtkhdfPlayer.active || (status !== "running" && status !== "paused")) {
+  const cancel = $("btnSimCancel");
+  const active = !vtkhdfPlayer.active && (status === "running" || status === "paused");
+  const pending = active && !!appState.liveRunId && appState.cancelPending === appState.liveRunId;
+  cancel.classList.toggle("hidden", !active || !appState.liveRunId);
+  cancel.disabled = pending;
+  cancel.textContent = pending ? "Cancelling…" : "Cancel simulation";
+  if (!active || pending) {
     btn.classList.add("hidden");
     return;
   }
@@ -2613,6 +2637,7 @@ function sendSimControl(action) {
 }
 
 function toggleSimPause() {
+  if (appState.liveRunId && appState.cancelPending === appState.liveRunId) return;
   if (appState.status === "paused") {
     sendSimControl("resume");
   } else if (appState.status === "running") {
@@ -3382,6 +3407,7 @@ function connectWebSocket() {
           setStatusBadge(nextStatus);
         }
       } else if (msg.type === "sim_init") {
+        appState.liveRunId = msg.runId;
         const initStatus = msg.paused ? "paused" : "running";
         if (msg.viewerConfig && typeof msg.viewerConfig.retainFrames === "boolean") {
           appState.retainInGpu = msg.viewerConfig.retainFrames;
@@ -3719,6 +3745,7 @@ function bindUI() {
 
   if ($("btnSimToggle")) {
     $("btnSimToggle").addEventListener("click", toggleSimPause);
+    $("btnSimCancel").addEventListener("click", cancelLiveSimulation);
   }
   $("btnScreenshot").addEventListener("click", () => {
     appState.pendingScreenshot = true;

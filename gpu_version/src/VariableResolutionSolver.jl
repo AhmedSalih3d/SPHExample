@@ -12,7 +12,9 @@ using ..DampingZones: prepare_damping
 using ..ProduceHDFVTK: SetupVTKOutput
 using ..SPHMeasurements: has_measurements
 using ..OpenExternalPrograms: AutoOpenParaview, AutoOpenLogFile
-using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!, wait_if_paused!, AutoOpenLiveViewer
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!, wait_for_live_step!, AutoOpenLiveViewer
+
+struct LiveRunCancelled <: Exception end
 
 function fine_resolution_parameters(config,constants::SimulationConstants{T},kernel::SPHKernelInstance{K,D}) where {T,K,D}
     ratio = config.region.ratio
@@ -534,7 +536,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                     damping, paraview_pressure_range=ParaviewPressureRange,
                     initial_floating=body, floating_markers=body === nothing ? Int[] : Int[body_marker],
                     output_vars=output.variable_names)
-                wait_if_paused!(SimLiveViewer)
+                wait_for_live_step!(SimLiveViewer) || throw(LiveRunCancelled())
             end
             CUDA.synchronize()
         end
@@ -575,7 +577,6 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                     readbacks=state.readbacks, captured_graphs=length(state.graphs),
                     execution_path=exec_path, floating_state=body,
                     floating_markers=body === nothing ? Int[] : Int[body_marker])
-                wait_if_paused!(SimLiveViewer)
             end
             counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
@@ -656,6 +657,10 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             end
         end
         for deadline in sort!(union(deadlines,sample_times))
+            # Keep cancellation on the solver task so pending frame writes can drain.
+            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+                throw(LiveRunCancelled())
+            end
             GPUStepState.output_time_reached(meta.TotalTime,deadline,meta.GPUClipTimeStepToOutput) && continue
             @timeit timer "03 Launch Steps" advance_resolution!(domains,limits,state,deadline;
                 batch_steps,use_graphs,clip_timestep=meta.GPUClipTimeStepToOutput,density_diffusion,viscosity,scheme,damping,interaction)
@@ -715,13 +720,13 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             end
             writer = nothing
         end
-        if failure isa InterruptException && output !== nothing && snapshots !== nothing
+        if failure isa Union{InterruptException, LiveRunCancelled} && output !== nothing && snapshots !== nothing
             GPUStepState.readback!(state)
             meta.TotalTime,meta.Iteration,meta.CurrentTimeStep = state.fh[2],Int(state.ih[3]),T(state.fh[1])
             sync_resolution_counters!(domains)
             snapshots = map(d -> solver_resolution_snapshot(d,config.region,limits;include_buffers=config.include_buffers,scheme),domains)
             replace_resolution_particles!(SimParticles,vcat(snapshots...))
-            status = "interrupted"
+            status = failure isa LiveRunCancelled ? "cancelled" : "interrupted"
         else
             store_log && log_line(SimLogger,"Simulation error: "*sprint(showerror,failure))
             rethrow()
@@ -787,7 +792,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             events=map(d -> Array(d.events),domains),history_path))
     AutoOpenParaview(meta,SimConstants,meta.OutputVariables;pressure_range=ParaviewPressureRange,show_damping=!isempty(damping))
     AutoOpenLiveViewer(meta; viewer = SimLiveViewer)
-    result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,configuration)
+    result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : Symbol(status),configuration)
     if SimLiveViewer !== nothing
         end_simulation!(SimLiveViewer, status == "finished" ? "completed" : status,
             SimParticles, performance, diagnostics, configuration, vr_gpu_buffers, nothing;

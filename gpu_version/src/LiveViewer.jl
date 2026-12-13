@@ -520,6 +520,8 @@ mutable struct LiveViewer
 
     # Simulation pause/resume control (checked by solver loop between output frames)
     sim_paused::Threads.Atomic{Bool}
+    sim_cancel::Threads.Atomic{Bool}
+    sim_run_id::String
     pause_cond::Threads.Condition
 
     # Opt-in in-memory frame retention for fast/small simulations (bounded by retain_max_bytes)
@@ -597,7 +599,7 @@ function LiveViewer(;
         Vector{Float64}[],
         ReentrantLock(), Dict{String, AbstractVTKHDFSession}(),
         Threads.Atomic{Bool}(false), Channel{Nothing}(1),
-        Threads.Atomic{Bool}(start_paused), Threads.Condition(),
+        Threads.Atomic{Bool}(start_paused), Threads.Atomic{Bool}(false), "", Threads.Condition(),
         Threads.Atomic{Bool}(retain_frames), Int(retain_max_bytes),
         ReentrantLock(), Vector{UInt8}[],
         NamedTuple{(:frameIndex, :simTime, :particleCount, :byteLength), Tuple{Int, Float64, Int, Int}}[],
@@ -949,14 +951,20 @@ calling solver thread on `v.pause_cond` until `resume_simulation!(v)` or
     return nothing
 end
 
-# Only the builder's solver task carries this token. Other viewer users keep
-# the usual pause semantics, even when sharing the same server.
-function wait_for_live_step!(v::LiveViewer)
-    token = get(task_local_storage(), :sph_builder_cancel, nothing)
-    if token === nothing
-        wait_if_paused!(v)
+function request_live_cancel!(v::LiveViewer, run_id)
+    lock(v.msg_lock) do
+        isempty(run_id) && return false
+        v.sim_run_id == run_id && v.sim_status in ("running", "paused") || return false
+        v.sim_cancel[] = true
+        lock(v.pause_cond) do
+            notify(v.pause_cond; all = true)
+        end
         return true
     end
+end
+
+function wait_for_live_step!(v::LiveViewer)
+    token = v.sim_cancel
     if v.sim_paused[]
         lock(v.pause_cond) do
             while v.sim_paused[] && v.running[] && !token[]
@@ -1406,7 +1414,12 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
         end
 
         if method == "POST"
-            if path_only == "/api/sim/pause"
+            if path_only == "/api/sim/cancel"
+                accepted = request_live_cancel!(v, get(_parse_query(target), "runId", ""))
+                _http_response(sock, accepted ? "200 OK" : "409 Conflict",
+                    "application/json; charset=utf-8", to_json((; ok = accepted)))
+                return nothing
+            elseif path_only == "/api/sim/pause"
                 pause_simulation!(v)
                 body = to_json((; ok = true, paused = v.sim_paused[], status = v.sim_status))
                 _http_response(sock, "200 OK", "application/json; charset=utf-8", body)
@@ -2754,9 +2767,13 @@ end
             retainMaxBytes = v.retain_max_bytes,
         ),
     )
-    init_json = to_json(init_payload)
+    run_id = string(time_ns())
+    init_json = to_json(merge(init_payload, (; runId = run_id)))
 
     lock(v.msg_lock) do
+        v.sim_run_id = run_id
+        # Share the builder token so either control can wake the same paused run.
+        v.sim_cancel = get(task_local_storage(), :sph_builder_cancel, Threads.Atomic{Bool}(false))
         v.sim_status = v.sim_paused[] ? "paused" : "running"
         v.cached_init_json = init_json
         v.cached_telemetry_json = nothing

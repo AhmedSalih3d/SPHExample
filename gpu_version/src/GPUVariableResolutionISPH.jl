@@ -1172,7 +1172,7 @@ function run_variable_resolution_isph(;
                     configuration = state.configuration, gpu_buffers = vr_gpu_buffers,
                     damping, paraview_pressure_range = ParaviewPressureRange,
                     output_vars = output.variable_names)
-                wait_if_paused!(SimLiveViewer)
+                wait_for_live_step!(SimLiveViewer) || throw(LiveRunCancelled())
             end
             CUDA.synchronize()
         end
@@ -1202,7 +1202,7 @@ function run_variable_resolution_isph(;
                     publish_host_frame!(SimLiveViewer, frame;
                         frame_index = frames, iteration = meta.Iteration, sim_time = Float64(meta.TotalTime),
                         dt = Float64(meta.CurrentTimeStep), wall_time = wall_t, grid_cells = grid_cells)
-                    wait_if_paused!(SimLiveViewer)
+                    wait_for_live_step!(SimLiveViewer) || throw(LiveRunCancelled())
                 end
                 counts = map(s -> count(==(Fluid), s.Type), snapshots)
                 mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1; init = 0.0)
@@ -1264,11 +1264,11 @@ function run_variable_resolution_isph(;
         replace_resolution_particles!(SimParticles, frame)
         status = "finished"
     catch failure
-        if failure isa InterruptException && output !== nothing && snapshots !== nothing
+        if failure isa Union{InterruptException, LiveRunCancelled} && output !== nothing && snapshots !== nothing
             snapshots = map(vd -> solver_resolution_snapshot(vd.base, config.region, limits;
                 include_buffers = config.include_buffers, scheme, pressure = Array(vd.pressure)), vdomains)
             replace_resolution_particles!(SimParticles, vcat(snapshots...))
-            status = "interrupted"
+            status = failure isa LiveRunCancelled ? "cancelled" : "interrupted"
         else
             store_log && log_line(SimLogger, "Simulation error: " * sprint(showerror, failure))
             rethrow()
@@ -1340,7 +1340,7 @@ function run_variable_resolution_isph(;
     )
     AutoOpenParaview(meta, SimConstants, meta.OutputVariables; pressure_range = ParaviewPressureRange, show_damping = !isempty(damping))
     AutoOpenLiveViewer(meta; viewer = SimLiveViewer)
-    result = SimulationResult(final_state, performance, diagnostics, status == "finished" ? :completed : :interrupted, configuration)
+    result = SimulationResult(final_state, performance, diagnostics, status == "finished" ? :completed : Symbol(status), configuration)
     if SimLiveViewer !== nothing
         end_simulation!(SimLiveViewer, status == "finished" ? "completed" : status,
             SimParticles, performance, diagnostics, configuration, vr_gpu_buffers, nothing;

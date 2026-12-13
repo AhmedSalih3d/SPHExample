@@ -5443,10 +5443,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     samples include both endpoints and become individually editable named
     probes in the case, live measurements and exported script. Undo removes
     the whole line in one action.
-  - **Cancel simulation** stops the active builder run at the next output
+  - **Cancel simulation** in the builder or beside **Pause** on the LiveViewer
+    timeline stops the active run at the next output
     boundary, even when paused. Wait for **Cancelled** while the solver
     closes its writers. Existing output stays on disk until another run
     cleans the same output directory.
+    LiveViewer also supports cancellation for simulations started directly
+    from Julia. The returned result has `termination_reason == :cancelled`.
 - **Universal simulation support:** Works across uniform-resolution, two-level
   and nested `VariableResolution`, `PeriodicBoundary`, `PeriodicBox`,
   `DampingZone`/`DampingBox`/`DampingCylinder`/`UniformFlowZone`, `OpenBoundaries`,
@@ -5630,6 +5633,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
+node gpu_version/test/live_viewer_cancel.cjs
 ```
 
 Run the focused GPU ISPH multi-domain (`VariableResolution`), multi-GPU

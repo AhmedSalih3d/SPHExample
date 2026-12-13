@@ -598,6 +598,27 @@ end
                 res = fetch(sim_task)
                 @test res.termination_reason == :completed
                 @test !is_simulation_paused(v)
+
+                previous = v.sim_run_id
+                pause_simulation!(v)
+                cancel_kw = _make_tiny_box_case(2, mktempdir())
+                pending = Threads.@spawn RunSimulation(; cancel_kw..., SimLiveViewer = v)
+                try
+                    @test timedwait(() -> live_viewer_stats(v).status == "paused", 60) == :ok
+                    init = SPHExampleGPU.LiveViewerModule.CaseBuilder.parse_json(v.cached_init_json)
+                    route = "/api/sim/cancel?runId="
+                    cancel(id) = _http_request("127.0.0.1", port, "POST", route * id)
+                    @test occursin("409 Conflict", cancel(previous).status)
+                    @test !istaskdone(pending)
+                    @test occursin("200 OK", cancel(init["runId"]).status)
+                    @test timedwait(() -> istaskdone(pending), 60) == :ok
+                    @test live_viewer_stats(v).status == "cancelled"
+                    @test !is_simulation_paused(v)
+                    @test occursin("409 Conflict", cancel(init["runId"]).status)
+                finally
+                    istaskdone(pending) || resume_simulation!(v)
+                end
+                @test fetch(pending).termination_reason == :cancelled
             finally
                 close(v)
             end
