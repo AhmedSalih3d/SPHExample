@@ -894,6 +894,9 @@ function _parse_isph_spec(spec::AbstractDict)
     )
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0.0) ||
         throw(ArgumentError("ISPH renormalization_min_eigenvalue must be finite and positive, got $renormalization_min_eigenvalue"))
+    pressure_incremental = _get_bool_any(
+        d, ("pressure_incremental", "pressureIncremental"), false,
+    )
 
     return (;
         rtol, maxiter, gauge,
@@ -906,6 +909,7 @@ function _parse_isph_spec(spec::AbstractDict)
         pressure_gradient, boundary_pressure_bc,
         preconditioner, pcg_check_every,
         kernel_gradient_renormalization, renormalization_min_eigenvalue,
+        pressure_incremental,
     )
 end
 
@@ -942,6 +946,7 @@ function _build_time_stepping(root, spec::AbstractDict)
             pcg_check_every = p.pcg_check_every,
             kernel_gradient_renormalization = p.kernel_gradient_renormalization,
             renormalization_min_eigenvalue = p.renormalization_min_eigenvalue,
+            pressure_incremental = p.pressure_incremental,
         )
     end
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
@@ -978,6 +983,8 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         push!(lines, "kernel_gradient_renormalization = true")
     abs(p.renormalization_min_eigenvalue - 0.25) > 1e-12 &&
         push!(lines, "renormalization_min_eigenvalue = $(_fmt_num(p.renormalization_min_eigenvalue))")
+    p.pressure_incremental &&
+        push!(lines, "pressure_incremental = true")
     abs(p.shifting_strength - 0.5) > 1e-12 &&
         push!(lines, "shifting_strength = $(_fmt_num(p.shifting_strength))")
     abs(p.max_shift_fraction - 0.05) > 1e-12 &&

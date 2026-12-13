@@ -294,6 +294,12 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `renormalization_min_eigenvalue = 0.25`: Minimum eigenvalue threshold for
   `Bᵢ` below which Bonet & Lok kernel-gradient renormalization falls back to
   the unrenormalized kernel gradient (`Lᵢ = I`), bounding `‖Lᵢ‖₂ ≤ 1 / λ_min`.
+- `pressure_incremental = false`: Enable Van Kan (1986) 2nd-order
+  pressure-incremental projection. Includes `-∇pⁿ / ρ₀` in the viscous
+  predictor, solves the PPE only for the small pressure increment
+  `δp = pⁿ⁺¹ - pⁿ` (starting from zero initial guess), updates
+  `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with `-∇(δp) / ρ₀` while
+  evaluating wall/floating pressure forces from the full `pⁿ⁺¹`.
 """
 Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     rtol::Float64 = 1e-3
@@ -319,6 +325,7 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     pcg_check_every::Int = 8
     kernel_gradient_renormalization::Bool = false
     renormalization_min_eigenvalue::Float64 = 0.25
+    pressure_incremental::Bool = false
 end
 
 """

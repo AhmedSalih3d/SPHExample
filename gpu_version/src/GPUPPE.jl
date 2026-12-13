@@ -1715,6 +1715,7 @@ function ppe_rhs_kernel!(
     ::Val{SphClip} = Val(false),
     ::Val{Renorm} = Val(false),
     renorm_min_eig::T = T(0.25),
+    incremental::Bool = false,
 ) where {D, T, TP, SphClip, Renorm}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -1826,7 +1827,7 @@ function ppe_rhs_kernel!(
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * rf * (d2 / (d2 + SimKernel.η²))
                                         d_ii += w
-                                        if is_out_j
+                                        if is_out_j && !incremental
                                             dirichlet_rhs += w * _outlet_pressure(open_cfg, xj, rho0, g_scalar)
                                         end
                                     end
@@ -1842,7 +1843,7 @@ function ppe_rhs_kernel!(
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
                                         d_ii += w
-                                        if is_out_j
+                                        if is_out_j && !incremental
                                             dirichlet_rhs += w * _outlet_pressure(open_cfg, xj, rho0, g_scalar)
                                         end
                                     end
@@ -3204,6 +3205,7 @@ function ppe_set_dirichlet_pressure_kernel!(
     open_cfg,
     rho0::T,
     g_scalar::T,
+    incremental::Bool = false,
 ) where {D, T, TP}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
@@ -3212,7 +3214,7 @@ function ppe_set_dirichlet_pressure_kernel!(
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
         grpi = _group_at(GroupMarker, i)
         fs = free_surface[i]
-        if fs == UInt8(2) && pti == Int32(Fluid) && _is_outlet_buffer(open_cfg, grpi)
+        if !incremental && fs == UInt8(2) && pti == Int32(Fluid) && _is_outlet_buffer(open_cfg, grpi)
             Pressure[i] = _outlet_pressure(open_cfg, Position[i], rho0, g_scalar)
         elseif !_is_interior_fluid(open_cfg, pti, grpi) || fs != UInt8(0)
             Pressure[i] = zero(T)
@@ -3568,11 +3570,11 @@ function ppe_project_kernel!(
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_tot = Int32(length(Position))
-    i = if TargetMode == 1
+    i = if Partitioned && TargetMode == 1
         nf = _target_fluid_count(n_fluid_dev, n_tot)
         tid <= nf || return nothing
         tid
-    elseif TargetMode == 2
+    elseif Partitioned && TargetMode == 2
         nf = _target_fluid_count(n_fluid_dev, n_tot)
         idx = nf + tid
         idx <= n_tot || return nothing
@@ -3582,7 +3584,7 @@ function ppe_project_kernel!(
         tid
     end
     @inbounds begin
-        pti = TargetMode == 1 ? Int32(Fluid) : Int32(ParticleType[i])
+        pti = (Partitioned && TargetMode == 1) ? Int32(Fluid) : Int32(ParticleType[i])
         grpi = _group_at(GroupMarker, i)
     end
     is_fluid = TargetMode == 2 ? false : _is_interior_fluid(open_cfg, pti, grpi)
@@ -4932,6 +4934,7 @@ function launch_ppe_rhs!(
     n_fluid_dev = nothing, n_fluid::Int = -1,
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     accumulate_stats::Bool = false,
+    incremental::Bool = false,
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -4956,7 +4959,7 @@ function launch_ppe_rhs!(
         T(density_relaxation), update_density, open_cfg, periodicity,
         accumulate_stats ? ws.pcg_scalars : nothing,
         accumulate_stats ? ws.pcg_flags : nothing,
-        clip_val, renorm_val, min_eig_T,
+        clip_val, renorm_val, min_eig_T, incremental,
     )
     return nothing
 end
@@ -5106,6 +5109,8 @@ function launch_ppe_project!(
     WallCellStart = nothing, WallRowMask = nothing, CellID = nothing,
     n_fluid_dev = nothing, n_fluid::Int = -1,
     has_active_walls::Bool = true,
+    fluid_only::Bool = false,
+    wall_only::Bool = false,
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     threads::Int = 128,
 ) where {D, T}
@@ -5119,17 +5124,19 @@ function launch_ppe_project!(
     renorm_val = Val(kernel_gradient_renormalization)
     min_eig_T = T(renormalization_min_eigenvalue)
     if partitioned
-        launch_nf = (0 <= n_fluid <= n) ? n_fluid : n
-        if launch_nf > 0
-            @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_nf, threads) ppe_project_kernel!(
-                AccProj, AccTotal, Pressure, Position, ParticleType, GroupMarker, CellStart,
-                WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
-                SimKernel, m0, rho0, pressure_gradient === :difference,
-                boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                Val(1), clip_val, renorm_val, min_eig_T,
-            )
+        if !wall_only
+            launch_nf = (0 <= n_fluid <= n) ? n_fluid : n
+            if launch_nf > 0
+                @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_nf, threads) ppe_project_kernel!(
+                    AccProj, AccTotal, Pressure, Position, ParticleType, GroupMarker, CellStart,
+                    WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
+                    SimKernel, m0, rho0, pressure_gradient === :difference,
+                    boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
+                    Val(1), clip_val, renorm_val, min_eig_T,
+                )
+            end
         end
-        if has_active_walls || boundary_forces
+        if !fluid_only && (has_active_walls || boundary_forces)
             launch_nw = (0 <= n_fluid <= n) ? (n - n_fluid) : n
             if launch_nw > 0
                 @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_nw, threads) ppe_project_kernel!(
@@ -5142,12 +5149,14 @@ function launch_ppe_project!(
             end
         end
     else
+        mode_val = fluid_only ? Val(1) : (wall_only ? Val(2) : Val(0))
+        r_val = wall_only ? Val(false) : renorm_val
         @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n, threads) ppe_project_kernel!(
             AccProj, AccTotal, Pressure, Position, ParticleType, GroupMarker, CellStart,
             nothing, nothing, CellID, nothing, grid,
             SimKernel, m0, rho0, pressure_gradient === :difference,
             boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-            Val(0), clip_val, renorm_val, min_eig_T,
+            mode_val, clip_val, r_val, min_eig_T,
         )
     end
     return nothing
@@ -5513,6 +5522,7 @@ function solve_ppe!(
     cheb_degree::Int = 4,
     mg_stride::Int = 0,
     mg_coarse_iters::Int = 0,
+    incremental::Bool = false,
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
     precond_id = if preconditioner === :jacobi
@@ -5577,7 +5587,8 @@ function solve_ppe!(
         WallCellStart = partitioned ? WallCellStart : nothing,
         WallRowMask = partitioned ? WallRowMask : nothing,
         CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
-        sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true, threads = thr,
+        sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
+        incremental, threads = thr,
     )
 
     # 2. Zero-sync device prepare: Neumann mean-shift of b, post-shift ‖b‖²,
@@ -5762,7 +5773,7 @@ function solve_ppe!(
         if has_dirichlet
             @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
                 Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
-                open_cfg, rho0, g_T,
+                open_cfg, rho0, g_T, incremental,
             )
         end
         ws.last_pcg_iters = 0
@@ -5779,7 +5790,7 @@ function solve_ppe!(
         # Preserve Dirichlet p = 0 on free surface and p = p_out on outlet buffers
         @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
             Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
-            open_cfg, rho0, g_T,
+            open_cfg, rho0, g_T, incremental,
         )
     else
         # Zero-sync closed-Neumann pressure mean removal

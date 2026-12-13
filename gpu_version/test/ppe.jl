@@ -2770,5 +2770,86 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test p_bot > p_top + 1000.0f0
         end
     end
+
+    @testset "Van Kan (1986) Pressure-Incremental 2nd-Order Projection" begin
+        dx = 0.05; h = 1.5 * dx; nx, ny = 8, 8
+        walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]
+        for j in -2:(ny + 1), i in -2:(nx + 1)
+            p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+            if j < 0 || i < 0 || i >= nx
+                push!(walls, p)
+            elseif j < ny
+                push!(fluid, p)
+            end
+        end
+        geoms = [
+            SPHGeometry{2, Float64}(fluid; Density = 1000.0, GroupMarker = 1, Type = Fluid),
+            SPHGeometry{2, Float64}(walls; Density = 1000.0, GroupMarker = 2, Type = Fixed),
+        ]
+        consts = SimulationConstants{Float64}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+        kernel = SPHKernelInstance{2, Float64}(WendlandC2(); h = h)
+
+        function run_vk(; incremental, renorm, partitioned = true, boundary_forces = false)
+            dir = mktempdir()
+            scheme = ISPHTimeStepping(
+                rtol = 1e-6, maxiter = 300, free_surface = true,
+                boundary_pressure_bc = :adami, shifting_strength = 0.0, fixed_dt = 0.002,
+                pressure_incremental = incremental,
+                kernel_gradient_renormalization = renorm,
+            )
+            meta = SimulationMetaData{2, Float64}(
+                SimulationName = "isph_vankan", SaveLocation = dir,
+                SimulationTime = 0.04, OutputTimes = 0.04,
+                VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+                GPUPartitionedCellList = partitioned,
+                GPUBoundaryForces = boundary_forces,
+                TimeSteppingMode = scheme,
+            )
+            sp = AllocateDataStructures(geoms, meta)
+            logger = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = scheme,
+                    )
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                rm(dir; force = true, recursive = true)
+            end
+            return res
+        end
+
+        r_std = run_vk(; incremental = false, renorm = false)
+        r_vk  = run_vk(; incremental = true,  renorm = false, boundary_forces = true)
+        r_vkr = run_vk(; incremental = true,  renorm = true)
+        r_vk_np = run_vk(; incremental = true, renorm = false, partitioned = false, boundary_forces = true)
+
+        @test r_vk.final_state.complete
+        @test r_vkr.final_state.complete
+        @test r_vk_np.final_state.complete
+
+        for r in (r_vk, r_vkr, r_vk_np)
+            p = r.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            @test all(isfinite, p.Pressure[fl])
+            @test all(v -> all(isfinite, v), p.Velocity[fl])
+            p_bot = mean(p.Pressure[k] for k in fl if p.Position[k][2] < 2 * dx)
+            p_top = mean(p.Pressure[k] for k in fl if p.Position[k][2] > (ny - 1.5) * dx)
+            @test p_bot > 2000.0 && p_bot > p_top
+        end
+
+        # Van Kan reduces spurious hydrostatic velocity compared to 1st-order non-incremental projection
+        @test maximum(norm, r_vk.final_state.particles.Velocity) < maximum(norm, r_std.final_state.particles.Velocity)
+        @test maximum(norm, r_vkr.final_state.particles.Velocity) < maximum(norm, r_std.final_state.particles.Velocity)
+        # Wall pressure forces from full p^{n+1} are finite and non-zero
+        w_idx = findall(==(Fixed), r_vk.final_state.particles.Type)
+        @test any(a -> norm(a) > 0.0, r_vk.final_state.particles.Acceleration[w_idx])
+        @test all(a -> all(isfinite, a), r_vk.final_state.particles.Acceleration[w_idx])
+    end
 end
 

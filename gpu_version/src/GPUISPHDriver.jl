@@ -46,6 +46,37 @@ function _isph_clamp_negative_pressure_kernel!(pressure::CuDeviceVector{T}, n::I
     return nothing
 end
 
+function _isph_add_pressure_increment_kernel!(
+    p_new::CuDeviceVector{T},
+    p_old::CuDeviceVector{T},
+    free_surface_mask::CuDeviceVector{UInt8},
+    clamp_fs::Bool,
+    n::Int32,
+) where {T}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= n || return nothing
+    @inbounds begin
+        if clamp_fs && free_surface_mask[i] == UInt8(1)
+            p_new[i] = zero(T)
+        else
+            val = p_old[i] + p_new[i]
+            p_new[i] = (clamp_fs && val < zero(T)) ? zero(T) : val
+        end
+    end
+    return nothing
+end
+
+function _isph_pressure_diff_kernel!(
+    delta_p::CuDeviceVector{T},
+    p_new::CuDeviceVector{T},
+    n::Int32,
+) where {T}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= n || return nothing
+    @inbounds delta_p[i] = p_new[i] - delta_p[i]
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
@@ -218,6 +249,34 @@ end
                     gpu.Type, gpu.GroupMarker, step, constants.g,
                 )
             end
+            if scheme.pressure_incremental
+                # Van Kan (1986) 2nd-order pressure-incremental predictor: include -∇pⁿ / ρ₀
+                GPUPPE.launch_ppe_project!(
+                    isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
+                    cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                    AccTotal = gpu.Acceleration,
+                    pressure_gradient = scheme.pressure_gradient,
+                    boundary_pressure_bc = scheme.boundary_pressure_bc,
+                    kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                    renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                    boundary_forces = false,
+                    accumulate_total = true,
+                    GroupMarker = gpu.GroupMarker,
+                    open_boundary = open_cfg,
+                    periodicity = per,
+                    WallCellStart = wcs_pre,
+                    WallRowMask = wrm_pre,
+                    CellID = gpu.CellID,
+                    n_fluid_dev = nf_dev_pre,
+                    n_fluid = nf_host_pre,
+                    has_active_walls = false,
+                    fluid_only = true,
+                    sph_clip = use_sph_clip,
+                    fastmath,
+                    always_inline,
+                    threads,
+                )
+            end
             GPUPPE.launch_isph_predictor_update!(
                 gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Type, dt_T;
                 GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
@@ -261,10 +320,16 @@ end
         nf_dev = cl.partitioned ? cl.n_fluid_dev : nothing
         nf_host = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
 
-        # 3. Matrix-free GPU PPE solve (warm-started from reordered pressure)
+        # 3. Matrix-free GPU PPE solve (warm-started from reordered pressure, or zero-guessed δp for Van Kan)
         @timeit HourGlass "03 ISPH PPE Solve" begin
+            ppe_target = if scheme.pressure_incremental
+                CUDA.fill!(isph_state.pressure_scratch, zero(T))
+                isph_state.pressure_scratch
+            else
+                isph_state.pressure
+            end
             GPUPPE.solve_ppe!(
-                isph_state.pressure, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
+                ppe_target, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
                 cl.CellStart, cl.grid_dev, kernel, constants, dt_T;
                 rtol = scheme.rtol,
                 maxiter = scheme.maxiter,
@@ -296,20 +361,26 @@ end
                 graph_generation = Int(cl.generation),
                 preconditioner = scheme.preconditioner,
                 check_every = scheme.pcg_check_every,
+                incremental = scheme.pressure_incremental,
                 threads,
             )
-            # Clamp unphysical tensile/cavitation fluid pressure in free-surface flows
-            # (Cummins & Rudman 1999; Lind et al. 2012) before wall extrapolation & projection.
-            if scheme.free_surface
-                n_p = Int32(length(isph_state.pressure))
+            n_p = Int32(length(isph_state.pressure))
+            if scheme.pressure_incremental
+                # Accumulate pⁿ⁺¹ = pⁿ + δp into ppe_target (pressure_scratch) with optional FS clamping
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_add_pressure_increment_kernel!(
+                    ppe_target, isph_state.pressure, isph_state.ppe.free_surface, scheme.free_surface, n_p,
+                )
+            elseif scheme.free_surface
+                # Clamp unphysical tensile/cavitation fluid pressure in free-surface flows
+                # (Cummins & Rudman 1999; Lind et al. 2012) before wall extrapolation & projection.
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_clamp_negative_pressure_kernel!(
-                    isph_state.pressure, n_p,
+                    ppe_target, n_p,
                 )
             end
             # Extrapolate inlet buffer pressure (Neumann + hydrostatic) before wall extrapolation
             if has_open
                 GPUPPE.launch_isph_open_inlet_pressure!(
-                    isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
+                    ppe_target, gpu.Position, gpu.Type, gpu.GroupMarker,
                     cl.CellStart, cl.grid_dev, kernel, constants, open_cfg;
                     clamp_negative = scheme.free_surface,
                     n_fluid_dev = nf_dev, n_fluid = nf_host, partitioned = cl.partitioned,
@@ -322,7 +393,7 @@ end
             # to the freshly swapped sorted `gpu.GroupMarker`.
             flt_state_post = floats ? floating_mdbc_state((; gpu, floating), false; fraction = 0.0) : nothing
             GPUPPE.launch_adami_wall_pressure!(
-                isph_state.pressure, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev,
+                ppe_target, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev,
                 kernel, constants;
                 clamp_negative = scheme.free_surface && use_adami,
                 periodicity = per,
@@ -339,34 +410,99 @@ end
                 sph_clip = use_sph_clip, fastmath, always_inline,
                 threads,
             )
+            if scheme.pressure_incremental
+                # Compute exact increment δp = pⁿ⁺¹ - pⁿ (including wall/FS BCs) into pressure, then swap
+                # so isph_state.pressure holds pⁿ⁺¹ and isph_state.pressure_scratch holds δp.
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_pressure_diff_kernel!(
+                    isph_state.pressure, ppe_target, n_p,
+                )
+                isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
+            end
         end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
-            GPUPPE.launch_ppe_project!(
-                isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
-                cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
-                AccTotal = gpu.Acceleration,
-                pressure_gradient = scheme.pressure_gradient,
-                boundary_pressure_bc = scheme.boundary_pressure_bc,
-                kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-                renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
-                boundary_forces,
-                accumulate_total = true,
-                GroupMarker = gpu.GroupMarker,
-                open_boundary = open_cfg,
-                periodicity = per,
-                WallCellStart = wcs,
-                WallRowMask = wrm,
-                CellID = gpu.CellID,
-                n_fluid_dev = nf_dev,
-                n_fluid = nf_host,
-                has_active_walls,
-                sph_clip = use_sph_clip,
-                fastmath,
-                always_inline,
-                threads,
-            )
+            if scheme.pressure_incremental
+                # Project fluid particles with δp = pⁿ⁺¹ - pⁿ
+                GPUPPE.launch_ppe_project!(
+                    isph_state.acc_proj, isph_state.pressure_scratch, gpu.Position, gpu.Type,
+                    cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                    AccTotal = gpu.Acceleration,
+                    pressure_gradient = scheme.pressure_gradient,
+                    boundary_pressure_bc = scheme.boundary_pressure_bc,
+                    kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                    renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                    boundary_forces = false,
+                    accumulate_total = true,
+                    GroupMarker = gpu.GroupMarker,
+                    open_boundary = open_cfg,
+                    periodicity = per,
+                    WallCellStart = wcs,
+                    WallRowMask = wrm,
+                    CellID = gpu.CellID,
+                    n_fluid_dev = nf_dev,
+                    n_fluid = nf_host,
+                    has_active_walls = false,
+                    fluid_only = true,
+                    sph_clip = use_sph_clip,
+                    fastmath,
+                    always_inline,
+                    threads,
+                )
+                # Evaluate fluid-on-wall/floating pressure forces from full pⁿ⁺¹
+                if has_active_walls || boundary_forces
+                    GPUPPE.launch_ppe_project!(
+                        isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
+                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                        AccTotal = gpu.Acceleration,
+                        pressure_gradient = scheme.pressure_gradient,
+                        boundary_pressure_bc = scheme.boundary_pressure_bc,
+                        kernel_gradient_renormalization = false,
+                        renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                        boundary_forces,
+                        accumulate_total = true,
+                        GroupMarker = gpu.GroupMarker,
+                        open_boundary = open_cfg,
+                        periodicity = per,
+                        WallCellStart = wcs,
+                        WallRowMask = wrm,
+                        CellID = gpu.CellID,
+                        n_fluid_dev = nf_dev,
+                        n_fluid = nf_host,
+                        has_active_walls,
+                        wall_only = true,
+                        sph_clip = use_sph_clip,
+                        fastmath,
+                        always_inline,
+                        threads,
+                    )
+                end
+            else
+                GPUPPE.launch_ppe_project!(
+                    isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
+                    cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                    AccTotal = gpu.Acceleration,
+                    pressure_gradient = scheme.pressure_gradient,
+                    boundary_pressure_bc = scheme.boundary_pressure_bc,
+                    kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                    renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                    boundary_forces,
+                    accumulate_total = true,
+                    GroupMarker = gpu.GroupMarker,
+                    open_boundary = open_cfg,
+                    periodicity = per,
+                    WallCellStart = wcs,
+                    WallRowMask = wrm,
+                    CellID = gpu.CellID,
+                    n_fluid_dev = nf_dev,
+                    n_fluid = nf_host,
+                    has_active_walls,
+                    sph_clip = use_sph_clip,
+                    fastmath,
+                    always_inline,
+                    threads,
+                )
+            end
             GPUPPE.launch_isph_corrector_update!(
                 gpu.Position, gpu.Velocity, isph_state.acc_proj, gpu.Type, dt_T;
                 GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
