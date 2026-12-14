@@ -298,6 +298,7 @@
   const $ = (id) => document.getElementById(id);
   const canvas = $("gridCanvas");
   const ctx = canvas.getContext("2d");
+  let gizmo;
   const canvasStage = $("canvasStage");
 
   // ---------------------------------------------------------------------------
@@ -1526,6 +1527,7 @@
       } else if (pane.kind === "3d") {
         renderOrbit3DPane(pane);
       }
+      gizmo?.draw(pane);
       ctx.restore();
     }
 
@@ -2881,6 +2883,14 @@
   canvas.addEventListener("mousedown", (ev) => {
     const pos = getCanvasPos(ev);
     const pane = paneAt(pos.x, pos.y);
+    if (gizmo.active) {
+      if (ev.button === 2) gizmo.finish(false);
+      return;
+    }
+    if (ev.button === 0 && !state.spaceDown && !state.pieMenu.open && gizmo.start(pane, pos)) {
+      ev.preventDefault();
+      return;
+    }
 
     // 3D Orbit pane interaction
     if (pane.kind === "3d") {
@@ -3163,6 +3173,10 @@
 
   window.addEventListener("mousemove", (ev) => {
     const pos = getCanvasPos(ev);
+    if (gizmo?.active) {
+      gizmo.move(pos, ev.shiftKey);
+      return;
+    }
     const inside = pos.x >= 0 && pos.x <= viewWidth && pos.y >= 0 && pos.y <= viewHeight;
     state.cursorInCanvas = inside;
     const w = screenToWorld(pos.x, pos.y);
@@ -3347,7 +3361,12 @@
     }
   });
 
-  window.addEventListener("mouseup", () => {
+  window.addEventListener("blur", () => gizmo?.finish(false));
+  window.addEventListener("mouseup", (ev) => {
+    if (gizmo?.active) {
+      if (ev.button === 0) gizmo.finish(true);
+      return;
+    }
     if (state.orbitDrag) {
       state.orbitDrag = null;
       canvas.classList.remove("panning");
@@ -3536,6 +3555,7 @@
   });
 
   canvas.addEventListener("wheel", (ev) => {
+    if (gizmo.active) { ev.preventDefault(); return; }
     ev.preventDefault();
     const pos = getCanvasPos(ev);
     const pane = paneAt(pos.x, pos.y);
@@ -3574,6 +3594,11 @@
   }
 
   window.addEventListener("keydown", (ev) => {
+    if (gizmo?.active) {
+      if (ev.key === "Escape") gizmo.finish(false);
+      ev.preventDefault();
+      return;
+    }
     if (ev.key === "Escape") {
       if (state.pieMenu.open) {
         closePieMenu();
@@ -5684,7 +5709,25 @@
   // ---------------------------------------------------------------------------
   // Wire All UI Event Listeners
   // ---------------------------------------------------------------------------
+  function initGizmo() {
+    gizmo = createBuilderGizmo({
+      state, ctx, bounds: shapeAxisBounds, translate: translateShape,
+      rotate: applyRotateShapeAround, scale: applyScaleShapeAround,
+      snapStep: currentSnapStep, redraw: renderCanvas, refresh: refreshAfterGeometryEdit, pushUndo,
+      project(pane, [x, y, z]) {
+        if (pane.kind === "3d") return project3D(pane, makeOrbitBasis(), x, y, z);
+        if (pane.kind === "xy") return worldToScreen(x, y);
+        return elevWorldToScreen(pane, pane.kind[0], pane.kind === "xz" ? x : y, z);
+      },
+    });
+    $("gizmoScope").addEventListener("change", (ev) => {
+      state.gizmoScope = ev.target.value;
+      setTool("select");
+    });
+  }
+
   function initUI() {
+    initGizmo();
     // Tool buttons
     document.querySelectorAll(".tool-btn").forEach((btn) => {
       btn.addEventListener("click", () => setTool(btn.dataset.tool));

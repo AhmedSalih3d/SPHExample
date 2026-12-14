@@ -121,6 +121,15 @@
 
           <!-- Contextual Tool Options -->
           <div id="toolOptionsBar" class="tool-options hidden"></div>
+          <label class="ctrl-row" style="margin-top:8px">
+            <span>Transform gizmo</span>
+            <select id="gizmoScope">
+              <option value="selected">Selected item</option>
+              <option value="all">All items</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <small class="muted">Drag arrows to move, gold ring to rotate, purple square to scale. Esc cancels.</small>
 
           <!-- New Shape Defaults -->
           <div class="draw-defaults">
@@ -783,6 +792,7 @@
     </div>
   </div>
 
+  <script src="/builder_gizmo.js"></script>
   <script src="/builder_probes.js"></script>
   <script src="/builder.js"></script>
 </body>

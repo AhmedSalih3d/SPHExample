@@ -5557,6 +5557,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
+  - In **Select** mode, set **Transform gizmo** to **Selected item** or
+    **All items** to edit shapes, STL meshes and probes together. Drag an
+    axis arrow to translate, the white center to move in the view plane
+    (XY in orbit), the gold ring to rotate, or the purple square to scale
+    uniformly. Use the Q menu to set a custom pivot. A point probe rotates
+    around an external pivot or as part of a group. In 3D, extrusions stay
+    upright and rotate about Z. Use XZ or YZ to tilt an STL mesh.
+    Hold Shift for 15° rotation steps, 5% scale steps or unsnapped movement.
+    Escape cancels a drag. Undo reverses one drag. Choose **Off** to reach
+    vertices beneath the handles.
   - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back
     restores the previous WCSPH integrator. ISPH exposes the pressure
     Poisson equation controls.
@@ -5761,6 +5771,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
+node gpu_version/test/builder_gizmo.cjs
 node gpu_version/test/live_viewer_cancel.cjs
 ```
 
