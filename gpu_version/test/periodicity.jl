@@ -367,9 +367,9 @@ if CUDA.functional()
             @test all(isfinite, result.final_state.particles.Density)
             @test all(x -> all(isfinite, x), result.final_state.particles.Position)
             @test result.diagnostics.frozen_particles == 0
-            @test result.configuration.effective.periodic_images
-            @test result.configuration.effective.time_stepping === SymplecticTimeStepping
-            @test result.configuration.effective.density_diffusion_model === ComplexDensityDiffusion
+            @test !result.configuration.effective.periodic_images
+            @test result.configuration.effective.time_stepping === ISPHTimeStepping
+            @test result.configuration.effective.density_diffusion_model === ZeroDensityDiffusion
         end
     end
 

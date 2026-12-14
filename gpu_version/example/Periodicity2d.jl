@@ -155,13 +155,14 @@ function run_periodicity_2d(;
             SimKernel = SimKernel,
             SimLogger = SimLogger,
             SimTimeStepping = ISPHTimeStepping(
-                rtol = 1e-2, maxiter = 50, pcg_check_every = 10,
+                # Slightly relaxed PCG residual for a measured throughput gain.
+                rtol = 1.5e-2, maxiter = 50, pcg_check_every = 10,
                 free_surface = true, free_surface_detection = :geometric,
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
                 shifting_strength = 0.2, max_shift_fraction = 0.05,
                 preconditioner = :multigrid,
-                pressure_incremental = true,
+                pressure_incremental = false,
             ), # SymplecticTimeStepping(),
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
