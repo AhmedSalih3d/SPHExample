@@ -23,7 +23,7 @@ const context = { document, window: { addEventListener() {} } };
 vm.runInNewContext(read("builder_probes.js"), context);
 // Replace the page startup with just the real control bindings and UI sync.
 vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
-    renderRegionsList = renderProbeList = renderInspector = renderCanvas = scheduleDiscretize = () => {};
+    renderRegionsList = renderProbeList = renderInspector = renderCanvas = scheduleDiscretize = fitToGeometry = () => {};
     state.spec = makeDefaultSpec();
     globalThis.spec = state.spec;
     globalThis.runStatus = updateRunStatusPill;
@@ -61,6 +61,29 @@ assert.deepEqual(JSON.parse(JSON.stringify(context.sweepParameters([alpha, graph
 ]);
 assert.throws(() => context.sweepParameters([alpha, alpha]), /only once/);
 assert.equal(control("selSolver").value, "WCSPH");
+assert.equal(control("selPeriodic").value, "off");
+assert.equal(control("periodicZOption").disabled, true);
+change("selPeriodic", "x");
+change("periodicMinx", "-0.011");
+change("periodicMaxx", "0.801");
+change("periodicShifty", "0.3");
+assert.equal(context.spec.periodicity.x.min, -0.011);
+assert.equal(context.spec.periodicity.x.max, 0.801);
+assert.equal(context.spec.periodicity.y.shift, 0.3);
+assert.equal(control("periodicOffsetx").classList.hidden, true);
+assert.equal(control("periodicOffsety").classList.hidden, false);
+assert.equal(control("periodicOffsetz").classList.hidden, true);
+change("selDimensions", "3");
+assert.equal(control("periodicOffsetz").classList.hidden, false);
+change("selPeriodic", "box");
+assert.equal(control("periodicBoundsz").classList.hidden, false);
+assert.equal(control("periodicOffsety").classList.hidden, true);
+change("selPeriodic", "z");
+change("selDimensions", "2");
+assert.equal(context.spec.periodicity.mode, "off");
+change("selPeriodic", "x");
+assert.equal(control("periodicShifty").value, 0.3);
+change("selPeriodic", "off");
 change("selTimeStepping", "RK4TimeStepping");
 change("selSolver", "ISPHTimeStepping");
 assert.equal(context.spec.timeStepping, "ISPHTimeStepping");

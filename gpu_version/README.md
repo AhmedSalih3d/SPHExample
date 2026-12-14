@@ -5570,6 +5570,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back
     restores the previous WCSPH integrator. ISPH exposes the pressure
     Poisson equation controls.
+  - Under **Physics → Periodic boundaries**, choose X, Y, Z (3D only) or
+    **Box** for all axes. Off is the default. Enter physical limits in metres.
+    For example, to match the shifted wrap in `example/Periodicity2d.jl`,
+    choose X, set its limits to −0.011 and 0.801, and enter 0.3 for Shift Y.
+    Crossing the upper limit adds the shift, and crossing the lower limit
+    reverses it. Teal dashed lines mark the limits in orthographic views.
+    Each span must exceed twice the kernel support radius. Keep fixed
+    particles inside `[min, max)` and remove walls across wrapping faces.
+    WCSPH boxes require NoMDBC. Periodic cases require single-GPU mode.
+    Live runs and exported scripts use the same `Periodicity` setting.
   - Under **GPU**, enable **Dual-GPU mode** to use `DualGPUConfig()` for
     live runs and exported scripts. This requires two visible CUDA devices
     and Symplectic, SingleNeighbor or ISPH. Disable timestep diagnostics.
@@ -5769,6 +5779,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_periodic.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
 node gpu_version/test/builder_gizmo.cjs

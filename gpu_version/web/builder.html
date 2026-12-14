@@ -490,6 +490,38 @@
           </section>
 
           <section class="panel-section">
+            <div class="section-header"><h3>Periodic boundaries</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>Wrap particles</span>
+                <select id="selPeriodic">
+                  <option value="off">Off</option>
+                  <option value="x">X axis</option>
+                  <option value="y">Y axis</option>
+                  <option value="z" id="periodicZOption">Z axis</option>
+                  <option value="box">Box · all axes</option>
+                </select>
+              </label>
+              <div id="periodicBoundsx" class="grid-2 hidden">
+                <label class="mini-field"><span>X min (m)</span><input id="periodicMinx" type="number" step="any" /></label>
+                <label class="mini-field"><span>X max (m)</span><input id="periodicMaxx" type="number" step="any" /></label>
+              </div>
+              <label id="periodicOffsetx" class="ctrl-row hidden"><span>Shift X (m)</span><input id="periodicShiftx" type="number" step="any" /></label>
+              <div id="periodicBoundsy" class="grid-2 hidden">
+                <label class="mini-field"><span>Y min (m)</span><input id="periodicMiny" type="number" step="any" /></label>
+                <label class="mini-field"><span>Y max (m)</span><input id="periodicMaxy" type="number" step="any" /></label>
+              </div>
+              <label id="periodicOffsety" class="ctrl-row hidden"><span>Shift Y (m)</span><input id="periodicShifty" type="number" step="any" /></label>
+              <div id="periodicBoundsz" class="grid-2 hidden">
+                <label class="mini-field"><span>Z min (m)</span><input id="periodicMinz" type="number" step="any" /></label>
+                <label class="mini-field"><span>Z max (m)</span><input id="periodicMaxz" type="number" step="any" /></label>
+              </div>
+              <label id="periodicOffsetz" class="ctrl-row hidden"><span>Shift Z (m)</span><input id="periodicShiftz" type="number" step="any" /></label>
+              <small id="periodicHint" class="muted hidden"></small>
+            </div>
+          </section>
+
+          <section class="panel-section">
             <div class="section-header"><h3>Viscosity &amp; Diffusion</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">

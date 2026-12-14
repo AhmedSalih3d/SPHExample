@@ -1589,6 +1589,57 @@ function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
     return expr2d
 end
 
+function _builder_periodicity(spec, dims, kernel = nothing)
+    cfg = get(spec, "periodicity", nothing)
+    cfg === nothing && return nothing
+    cfg isa AbstractDict || throw(ArgumentError("Expected a periodicity object"))
+    mode = _get_str(cfg, "mode", "off")
+    mode == "off" && return nothing
+    dims in (2, 3) || throw(ArgumentError("Periodic boundaries require 2D or 3D"))
+    axes = ("x", "y", "z")
+    axis = findfirst(==(mode), axes)
+    mode == "box" || (axis !== nothing && axis <= dims) ||
+        throw(ArgumentError("Invalid periodic axis '$mode' for a $dims-dimensional case"))
+    _builder_dual_gpu(spec) === nothing ||
+        throw(ArgumentError("Disable Dual-GPU mode to use periodic boundaries."))
+    boundary = _get_str(spec, "boundaryMode", "NoMDBC")
+    boundary == "UpdatedMDBCNoPenetration" &&
+        throw(ArgumentError("UpdatedMDBCNoPenetration requires a nonperiodic domain."))
+    if mode == "box" && boundary != "NoMDBC" && _resolve_time_stepping_name(spec) != "ISPHTimeStepping"
+        throw(ArgumentError("A WCSPH periodic box requires BoundaryMode = NoMDBC."))
+    end
+    function component(i, key, fallback = nothing)
+        row = get(cfg, axes[i], nothing)
+        row === nothing || row isa AbstractDict || throw(ArgumentError("Invalid periodic settings for $(axes[i])"))
+        v = row === nothing ? fallback : get(row, key, fallback)
+        v isa Real && !(v isa Bool) && isfinite(v) ||
+            throw(ArgumentError("Enter a finite periodic $key for $(uppercase(axes[i]))."))
+        return Float64(v)
+    end
+    root = _sph_root()
+    p = if mode == "box"
+        root.PeriodicBox{dims}(ntuple(i -> component(i, "min"), dims), ntuple(i -> component(i, "max"), dims))
+    else
+        shift = ntuple(i -> i == axis ? 0.0 : component(i, "shift", 0.0), dims)
+        root.PeriodicBoundary{dims}(axis; min = component(axis, "min"), max = component(axis, "max"), shift)
+    end
+    if kernel === nothing
+        T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
+        kernel = _build_kernel(root, spec, dims, T, _get_f64(spec, "dx", 0.02))
+    end
+    root.PeriodicBoundaries.periodic_min_span(p) > 2 * kernel.H ||
+        throw(ArgumentError("Each periodic span must exceed twice the kernel support radius ($(2 * kernel.H) m)."))
+    return p
+end
+
+function _periodicity_code(p, dims)
+    if hasproperty(p, :axis)
+        shift = ntuple(i -> i == p.axis ? 0.0 : p.translation[i], dims)
+        return "PeriodicBoundary{$dims}($(p.axis); min = $(p.lower), max = $(p.upper), shift = $shift)"
+    end
+    return "PeriodicBox{$dims}($(Tuple(p.lower)), $(Tuple(p.upper)))"
+end
+
 function _builder_dual_gpu(spec::AbstractDict)
     gpu = get(spec, "gpu", nothing)
     gpu isa AbstractDict && _get_bool(gpu, "dualGPU", false) || return nothing
@@ -1616,6 +1667,7 @@ exact `SPHExampleGPU` validation-case layout (`using SPHExampleGPU`, `let ... en
 function generate_case_script(spec::AbstractDict)::String
     dual_gpu = _builder_dual_gpu(spec)
     dims = _get_int(spec, "dimensions", 2)
+    periodicity = _builder_periodicity(spec, dims)
     ft_str = _get_str(spec, "floatType", "Float32")
     _resolve_float_type(ft_str)
     sim_name = _get_str(spec, "simulationName", "CustomSPHCase")
@@ -1941,6 +1993,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        SimulationTime = duration,")
     println(io, "        OutputTimes = $(_fmt_num(out_times)),")
     println(io, "        OutputVariables = $(out_vars_str),")
+    periodicity === nothing || println(io, "        Periodicity = $(_periodicity_code(periodicity, dims)),")
     println(io, "        GPUCellSubdivision = $(r_sub),")
     println(io, "        GPUXCellSubdivision = $(rx_sub),")
     println(io, "        GPUUseGraph = $(use_gr),")
@@ -2474,6 +2527,7 @@ function _build_simulation_objects(spec::AbstractDict)
         SimulationTime = sim_time,
         OutputTimes = out_times,
         OutputVariables = out_vars,
+        Periodicity = _builder_periodicity(spec, dims, sim_kernel),
         TimeSteppingMode = sim_ts,
         GPUCellSubdivision = max(1, _get_int(gpu_cfg, "cellSubdivision", 1)),
         GPUXCellSubdivision = max(1, _get_int(gpu_cfg, "xCellSubdivision", 4)),

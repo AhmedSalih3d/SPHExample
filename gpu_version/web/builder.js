@@ -1507,6 +1507,36 @@
     return clean.toFixed(dec);
   }
 
+  function drawPeriodicBounds(pane) {
+    const cfg = state.spec.periodicity;
+    if (!cfg || cfg.mode === "off" || pane.kind === "3d") return;
+    const axes = pane.kind;
+    const plot = (u, v) => axes === "xy" ? worldToScreen(u, v) : elevWorldToScreen(pane, axes[0], u, v);
+    ctx.save();
+    ctx.strokeStyle = "#2dd4bf";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    for (const axis of axes) {
+      if (cfg.mode !== "box" && cfg.mode !== axis) continue;
+      const row = cfg[axis];
+      for (const value of [row?.min, row?.max]) {
+        if (!Number.isFinite(value)) continue;
+        if (axis === axes[0]) {
+          const { x } = plot(value, 0);
+          ctx.moveTo(x, pane.y);
+          ctx.lineTo(x, pane.y + pane.h - RULER_BOTTOM);
+        } else {
+          const { y } = plot(0, value);
+          ctx.moveTo(pane.x + RULER_LEFT, y);
+          ctx.lineTo(pane.x + pane.w, y);
+        }
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function renderCanvas() {
     ctx.clearRect(0, 0, viewWidth, viewHeight);
     ctx.fillStyle = "#090e17";
@@ -1527,6 +1557,7 @@
       } else if (pane.kind === "3d") {
         renderOrbit3DPane(pane);
       }
+      drawPeriodicBounds(pane);
       gizmo?.draw(pane);
       ctx.restore();
     }
@@ -4664,6 +4695,30 @@
   // ---------------------------------------------------------------------------
   // Right Sidebar Sync (Spec <-> Controls)
   // ---------------------------------------------------------------------------
+  const periodicAxes = ["x", "y", "z"];
+
+  function syncPeriodicity(sp) {
+    const cfg = sp.periodicity;
+    const mode = cfg?.mode || "off";
+    const is3D = Number(sp.dimensions) === 3;
+    $("selPeriodic").value = mode;
+    $("periodicZOption").disabled = !is3D;
+    for (const axis of periodicAxes) {
+      const visible = mode !== "off" && (axis !== "z" || is3D);
+      const bounds = mode === "box" || axis === mode;
+      $("periodicBounds" + axis).classList.toggle("hidden", !visible || !bounds);
+      $("periodicOffset" + axis).classList.toggle("hidden", !visible || bounds);
+      $("periodicMin" + axis).value = cfg?.[axis]?.min ?? "";
+      $("periodicMax" + axis).value = cfg?.[axis]?.max ?? "";
+      $("periodicShift" + axis).value = cfg?.[axis]?.shift ?? 0;
+    }
+    const hint = $("periodicHint");
+    hint.classList.toggle("hidden", mode === "off");
+    hint.textContent = sp.gpu?.dualGPU ? "Disable Dual-GPU mode to use periodic boundaries."
+      : mode === "box" ? "Wrap on every axis. WCSPH requires NoMDBC. Each span must exceed twice the support radius."
+      : "Crossing max wraps to min and adds the shift. Crossing min reverses it. Keep fixed particles inside [min, max).";
+  }
+
   function syncAllUIFromSpec() {
     const sp = state.spec;
     $("inpSimName").value = sp.simulationName || "CustomCase";
@@ -4704,6 +4759,7 @@
     updateKernelFieldsVisibility();
 
     $("selBoundaryMode").value = sp.boundaryMode || "NoMDBC";
+    syncPeriodicity(sp);
 
     const v = sp.viscosity || {};
     $("selViscosity").value = v.type || "ArtificialViscosity";
@@ -4894,6 +4950,7 @@
     wire("selDimensions", (e) => {
       const nextDim = Number(e.value);
       state.spec.dimensions = nextDim;
+      if (nextDim === 2 && state.spec.periodicity?.mode === "z") state.spec.periodicity.mode = "off";
       if (nextDim === 3) {
         if (state.viewMode === "xy") state.viewMode = "split";
       } else {
@@ -4946,6 +5003,19 @@
     wire("inpHFactor", (e) => { state.spec.kernel.hFactor = Math.max(0.5, Number(e.value) || 1.3); }, true);
     wire("inpHExplicit", (e) => { state.spec.kernel.h = Math.max(0.001, Number(e.value) || 0.036); }, true);
     wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; updateOutputVariablesUI(); }, true);
+    wire("selPeriodic", e => {
+      const cfg = state.spec.periodicity ??= {};
+      cfg.mode = e.value;
+      for (const axis of periodicAxes) cfg[axis] ??= { min: 0, max: 1, shift: 0 };
+    }, false);
+    for (const axis of periodicAxes) {
+      for (const key of ["Min", "Max", "Shift"]) {
+        wire("periodic" + key + axis, e => {
+          const row = state.spec.periodicity[axis] ??= {};
+          row[key.toLowerCase()] = e.value === "" ? (key === "Shift" ? 0 : null) : Number(e.value);
+        }, false);
+      }
+    }
 
     wire("selViscosity", (e) => { state.spec.viscosity.type = e.value; updateViscosityFieldsVisibility(); }, false);
     wire("inpViscAlpha", (e) => { state.spec.viscosity.alpha = Math.max(0, Number(e.value) || 0); }, false);
