@@ -39,6 +39,14 @@ assert.equal(water.waterLevel, null);
 water.waterLevel = 0.3; // Explicit overrides still transform with the region.
 state.selection = { kind: "shape", id: water.id };
 const p = worldToScreen(0.3, 0.15);
+for (const [dx, dy] of [[100, 0], [0, -100]]) {
+  events.mousedown(event(p.x + dx, p.y + dy));
+  events.mousemove(event(p.x + 200, p.y - 200));
+  close(water.width, dx ? 1.2 : 0.6);
+  close(water.height, dy ? 0.6 : 0.3);
+  close(water.waterLevel, dy ? 0.45 : 0.3);
+  events.keydown({ key: "Escape", preventDefault() {} });
+}
 events.mousedown(event(p.x + 60, p.y));
 assert.ok(gizmo.active);
 events.mousemove(event(p.x + 110, p.y + 40));
@@ -59,6 +67,18 @@ context.performRedo();
 close(state.spec.shapes[1].width, 1.2);
 
 state.spec.dimensions = 3;
+state.camXZ = { cx: 0.3, cy: 0.2, scale: 100 };
+const extrusion = state.spec.shapes[1];
+state.selection = { kind: "shape", id: extrusion.id };
+state.camXZ.cy = (extrusion.zMin + extrusion.zMax) / 2;
+const depth = extrusion.zMax - extrusion.zMin;
+const mid = worldToScreen(0, 0);
+assert.ok(gizmo.start({ kind: "xz", x: 0, y: 0, w: 800, h: 600 }, { x: mid.x, y: mid.y - 100 }));
+gizmo.move({ x: mid.x + 50, y: mid.y - 200 }, false);
+close(extrusion.zMax - extrusion.zMin, 2 * depth);
+close(extrusion.width, 1.2);
+close(extrusion.height, 0.6);
+gizmo.finish(false);
 state.viewMode = "xy";
 state.gizmoScope = "all";
 state.transformPivot = { x: 0, y: 0 };

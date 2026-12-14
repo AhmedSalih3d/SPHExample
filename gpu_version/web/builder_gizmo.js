@@ -6,6 +6,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
   let drag = null;
   const colors = ["#ff7878", "#68e5a5", "#66b8ff"];
   const ring = 47;
+  const scaleReach = 100;
   const box = [-45, 45];
 
   function targets() {
@@ -47,7 +48,8 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     }
     // Extruded profiles must remain vertical. Only meshes and points can tilt.
     const canRotate = plane[1] === 1 || items.every(s => !s.kind || s.kind === "stl");
-    return { items, pivot, origin, axes, plane, canRotate };
+    const canStretch = items.some(s => s.kind) && !items.some(s => s.kind === "stl");
+    return { items, pivot, origin, axes, plane, canRotate, canStretch };
   }
 
   function draw(pane) {
@@ -79,6 +81,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       ctx.lineTo(57*x + 6*y, 57*y - 6*x);
       ctx.fill();
       ctx.fillText("XYZ"[i], 81*x, 81*y);
+      if (g.canStretch) ctx.fillRect(scaleReach*x - 6, scaleReach*y - 6, 12, 12);
     }
     ctx.strokeStyle = "#c4b5fd";
     ctx.beginPath();
@@ -105,10 +108,12 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     if (!g) return false;
     const x = pos.x - g.origin.x, y = pos.y - g.origin.y;
     const r = Math.hypot(x, y);
-    const axis = g.axes.find(a => Math.abs(x*a.y - y*a.x) < 7 && x*a.x + y*a.y > 0 && r <= 75);
+    const handle = g.canStretch && g.axes.find(a => Math.hypot(x - scaleReach*a.x, y - scaleReach*a.y) <= 10);
+    const axis = handle || g.axes.find(a => Math.abs(x*a.y - y*a.x) < 7 && x*a.x + y*a.y > 0 && r <= 75);
     let mode;
     if (r <= 10) mode = "move";
     else if (Math.hypot(x - box[0], y - box[1]) <= 11) mode = "scale";
+    else if (handle) mode = "stretch";
     else if (axis) mode = "axis";
     else if (g.canRotate && Math.abs(r - ring) <= 6) mode = "rotate";
     else return false;
@@ -158,11 +163,12 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       rad = Math.atan2(Math.sin(rad), Math.cos(rad));
       if (shift) rad = Math.round(rad * 12 / Math.PI) * Math.PI / 12;
       d.label = (rad * 180 / Math.PI).toFixed(1) + "°";
-    } else if (d.mode === "scale") {
-      factor = Math.hypot(x, y) / d.r;
+    } else if (d.mode === "scale" || d.mode === "stretch") {
+      factor = d.mode === "stretch" ? 1 + (dx*d.axis.x + dy*d.axis.y) / scaleReach : Math.hypot(x, y) / d.r;
       if (shift) factor = Math.round(factor * 20) / 20;
       factor = Math.max(0.05, Math.min(20, factor));
       d.label = "× " + factor.toFixed(2);
+      if (d.mode === "stretch") d.label = "XYZ"[d.axis.i] + " " + d.label;
     } else {
       if (d.mode === "axis") {
         const u = d.axis;
@@ -181,11 +187,17 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     }
     restore();
     const is3D = Number(state.spec.dimensions) === 3;
-    const zAt = z => pz + (z - pz)*factor + delta[2];
+    const [sx, sy, sz] = [0, 1, 2].map(i => d.mode === "stretch" && i !== d.axis.i ? 1 : factor);
+    const zAt = z => pz + (z - pz)*sz + delta[2];
     d.items.forEach((s, i) => {
       const orig = d.originals[i];
       if (!s.kind || s.kind === "stl") {
         const keys = s.kind ? ["tx", "ty", "tz"] : ["x", "y", "z"];
+        if (d.mode === "stretch") {
+          const j = d.axis.i;
+          s[keys[j]] = d.pivot[j] + ((orig[keys[j]] ?? 0) - d.pivot[j])*factor;
+          return;
+        }
         const p = keys.map((k, j) => ((Number(orig[k]) || 0) - d.pivot[j])*factor);
         const c = Math.cos(rad), sn = Math.sin(rad);
         [p[a], p[b]] = [c*p[a] - sn*p[b], sn*p[a] + c*p[b]];
@@ -199,13 +211,17 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
         } else if (s.radius != null) s.radius = orig.radius*factor;
       } else {
         if (rad) rotate(s, orig, rad, px, py);
-        else if (factor !== 1) scale(s, orig, factor, factor, px, py);
+        else if (sx !== 1 || sy !== 1) {
+          scale(s, orig, sx, sy, px, py);
+          if (d.mode === "stretch" && orig.kind === "polyline") s.thickness = orig.thickness;
+        }
         else if (delta[0] || delta[1]) translate(s, delta[0], delta[1]);
-        if (is3D && (delta[2] || factor !== 1)) {
+        if (is3D && (delta[2] || sz !== 1)) {
           s.zMin = zAt(orig.zMin ?? 0);
           s.zMax = zAt(orig.zMax ?? 0.4);
         }
-        if (orig.waterLevel != null) s.waterLevel = is3D ? zAt(orig.waterLevel) : py + (orig.waterLevel - py)*factor + delta[1];
+        if (orig.waterLevel != null && (is3D ? sz !== 1 || delta[2] : sy !== 1 || delta[1]))
+          s.waterLevel = is3D ? zAt(orig.waterLevel) : py + (orig.waterLevel - py)*sy + delta[1];
       }
     });
     redraw();

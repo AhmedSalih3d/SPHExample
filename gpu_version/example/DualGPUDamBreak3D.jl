@@ -135,6 +135,6 @@ function run_dual_gpu_dambreak_3d(;
     return result
 end
 
-if abspath(PROGRAM_FILE) == @__FILE__
+# if abspath(PROGRAM_FILE) == @__FILE__
     run_dual_gpu_dambreak_3d()
-end
+# end

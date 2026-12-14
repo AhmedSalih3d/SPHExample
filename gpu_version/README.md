@@ -5585,7 +5585,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     **All items** to edit shapes, STL meshes and probes together. Drag an
     axis arrow to translate, the white center to move in the view plane
     (XY in orbit), the gold ring to rotate, or the purple square to scale
-    uniformly. Use the Q menu to set a custom pivot. A point probe rotates
+    uniformly. Drag the colored square beyond X, Y or Z to resize along
+    that axis about the pivot. Stretching circles, regular polygons or rotated
+    rectangles in XY converts them to polygons. Axis squares are hidden for
+    probes alone and selections containing STL meshes. Wall thickness stays
+    fixed during axis resizing. Use the Q menu to set a custom pivot. A point probe rotates
     around an external pivot or as part of a group. In 3D, extrusions stay
     upright and rotate about Z. Use XZ or YZ to tilt an STL mesh.
     Hold Shift for 15° rotation steps, 5% scale steps or unsnapped movement.
