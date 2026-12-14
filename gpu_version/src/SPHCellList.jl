@@ -4654,12 +4654,14 @@ end
         is_isph_open = SimTimeStepping isa ISPHTimeStepping
         supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
             (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
-        supported_open_mode && (SimOpenBoundaries isa OpenChannel ? Dimensions in (2,3) : Dimensions == 2) && SMode === NoShifting &&
+        supported_open_mode |= SimOpenBoundaries isa SpinningInlet{FloatType} && !is_isph_open && BMode === NoMDBC
+        valid_dims = SimOpenBoundaries isa SpinningInlet ? Dimensions == 3 : SimOpenBoundaries isa OpenChannel ? Dimensions in (2,3) : Dimensions == 2
+        supported_open_mode && valid_dims && SMode === NoShifting &&
             SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing && !SimMetaData.GPUFixedGrid &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.TotalTime == 0 && SimMetaData.Iteration == 0 &&
             SimMotion === nothing && SimRotation === nothing &&
             SimExternalForces === nothing && SimDamping === nothing ||
-            throw(ArgumentError("Open boundaries require matching precision, nonperiodic expanding-grid (2D/3D channel or 2D jet), no shifting, standard or ISPH stepping and no prescribed/external particle motion; WCSPH OpenChannel uses DBC and ImpingingJet requires mDBC"))
+            throw(ArgumentError("Open boundaries require matching precision, a nonperiodic expanding grid, no shifting and no prescribed/external particle motion. Use 3D WCSPH and NoMDBC for SpinningInlet, 2D/3D for OpenChannel or 2D for ImpingingJet. WCSPH channels use DBC and impinging jets require mDBC."))
     end
     custom_interaction_mass = any(g -> g.Floating !== nothing && g.Floating.InteractionMass !== nothing,SimGeometry)
     if custom_interaction_mass

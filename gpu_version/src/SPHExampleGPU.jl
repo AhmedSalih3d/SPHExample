@@ -88,7 +88,8 @@ module SPHExampleGPU
     using .OpenBoundaries
     using .STLDiscretization
     export TriangleSurface, load_stl, signed_distance, sample_solid, packing_quality
-    export OpenChannel,open_channel_geometry,ImpingingJet
+    import .OpenBoundaries: inlet_geometry
+    export OpenChannel,open_channel_geometry,ImpingingJet,SpinningInlet
 
     using .SimulationGeometry
     export ParticleType, Fixed, Fluid, Moving, Floating, Frozen, SPHGeometry, MotionDetails, FloatingDetails, FloatingConstraints, LinearSpring, CoulombDamper,

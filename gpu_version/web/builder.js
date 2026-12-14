@@ -1573,7 +1573,27 @@
     ctx.lineCap = "round";
     ctx.textAlign = "center";
     ctx.font = "bold 11px sans-serif";
-    if (f.mode === "jet") {
+    if (f.mode === "spinning") {
+      const xy = pane.kind === "xy";
+      const hub = project(f.hubX, xy ? f.hubY : f.hubZ);
+      if (xy && f.armRadius > 0) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.arc(hub.x, hub.y, f.armRadius * state.cam.scale, 0, 2 * Math.PI);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      const tilt = f.elevation * Math.PI / 180;
+      const length = Math.max(f.diameter, 3 * state.spec.dx);
+      for (let i = 0; i < Math.min(f.nozzles, 256); i++) {
+        const angle = f.phase * Math.PI / 180 + i * 2 * Math.PI / f.nozzles;
+        const c = Math.cos(angle), s = Math.sin(angle);
+        const x = f.hubX + f.armRadius * c, y = f.hubY + f.armRadius * s;
+        segment(x, xy ? y : f.hubZ, x + length * c * Math.cos(tilt),
+          xy ? y + length * s * Math.cos(tilt) : f.hubZ + length * Math.sin(tilt), true);
+      }
+    } else if (f.mode === "jet") {
       segment(f.nozzleMin, f.height, f.nozzleMax, f.height, true);
       for (const x of [f.left, f.right]) segment(x, 0, x, f.outletHeight, false);
     } else {
@@ -4927,10 +4947,33 @@
   const periodicAxes = ["x", "y", "z"];
 
   const inletDefaults = {
+    hubX: 0.8, hubY: 0.3, hubZ: 0.32, armRadius: 0.12, rpm: 60,
+    diameter: 0.08, nozzles: 2, elevation: 45, phase: 0,
     left: 0, right: 1, velocity: 0.5, inletLayers: 6, outletLayers: 8,
     level: 0.2, firstHeight: 0.02, yMin: 0.02, yMax: 0.18,
     nozzleMin: 0.42, nozzleMax: 0.58, height: 0.5, outletHeight: 0.16, outletPressure: 0,
   };
+
+  function spraySummary(sp) {
+    const f = sp.inlet;
+    const r = f.diameter / (2 * sp.dx);
+    if (!Number.isInteger(f.nozzles) || f.nozzles < 1 || !(f.velocity > 0) || !(r >= 0.5)) {
+      return "Enter a positive speed, an integer nozzle count and a diameter of at least dx.";
+    }
+    if (f.nozzles > 1 && 2 * f.armRadius * Math.sin(Math.PI / f.nozzles) < f.diameter) {
+      return "Nozzles overlap. Increase the arm radius or reduce the nozzle diameter or count.";
+    }
+    if (r > 46341) return "Spray exceeds the particle index range.";
+    // Count the same disk lattice as spray_offsets, one chord at a time.
+    const n = Math.floor(r + 1e-10);
+    let points = 0;
+    for (let u = -n; u <= n; u++) {
+      points += 1 + 2 * Math.floor(Math.sqrt((r + 1e-10) ** 2 - u * u));
+    }
+    const layers = 1 + Math.ceil(sp.simulationTime * f.velocity / sp.dx);
+    const total = points * f.nozzles * layers;
+    return `${points} points per nozzle per layer. About ${total.toLocaleString()} extra particles including reserve. No outlet.`;
+  }
 
   function syncInlet(sp, isIsph) {
     const cfg = sp.inlet || { mode: "off" };
@@ -4938,17 +4981,23 @@
     const is3D = Number(sp.dimensions) === 3;
     $("selInlet").value = cfg.mode;
     $("inletJetOption").disabled = is3D;
+    const spinning = cfg.mode === "spinning";
+    $("inletSpinOption").disabled = !is3D || isIsph;
+    $("inletSpin").classList.toggle("hidden", !spinning);
+    for (const id of ["inletLeftRow", "inletRightRow", "inletLayersRow"]) $(id).classList.toggle("hidden", spinning);
     $("inletFields").classList.toggle("hidden", cfg.mode === "off");
-    $("inletChannel").classList.toggle("hidden", jet);
+    $("inletChannel").classList.toggle("hidden", jet || spinning);
     $("inletJet").classList.toggle("hidden", !jet);
     $("inletWidth").classList.toggle("hidden", !is3D);
-    $("inletPressureRow").classList.toggle("hidden", !isIsph);
+    $("inletPressureRow").classList.toggle("hidden", !isIsph || spinning);
     $("inletLabel_left").textContent = jet ? "Left outlet X (m)" : "Inlet X (m)";
     $("inletLabel_right").textContent = jet ? "Right outlet X (m)" : "Outlet X (m)";
     $("inletLabel_inletLayers").textContent = jet ? "Buffer layers" : "Inlet layers";
     for (const key of Object.keys(inletDefaults)) $("inlet_" + key).value = cfg[key] ?? "";
     $("inletHydrostatic").checked = !!cfg.hydrostatic;
-    $("inletHelp").textContent = jet
+    $("inletHelp").textContent = spinning
+      ? "3D WCSPH, NoMDBC, NoShifting. Start dry or use one fluid marker. RPM spins about +Z, negative reverses. Phase starts from +X. Elevation is above horizontal. " + spraySummary(sp)
+      : jet
       ? "Use fluid marker 1 and wall markers above 5. Nozzle width must be a multiple of dx. WCSPH requires SimpleMDBC or UpdatedMDBC."
       : "Place fluid strictly between the X planes, using a single fluid marker. Heights are Y in 2D and Z in 3D. WCSPH requires NoMDBC.";
   }
@@ -5207,6 +5256,7 @@
     wire("selDimensions", (e) => {
       const nextDim = Number(e.value);
       state.spec.dimensions = nextDim;
+      if (nextDim === 2 && state.spec.inlet?.mode === "spinning") state.spec.inlet.mode = "off";
       if (nextDim === 3 && state.spec.inlet) {
         const f = state.spec.inlet;
         if (f.mode === "jet") f.mode = "off";
@@ -5272,7 +5322,7 @@
     wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; updateOutputVariablesUI(); }, true);
     wire("selInlet", e => {
       state.spec.inlet = { ...inletDefaults, ...state.spec.inlet, mode: e.value };
-    }, false);
+    });
     for (const key of Object.keys(inletDefaults)) {
       wire("inlet_" + key, e => {
         state.spec.inlet[key] = e.value === "" ? null : Number(e.value);
@@ -5503,7 +5553,7 @@
 
   function updateDiscretizationUI(d) {
     $("densitySummary").textContent = d.maxInitialDensity == null
-      ? (d.previewSkipped ? "Preview unavailable" : "No fluid particles")
+      ? (d.previewSkipped ? "Preview unavailable" : state.spec.inlet?.mode === "spinning" ? "Water supplied by spinning inlet" : "No fluid particles")
       : `Highest ${d.dimensions === 3 ? "Z" : "Y"} = ${d.highestFluidElevation.toFixed(5)} m · Max ρ = ${d.maxInitialDensity.toFixed(4)} kg/m³`;
     const tc = d.typeCounts || {};
     if (d.previewSkipped) {

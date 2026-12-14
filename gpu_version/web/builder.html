@@ -518,14 +518,26 @@
                   <option value="off">Off</option>
                   <option value="channel">Open channel (+X)</option>
                   <option id="inletJetOption" value="jet">Downward jet (2D)</option>
+                  <option id="inletSpinOption" value="spinning">Spinning spray (3D)</option>
                 </select>
               </label>
               <div id="inletFields" class="field-grid hidden">
                 <div class="grid-2">
-                <label class="mini-field"><span id="inletLabel_left">Inlet X (m)</span><input id="inlet_left" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_right">Outlet X (m)</span><input id="inlet_right" type="number" step="any" /></label>
+                <label id="inletLeftRow" class="mini-field"><span id="inletLabel_left">Inlet X (m)</span><input id="inlet_left" type="number" step="any" /></label>
+                <label id="inletRightRow" class="mini-field"><span id="inletLabel_right">Outlet X (m)</span><input id="inlet_right" type="number" step="any" /></label>
                 <label class="mini-field"><span id="inletLabel_velocity">Speed (m/s)</span><input id="inlet_velocity" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_inletLayers">Inlet layers</span><input id="inlet_inletLayers" type="number" step="1" min="2" /></label>
+                <label id="inletLayersRow" class="mini-field"><span id="inletLabel_inletLayers">Inlet layers</span><input id="inlet_inletLayers" type="number" step="1" min="2" /></label>
+                </div>
+                <div id="inletSpin" class="grid-2 hidden">
+                  <label class="mini-field"><span>Hub X (m)</span><input id="inlet_hubX" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Hub Y (m)</span><input id="inlet_hubY" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Hub Z (m)</span><input id="inlet_hubZ" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Arm radius (m)</span><input id="inlet_armRadius" type="number" min="0" step="any" /></label>
+                  <label class="mini-field"><span>Rotation (RPM)</span><input id="inlet_rpm" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Nozzles</span><input id="inlet_nozzles" type="number" min="1" step="1" /></label>
+                  <label class="mini-field"><span>Diameter (m)</span><input id="inlet_diameter" type="number" min="0" step="any" /></label>
+                  <label class="mini-field"><span>Phase (deg)</span><input id="inlet_phase" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Elevation (deg)</span><input id="inlet_elevation" type="number" min="-90" max="90" step="any" /></label>
                 </div>
                 <div id="inletChannel" class="field-grid">
                   <div class="grid-2">

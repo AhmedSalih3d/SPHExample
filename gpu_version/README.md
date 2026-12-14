@@ -5604,6 +5604,27 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     Leave **Maximum** blank for automatic density or enter a cap in kg/m³
     at or above ρ₀. The cap applies only to initial drawn fluid, excluding
     generated inlet buffers and later solver updates.
+  - Load **3D Inlet · Spinning spray** for a two-arm sprinkler above a shallow
+    pool, or choose **Physics → Inlet & outlet → Spinning spray (3D)**.
+    - Enter the hub XYZ and arm radius in metres. Nozzles are equally spaced
+      around the vertical axis. Phase is measured from +X toward +Y. Positive
+      RPM rotates counterclockwise from above. Negative RPM reverses it.
+    - Set elevation to 90° for upward dishwasher jets, 0° for radial spray,
+      or a negative angle to point down. A single nozzle at zero radius
+      rotates in place. The dashed plan circle shows the path and blue
+      segments show the initial discharge directions relative to the arm.
+    - Use nonperiodic, single-GPU 3D WCSPH with NoMDBC and NoShifting.
+      Start dry by deleting the shallow pool, or use one shared marker for
+      existing fluid. Keep the swept nozzle openings clear of walls
+      and existing fluid. The prescribed spray adds water without an outlet
+      or recirculation. There is no solid arm or reaction torque model.
+    - Each circular aperture is sampled on a dx lattice. Use a diameter
+      of at least dx and refine dx to resolve the jet. A layer starts at
+      time zero and another is released every dx / speed seconds. Particles
+      inherit the local arm velocity plus the specified relative jet speed.
+      Released water moves freely. Reserve size grows with duration, speed,
+      nozzle count and points per layer. The preview excludes these particles.
+      Live launches and exported scripts use `SpinningInlet` and `inlet_geometry`.
   - Under **Physics → Inlet & outlet**, choose **Open channel (+X)** in
     2D or 3D, or **Downward jet** in 2D. Start with either **2D Inlet**
     template to see the required geometry. Blue lines show inlet positions
