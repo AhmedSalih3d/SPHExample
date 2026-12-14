@@ -8,7 +8,7 @@ const controls = new Map(), events = {};
 const listen = (name, fn) => { events[name] = fn; };
 function control(id) {
   if (!controls.has(id)) controls.set(id, {
-    getContext() {}, addEventListener: listen, style: {},
+    getContext() {}, addEventListener: listen, style: {}, classList: { remove() {} },
     getBoundingClientRect: () => ({ left: 0, top: 0 }),
   });
   return controls.get(id);
@@ -26,7 +26,7 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
   state.cam = { cx: 0, cy: 0, scale: 100 };
   viewWidth = 800; viewHeight = 600;
   initGizmo();
-  Object.assign(globalThis, { state, gizmo, worldToScreen, performUndo, performRedo });
+  Object.assign(globalThis, { state, gizmo, worldToScreen, performUndo, performRedo, measurePoint, renderToolOptions });
 `), context);
 const { state, gizmo, worldToScreen } = context;
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
@@ -109,3 +109,47 @@ gizmo.finish(false);
 close(probe.z, 0.5);
 state.gizmoScope = "off";
 assert.equal(gizmo.start({ kind: "xy" }, o), false);
+
+// Measure uses the same snap target on hover, press, drag and release.
+state.tool = "measure";
+state.snapEnabled = true;
+state.snapMode = "0.1";
+state.spec = { dimensions: 2, shapes: [
+  { kind: "rectangle", x: 0.03, y: 0.04, width: 1, height: 0.5, angle: Math.PI / 2 },
+  { kind: "circle", cx: 1, cy: 1, radius: 0.5, segments: 12 },
+  { kind: "polygon", vertices: [[-2,-2],[-1,-2],[-1,-1],[-2,-1]],
+    holes: [[[-1.8,-1.8],[-1.2,-1.8],[-1.5,-1.2]]] },
+], probes: [{ x: 1.15, y: -1.02 }] };
+context.renderToolOptions();
+assert.equal(control("measureSnap").value, "grid");
+events.change({ target: { value: "both" } });
+const snap = context.measurePoint;
+assert.equal(snap(0.04, 0.05).target, "Vertex");
+assert.equal(snap(0.04, 0.55).target, "Midpoint");
+close(snap(0.04, 0.3).x, 0.03);
+assert.equal(snap(-1.5, -1.82).target, "Midpoint");
+assert.equal(snap(1, 1).target, "Center");
+const onCircle = snap(1.48, 1.12);
+close(Math.hypot(onCircle.x - 1, onCircle.y - 1), 0.5);
+assert.equal(snap(1.16, -1).target, "Probe");
+state.showProbes = false;
+assert.equal(snap(1.16, -1).target, "Grid");
+const mouse = (x, y) => {
+  const pos = worldToScreen(x, y);
+  return event(pos.x, pos.y);
+};
+events.mousedown(mouse(0.04, 0.05));
+events.mousemove(mouse(0.05, 0.3));
+close(state.draft.x1, 0.03);
+events.mouseup(mouse(1.22, -0.26));
+close(state.measureLine.x0, 0.03);
+close(state.measureLine.y0, 0.04);
+close(state.measureLine.x1, 1.2);
+close(state.measureLine.y1, -0.3);
+close(snap(0.04, 0.05, true).x, 0.04);
+state.cam.scale = 1000;
+assert.equal(snap(0.04, 0.05).target, "Grid");
+state.measureSnap = "geometry";
+close(snap(1.22, -0.26).x, 1.22);
+state.measureSnap = "free";
+close(snap(0.031, 0.041).x, 0.031);

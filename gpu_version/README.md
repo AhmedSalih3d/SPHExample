@@ -5557,6 +5557,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
+  - Choose **Measure (D) → Measure snap → Geometry + grid** in plan view.
+    Drag between endpoints. Within 9 screen pixels, vertices, midpoints,
+    centers and visible probes take priority over edges and circles. Elsewhere
+    the tool follows **Snap to grid** and its spacing. Choose **Geometry only**
+    or **Free** to ignore the grid. Hold Alt to bypass snapping for an endpoint.
+    The ruler stays visible until you measure again or leave the tool.
   - In **Select** mode, set **Transform gizmo** to **Selected item** or
     **All items** to edit shapes, STL meshes and probes together. Drag an
     axis arrow to translate, the white center to move in the view plane

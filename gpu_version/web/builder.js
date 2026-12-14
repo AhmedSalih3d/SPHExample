@@ -127,6 +127,7 @@
     arcSweepDeg: 90,
     arcSegments: 24,
     measureLine: null, // { x0, y0, x1, y1 } | null
+    measureSnap: "grid",
 
     // Undo/Redo history
     undoStack: [],
@@ -442,6 +443,52 @@
       x: roundCoord(Math.round(wx / step) * step),
       y: roundCoord(Math.round(wy / step) * step),
     };
+  }
+
+  // Use one target resolver for hover, press, drag and release. A pixel
+  // tolerance keeps geometry easy to acquire at different zoom levels.
+  function measurePoint(x, y, bypass = false) {
+    const mode = state.measureSnap;
+    if (bypass || mode === "free") return { x, y };
+    if (mode === "geometry" || mode === "both") {
+      const tolerance = 9 / state.cam.scale;
+      let point = null, edge = null;
+      function consider(px, py, target) {
+        const distance = Math.hypot(x - px, y - py);
+        if (distance <= tolerance && (!point || distance < point.distance)) {
+          point = { x: px, y: py, target, distance };
+        }
+      }
+      function segment(a, b) {
+        consider(a[0], a[1], "Vertex");
+        consider((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, "Midpoint");
+        const hit = distToSegment(x, y, a[0], a[1], b[0], b[1]);
+        if (hit.dist <= tolerance && (!edge || hit.dist < edge.distance)) {
+          edge = { x: hit.qx, y: hit.qy, target: "Edge", distance: hit.dist };
+        }
+      }
+      for (const s of state.spec.shapes) {
+        if (s.kind === "circle" || s.kind === "regular_polygon") consider(s.cx, s.cy, "Center");
+        if (s.kind === "circle") {
+          // Project onto the real circle, independent of preview tessellation.
+          const dx = x - s.cx, dy = y - s.cy;
+          const r = Math.hypot(dx, dy), distance = Math.abs(r - s.radius);
+          if (r > 0 && distance <= tolerance && (!edge || distance < edge.distance)) {
+            edge = { x: s.cx + dx*s.radius/r, y: s.cy + dy*s.radius/r, target: "Circle", distance };
+          }
+          continue;
+        }
+        for (const ring of shapePreviewRings(s)) {
+          for (let i = 0; i < ring.length; i++) segment(ring[i], ring[(i + 1) % ring.length]);
+        }
+      }
+      if (state.showProbes) {
+        for (const p of state.spec.probes) consider(p.x, p.y, "Probe");
+      }
+      if (point || edge) return point || edge;
+    }
+    if (mode !== "geometry" && currentSnapStep()) return { ...snapWorld(x, y), target: "Grid" };
+    return { x, y };
   }
 
   function updateSnapStatus() {
@@ -1717,8 +1764,8 @@
       if (s) drawShapeHandles(s);
     }
 
-    // 7. Active Draft Shape (while drawing)
-    if (state.draft) {
+    // Keep the last measurement visible after releasing the mouse.
+    if (state.draft || state.measureLine) {
       drawDraftOverlay();
     }
 
@@ -1736,6 +1783,14 @@
       ctx.moveTo(sc.x - 7, sc.y); ctx.lineTo(sc.x + 7, sc.y);
       ctx.moveTo(sc.x, sc.y - 7); ctx.lineTo(sc.x, sc.y + 7);
       ctx.stroke();
+      if (state.tool === "measure" && state.cursorSnapped.target) {
+        ctx.strokeStyle = state.cursorSnapped.target === "Grid" ? "#38bdf8" : "#4ade80";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, 6, 0, Math.PI * 2);
+        ctx.stroke();
+        drawCallout(sc.x + 42, sc.y + 20, state.cursorSnapped.target);
+      }
     }
 
     ctx.restore();
@@ -3036,7 +3091,7 @@
     }
 
     const w = screenToWorld(pos.x, pos.y);
-    const sw = snapWorld(w.x, w.y);
+    const sw = state.tool === "measure" ? measurePoint(w.x, w.y, ev.altKey) : snapWorld(w.x, w.y);
 
     if (state.pieMenu.open) {
       closePieMenu();
@@ -3193,6 +3248,7 @@
       }
       renderCanvas();
     } else if (state.tool === "measure") {
+      state.cursorSnapped = sw;
       state.draft = { kind: "measure", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
       renderCanvas();
     }
@@ -3243,7 +3299,7 @@
     const inside = pos.x >= 0 && pos.x <= viewWidth && pos.y >= 0 && pos.y <= viewHeight;
     state.cursorInCanvas = inside;
     const w = screenToWorld(pos.x, pos.y);
-    const sw = snapWorld(w.x, w.y);
+    const sw = state.tool === "measure" ? measurePoint(w.x, w.y, ev.altKey) : snapWorld(w.x, w.y);
     state.cursorWorld = w;
     state.cursorSnapped = sw;
 
@@ -3609,6 +3665,12 @@
           renderCanvas();
         }
       } else if (d.kind === "measure") {
+        const pos = getCanvasPos(ev);
+        const w = screenToWorld(pos.x, pos.y);
+        const end = measurePoint(w.x, w.y, ev.altKey);
+        state.cursorSnapped = end;
+        d.x1 = end.x;
+        d.y1 = end.y;
         const dist = Math.hypot(d.x1 - d.x0, d.y1 - d.y0);
         state.measureLine = dist > 1e-6 ? { x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1 } : null;
         renderCanvas();
@@ -3798,13 +3860,30 @@
     fillet:          { label: "Fillet (L)",  hint: "Click any highlighted corner vertex to round it with Fillet Radius, or click inside a rectangle/polygon to fillet all corners." },
     chamfer:         { label: "Chamfer (K)", hint: "Click any highlighted corner vertex to bevel it by Chamfer Distance, or click inside a rectangle/polygon to chamfer all corners." },
     cutout:          { label: "Cut-Out (X)", hint: "Click and drag inside an existing Rectangle, Circle, or Polygon to punch a hole/cut-out." },
-    measure:         { label: "Measure (D)", hint: "Click and drag anywhere on the grid to measure exact distance L, Δx, Δy, and angle." },
+    measure:         { label: "Measure (D)", hint: "Drag in the plan view to measure. Geometry takes priority over grid snapping. Hold Alt for a free endpoint." },
   };
 
   function renderToolOptions() {
     const bar = $("toolOptionsBar");
     if (!bar) return;
-    if (state.tool === "fillet") {
+    if (state.tool === "measure") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field" style="grid-column: 1 / -1"><span>Measure snap</span>
+          <select id="measureSnap">
+            <option value="grid">Grid</option>
+            <option value="both">Geometry + grid</option>
+            <option value="geometry">Geometry only</option>
+            <option value="free">Free</option>
+          </select>
+        </label>`;
+      $("measureSnap").value = state.measureSnap;
+      $("measureSnap").addEventListener("change", e => {
+        state.measureSnap = e.target.value;
+        state.cursorSnapped = measurePoint(state.cursorWorld.x, state.cursorWorld.y);
+        renderCanvas();
+      });
+    } else if (state.tool === "fillet") {
       bar.classList.remove("hidden");
       bar.innerHTML = `
         <label class="mini-field"><span>Fillet R (m)</span><input id="optFilletR" type="number" step="0.01" min="0.002" value="${state.filletRadius}" /></label>
