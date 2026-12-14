@@ -5335,12 +5335,34 @@ The top bar shows the current run. **Cancel simulation** stops the queue.
 Click **Compare** under the sweep controls to view saved runs together.
 Completed runs remain available after cancellation and after restarting Julia.
 
+Check **Use all available GPUs** to distribute independent cases across
+CUDA devices. Start Julia with at least one compute thread per GPU, for
+example `julia --project=. -t 2,1` for two GPUs from the GPU package directory.
+Each device takes one value at a time and picks up the next queued value
+when free. With one visible device, runs remain sequential. Live preview
+and pause follow the first worker. Cancel from Case Builder to stop the whole
+queue. The comparison preserves input order and `sweep.json` records the CUDA
+device index for each run. Leave **Dual-GPU** off for this mode. To split
+each individual simulation over two devices instead, use **Dual-GPU** with
+sequential sweeps.
+
 Browser sweeps always write single-file results to a fresh folder under
 `gpu_version/output/sweeps`, independently of the single-run save location.
 **Run in LiveViewer** still launches one case with the ordinary settings.
-The browser supports spacing, CFL, sound speed, reference density, gravity,
-density diffusion and viscosity coefficients. Select a matching model under
-**Physics** before sweeping a model coefficient.
+**Group** and **Vary** list the scalar fields in the current case, including
+individual array components. Select the corresponding model or configure
+motion first so its fields are present and active. Example sweeps include
+
+| Group | Vary | Values |
+|---|---|---|
+| Shape 2 · WaterColumn | width | `0.3, 0.6, 0.9` |
+| constants | gamma | `5, 6, 7` |
+| kernel | type | `WendlandC2, CubicSpline` |
+| gpu | useGraph | `true, false` |
+
+Use the solver's exact option names for text choices. The picker varies one
+field at a time. Names, IDs, file paths and the single-file export setting
+are reserved. Solver and geometry constraints still apply to every variant.
 
 #### Julia API
 

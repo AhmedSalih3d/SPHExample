@@ -2500,28 +2500,83 @@ end
 
 const SWEEP_ROOT = normpath(joinpath(@__DIR__, "..", "output", "sweeps"))
 
+# Browser paths use zero-based array indices. Resolve only existing case fields.
+function _sweep_target(spec, path)
+    node = spec
+    for (i, part) in enumerate(path)
+        if node isa AbstractDict
+            part in ("sweep", "saveLocation", "simulationName", "exportSingleVTKHDF", "id", "name", "path", "wcsphTimeStepping") &&
+                throw(ArgumentError("Reserved sweep field: $part"))
+            haskey(node, part) || throw(ArgumentError("Missing sweep field: $part"))
+            index = part
+        elseif node isa AbstractVector
+            n = tryparse(Int, part)
+            n !== nothing && 0 <= n < length(node) || throw(ArgumentError("Invalid sweep index: $part"))
+            index = n + 1
+        else
+            throw(ArgumentError("Invalid sweep path"))
+        end
+        i == length(path) && return node, index
+        node = node[index]
+    end
+    throw(ArgumentError("Empty sweep path"))
+end
+
+function _check_sweep_values(key, path, current, values)
+    if current isa Bool
+        all(x -> x isa Bool, values) || throw(ArgumentError("Use true or false for $key"))
+    elseif current isa AbstractString
+        all(x -> x isa AbstractString && !isempty(strip(x)), values) ||
+            throw(ArgumentError("Enter nonempty text values for $key"))
+    elseif current isa Real || current === nothing
+        all(x -> x isa Real && !(x isa Bool) && isfinite(x), values) ||
+            throw(ArgumentError("Enter finite numbers for $key"))
+        field = last(path)
+        if field in ("dimensions", "segments", "n", "sides", "groupMarker", "iterations", "maxiter", "maxIter",
+                     "pcg_check_every", "pcgCheckEvery", "cellSubdivision", "xCellSubdivision", "timestepDiagnosticsEvery")
+            all(isinteger, values) || throw(ArgumentError("Enter whole numbers for $key"))
+        end
+        if field in ("dx", "CFL", "c0", "rho0", "simulationTime", "outputTimes", "cellSubdivision", "xCellSubdivision", "h", "hFactor")
+            all(>(0), values) || throw(ArgumentError("Enter positive values for $key"))
+        elseif field in ("alpha", "nu0", "g", "deltaPhi", "iterations", "timestepDiagnosticsEvery")
+            all(>=(0), values) || throw(ArgumentError("Enter nonnegative values for $key"))
+        end
+        field == "dimensions" && !all(x -> x in (2, 3), values) && throw(ArgumentError("Dimensions must be 2 or 3"))
+    else
+        throw(ArgumentError("Select an individual field within $key"))
+    end
+end
+
 function _sweep_plan(spec, sweep; root = SWEEP_ROOT)
     key = get(sweep, "parameter", "")
     values = get(sweep, "values", nothing)
     values isa AbstractVector && length(values) >= 2 || throw(ArgumentError("Enter at least two values"))
-    key in ("dx", "CFL", "c0", "rho0", "g", "deltaPhi", "alpha", "nu0") ||
-        throw(ArgumentError("Unsupported sweep parameter"))
-    positive = key in ("dx", "CFL", "c0", "rho0")
-    all(x -> x isa Real && !(x isa Bool) && isfinite(x) && (positive ? x > 0 : x >= 0), values) ||
-        throw(ArgumentError("Enter finite $(positive ? "positive" : "nonnegative") values for $key"))
+    key isa AbstractString && !isempty(key) || throw(ArgumentError("Select a sweep parameter"))
+    # Keep accepting the short names from existing browser clients.
+    full_key = key in ("alpha", "nu0") ? "viscosity.$key" :
+               key in ("CFL", "c0", "rho0", "g", "deltaPhi") ? "constants.$key" : key
+    path = split(full_key, '.')
+    node, index = _sweep_target(spec, path)
+    _check_sweep_values(key, path, node[index], values)
     model = get(get(spec, "viscosity", Dict()), "type", "ArtificialViscosity")
-    key == "alpha" && model != "ArtificialViscosity" && throw(ArgumentError("Select ArtificialViscosity under Physics for α"))
-    key == "nu0" && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for ν₀"))
+    full_key in ("viscosity.alpha", "viscosity.boundaryFactor") && model != "ArtificialViscosity" && throw(ArgumentError("Select ArtificialViscosity under Physics"))
+    full_key == "viscosity.nu0" && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for ν₀"))
+    full_key in ("viscosity.smagorinsky", "viscosity.blin") && model != "LaminarSPS" && throw(ArgumentError("Select LaminarSPS under Physics"))
     name = _sanitize_ident(_get_str(spec, "simulationName", "Case"), "Case")
-    dir = mktempdir(mkpath(root); prefix = "sweep-$(name)-$(key)-", cleanup = false)
-    return (; key, values, name, dir)
+    all_gpus = _get_bool(sweep, "allGPUs", false)
+    all_gpus && (full_key == "gpu.dualGPU" || _get_bool(get(spec, "gpu", Dict()), "dualGPU", false)) &&
+        throw(ArgumentError("Disable Dual-GPU under GPU to distribute separate runs across devices."))
+    cuda = _sph_root().CUDA
+    devices = all_gpus && cuda.functional() ? collect(cuda.devices()) : []
+    all_gpus && isempty(devices) && throw(ArgumentError("No visible CUDA devices"))
+    dir = mktempdir(mkpath(root); prefix = "sweep-$(name)-$(_sanitize_ident(key, "field"))-", cleanup = false)
+    return (; key, path, values, name, dir, devices)
 end
 
 function _sweep_case(spec, plan, i)
     variant = deepcopy(spec)
-    group = plan.key == "dx" ? variant :
-        get!(variant, plan.key in ("alpha", "nu0") ? "viscosity" : "constants", Dict{String,Any}())
-    group[plan.key] = plan.values[i]
+    group, index = _sweep_target(variant, plan.path)
+    group[index] = plan.values[i]
     variant["simulationName"] = plan.name
     variant["saveLocation"] = joinpath(plan.dir, "run-$i")
     get!(variant, "gpu", Dict{String,Any}())["exportSingleVTKHDF"] = true
@@ -2550,6 +2605,62 @@ function _open_saved_sweep(viewer, folder; root = SWEEP_ROOT)
             pm.open_vtkhdf_session!(viewer, path; display_name = entry["label"]).id
         end
     end
+end
+
+function _run_sweep(viewer, spec, plan, built)
+    state = BUILDER_RUN_STATE
+    cuda = _sph_root().CUDA
+    count = length(plan.values)
+    workers = clamp(length(plan.devices), 1, count)
+    next = Threads.Atomic{Int}(workers + 1)
+    entries = Dict{Int, NamedTuple}()
+    function work(worker)
+        task_local_storage(:sph_builder_cancel, state.cancel_requested)
+        # Only one stream owns the browser's live frame and measurement buffers.
+        live = worker == 1 ? viewer : nothing
+        i = worker
+        while i <= count && !state.cancel_requested[]
+            current = i == 1 ? built : _build_simulation_objects(_sweep_case(spec, plan, i))
+            label = "$(plan.key) = $(plan.values[i])"
+            gpu = Int(cuda.deviceid(cuda.device()))
+            lock(state.lock) do
+                state.simulationName = workers == 1 ? "$i/$count · $label" : "$workers GPUs · $(length(entries))/$count complete"
+                state.particleCount = current.total_n
+                state.saveLocation = plan.dir
+            end
+            state.cancel_requested[] && break
+            _run_one_case(live, current) && break
+            file = joinpath(current.save_dir, current.sim_name * ".vtkhdf")
+            isfile(file) || error("Missing output for $label")
+            lock(state.lock) do
+                entries[i] = (; label, file = relpath(file, plan.dir), gpu)
+                ordered = [entries[j] for j in 1:count if haskey(entries, j)]
+                write(joinpath(plan.dir, "sweep.json"), _encode_json(ordered))
+                workers > 1 && (state.simulationName = "$workers GPUs · $(length(entries))/$count complete")
+            end
+            i = Threads.atomic_add!(next, 1)
+        end
+    end
+    if workers == 1
+        work(1)
+    else
+        @sync for worker in 1:workers
+            Threads.@spawn try
+                cuda.device!(plan.devices[worker]) do
+                    work(worker)
+                end
+            catch
+                state.cancel_requested[] = true
+                if viewer !== nothing
+                    lock(viewer.pause_cond) do
+                        notify(viewer.pause_cond; all = true)
+                    end
+                end
+                rethrow()
+            end
+        end
+    end
+    return length(entries) < count
 end
 
 function _run_one_case(viewer, built)
@@ -2628,26 +2739,7 @@ function run_builder_case!(viewer, spec::AbstractDict; sweep_root = SWEEP_ROOT)
             if plan === nothing
                 cancelled = _run_one_case(viewer, built)
             else
-                entries = NamedTuple[]
-                for (i, value) in enumerate(plan.values)
-                    if BUILDER_RUN_STATE.cancel_requested[]
-                        cancelled = true
-                        break
-                    end
-                    current = i == 1 ? built : _build_simulation_objects(_sweep_case(spec, plan, i))
-                    label = "$(plan.key) = $value"
-                    lock(BUILDER_RUN_STATE.lock) do
-                        BUILDER_RUN_STATE.simulationName = "$i/$(length(plan.values)) · $label"
-                        BUILDER_RUN_STATE.particleCount = current.total_n
-                        BUILDER_RUN_STATE.saveLocation = plan.dir
-                    end
-                    cancelled = _run_one_case(viewer, current)
-                    cancelled && break
-                    file = joinpath(current.save_dir, current.sim_name * ".vtkhdf")
-                    isfile(file) || error("Missing output for $label")
-                    push!(entries, (; label, file = relpath(file, plan.dir)))
-                    write(joinpath(plan.dir, "sweep.json"), _encode_json(entries))
-                end
+                cancelled = _run_sweep(viewer, spec, plan, built)
             end
         catch err
             msg = sprint(showerror, err)

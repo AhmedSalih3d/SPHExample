@@ -29,6 +29,8 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.runStatus = updateRunStatusPill;
     globalThis.cancel = cancelSimulation;
     globalThis.builderState = state;
+    globalThis.sweepFields = sweepFields;
+    globalThis.sweepValues = sweepValues;
     bindRightSidebarEvents();
     syncAllUIFromSpec();
 `), context);
@@ -37,6 +39,16 @@ function change(id, value) {
     control(id).value = value;
     control(id).change();
 }
+const paths = Array.from(context.sweepFields(context.spec).values()).flatMap(g => g.fields.map(f => f.path));
+for (const path of ["shapes.0.points.1.0", "shapes.1.width", "probes.0.radius", "gpu.useGraph", "kernel.type"]) {
+    assert.ok(paths.includes(path));
+}
+assert.ok(!paths.includes("saveLocation"));
+assert.deepEqual([...context.sweepValues("-1, 2e-2", 0)], [-1, 0.02]);
+assert.deepEqual([...context.sweepValues("true,false", true)], [true, false]);
+assert.deepEqual([...context.sweepValues("WendlandC2, CubicSpline", "")], ["WendlandC2", "CubicSpline"]);
+assert.throws(() => context.sweepValues("1,2", true));
+assert.throws(() => context.sweepValues("1,,2", null));
 assert.equal(control("selSolver").value, "WCSPH");
 change("selTimeStepping", "RK4TimeStepping");
 change("selSolver", "ISPHTimeStepping");

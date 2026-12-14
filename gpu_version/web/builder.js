@@ -4738,6 +4738,7 @@
 
     updateDxStepTooltips();
     updateSnapStatus();
+    if ($("sweepGroup").options) refreshSweepFields();
     renderRegionsList();
     renderProbeList();
     renderInspector();
@@ -5420,6 +5421,85 @@
     }
   }
 
+  // Traverse the same JSON that Run sends, including individual vector components.
+  function sweepFields(spec) {
+    const groups = new Map();
+    const reserved = new Set(["id", "name", "path", "simulationName", "saveLocation",
+      "sweep", "exportSingleVTKHDF", "wcsphTimeStepping"]);
+    function visit(value, path, group, title, field) {
+      if (value !== null && typeof value === "object") {
+        for (const [k, child] of Object.entries(value)) {
+          if (reserved.has(k) || k.includes(".")) continue;
+          const label = Array.isArray(value) ? `${field}[${k}]` : field ? field + "." + k : k;
+          visit(child, path + "." + k, group, title, label);
+        }
+      } else if (value !== undefined) {
+        if (!groups.has(group)) groups.set(group, { title, fields: [] });
+        groups.get(group).fields.push({ path, field, value });
+      }
+    }
+    for (const [key, value] of Object.entries(spec)) {
+      if (reserved.has(key)) continue;
+      if (Array.isArray(value) && (key === "shapes" || key === "probes")) {
+        value.forEach((item, i) => {
+          const title = (key === "shapes" ? "Shape " : "Probe ") + (i + 1) + " · " + (item.name || item.id || "");
+          visit(item, key + "." + i, key + ":" + (item.id || i), title, "");
+        });
+      } else if (value && typeof value === "object") {
+        visit(value, key, key, key, "");
+      } else {
+        visit(value, key, "case", "Case", key);
+      }
+    }
+    return groups;
+  }
+
+  function sweepValues(raw, current) {
+    const tokens = raw.split(",").map(x => x.trim());
+    if (tokens.length < 2 || tokens.some(x => !x)) throw Error("Enter at least two comma-separated values.");
+    if (typeof current === "string") return tokens;
+    if (typeof current === "boolean") {
+      if (tokens.some(x => !/^(true|false)$/i.test(x))) throw Error("Enter true or false.");
+      return tokens.map(x => x.toLowerCase() === "true");
+    }
+    const values = tokens.map(Number);
+    if (!values.every(Number.isFinite)) throw Error("Enter finite numbers separated by commas.");
+    return values;
+  }
+
+  function refreshSweepFields(reset = false) {
+    const group = $("sweepGroup"), param = $("sweepParameter");
+    const groups = sweepFields(state.spec);
+    const previousGroup = group.value || "viscosity";
+    const previousPath = param.value || "viscosity.alpha";
+    group.replaceChildren(...Array.from(groups, ([id, g]) => new Option(g.title, id)));
+    if (groups.has(previousGroup)) group.value = previousGroup;
+    const fields = groups.get(group.value).fields;
+    param.replaceChildren(...fields.map(f => new Option(f.field, f.path)));
+    const selected = fields.find(f => f.path === previousPath) || fields[0];
+    param.value = selected.path;
+    const input = $("sweepValues");
+    if (reset || selected.path !== previousPath) input.value = "";
+    const controls = {
+      "kernel.type": "selKernel", "kernel.hMode": "selHMode", "viscosity.type": "selViscosity",
+      "densityDiffusion.type": "selDensityDiff", boundaryMode: "selBoundaryMode",
+      shiftingMode: "selShifting", floatType: "selFloatType", timeStepping: "selTimeStepping",
+    };
+    const menu = controls[selected.path] ? $(controls[selected.path]) : null;
+    const choices = menu ? Array.from(menu.options, opt => opt.value) : [];
+    if (selected.path === "timeStepping") choices.push("ISPHTimeStepping");
+    const hint = typeof selected.value === "boolean" ? "true, false" :
+      choices.length ? choices.join(", ") : typeof selected.value === "string" ? "Text values" : "Numbers";
+    input.placeholder = hint;
+    const inactive = (selected.path.startsWith("isph.") &&
+        (state.spec.timeStepping?.type || state.spec.timeStepping) !== "ISPHTimeStepping") ||
+      (selected.path === "kernel.h" && state.spec.kernel.hMode !== "explicit") ||
+      (selected.path === "kernel.hFactor" && (state.spec.kernel.hMode || "factor") !== "factor");
+    $("sweepHint").textContent = inactive ? "Activate this setting under Physics before sweeping." :
+      "Current value " + (selected.value ?? "automatic") + " · " + hint;
+    return { ...selected, inactive };
+  }
+
   async function refreshSweeps() {
     const list = $("savedSweeps");
     try {
@@ -5568,14 +5648,35 @@
     $("btnDiscretize").addEventListener("click", () => scheduleDiscretize(true));
     $("btnExportJl").addEventListener("click", openExportScriptModal);
     $("btnRunLive").addEventListener("click", () => launchInLiveViewer());
-    $("sweepParameter").addEventListener("change", () => { $("sweepValues").value = ""; });
+    $("sweepAllGPUs").addEventListener("change", () => {
+      $("sweepGpuHint").textContent = $("sweepAllGPUs").checked
+        ? "One run per GPU. Live preview follows the first GPU. Compare all results after completion."
+        : "Runs sequentially. Results stay in output/sweeps.";
+    });
+    refreshSweepFields();
+    for (const id of ["sweepGroup", "sweepParameter"]) {
+      $(id).addEventListener("pointerdown", () => refreshSweepFields());
+      $(id).addEventListener("change", () => refreshSweepFields(true));
+    }
     $("btnSweep").addEventListener("click", () => {
-      const values = $("sweepValues").value.split(",").map(s => s.trim() ? Number(s) : NaN);
-      if (values.length < 2 || !values.every(Number.isFinite)) {
-        showToast("Enter at least two numbers separated by commas.", "error");
+      const selected = refreshSweepFields();
+      if (selected.inactive) {
+        showToast("Activate this setting under Physics before sweeping.", "error");
         return;
       }
-      launchInLiveViewer({ parameter: $("sweepParameter").value, values });
+      let values;
+      try {
+        values = sweepValues($("sweepValues").value, selected.value);
+      } catch (err) {
+        showToast(escapeHtml(err.message), "error");
+        return;
+      }
+      const allGPUs = $("sweepAllGPUs").checked;
+      if (allGPUs && (state.spec.gpu?.dualGPU || selected.path === "gpu.dualGPU")) {
+        showToast("Disable Dual-GPU in the GPU tab to assign one run to each device.", "error");
+        return;
+      }
+      launchInLiveViewer({ parameter: selected.path, values, allGPUs });
     });
     $("btnCancelSimulation").addEventListener("click", cancelSimulation);
     $("btnDeleteSelected").addEventListener("click", deleteSelected);

@@ -4597,7 +4597,11 @@ end
         prepare_restart!(SimParticles, SimMetaData, checkpoint;
             SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
     end
-    SimLiveViewer = resolve_live_viewer(SimLiveViewer)
+    # Background sweep workers share cancellation but must not attach to the default viewer.
+    builder_cancel = get(task_local_storage(), :sph_builder_cancel, nothing)
+    if builder_cancel === nothing || SimLiveViewer !== nothing
+        SimLiveViewer = resolve_live_viewer(SimLiveViewer)
+    end
     SimGeometry isa Vector{SPHGeometry{Dimensions, FloatType}} ||
         throw(MethodError(RunSimulation, (SimGeometry, SimMetaData)))
 
@@ -5309,7 +5313,8 @@ end
             SimStateSampling.sample(SimMetaData.TotalTime, SimParticles)
         end
         while true
-            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+            if (builder_cancel !== nothing && builder_cancel[]) ||
+               (SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer))
                 run_status = "cancelled"
                 break
             end
