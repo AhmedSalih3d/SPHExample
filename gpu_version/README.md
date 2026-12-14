@@ -5326,6 +5326,25 @@ any `.vtkhdf` in the browser via **Open `.vtkhdf`**):
 viewer = open_vtkhdf_viewer("gpu_version/output/my_run/Result.vtkhdf")
 ```
 
+### Save snapshots and animations
+
+**Save Snap** downloads a PNG of the displayed simulation or the entire
+sweep grid. **Save Animation** exports all saved frames from start to finish
+as a 30 fps VP8 WebM. In sweeps, each shared timeline position produces one
+video frame. Simulation time appears in each tile. Playback speed therefore
+depends on the output interval. Cancel during export to discard the video
+and return to the original frame.
+
+Open the viewer on localhost in a WebCodecs-capable browser such as Chrome
+or Edge. The export includes particle rendering, canvas probe overlays and
+run labels. Browser controls and separate measurement drawers are excluded.
+Output follows the viewport layout, scaled to at most 4096 pixels per side.
+Long exports keep compressed video in browser memory until download.
+
+During live streaming, **Save Animation** starts real-time WebM recording.
+Click **Stop Rec** to download what you recorded. Open the saved VTKHDF
+file for a complete animation including frames from before recording began.
+
 ### Compare a parameter sweep
 
 In the browser, open **Case Builder → General → Parameter sweep**. Choose

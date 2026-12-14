@@ -10,6 +10,7 @@ import { ForceDiagramPanel } from "./force_diagram.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 import { initTunerModal } from "./tuner_modal.js";
 import { CompareController } from "./compare_controller.js";
+import { createCapture, saveSnap, exportReplay } from "./simulation_export.js";
 import { extractWallSdfMesh, interpolateWallSdfFields, WALL_SDF_VERTEX_STRIDE_F32 } from "./wall_sdf.js";
 
 const SPHV_MAGIC = 0x53504856;
@@ -1432,7 +1433,7 @@ class WebGPURenderer {
     u32[83] = (params.vectorColorMode ?? 1) >>> 0;
   }
 
-  renderCompare(camera, paramsA, paramsB, showGridCells, compareMode, swipePos, captureCallback = null) {
+  renderCompare(camera, paramsA, paramsB, showGridCells, compareMode, swipePos) {
     if (!this.ready) return;
     const t0 = performance.now();
     const { w, h, aspect } = this._ensureAttachments();
@@ -1562,15 +1563,10 @@ class WebGPURenderer {
     pass.end();
     this.device.queue.submit([encoder.finish()]);
 
-    if (captureCallback) {
-      try {
-        captureCallback(this.canvas.toDataURL("image/png"));
-      } catch {}
-    }
     this.lastRenderMs = performance.now() - t0;
   }
 
-  render(camera, params, showGridCells, captureCallback = null) {
+  render(camera, params, showGridCells) {
     if (!this.ready) return;
     const t0 = performance.now();
     const { aspect } = this._ensureAttachments();
@@ -1736,11 +1732,6 @@ class WebGPURenderer {
     pass.end();
     this.device.queue.submit([encoder.finish()]);
 
-    if (captureCallback) {
-      try {
-        captureCallback(this.canvas.toDataURL("image/png"));
-      } catch {}
-    }
     this.lastRenderMs = performance.now() - t0;
   }
 }
@@ -2227,7 +2218,6 @@ const appState = {
   linesDirty: true,
   lastRenderTimestamp: 0,
   rafScheduled: false,
-  pendingScreenshot: false,
 };
 
 const camera = new Camera();
@@ -2340,13 +2330,13 @@ function requestRender(markLines = false) {
   }
 }
 
-function renderTick(ts) {
-  appState.rafScheduled = false;
+function renderTick(ts, capture = false) {
+  if (!capture) appState.rafScheduled = false;
   if (!renderer.ready || appState.renderMode === "telemetry-only") return;
-  if (!appState.dirty && !appState.pendingScreenshot) return;
+  if (!appState.dirty && !capture) return;
 
   // Respect FPS cap when in Eco/Balanced/Smooth capped mode (user drag bypasses via dirty flag)
-  if (appState.renderMode !== "on-frame" && !appState.pendingScreenshot) {
+  if (appState.renderMode !== "on-frame" && !capture) {
     const cap = Number(appState.renderMode);
     if (Number.isFinite(cap) && cap > 0) {
       const minMs = 1000 / cap;
@@ -2399,18 +2389,6 @@ function renderTick(ts) {
   const cellEdge = curFrame && curFrame.cellEdge > 0
     ? curFrame.cellEdge
     : (appState.simInit ? appState.simInit.cellEdge : 0);
-
-  let captureCb = null;
-  if (appState.pendingScreenshot) {
-    appState.pendingScreenshot = false;
-    captureCb = (dataUrl) => {
-      const a = document.createElement("a");
-      const name = (appState.simInit && appState.simInit.simulationName) || "sph_live";
-      a.download = `${name}_frame_${curFrame ? curFrame.frameIndex : 0}.png`;
-      a.href = dataUrl;
-      a.click();
-    };
-  }
 
   const baseParams = {
     radius: dx * appState.radiusScale,
@@ -2479,8 +2457,7 @@ function renderTick(ts) {
       paramsB,
       appState.showCells,
       compareController.mode,
-      compareController.swipePos,
-      captureCb
+      compareController.swipePos
     );
     const labelA = vtkhdfPlayer.active && vtkhdfPlayer.session
       ? vtkhdfPlayer.session.filename
@@ -2490,12 +2467,12 @@ function renderTick(ts) {
     renderer.render(
       camera,
       baseParams,
-      appState.showCells,
-      captureCb
+      appState.showCells
     );
   }
 
   renderOverlay2D();
+  if (studioState.liveCapture && curFrame) studioState.liveCapture.draw(false);
 
   appState.dirty = false;
   appState.lastRenderTimestamp = ts;
@@ -3078,7 +3055,7 @@ function applyFrameToViewport(frame, pushSparklines = false) {
   updateHudParticlesText(frame, displayCells);
 
   if (compareController.active && compareController.syncTime) {
-    compareController.syncToTime(frame.simTime);
+    compareController.pendingSync = compareController.syncToTime(frame.simTime);
   }
 
   // Sync measurements cursor & kernel probe readouts
@@ -3638,6 +3615,7 @@ function bindUI() {
   if (document.body.classList.contains("sweep-tile")) {
     window.sweepTools = {
       pins: kernelProbe, lines: lineProbe, frame: getActiveFrame, init: () => appState.simInit,
+      captureView: simulationView(),
       camera, render: requestRender,
       aspect: () => canvas.clientWidth / Math.max(canvas.clientHeight, 1),
       fittedView(min, max, aspect, dx) {
@@ -3771,10 +3749,7 @@ function bindUI() {
     $("btnSimToggle").addEventListener("click", toggleSimPause);
     $("btnSimCancel").addEventListener("click", cancelLiveSimulation);
   }
-  $("btnScreenshot").addEventListener("click", () => {
-    appState.pendingScreenshot = true;
-    requestRender();
-  });
+  $("btnScreenshot").addEventListener("click", saveCurrentSnap);
   $("btnClearCharts").addEventListener("click", () => {
     Object.values(charts).forEach((c) => c.clear());
   });
@@ -4144,6 +4119,7 @@ function bindUI() {
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    if ($("btnRecordVideo").dataset.exporting) return;
     if (document.body.classList.contains("sweep-tile")) return;
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
     if (e.key === "Escape") {
@@ -4197,8 +4173,7 @@ function bindUI() {
       syncGridCellsForCurrentFrame();
       requestRender();
     } else if (e.key === "p" || e.key === "P") {
-      appState.pendingScreenshot = true;
-      requestRender();
+      $("btnScreenshot").click();
     }
   });
 
@@ -4237,7 +4212,7 @@ const studioState = {
   turntableLastTs: 0,
   camAnim: null, // { startTs, dur, fromTheta, fromPhi, toTheta, toPhi }
   mediaRecorder: null,
-  recordedChunks: [],
+  liveCapture: null,
   recStartTs: 0,
   recTimerId: null,
 };
@@ -4475,14 +4450,62 @@ function stepCameraStudioLoop(ts) {
   if (keepGoing) requestAnimationFrame(stepCameraStudioLoop);
 }
 
+function simulationView() {
+  return {
+    canvas: $("gpuCanvas"), overlay: $("overlayCanvas"),
+    label: () => `${vtkhdfPlayer.session?.filename || appState.simInit?.simulationName || "SPH"}  ·  t = ${Number(getActiveFrame().simTime.toPrecision(6))} s`,
+    renderNow() {
+      if (!renderer.ready || appState.renderMode === "telemetry-only" || !getActiveFrame()) {
+        throw Error("Load a simulation frame and enable WebGPU rendering first.");
+      }
+      renderTick(performance.now(), true);
+    },
+  };
+}
+
+async function saveCurrentSnap() {
+  try {
+    const name = appState.simInit?.simulationName || "sph_live";
+    await saveSnap(createCapture([simulationView()], 1), `${name}_frame_${getActiveFrame()?.frameIndex || 0}`);
+  } catch (err) {
+    window.alert(err.message);
+  }
+}
+
+async function saveReplay() {
+  const player = vtkhdfPlayer;
+  const original = player.currentIdx;
+  const playing = player.playing;
+  const capture = createCapture([simulationView()], 1);
+  player.pause();
+  const seek = async i => {
+    if (!await player.seekFrame(i)) throw Error(`Could not load frame ${i + 1}.`);
+    if (compareController.active && compareController.syncTime) {
+      if (await compareController.pendingSync === false) throw Error("Could not load comparison frame.");
+    }
+  };
+  await exportReplay({
+    button: $("btnRecordVideo"), snap: $("btnScreenshot"), capture,
+    name: appState.simInit?.simulationName || "sph", count: player.session.frameCount, seek,
+    lock: active => { document.querySelector(".workspace").inert = active; },
+    restore: async () => { await seek(original); if (playing) player.play(); },
+  });
+}
+
 function toggleVideoRecording() {
   const btn = $("btnRecordVideo");
+  if (btn?.dataset.exporting) return;
   const badge = $("recStatusBadge");
   if (studioState.mediaRecorder && studioState.mediaRecorder.state === "recording") {
+    studioState.liveCapture = null;
     studioState.mediaRecorder.stop();
     if (studioState.recTimerId) { clearInterval(studioState.recTimerId); studioState.recTimerId = null; }
-    if (btn) { btn.textContent = "● Record"; btn.classList.remove("active"); }
+    if (btn) { btn.textContent = "Save Animation"; btn.classList.remove("active"); }
     if (badge) badge.textContent = "";
+    return;
+  }
+  if (vtkhdfPlayer.active) {
+    saveReplay().catch(err => window.alert(err.message));
     return;
   }
   const canvas = $("gpuCanvas");
@@ -4490,15 +4513,37 @@ function toggleVideoRecording() {
     showBanner("Video Recording Unavailable", "Your browser does not support canvas.captureStream() / MediaRecorder.");
     return;
   }
-  const stream = canvas.captureStream(30);
+  if (!renderer.ready || appState.renderMode === "telemetry-only") {
+    window.alert("Enable WebGPU rendering before recording.");
+    return;
+  }
+  const capture = createCapture([simulationView()], 1);
+  const stream = capture.canvas.captureStream(30);
   const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
     ? "video/webm;codecs=vp9"
     : "video/webm";
-  const mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
-  studioState.recordedChunks = [];
-  mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) studioState.recordedChunks.push(ev.data); };
+  let mr;
+  try {
+    mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+    mr.start(250);
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop());
+    window.alert("Could not start live recording. " + error.message);
+    return;
+  }
+  const chunks = [];
+  mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
   mr.onstop = () => {
-    const blob = new Blob(studioState.recordedChunks, { type: mime });
+    stream.getTracks().forEach(track => track.stop());
+    if (studioState.mediaRecorder === mr) {
+      studioState.liveCapture = studioState.mediaRecorder = null;
+      clearInterval(studioState.recTimerId);
+      studioState.recTimerId = null;
+      if (badge) badge.textContent = "";
+      if (btn) { btn.textContent = "Save Animation"; btn.classList.remove("active"); }
+    }
+    const blob = new Blob(chunks, { type: mime });
+    if (!blob.size) return window.alert("No live frames were recorded.");
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     const name = (appState.simInit && appState.simInit.simulationName) || "sph_render";
@@ -4509,7 +4554,8 @@ function toggleVideoRecording() {
   };
   studioState.mediaRecorder = mr;
   studioState.recStartTs = performance.now();
-  mr.start(250);
+  studioState.liveCapture = capture;
+  requestRender();
   if (btn) { btn.textContent = "■ Stop Rec"; btn.classList.add("active"); }
   studioState.recTimerId = setInterval(() => {
     const sec = Math.floor((performance.now() - studioState.recStartTs) / 1000);

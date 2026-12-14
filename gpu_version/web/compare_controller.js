@@ -202,7 +202,7 @@ export class CompareController {
       best = lo - 1;
     }
     if (best !== this.currentIdx || !this.currentFrame) {
-      this.seekFrame(best);
+      return this.seekFrame(best);
     }
   }
 
@@ -214,7 +214,7 @@ export class CompareController {
 
     try {
       const frame = await this._fetchFrame(clamped);
-      if (!this.active || seq !== this._seekSeq || !frame) return;
+      if (!this.active || seq !== this._seekSeq || !frame) return false;
       this.currentIdx = clamped;
       this.currentFrame = frame;
       const sldB = document.getElementById("sldCompareB");
@@ -222,8 +222,10 @@ export class CompareController {
       const lblB = document.getElementById("lblCompareBFrame");
       if (lblB) lblB.textContent = `${clamped + 1}/${this.session.frameCount}`;
       if (this.onFrameBReady) this.onFrameBReady(frame, clamped, this.session);
+      return true;
     } catch (err) {
       console.warn("Compare B frame fetch failed:", err);
+      return false;
     }
   }
 

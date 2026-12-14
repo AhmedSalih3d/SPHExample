@@ -1,5 +1,6 @@
 import { connectSweepProbes } from "./sweep_probes.js";
 import { connectSweepViews } from "./sweep_views.js";
+import { createCapture, saveSnap, exportReplay } from "./simulation_export.js";
 
 const grid = document.querySelector("main");
 const play = document.querySelector("#play");
@@ -46,8 +47,9 @@ async function start() {
     ids = await response.json();
   }
   if (!ids.every(id => /^[a-f0-9]{16}$/.test(id))) throw Error("Invalid sweep link");
+  let columns;
   function resize() {
-    const columns = Math.min(ids.length, Math.ceil(Math.sqrt(ids.length * innerWidth / innerHeight)),
+    columns = Math.min(ids.length, Math.ceil(Math.sqrt(ids.length * innerWidth / innerHeight)),
                              Math.max(1, Math.floor(innerWidth / 360)));
     grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
   }
@@ -63,7 +65,7 @@ async function start() {
     play.textContent = "Play";
     generation++;
   }
-  async function show(index) {
+  async function show(index, exporting = false) {
     const request = ++generation;
     slider.value = index;
     const t = times[index];
@@ -71,6 +73,7 @@ async function start() {
     await Promise.all(runs.map(async ({player, clock}) => {
       const i = nearest(player.session.times, t);
       const loaded = await player.seekFrame(i);
+      if (exporting && !loaded) throw Error(`Could not load ${player.session.filename} at ${seconds(t)}.`);
       if (request === generation) clock.textContent = loaded ? seconds(player.session.times[i]) : "Frame unavailable";
     }));
     if (request !== generation || !playing) return;
@@ -88,6 +91,49 @@ async function start() {
   };
   await show(0);
   const tiles = runs.map(run => run.tools);
+  const snap = document.querySelector("#snap");
+  const animation = document.querySelector("#animation");
+  const capture = () => createCapture(tiles.map(tile => tile.captureView), columns);
+  const lock = active => {
+    grid.inert = active;
+    document.querySelector("#tools").disabled = active;
+    slider.disabled = play.disabled = active || times.length < 2;
+  };
+  snap.disabled = false;
+  animation.disabled = times.length < 2;
+  snap.onclick = async () => {
+    const resume = playing;
+    const index = Number(slider.value);
+    pause();
+    lock(true);
+    snap.disabled = animation.disabled = true;
+    try {
+      await show(index, true);
+      await saveSnap(capture(), "sph_sweep_frame_" + index);
+    } catch (err) {
+      window.alert(err.message);
+    } finally {
+      snap.disabled = false;
+      animation.disabled = times.length < 2;
+      lock(false);
+      if (resume) play.click();
+    }
+  };
+  animation.onclick = async () => {
+    if (animation.dataset.exporting) return;
+    const index = Number(slider.value), resume = playing;
+    try {
+      const output = capture();
+      pause();
+      await exportReplay({
+        button: animation, snap, lock, capture: output, name: "sph_sweep", count: times.length,
+        seek: i => show(i, true),
+        restore: async () => { playing = resume; play.textContent = resume ? "Pause" : "Play"; await show(index); },
+      });
+    } catch (err) {
+      window.alert(err.message);
+    }
+  };
   connectSweepViews(tiles, document.querySelector("#linkViews"), document.querySelector("#fitViews"));
   const share = document.querySelector("#share");
   connectSweepProbes(tiles, () => share.checked);
