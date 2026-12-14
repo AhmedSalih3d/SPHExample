@@ -963,7 +963,10 @@ input[type="range"] {
 /* ---------------- Right Tabbed Parameter Sidebar ---------------- */
 .tabs-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, auto);
+  position: sticky;
+  top: 0;
+  z-index: 3;
   border-bottom: 1px solid var(--border);
   background: #0d1421;
   flex-shrink: 0;
@@ -997,6 +1000,11 @@ input[type="range"] {
 }
 .tab-pane.active {
   display: flex;
+  flex: none;
+}
+
+#inspectorTitle {
+  overflow-wrap: anywhere;
 }
 
 .outvar-grid {

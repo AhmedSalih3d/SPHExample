@@ -229,15 +229,6 @@
           <div id="regionList" class="region-list"></div>
         </section>
 
-        <section class="panel-section" style="flex: 1 0 auto;">
-          <div class="section-header">
-            <h3 id="inspectorTitle">Inspector</h3>
-            <button id="btnDeleteSelected" class="btn-danger-mini hidden" title="Delete selected (Del)">Delete</button>
-          </div>
-          <div id="inspectorBody">
-            <div class="inspector-empty">Select a region or probe on the grid to inspect and edit exact coordinates.</div>
-          </div>
-        </section>
       </aside>
 
       <!-- Center Interactive Coordinate Grid -->
@@ -312,12 +303,23 @@
       </section>
 
       <!-- Right Sidebar: Tabbed Simulation Parameters -->
-      <aside class="sidebar sidebar-right">
+      <aside class="sidebar sidebar-right" id="settingsSidebar">
         <div class="tabs-bar">
           <button class="tab-btn active" data-tab="general">General</button>
           <button class="tab-btn" data-tab="physics">Physics</button>
           <button class="tab-btn" data-tab="gpu">GPU</button>
           <button class="tab-btn" data-tab="probes">Probes</button>
+          <button class="tab-btn" data-tab="properties">Properties</button>
+        </div>
+
+        <div id="tab-properties" class="tab-pane">
+          <section class="panel-section">
+            <div class="section-header">
+              <h3 id="inspectorTitle">Properties</h3>
+              <button id="btnDeleteSelected" class="btn-danger-mini hidden" title="Delete selected (Del)">Delete</button>
+            </div>
+            <div id="inspectorBody"></div>
+          </section>
         </div>
 
         <!-- Tab 1: General -->

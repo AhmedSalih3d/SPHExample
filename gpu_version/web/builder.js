@@ -2693,6 +2693,82 @@
     };
   }
 
+  function pickOrbit(pane, x, y) {
+    const basis = makeOrbitBasis();
+    const { eye, F, R, U } = basis;
+    let hit = null;
+    let radius = 9;
+    if (state.showProbes) {
+      for (const p of state.spec.probes) {
+        const q = project3D(pane, basis, p.x, p.y, p.z ?? 0);
+        if (!q) continue;
+        const distance = Math.hypot(x - q.x, y - q.y);
+        if (distance <= radius) {
+          radius = distance;
+          hit = { kind: "probe", id: p.id };
+        }
+      }
+    }
+    if (hit || !(state.showOutlines || state.highlightShapes)) return hit;
+
+    // Invert project3D so the ray parameter is camera depth.
+    const f = pane.h * 0.5 / Math.tan(state.orbit.fov * Math.PI / 360);
+    const rx = (x - pane.x - pane.w / 2) / f;
+    const ry = (pane.y + pane.h / 2 - y) / f;
+    const [dx, dy, dz] = F.map((v, i) => v + rx * R[i] + ry * U[i]);
+    let nearest = Infinity;
+    for (const s of state.spec.shapes) {
+      const accept = t => {
+        if (t > 0.02 && t <= nearest) {
+          nearest = t;
+          hit = { kind: "shape", id: s.id };
+        }
+      };
+      const rings = shapePreviewRings(s);
+      if (!rings.length && s.kind === "stl" && typeof BuilderSTL !== "undefined") {
+        if ($("stlDisplay").value === "off") continue;
+        const vertices = BuilderSTL.geometry(s)?.xyz;
+        if (!vertices) continue;
+        // Two-sided ray/triangle intersection for mesh previews.
+        for (let i = 0; i < vertices.length; i += 9) {
+          const ax = vertices[i], ay = vertices[i+1], az = vertices[i+2];
+          const bx = vertices[i+3]-ax, by = vertices[i+4]-ay, bz = vertices[i+5]-az;
+          const cx = vertices[i+6]-ax, cy = vertices[i+7]-ay, cz = vertices[i+8]-az;
+          const px = dy*cz-dz*cy, py = dz*cx-dx*cz, pz = dx*cy-dy*cx;
+          const det = bx*px + by*py + bz*pz;
+          if (!det) continue;
+          const ex = eye[0]-ax, ey = eye[1]-ay, ez = eye[2]-az;
+          const u = (ex*px + ey*py + ez*pz) / det;
+          if (u < 0 || u > 1) continue;
+          const qx = ey*bz-ez*by, qy = ez*bx-ex*bz, qz = ex*by-ey*bx;
+          const v = (dx*qx + dy*qy + dz*qz) / det;
+          if (v >= 0 && u + v <= 1) accept((cx*qx + cy*qy + cz*qz) / det);
+        }
+        continue;
+      }
+      const z0 = Number(s.zMin ?? 0), z1 = Number(s.zMax ?? 0.4);
+      for (const z of [z0, z1]) {
+        const t = (z - eye[2]) / dz;
+        if (t > 0.02 && t <= nearest && pointInShape(eye[0] + t*dx, eye[1] + t*dy, s)) accept(t);
+      }
+      // Intersect vertical faces, including the walls of cut-outs.
+      for (const ring of rings) {
+        for (let i = 0; i < ring.length; i++) {
+          const [ax, ay] = ring[i], [bx, by] = ring[(i+1) % ring.length];
+          const ex = bx-ax, ey = by-ay, qx = ax-eye[0], qy = ay-eye[1];
+          const det = dx*ey - dy*ex;
+          if (!det) continue;
+          const u = (qx*dy - qy*dx) / det;
+          if (u < 0 || u > 1) continue;
+          const t = (qx*ey - qy*ex) / det;
+          const z = eye[2] + t*dz;
+          if (z >= z0 && z <= z1) accept(t);
+        }
+      }
+    }
+    return hit;
+  }
+
   function renderOrbit3DPane(pane) {
     ctx.fillStyle = "#080d16";
     ctx.fillRect(pane.x, pane.y, pane.w, pane.h);
@@ -3006,6 +3082,7 @@
       return;
     }
     if (ev.button === 0 && !state.spaceDown && !state.pieMenu.open && gizmo.start(pane, pos)) {
+      if (state.selection) showSettingsTab("properties");
       ev.preventDefault();
       return;
     }
@@ -3040,6 +3117,7 @@
       const ew = elevScreenToWorld(pane, axisH, pos.x, pos.y);
       const hitH = hitTestElevHandle(pane, axisH, pos.x, pos.y);
       if (hitH) {
+        showSettingsTab("properties");
         pushUndo();
         state.elevDrag = {
           kind: "z_handle",
@@ -3137,6 +3215,7 @@
       // 1. Check handles of currently selected shape
       const hitH = hitTestHandle(pos.x, pos.y);
       if (hitH) {
+        showSettingsTab("properties");
         pushUndo();
         state.dragOp = {
           kind: "handle",
@@ -3312,6 +3391,8 @@
       const od = state.orbitDrag;
       const dxPx = pos.x - od.sx;
       const dyPx = pos.y - od.sy;
+      if (!od.moved && Math.hypot(dxPx, dyPx) < 3) return;
+      od.moved = true;
       if (od.mode === "rotate") {
         state.orbit.yaw = od.yaw - dxPx * 0.008;
         state.orbit.pitch = Math.max(-1.48, Math.min(1.48, od.pitch + dyPx * 0.008));
@@ -3487,8 +3568,16 @@
       return;
     }
     if (state.orbitDrag) {
+      const od = state.orbitDrag;
       state.orbitDrag = null;
       canvas.classList.remove("panning");
+      if (!od.moved && od.mode === "rotate" && ev.button === 0 && state.tool === "select") {
+        state.selection = pickOrbit(od.pane, od.sx, od.sy);
+        renderRegionsList();
+        renderProbeList();
+        renderInspector();
+        renderCanvas();
+      }
       return;
     }
 
@@ -4049,13 +4138,31 @@
       .replace(/"/g, "&quot;");
   }
 
+  let inspectedSelection = null;
+  let settingsTab = "general";
+  let previousSettingsTab = "general";
+
+  function showSettingsTab(name) {
+    if (name !== "properties") previousSettingsTab = name;
+    settingsTab = name;
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === `tab-${name}`));
+    $("settingsSidebar").scrollTop = 0;
+  }
+
   function renderInspector() {
+    // A pick creates a new selection. Keep the scroll position during edits and drags.
+    if (state.selection !== inspectedSelection) {
+      inspectedSelection = state.selection;
+      if (state.selection) showSettingsTab("properties");
+      else if (settingsTab === "properties") showSettingsTab(previousSettingsTab);
+    }
     const body = $("inspectorBody");
     const delBtn = $("btnDeleteSelected");
     if (!state.selection) {
-      $("inspectorTitle").textContent = "Inspector";
+      $("inspectorTitle").textContent = "Properties";
       delBtn.classList.add("hidden");
-      body.innerHTML = `<div class="inspector-empty">Select a region or probe on the grid to inspect and edit exact coordinates.</div>`;
+      body.innerHTML = `<div class="inspector-empty">Choose Select (V), then click a region or probe to edit its properties.</div>`;
       return;
     }
 
@@ -4110,6 +4217,7 @@
       geomHtml = `
         <div class="sub-card">
           <div class="sub-card-title">Rectangle Geometry</div>
+          <label class="check-row"><input id="shCentered" type="checkbox" ${s.centered ? "checked" : ""} /><span>Use center for X, Y and rotation</span></label>
           <div class="grid-2">
             <label class="mini-field"><span>X (m)</span><input id="shX" type="number" step="0.01" value="${s.x}" /></label>
             <label class="mini-field"><span>Y (m)</span><input id="shY" type="number" step="0.01" value="${s.y}" /></label>
@@ -4140,6 +4248,7 @@
             <label class="mini-field"><span>Center Y</span><input id="shCy" type="number" step="0.01" value="${s.cy}" /></label>
             <label class="mini-field"><span>Radius (m)</span><input id="shRad" type="number" step="0.01" min="0.001" value="${s.radius}" /></label>
             <label class="mini-field"><span>Sides</span><input id="shSides" type="number" step="1" min="3" max="64" value="${s.sides || 6}" /></label>
+            <label class="mini-field"><span>Angle (deg)</span><input id="shAng" type="number" step="1" value="${(Number(s.angle) || 0) * 180 / Math.PI}" /></label>
           </div>
         </div>
       `;
@@ -4476,6 +4585,11 @@
         </div>
         <label class="check-row"><input id="shIncSurf" type="checkbox" ${s.includeSurface ? "checked" : ""} /><span>includeSurface (own outline nodes)</span></label>
         ${geomHtml}
+        ${zHtml}
+        ${mdbcHtml}
+        ${hydroHtml}
+        ${motionHtml}
+        ${floatHtml}
         <div class="sub-card">
           <div class="sub-card-title">Geometry Operations</div>
           <div class="geom-ops-grid">
@@ -4499,11 +4613,6 @@
             `).join("")}
           ` : ""}
         </div>
-        ${zHtml}
-        ${mdbcHtml}
-        ${hydroHtml}
-        ${motionHtml}
-        ${floatHtml}
       </div>
     `;
 
@@ -4520,11 +4629,14 @@
       });
     };
 
-    bind("shName", (e) => { s.name = e.value.trim() || "Region"; });
+    bind("shName", (e) => {
+      s.name = e.value = e.value.trim() || "Region";
+      $("inspectorTitle").textContent = `Region: ${s.name}`;
+    });
     bind("shType", (e) => {
       s.type = e.value;
       s.includeSurface = s.type !== "Fluid";
-      if (s.type === "Fluid") s.hydrostatic = (Number(state.spec.constants.g) || 0) > 0;
+      s.hydrostatic = s.type === "Fluid" && Number(state.spec.constants.g) > 0;
       if (s.type === "Moving" && !s.motion) {
         s.motion = { velocity: 0.5, startTime: 0.0, duration: Number(state.spec.simulationTime) || 2.0, dirX: 1.0, dirY: 0.0, dirZ: 0.0, moveParticles: true };
       }
@@ -4539,6 +4651,13 @@
     bind("shNormalMode", (e) => { s.normalMode = e.value || "auto"; });
 
     bind("shX", (e) => { s.x = Number(e.value) || 0; });
+    bind("shCentered", (e) => {
+      // Change the anchor without moving the rotated rectangle.
+      const [a, , c] = shapePreviewRings(s)[0];
+      s.centered = e.checked;
+      s.x = s.centered ? (a[0] + c[0]) / 2 : a[0];
+      s.y = s.centered ? (a[1] + c[1]) / 2 : a[1];
+    }, true);
     bind("shY", (e) => { s.y = Number(e.value) || 0; });
     bind("shW", (e) => { s.width = Math.max(1e-4, Number(e.value) || 0.1); });
     bind("shH", (e) => { s.height = Math.max(1e-4, Number(e.value) || 0.1); });
@@ -5069,10 +5188,7 @@
   function bindRightSidebarEvents() {
     // Tabs
     document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${btn.dataset.tab}`));
-      });
+      btn.addEventListener("click", () => showSettingsTab(btn.dataset.tab));
     });
 
     const wire = (id, fn, needsDiscretize = true) => {

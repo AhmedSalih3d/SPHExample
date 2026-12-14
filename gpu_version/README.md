@@ -5557,6 +5557,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
+  - Choose **Select (V)** and click a region or probe in plan, elevation or
+    3D orbit view to open **Properties**. Drag in orbit view to rotate the
+    camera. Use the region or probe list to select obscured objects.
+    Edit the region name, Type, group marker, sampling, dimensions and
+    applicable boundary, hydrostatic, motion or floating settings. Probes
+    expose their measurement type and coordinates. Click empty space to
+    return to the previous settings tab.
   - Choose **Measure (D) → Measure snap → Geometry + grid** in plan view.
     Drag between endpoints. Within 9 screen pixels, vertices, midpoints,
     centers and visible probes take priority over edges and circles. Elsewhere

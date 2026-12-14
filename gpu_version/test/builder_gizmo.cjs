@@ -8,20 +8,23 @@ const controls = new Map(), events = {};
 const listen = (name, fn) => { events[name] = fn; };
 function control(id) {
   if (!controls.has(id)) controls.set(id, {
-    getContext() {}, addEventListener: listen, style: {}, classList: { remove() {} },
+    getContext() {}, addEventListener(name, fn) { this[name] = fn; listen(name, fn); },
+    style: {}, classList: { add() {}, remove() {} }, querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0 }),
   });
   return controls.get(id);
 }
 const context = {
   structuredClone, window: { addEventListener: listen },
-  document: { getElementById: control, addEventListener() {} },
+  document: { getElementById: control, addEventListener() {}, querySelectorAll: () => [] },
   BuilderSTL: { geometry: () => null },
 };
 vm.runInNewContext(read("builder_gizmo.js"), context);
 vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
   renderCanvas = refreshAfterGeometryEdit = syncAllUIFromSpec = scheduleDiscretize = () => {};
   state.spec = makeDefaultSpec();
+  renderRegionsList = renderProbeList = () => {};
+  Object.assign(globalThis, { makeDefaultSpec, showSettingsTab, shapePreviewRings });
   state.snapEnabled = false;
   state.cam = { cx: 0, cy: 0, scale: 100 };
   viewWidth = 800; viewHeight = 600;
@@ -153,3 +156,54 @@ state.measureSnap = "geometry";
 close(snap(1.22, -0.26).x, 1.22);
 state.measureSnap = "free";
 close(snap(0.031, 0.041).x, 0.031);
+
+// Inspect the nearest object, edit its type, and keep camera drags separate.
+state.spec = context.makeDefaultSpec();
+state.spec.dimensions = 3;
+state.spec.probes = [];
+state.tool = "select";
+state.selection = null;
+state.viewMode = "3d";
+state.showOutlines = true;
+state.orbit.target = [0, 0, 0];
+state.orbit.pitch = 1.48;
+state.orbit.dist = 4;
+const block = { kind: "rectangle", name: "Block", id: "top", type: "Fixed", groupMarker: 2,
+  x: -1, y: -1, width: 2, height: 2, zMin: 0.3, zMax: 0.5 };
+state.spec.shapes = [block, { ...block, id: "bottom", zMin: 0, zMax: 0.1 }];
+const tabs = ["general", "physics", "properties"].map(name => ({
+  id: "tab-" + name, classList: { toggle(_, active) { this.active = active; } },
+}));
+context.document.querySelectorAll = selector => selector === ".tab-pane" ? tabs : [];
+context.showSettingsTab("physics");
+const click = e => { events.mousedown(e); events.mouseup(e); };
+click(event(400, 300));
+assert.equal(state.selection.id, "top");
+assert.ok(tabs[2].classList.active);
+const edit = (id, value) => {
+  assert.ok(control("inspectorBody").innerHTML.includes('id="' + id + '"'), id);
+  control(id).value = value;
+  control(id).change();
+};
+edit("shType", "Moving");
+edit("shMVel", "2.5");
+assert.equal(block.motion.velocity, 2.5);
+edit("shType", "Floating");
+assert.equal(block.floating.relativeWeight, 0.7);
+edit("shAng", "30");
+const corner = context.shapePreviewRings(block)[0][0];
+control("shCentered").checked = true;
+control("shCentered").change();
+context.shapePreviewRings(block)[0][0].forEach((v, i) => close(v, corner[i]));
+events.mousedown(event(10, 10));
+events.mousemove(event(60, 10));
+events.mouseup(event(60, 10));
+assert.equal(state.selection.id, "top");
+click(event(10, 10));
+assert.equal(state.selection, null);
+assert.ok(tabs[1].classList.active);
+state.showProbes = true;
+state.spec.probes = [{ id: "sensor", name: "P", x: 0, y: 0, z: 0, probeType: "pressure" }];
+click(event(400, 300));
+edit("prZ", "0.25");
+assert.equal(state.spec.probes[0].z, 0.25);
