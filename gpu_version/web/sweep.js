@@ -1,4 +1,5 @@
 import { connectSweepProbes } from "./sweep_probes.js";
+import { connectSweepViews } from "./sweep_views.js";
 
 const grid = document.querySelector("main");
 const play = document.querySelector("#play");
@@ -87,6 +88,7 @@ async function start() {
   };
   await show(0);
   const tiles = runs.map(run => run.tools);
+  connectSweepViews(tiles, document.querySelector("#linkViews"), document.querySelector("#fitViews"));
   const share = document.querySelector("#share");
   connectSweepProbes(tiles, () => share.checked);
   for (const tile of tiles) {

@@ -3188,13 +3188,14 @@ function handleVtkhdfSessionOpened(session) {
 
 function handleVtkhdfFrameReady(frame, idx, session) {
   // Fit camera on first VTKHDF frame if simInit lacked initialBounds
-  if (idx === 0 && (!session.simInit || !session.simInit.initialBounds) && frame.particleCount > 0) {
+  if (idx === 0 && !window.sweepTools?.fitted && (!session.simInit || !session.simInit.initialBounds) && frame.particleCount > 0) {
     appState.dimensions = frame.dimensions || 3;
     appState.domainMin = [frame.bboxMin[0], frame.bboxMin[1], appState.dimensions === 3 ? frame.bboxMin[2] : 0];
     appState.domainMax = [frame.bboxMax[0], frame.bboxMax[1], appState.dimensions === 3 ? frame.bboxMax[2] : 0];
     const canvasEl = $("gpuCanvas");
     const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
     camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp, getCurrentDx());
+    if (window.sweepTools) window.sweepTools.fitted = true;
     $("dimBadge").textContent = `${appState.dimensions}D · VTKHDF`;
     syncDimensionUI(appState.dimensions);
     appState.linesDirty = true;
@@ -3637,6 +3638,14 @@ function bindUI() {
   if (document.body.classList.contains("sweep-tile")) {
     window.sweepTools = {
       pins: kernelProbe, lines: lineProbe, frame: getActiveFrame, init: () => appState.simInit,
+      camera, render: requestRender,
+      aspect: () => canvas.clientWidth / Math.max(canvas.clientHeight, 1),
+      fittedView(min, max, aspect, dx) {
+        const view = new Camera();
+        view.fitBounds(min, max, camera.is3D, aspect, dx);
+        if (view.is3D && aspect < 1) view.distance /= Math.max(aspect, 0.1);
+        return view;
+      },
       setMode(mode) {
         setProbeMode(mode === "point");
         $("gpuCanvas").classList.toggle("draw-line", mode === "line");
@@ -4094,6 +4103,7 @@ function bindUI() {
     } else {
       camera.pan(dx, dy, canvas.clientWidth, canvas.clientHeight);
     }
+    window.sweepTools?.viewChanged?.();
     requestRender();
   });
   window.addEventListener("mouseup", (e) => {
@@ -4128,6 +4138,7 @@ function bindUI() {
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     camera.zoom(e.deltaY);
+    window.sweepTools?.viewChanged?.();
     requestRender();
   }, { passive: false });
 

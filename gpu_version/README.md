@@ -5408,8 +5408,15 @@ Turning it back on leaves existing local probes alone until edited.
 **Recorded measurements** opens the saved measurement histories in each
 tile. Seeking on a graph moves the shared timeline. Interactive probes last
 for the current page and do not modify saved files or recorded histories.
-Use **Inspect** for the full viewer, including measurements. Cameras and
-color scales are independent. Each tile uses a WebGPU renderer, so large
+Enable **Link views** to match the last camera you moved (initially the first
+tile). Pan, zoom or orbit in any tile to update the others. **Fit all** uses
+the combined bounds when linked and fits each run independently otherwise.
+Unlink to keep the current framing and explore one tile. Mixed 2D and 3D
+runs share the X/Y center and scale. Orbit applies to 3D views only.
+Probe sharing has its own toggle and color scales stay independent.
+
+Use **Inspect** for the full viewer, including measurements.
+Each tile uses a WebGPU renderer, so large
 sweeps may need to be viewed in subsets.
 
 The printed sweep folder contains one directory per run and a `sweep.json`
