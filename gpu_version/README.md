@@ -5570,6 +5570,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back
     restores the previous WCSPH integrator. ISPH exposes the pressure
     Poisson equation controls.
+  - Under **Physics → Initial fluid density**, **Highest fluid point** uses
+    the highest sampled fluid particle across all regions (Y in 2D, Z in 3D)
+    as the hydrostatic surface. The deepest fluid particles normally have
+    the highest density. The preview reports the highest elevation and peak
+    density before display subsampling. For separate tanks, choose **Highest
+    in each region** or enter a water level in the region inspector. Existing
+    explicit water levels and disabled hydrostatic profiles are respected.
+    Leave **Maximum** blank for automatic density or enter a cap in kg/m³
+    at or above ρ₀. The cap applies only to initial drawn fluid, excluding
+    generated inlet buffers and later solver updates.
   - Under **Physics → Inlet & outlet**, choose **Open channel (+X)** in
     2D or 3D, or **Downward jet** in 2D. Start with either **2D Inlet**
     template to see the required geometry. Blue lines show inlet positions
@@ -5798,6 +5808,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_periodic.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_inlet.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_density.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
 node gpu_version/test/builder_gizmo.cjs

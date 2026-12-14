@@ -1192,6 +1192,33 @@ end
 # ------------------------------------------------------------------------------
 # 3. Discretization Engine
 # ------------------------------------------------------------------------------
+function _density_settings(spec, rho0)
+    reference = _get_str(spec, "densityReference", "highest")
+    reference in ("highest", "region") || throw(ArgumentError("Unknown hydrostatic density reference."))
+    limit = get(spec, "maxInitialDensity", nothing)
+    if limit !== nothing
+        limit isa Real && !(limit isa Bool) && isfinite(limit) && limit >= rho0 ||
+            throw(ArgumentError("Maximum initial density must be finite and at least ρ₀ ($rho0 kg/m³)."))
+        limit = Float64(limit)
+    end
+    return (; shared = reference == "highest", limit)
+end
+
+function _initial_densities(PG, pts, sd, fluid, constants, highest, settings)
+    if constants.g <= 0 || !_get_bool(sd, "hydrostatic", fluid)
+        return fill(constants.ρ₀, length(pts))
+    end
+    level = get(sd, "waterLevel", nothing)
+    if level === nothing || level == ""
+        level = fluid && settings.shared ? highest : maximum(last, pts)
+    end
+    densities = PG.hydrostatic_density(pts, constants; water_level = Float64(level))
+    if fluid && settings.limit !== nothing
+        densities .= min.(densities, settings.limit)
+    end
+    return densities
+end
+
 """
     discretize_builder_case(spec::Dict)
 
@@ -1209,6 +1236,7 @@ function discretize_builder_case(spec::AbstractDict)
     (; dims, dx, shapes_specs, geoms, regions, sampled, warnings, lattice_estimate, preview_skipped) = res
     T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
     sim_constants = _build_constants(root, spec, dims, Float64)
+    density_settings = _density_settings(spec, sim_constants.ρ₀)
     sim_kernel = _build_kernel(root, spec, dims, Float64, dx)
     bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
     _resolve_boundary_mode(root, bmode_str) # validate
@@ -1363,6 +1391,7 @@ function discretize_builder_case(spec::AbstractDict)
 
     global_idx = 0
     ghost_global_idx = 0
+    max_fluid_density = -Inf
 
     for (idx, reg) in enumerate(sampled)
         sd = shapes_specs[idx]
@@ -1380,16 +1409,9 @@ function discretize_builder_case(spec::AbstractDict)
         ))
         cnt == 0 && continue
 
-        use_hydro = _get_bool(sd, "hydrostatic", reg.type == SG.Fluid && sim_constants.g > 0.0)
-        wl_raw = get(sd, "waterLevel", nothing)
-        densities = if use_hydro && sim_constants.g > 0.0
-            if wl_raw !== nothing && wl_raw != ""
-                PG.hydrostatic_density(pts, sim_constants; water_level = Float64(wl_raw))
-            else
-                PG.hydrostatic_density(pts, sim_constants)
-            end
-        else
-            fill(rho0, cnt)
+        densities = _initial_densities(PG, pts, sd, reg.type == SG.Fluid, sim_constants, fluid_hi_v, density_settings)
+        if reg.type == SG.Fluid
+            max_fluid_density = max(max_fluid_density, maximum(densities))
         end
 
         tcode = Int(UInt8(reg.type))
@@ -1449,6 +1471,8 @@ function discretize_builder_case(spec::AbstractDict)
         "h" => Float64(sim_kernel.h),
         "H" => Float64(sim_kernel.H),
         "totalParticles" => total_n,
+        "highestFluidElevation" => isfinite(fluid_hi_v) ? fluid_hi_v : nothing,
+        "maxInitialDensity" => isfinite(max_fluid_density) ? max_fluid_density : nothing,
         "stride" => stride,
         "previewCount" => length(px_out),
         "previewSkipped" => false,
@@ -1753,6 +1777,7 @@ function generate_case_script(spec::AbstractDict)::String
     rho0  = _get_f64(c, "rho0", 1000.0)
     g     = _get_f64(c, "g", 9.81)
     c0    = _get_f64(c, "c0", 35.0)
+    density_settings = _density_settings(spec, rho0)
     gamma = _get_f64(c, "gamma", 7.0)
     cfl   = _get_f64(c, "CFL", 0.2)
     dphi  = _get_f64(c, "deltaPhi", 0.1)
@@ -1895,6 +1920,9 @@ function generate_case_script(spec::AbstractDict)::String
     end
     println(io, "    ]")
     println(io, "    sampled = sample_particles(regions, dx)")
+    if density_settings.shared && g > 0
+        println(io, "    highest_fluid = maximum((last(p) for r in sampled for p in r.positions if r.type == Fluid); init = -Inf)")
+    end
     println(io)
 
     # Compute mDBC ghost nodes using the shared ParticleGenerator API
@@ -1933,6 +1961,8 @@ function generate_case_script(spec::AbstractDict)::String
         dens_expr = if use_hydro && g > 0.0
             if wl_raw !== nothing && wl_raw != ""
                 "hydrostatic_density(sampled[$idx].positions, SimConstants; water_level = $(_fmt_num(Float64(wl_raw))))"
+            elseif density_settings.shared && lowercase(ptype_str) == "fluid"
+                "hydrostatic_density(sampled[$idx].positions, SimConstants; water_level = highest_fluid)"
             else
                 "hydrostatic_density(sampled[$idx].positions, SimConstants)"
             end
@@ -1940,6 +1970,9 @@ function generate_case_script(spec::AbstractDict)::String
             "fill(SimConstants.ρ₀, length(sampled[$idx].positions))"
         end
 
+        if lowercase(ptype_str) == "fluid" && density_settings.limit !== nothing
+            dens_expr = "min.($dens_expr, $(repr(density_settings.limit)))"
+        end
         motion_kw = ""
         if lowercase(ptype_str) == "moving"
             md = get(sd, "motion", Dict{String, Any}())
@@ -2470,6 +2503,7 @@ function _build_simulation_objects(spec::AbstractDict)
 
     sim_constants = _build_constants(root, spec, dims, T)
     sim_constants_f64 = _build_constants(root, spec, dims, Float64)
+    density_settings = _density_settings(spec, sim_constants_f64.ρ₀)
     sim_kernel = _build_kernel(root, spec, dims, T, dx)
     bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
     BMode = _resolve_boundary_mode(root, bmode_str)
@@ -2520,17 +2554,7 @@ function _build_simulation_objects(spec::AbstractDict)
         isempty(pts) && continue
         sd = shapes_specs[idx]
         gm = _get_int(sd, "groupMarker", idx)
-        use_hydro = _get_bool(sd, "hydrostatic", reg.type == SG.Fluid && sim_constants_f64.g > 0.0)
-        wl_raw = get(sd, "waterLevel", nothing)
-
-        densities = if use_hydro && sim_constants_f64.g > 0.0
-            raw_d = (wl_raw !== nothing && wl_raw != "") ?
-                PG.hydrostatic_density(pts, sim_constants_f64; water_level = Float64(wl_raw)) :
-                PG.hydrostatic_density(pts, sim_constants_f64)
-            T.(raw_d)
-        else
-            fill(T(sim_constants.ρ₀), length(pts))
-        end
+        densities = T.(_initial_densities(PG, pts, sd, reg.type == SG.Fluid, sim_constants_f64, fl_hi[end], density_settings))
 
         motion_obj = nothing
         if reg.type == SG.Moving
@@ -3017,7 +3041,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.6, "height" => 0.3,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.3,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3070,7 +3094,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 2.2, "height" => 0.5,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.5,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3126,7 +3150,7 @@ function builder_templates()
                         "kind" => "polygon",
                         "vertices" => Any[[0.20, 0.0], [3.0, 0.0], [4.45, 0.40], [0.20, 0.40]],
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.40,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3179,7 +3203,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 3.0, "height" => 1.2,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 1.2,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3296,7 +3320,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.60, "height" => 0.60,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => 0.36,
+                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3375,7 +3399,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.2, "height" => 0.8,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => 0.36,
+                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3443,7 +3467,7 @@ function builder_templates()
                         "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.65, "height" => 0.8,
                         "angle" => 0.0, "centered" => false,
                         "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
-                        "zMin" => 0.0, "zMax" => 0.45, "hydrostatic" => true, "waterLevel" => 0.45,
+                        "zMin" => 0.0, "zMax" => 0.45, "hydrostatic" => true, "waterLevel" => nothing,
                     ),
                 ],
                 "probes" => Any[
@@ -3491,7 +3515,7 @@ function builder_templates()
         merge!(water, Dict("name" => "Initial fluid", "groupMarker" => 1,
             "x" => jet ? 0.42 : 0.02, "y" => jet ? 0.3 : 0.02,
             "width" => jet ? 0.16 : 0.96, "height" => 0.18,
-            "includeSurface" => true, "hydrostatic" => !jet, "waterLevel" => 0.2))
+            "includeSurface" => true, "hydrostatic" => !jet, "waterLevel" => nothing))
         spec["inlet"] = Dict{String,Any}("mode" => jet ? "jet" : "channel",
             "left" => 0.0, "right" => 1.0, "velocity" => 0.5, "inletLayers" => 6,
             "outletLayers" => 8, "level" => 0.2, "firstHeight" => 0.02, "hydrostatic" => true,

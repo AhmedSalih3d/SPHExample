@@ -451,6 +451,25 @@
           </section>
 
           <section class="panel-section">
+            <div class="section-header"><h3>Initial fluid density</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>Surface reference</span>
+                <select id="densityReference">
+                  <option value="highest">Highest fluid point</option>
+                  <option value="region">Highest in each region</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>Maximum (kg/m³)</span>
+                <input id="maxInitialDensity" type="number" step="any" placeholder="Auto" />
+              </label>
+              <output class="mono" id="densitySummary"></output>
+              <small class="muted">Leave blank for the hydrostatic maximum. A value caps the initial density of drawn fluid only. Region water levels override the surface reference.</small>
+            </div>
+          </section>
+
+          <section class="panel-section">
             <div class="section-header"><h3>Kernel &amp; Boundaries</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">

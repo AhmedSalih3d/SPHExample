@@ -61,6 +61,14 @@ assert.deepEqual(JSON.parse(JSON.stringify(context.sweepParameters([alpha, graph
 ]);
 assert.throws(() => context.sweepParameters([alpha, alpha]), /only once/);
 assert.equal(control("selSolver").value, "WCSPH");
+assert.equal(control("densityReference").value, "highest");
+assert.equal(control("maxInitialDensity").value, "");
+change("maxInitialDensity", "1001.25");
+assert.equal(context.spec.maxInitialDensity, 1001.25);
+change("maxInitialDensity", "");
+assert.equal(context.spec.maxInitialDensity, null);
+change("densityReference", "region");
+assert.equal(context.spec.densityReference, "region");
 assert.equal(control("selInlet").value, "off");
 change("selInlet", "channel");
 change("inlet_velocity", "0.75");

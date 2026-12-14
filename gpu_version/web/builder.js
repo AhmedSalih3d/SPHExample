@@ -253,7 +253,7 @@
           id: "water", name: "WaterColumn", type: "Fluid", groupMarker: 2, kind: "rectangle",
           x: 0.0, y: 0.0, width: 0.6, height: 0.3, angle: 0.0, centered: false,
           sampling: "lattice", includeSurface: false, offset: 0.0,
-          zMin: 0.0, zMax: 0.4, hydrostatic: true, waterLevel: 0.3,
+          zMin: 0.0, zMax: 0.4, hydrostatic: true, waterLevel: null,
         },
       ],
       probes: [
@@ -3508,7 +3508,6 @@
           s.height = roundCoord(h);
           s.angle = 0.0;
           s.centered = false;
-          if (s.type === "Fluid") s.waterLevel = roundCoord(s.y + s.height);
           state.spec.shapes.push(s);
           state.selection = { kind: "shape", id: s.id };
           refreshAfterGeometryEdit();
@@ -4166,7 +4165,7 @@
       <div class="sub-card">
         <div class="sub-card-title">Fluid Initial Pressure</div>
         <label class="check-row"><input id="shHydro" type="checkbox" ${s.hydrostatic ? "checked" : ""} /><span>Hydrostatic density profile</span></label>
-        <label class="ctrl-row"><span>Water level (m)</span><input id="shWL" type="number" step="0.01" placeholder="auto max" value="${s.waterLevel ?? ""}" /></label>
+        <label class="ctrl-row"><span>Water level (m)</span><input id="shWL" type="number" step="any" placeholder="Auto (Physics)" value="${s.waterLevel ?? ""}" /></label>
       </div>
     ` : "";
 
@@ -4803,6 +4802,9 @@
     // Physics
     const c = sp.constants || {};
     $("inpRho0").value = c.rho0 ?? 1000;
+    $("densityReference").value = sp.densityReference ?? "highest";
+    $("maxInitialDensity").value = sp.maxInitialDensity ?? "";
+    $("maxInitialDensity").min = c.rho0 ?? 1000;
     $("inpG").value = c.g ?? 9.81;
     $("inpC0").value = c.c0 ?? 35;
     $("inpGamma").value = c.gamma ?? 7;
@@ -5048,6 +5050,10 @@
     wire("inpSaveLoc", (e) => { state.spec.saveLocation = e.value.trim(); }, false);
 
     wire("inpRho0", (e) => { state.spec.constants.rho0 = Math.max(1, Number(e.value) || 1000); }, true);
+    wire("densityReference", e => { state.spec.densityReference = e.value; });
+    wire("maxInitialDensity", e => {
+      state.spec.maxInitialDensity = e.value === "" ? null : Number(e.value);
+    });
     wire("inpG", (e) => { state.spec.constants.g = Number(e.value) || 0; }, true);
     wire("inpC0", (e) => { state.spec.constants.c0 = Math.max(0.1, Number(e.value) || 35); }, true);
     wire("inpGamma", (e) => { state.spec.constants.gamma = Math.max(1, Number(e.value) || 7); }, true);
@@ -5267,6 +5273,7 @@
     const ctrl = new AbortController();
     state.discretizeAbort = ctrl;
     state.discretizing = true;
+    $("densitySummary").textContent = "";
     $("hudDiscretizeInfo").textContent = "Discretizing in Julia…";
     $("hudDiscretizeInfo").className = "";
 
@@ -5300,6 +5307,9 @@
   }
 
   function updateDiscretizationUI(d) {
+    $("densitySummary").textContent = d.maxInitialDensity == null
+      ? (d.previewSkipped ? "Preview unavailable" : "No fluid particles")
+      : `Highest ${d.dimensions === 3 ? "Z" : "Y"} = ${d.highestFluidElevation.toFixed(5)} m · Max ρ = ${d.maxInitialDensity.toFixed(4)} kg/m³`;
     const tc = d.typeCounts || {};
     if (d.previewSkipped) {
       $("stTotal").textContent = d.latticeEstimate ? `~${formatNumber(d.latticeEstimate)} est.` : "Preview off";
@@ -6093,7 +6103,6 @@
         water.zMin = 0.0;
         water.zMax = roundCoord(wh);
         water.hydrostatic = true;
-        water.waterLevel = roundCoord(wh);
         state.spec.shapes.push(water);
         state.selection = { kind: "shape", id: water.id };
       } else {
@@ -6117,7 +6126,6 @@
       s.zMin = Number.isFinite(state.defaultZMin) ? state.defaultZMin : 0.0;
       s.zMax = Number.isFinite(state.defaultZMax) && state.defaultZMax > s.zMin ? state.defaultZMax : s.zMin + 0.32;
       s.hydrostatic = true;
-      s.waterLevel = s.zMax;
       state.spec.shapes.push(s);
       state.selection = { kind: "shape", id: s.id };
       fitToGeometry();

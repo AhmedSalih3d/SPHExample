@@ -32,6 +32,8 @@ const { state, gizmo, worldToScreen } = context;
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 const event = (x, y) => ({ clientX: x, clientY: y, button: 0, preventDefault() {} });
 const water = state.spec.shapes[1];
+assert.equal(water.waterLevel, null);
+water.waterLevel = 0.3; // Explicit overrides still transform with the region.
 state.selection = { kind: "shape", id: water.id };
 const p = worldToScreen(0.3, 0.15);
 events.mousedown(event(p.x + 60, p.y));
