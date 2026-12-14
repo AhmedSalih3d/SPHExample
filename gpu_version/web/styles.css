@@ -57,12 +57,19 @@ html, body {
 }
 
 /* Top Bar */
-.sweep-tile .viewport-wrap {
+.sweep-tile .center-column {
   position: fixed;
   inset: 0;
   z-index: 9999;
 }
-.sweep-tile .hud-top-row { display: none; }
+.sweep-tile :is(.hud-top-row, .timeline-bar, .hud-hint, .line-probe-hint, .line-probe-badge, #btnMeasClose) { display: none; }
+.sweep-tile .probe-card { top: 6px; max-height: 45%; pointer-events: none; }
+.sweep-tile .probe-pins { pointer-events: auto; }
+.sweep-tile .probe-card:has(.probe-empty) #probeHoverBody { display: none; }
+.sweep-tile .probe-card:has(.probe-empty):has(.probe-pins.hidden) { display: none; }
+.sweep-tile .line-probe-toolbar { left: 6px; bottom: 6px; max-width: calc(100% - 12px); flex-wrap: wrap; gap: 4px; }
+.sweep-tile .measurements-drawer { max-height: 75vh; overflow: auto; }
+.sweep-tile #gpuCanvas.draw-line { cursor: crosshair; }
 .sweep-tile .colorbar-card { transform: scale(.72); transform-origin: bottom right; }
 
 .topbar {

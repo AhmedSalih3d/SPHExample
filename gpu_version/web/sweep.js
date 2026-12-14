@@ -1,3 +1,5 @@
+import { connectSweepProbes } from "./sweep_probes.js";
+
 const grid = document.querySelector("main");
 const play = document.querySelector("#play");
 const slider = document.querySelector("#timeline");
@@ -17,7 +19,7 @@ async function loadRun(id) {
   const player = await frame.contentWindow.viewerReady;
   if (!player?.session?.times.length) throw Error("Run unavailable. Reopen the saved files in Julia.");
   frame.title = tile.querySelector("strong").textContent = player.session.filename;
-  return { player, clock: tile.querySelector("time") };
+  return { player, clock: tile.querySelector("time"), tools: frame.contentWindow.sweepTools };
 }
 
 function nearest(times, t) {
@@ -84,6 +86,31 @@ async function start() {
     show(Number(slider.value) === times.length - 1 ? 0 : Number(slider.value));
   };
   await show(0);
+  const tiles = runs.map(run => run.tools);
+  const share = document.querySelector("#share");
+  connectSweepProbes(tiles, () => share.checked);
+  for (const tile of tiles) {
+    tile.lines.setDimensions(tile.init()?.dimensions);
+    tile.seek = t => { pause(); show(nearest(times, t)); };
+  }
+  document.querySelector("#tool").onchange = e => {
+    const mode = e.target.value;
+    tiles.forEach(tile => tile.setMode(mode));
+    document.querySelector("#hint").textContent = {
+      camera: "Shift-click to pin · Shift-drag to draw a line",
+      point: "Click in a run to pin a point",
+      line: "Drag in a run to draw · Drag a handle to edit",
+    }[mode];
+  };
+  document.querySelector("#fluid").onchange = e => tiles.forEach(tile => tile.setFluidOnly(e.target.checked));
+  document.querySelector("#history").onchange = e => tiles.forEach(tile => tile.showMeasurements(e.target.checked));
+  document.querySelector("#clear").onclick = () => {
+    for (const tile of tiles) {
+      tile.pins.clearPins();
+      tile.lines.clear();
+    }
+  };
+  document.querySelector("#tools").disabled = false;
 }
 
 start().catch(error => { status.textContent = error.message; });

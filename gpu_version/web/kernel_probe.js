@@ -933,19 +933,23 @@ export class KernelProbeController {
     const result = frame ? evaluateKernelProbe(frame, simInit, pos, { fluidOnly: this.fluidOnly }) : null;
     const pin = { id: this.nextPinId++, pos, result };
     this.pinnedProbes.push(pin);
+    this.onPinChange?.(pin, true);
     this.renderReadoutUI();
     this.onChange(true);
     return pin;
   }
 
   removePin(id) {
+    const pin = this.pinnedProbes.find(p => p.id === id);
     this.pinnedProbes = this.pinnedProbes.filter((p) => p.id !== id);
+    if (pin) this.onPinChange?.(pin, false);
     this.renderReadoutUI();
     this.onChange(true);
   }
 
   clearPins() {
     if (this.pinnedProbes.length === 0) return;
+    for (const pin of this.pinnedProbes) this.onPinChange?.(pin, false);
     this.pinnedProbes = [];
     this.nextPinId = 1;
     this.renderReadoutUI();

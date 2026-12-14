@@ -5388,6 +5388,17 @@ after the last run. Pass `output_dir` to change the parent folder or
 
 Play or scrub the shared timeline to show the nearest saved frame in each
 tile. Each tile reports its own time and holds its last frame after it ends.
+Choose **Point probe** and click, or **Line profile** and drag inside any
+tile. **Apply probes to all runs** is on by default. It shares the physical
+coordinates across tiles even when the cameras differ. Each run samples
+its own particles at its displayed time. Line edits, graph properties and
+deletions propagate while sharing is on. Turn it off to work locally.
+Turning it back on leaves existing local probes alone until edited.
+**Clear all probes** clears interactive probes across the grid.
+
+**Recorded measurements** opens the saved measurement histories in each
+tile. Seeking on a graph moves the shared timeline. Interactive probes last
+for the current page and do not modify saved files or recorded histories.
 Use **Inspect** for the full viewer, including measurements. Cameras and
 color scales are independent. Each tile uses a WebGPU renderer, so large
 sweeps may need to be viewed in subsets.

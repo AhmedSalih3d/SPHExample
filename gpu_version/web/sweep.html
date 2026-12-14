@@ -7,13 +7,17 @@
   * { box-sizing:border-box }
   body { margin:0; background:#080f1c; color:#e4edf9; font:14px system-ui; display:flex; flex-direction:column; height:100dvh }
   header, article div { display:flex; align-items:center; gap:14px; padding:10px 16px; flex-wrap:wrap }
-  button,article { background:#142138; color:inherit; border:1px solid #2a405d; border-radius:9px }
+  button,select,article { background:#142138; color:inherit; border:1px solid #2a405d; border-radius:9px }
+  fieldset { display:flex; align-items:center; gap:14px; flex-wrap:wrap; border:0; margin:0; padding:0 16px 12px }
+  select { padding:7px }
+  label { cursor:pointer }
   button { padding:7px 16px; cursor:pointer }
   button:hover { background:#254667 }
   input { flex:1; accent-color:#59daca }
   time,output { font-variant-numeric:tabular-nums; color:#9cb7d8 }
   a { margin-left:auto; color:#70e1d6 }
   main { display:grid; flex:1; gap:10px; padding:0 12px 12px; grid-auto-rows:minmax(290px,1fr) }
+  body:has(#history:checked) main { grid-auto-rows:minmax(560px,1fr) }
   article { overflow:hidden; display:flex; flex-direction:column }
   iframe { flex:1; width:100%; border:0 }
 </style>
@@ -23,6 +27,20 @@
   <input disabled type="range" min="0" value="0" id="timeline" aria-label="Simulation time">
   <output id="status">Loading runs…</output>
 </header>
+<fieldset id="tools" disabled aria-label="Measurement tools">
+  <label>Tool
+    <select id="tool">
+      <option value="camera">Camera</option>
+      <option value="point">Point probe</option>
+      <option value="line">Line profile</option>
+    </select>
+  </label>
+  <label><input id="share" type="checkbox" checked> Apply probes to all runs</label>
+  <label><input id="fluid" type="checkbox" checked> Fluid only</label>
+  <label><input id="history" type="checkbox"> Recorded measurements</label>
+  <button id="clear" type="button">Clear all probes</button>
+  <small id="hint">Shift-click to pin · Shift-drag to draw a line</small>
+</fieldset>
 <main></main>
 <script type="module" src="/sweep.js"></script>
 </html>

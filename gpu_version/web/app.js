@@ -3120,6 +3120,7 @@ function displayFrame(idx) {
 
 function seekToSimulationTime(targetTime) {
   if (!Number.isFinite(targetTime)) return;
+  if (window.sweepTools?.seek) return window.sweepTools.seek(targetTime);
   if (vtkhdfPlayer.active) {
     vtkhdfPlayer.seekTime(targetTime);
     return;
@@ -3633,6 +3634,20 @@ function bindUI() {
   });
   $("selProbeDepth3D").addEventListener("change", (e) => kernelProbe.setDepthMode3D(e.target.value));
   $("btnClearPins").addEventListener("click", () => kernelProbe.clearPins());
+  if (document.body.classList.contains("sweep-tile")) {
+    window.sweepTools = {
+      pins: kernelProbe, lines: lineProbe, frame: getActiveFrame, init: () => appState.simInit,
+      setMode(mode) {
+        setProbeMode(mode === "point");
+        $("gpuCanvas").classList.toggle("draw-line", mode === "line");
+      },
+      setFluidOnly(enabled) {
+        kernelProbe.setFluidOnly(enabled);
+        lineProbe.setFluidOnly(enabled);
+      },
+      showMeasurements: enabled => measurementsPanel.toggleDrawer(enabled),
+    };
+  }
 
   $("chkSliceEnable").addEventListener("change", (e) => {
     appState.sliceEnabled = e.target.checked;
@@ -3951,7 +3966,7 @@ function bindUI() {
       }
     }
 
-    if (e.button === 0 && e.shiftKey) {
+    if (e.button === 0 && (e.shiftKey || canvas.classList.contains("draw-line"))) {
       dragMode = "line-probe";
       const frame = getActiveFrame();
       if (frame) {
@@ -4101,7 +4116,7 @@ function bindUI() {
       if (cx >= 0 && cy >= 0 && cx <= rect.width && cy <= rect.height) {
         const frame = getActiveFrame();
         if (frame) {
-          let worldPos = kernelProbe.enabled ? kernelProbe.hoverPos : null;
+          let worldPos = kernelProbe.enabled && !window.sweepTools ? kernelProbe.hoverPos : null;
           if (!worldPos) {
             worldPos = pickWorldFromEvent(e.clientX, e.clientY, frame);
           }

@@ -759,6 +759,7 @@ export class LineProbeController {
     }
     this._syncToolbar();
     this.onChange();
+    if (!startDrag) this.onLineChange?.(line, true);
     return idx;
   }
 
@@ -776,6 +777,7 @@ export class LineProbeController {
     this.hoverTarget = null;
     this._syncToolbar();
     this.onChange();
+    this.onLineChange?.(line, true);
     return true;
   }
 
@@ -829,6 +831,27 @@ export class LineProbeController {
     }
     this._syncToolbar();
     this.onChange();
+    if (line) this.onLineChange?.(line, true);
+  }
+
+  // Copy geometry and graph settings only. Sample the receiving run's own frame.
+  applySharedLine(existing, source, frame, simInit) {
+    const line = existing || this.startDrag(source.points[0], frame, simInit);
+    if (!existing) {
+      this.dragging = false;
+      this.dragTarget = null;
+    }
+    line.points = source.points.map(p => [...p]);
+    line.mode = source.mode;
+    const props = source.properties.filter(key => this.dimensions === 3 || key !== "vz");
+    line.properties = props.length ? props : ["speed"];
+    line.property = line.properties[0];
+    this._lastFrame = frame;
+    this._lastSimInit = simInit;
+    if (frame) this._evaluateLine(line, frame, simInit, 96);
+    this._syncToolbar();
+    this.onChange();
+    return line;
   }
 
   setProperties(propKeys) {
@@ -849,6 +872,7 @@ export class LineProbeController {
     }
     this._syncToolbar();
     this.onChange();
+    if (line) this.onLineChange?.(line, true);
   }
 
   toggleProperty(propKey) {
@@ -895,6 +919,7 @@ export class LineProbeController {
     }
     this._syncToolbar();
     this.onChange();
+    if (line) this.onLineChange?.(line, true);
   }
 
   toggleMode() {
@@ -925,7 +950,8 @@ export class LineProbeController {
   deleteLine(id) {
     const idx = this.lines.findIndex((l) => l.id === id);
     if (idx < 0) return false;
-    this.lines.splice(idx, 1);
+    const [removed] = this.lines.splice(idx, 1);
+    this.onLineChange?.(removed, false);
     if (this.selectedLineId === id) {
       this.selectedLineId = this.lines.length > 0 ? this.lines[Math.min(idx, this.lines.length - 1)].id : null;
     }
@@ -944,6 +970,7 @@ export class LineProbeController {
   }
 
   clear() {
+    for (const line of this.lines) this.onLineChange?.(line, false);
     this.lines = [];
     this.selectedLineId = null;
     this.dragging = false;
