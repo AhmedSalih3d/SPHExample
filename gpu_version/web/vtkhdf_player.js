@@ -229,7 +229,7 @@ export class VtkhdfPlayer {
 
     // Best-effort cleanup on page unload
     window.addEventListener("beforeunload", () => {
-      if (this.session && this.session.sessionId) {
+      if (this.session && this.session.sessionId && this.session.sessionId !== this.retainedId) {
         try {
           fetch(`/api/vtkhdf/session?id=${encodeURIComponent(this.session.sessionId)}`, {
             method: "DELETE",
@@ -463,7 +463,7 @@ export class VtkhdfPlayer {
   // Session Lifecycle, LRU Cache & Prefetching
   // ---------------------------------------------------------------------------
   _deleteServerSession(sessionId) {
-    if (!sessionId) return;
+    if (!sessionId || sessionId === this.retainedId) return;
     try {
       fetch(`/api/vtkhdf/session?id=${encodeURIComponent(sessionId)}`, { method: "DELETE" }).catch(() => {});
     } catch {}
@@ -685,7 +685,7 @@ export class VtkhdfPlayer {
         estParticles += (maxP > 0 && c > maxP) ? maxP : c;
       }
       const estBytes = estParticles * 32;
-      if (frameCount > 1 && estBytes > 0 && estBytes <= 512 * 1024 * 1024) {
+      if (!this.retainedId && frameCount > 1 && estBytes > 0 && estBytes <= 512 * 1024 * 1024) {
         this.preloadToGpu();
       }
     }
@@ -810,7 +810,7 @@ export class VtkhdfPlayer {
       if (typeof this.onFrameReady === "function") {
         this.onFrameReady(gpuFrame, clamped, this.session);
       }
-      return;
+      return true;
     }
 
     this._setLoading(true);
@@ -826,8 +826,10 @@ export class VtkhdfPlayer {
         this.onFrameReady(frame, clamped, this.session);
       }
       this._prefetchAround(clamped);
+      return true;
     } catch {
       if (seq === this._seekSeq) this._setLoading(false);
+      return false;
     }
   }
 

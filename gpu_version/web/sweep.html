@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parameter sweep · SPHExampleGPU</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; background:#080f1c; color:#e4edf9; font:14px system-ui; display:flex; flex-direction:column; height:100dvh }
+  header, article div { display:flex; align-items:center; gap:14px; padding:10px 16px; flex-wrap:wrap }
+  button,article { background:#142138; color:inherit; border:1px solid #2a405d; border-radius:9px }
+  button { padding:7px 16px; cursor:pointer }
+  button:hover { background:#254667 }
+  input { flex:1; accent-color:#59daca }
+  time,output { font-variant-numeric:tabular-nums; color:#9cb7d8 }
+  a { margin-left:auto; color:#70e1d6 }
+  main { display:grid; flex:1; gap:10px; padding:0 12px 12px; grid-auto-rows:minmax(290px,1fr) }
+  article { overflow:hidden; display:flex; flex-direction:column }
+  iframe { flex:1; width:100%; border:0 }
+</style>
+<header>
+  <strong>Parameter sweep</strong>
+  <button disabled id="play">Play</button>
+  <input disabled type="range" min="0" value="0" id="timeline" aria-label="Simulation time">
+  <output id="status">Loading runs…</output>
+</header>
+<main></main>
+<script type="module" src="/sweep.js"></script>
+</html>

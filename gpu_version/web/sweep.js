@@ -1,0 +1,89 @@
+const grid = document.querySelector("main");
+const play = document.querySelector("#play");
+const slider = document.querySelector("#timeline");
+const status = document.querySelector("#status");
+const seconds = t => Number(t.toPrecision(6)) + " s";
+
+async function loadRun(id) {
+  const tile = document.createElement("article");
+  tile.innerHTML = '<div><strong>Loading…</strong><time></time><a target="_blank" rel="noopener">Inspect ↗</a></div><iframe></iframe>';
+  grid.append(tile);
+  const frame = tile.querySelector("iframe");
+  const link = tile.querySelector("a");
+  link.href = "/?retained&vtkhdf=" + encodeURIComponent(id);
+  const loaded = new Promise(resolve => frame.onload = resolve);
+  frame.src = link.href + "&tile";
+  await loaded;
+  const player = await frame.contentWindow.viewerReady;
+  if (!player?.session?.times.length) throw Error("Run unavailable. Reopen the saved files in Julia.");
+  frame.title = tile.querySelector("strong").textContent = player.session.filename;
+  return { player, clock: tile.querySelector("time") };
+}
+
+function nearest(times, t) {
+  let lo = 0, hi = times.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo && t - times[lo - 1] <= times[lo] - t ? lo - 1 : lo;
+}
+
+async function start() {
+  const query = new URLSearchParams(location.search);
+  let ids = (query.get("runs") || "").split(",");
+  if (query.has("folder")) {
+    const response = await fetch("/api/builder/sweeps", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder: query.get("folder") }),
+    });
+    if (!response.ok) throw Error("Could not open this saved sweep.");
+    ids = await response.json();
+  }
+  if (!ids.every(id => /^[a-f0-9]{16}$/.test(id))) throw Error("Invalid sweep link");
+  function resize() {
+    const columns = Math.min(ids.length, Math.ceil(Math.sqrt(ids.length * innerWidth / innerHeight)),
+                             Math.max(1, Math.floor(innerWidth / 360)));
+    grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  }
+  resize();
+  window.addEventListener("resize", resize);
+  const runs = await Promise.all(ids.map(loadRun));
+  const times = [...new Set(runs.flatMap(r => r.player.session.times))].sort((a,b) => a-b);
+  slider.max = times.length - 1;
+  slider.disabled = play.disabled = times.length < 2;
+  let playing = false, generation = 0;
+  function pause() {
+    playing = false;
+    play.textContent = "Play";
+    generation++;
+  }
+  async function show(index) {
+    const request = ++generation;
+    slider.value = index;
+    const t = times[index];
+    status.textContent = seconds(t) + " / " + seconds(times.at(-1));
+    await Promise.all(runs.map(async ({player, clock}) => {
+      const i = nearest(player.session.times, t);
+      const loaded = await player.seekFrame(i);
+      if (request === generation) clock.textContent = loaded ? seconds(player.session.times[i]) : "Frame unavailable";
+    }));
+    if (request !== generation || !playing) return;
+    if (index === times.length - 1) return pause();
+    setTimeout(() => {
+      if (generation === request) show(index + 1);
+    }, Math.max(16, 1000 * (times[index + 1] - t)));
+  }
+  slider.oninput = () => { pause(); show(Number(slider.value)); };
+  play.onclick = () => {
+    if (playing) return pause();
+    playing = true;
+    play.textContent = "Pause";
+    show(Number(slider.value) === times.length - 1 ? 0 : Number(slider.value));
+  };
+  await show(0);
+}
+
+start().catch(error => { status.textContent = error.message; });

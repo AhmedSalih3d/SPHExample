@@ -354,6 +354,30 @@
             </div>
           </section>
 
+          <section class="panel-section" id="sweeps">
+            <div class="section-header"><h3>Parameter sweep</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row"><span>Vary</span>
+                <select id="sweepParameter">
+                  <option value="alpha">Artificial viscosity α</option>
+                  <option value="nu0">Laminar ν₀</option>
+                  <option value="dx">Particle spacing dx</option>
+                  <option value="CFL">CFL</option>
+                  <option value="c0">Sound speed c₀</option>
+                  <option value="rho0">Density ρ₀</option>
+                  <option value="g">Gravity g</option>
+                  <option value="deltaPhi">Diffusion δᵩ</option>
+                </select>
+              </label>
+              <label class="ctrl-row"><span>Values</span>
+                <input id="sweepValues" type="text" value="0.01, 0.02, 0.05" placeholder="Comma-separated" />
+              </label>
+              <button id="btnSweep" class="btn btn-run">▶ Run sweep</button>
+              <small>Runs sequentially. Results stay in output/sweeps.</small>
+              <div id="savedSweeps"></div>
+            </div>
+          </section>
+
           <section class="panel-section">
             <div class="section-header"><h3>Time &amp; Storage</h3></div>
             <div class="field-grid">

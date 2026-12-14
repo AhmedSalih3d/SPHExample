@@ -57,6 +57,14 @@ html, body {
 }
 
 /* Top Bar */
+.sweep-tile .viewport-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+}
+.sweep-tile .hud-top-row { display: none; }
+.sweep-tile .colorbar-card { transform: scale(.72); transform-origin: bottom right; }
+
 .topbar {
   height: 46px;
   flex: 0 0 46px;

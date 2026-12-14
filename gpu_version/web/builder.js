@@ -5420,21 +5420,43 @@
     }
   }
 
-  async function launchInLiveViewer() {
+  async function refreshSweeps() {
+    const list = $("savedSweeps");
+    try {
+      const response = await fetch("/api/builder/sweeps", { cache: "no-store" });
+      if (!response.ok) throw Error();
+      const folders = await response.json();
+      list.replaceChildren();
+      for (const folder of folders) {
+        const link = document.createElement("a");
+        link.href = "/sweep.html?folder=" + encodeURIComponent(folder);
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "Compare " + folder.slice(6) + " ↗";
+        list.append(link);
+      }
+    } catch {
+      list.textContent = "Could not load saved sweeps.";
+    }
+  }
+
+  async function launchInLiveViewer(sweep = null) {
     const btn = $("btnRunLive");
     btn.disabled = true;
+    $("btnSweep").disabled = true;
     try {
       const resp = await fetch("/api/builder/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state.spec),
+        body: JSON.stringify(sweep ? { ...state.spec, sweep } : state.spec),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       state.liveRunning = true;
       updateRunStatusPill({ ...data, running: true });
       showToast(
-        `<strong>Launched ${escapeHtml(data.simulationName)}</strong> (${formatNumber(data.particleCount)} pts) on GPU!<br/>` +
+        (sweep ? `Started ${sweep.values.length} runs. Compare results under Parameter sweep when finished.<br/>` :
+          `<strong>Launched ${escapeHtml(data.simulationName)}</strong> (${formatNumber(data.particleCount)} pts) on GPU!<br/>`) +
         `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/">Switch to Live Viewer →</a>`,
         "success",
         10000,
@@ -5444,6 +5466,7 @@
       showToast(`<strong>Launch failed:</strong> ${escapeHtml(err.message)}`, "error", 7000);
     } finally {
       btn.disabled = state.liveRunning;
+      $("btnSweep").disabled = state.liveRunning;
     }
   }
 
@@ -5468,6 +5491,7 @@
   function updateRunStatusPill({ running, simulationName: simName, lastError, runId, cancelling, cancelled }) {
     state.liveRunId = runId;
     $("btnRunLive").disabled = running;
+    $("btnSweep").disabled = running;
     $("btnCancelSimulation").style.display = running ? "" : "none";
     $("btnCancelSimulation").disabled = Boolean(cancelling);
     const pill = $("runStatePill");
@@ -5496,6 +5520,7 @@
         const st = await resp.json();
         updateRunStatusPill(st);
         if (!st.running) {
+          refreshSweeps();
           clearInterval(state.statusPollTimer);
           state.statusPollTimer = null;
           if (state.liveRunning) {
@@ -5504,6 +5529,9 @@
               showToast("Simulation cancelled. Saved frames are available.", "success", 5000);
             } else if (st.lastError) {
               showToast(`<strong>Simulation error:</strong> ${escapeHtml(st.lastError)}`, "error", 9000);
+            } else if (st.saveLocation && /[\\/]sweeps[\\/]sweep-/.test(st.saveLocation)) {
+              const folder = st.saveLocation.split(/[\\/]/).pop();
+              showToast(`Sweep finished! <a target="_blank" rel="noopener" href="/sweep.html?folder=${encodeURIComponent(folder)}">Compare all runs ↗</a>`, "success", 15000);
             } else {
               showToast(`<strong>${escapeHtml(st.simulationName)}</strong> finished! <a href="/">View final frame →</a>`, "success", 7000);
             }
@@ -5539,7 +5567,16 @@
 
     $("btnDiscretize").addEventListener("click", () => scheduleDiscretize(true));
     $("btnExportJl").addEventListener("click", openExportScriptModal);
-    $("btnRunLive").addEventListener("click", launchInLiveViewer);
+    $("btnRunLive").addEventListener("click", () => launchInLiveViewer());
+    $("sweepParameter").addEventListener("change", () => { $("sweepValues").value = ""; });
+    $("btnSweep").addEventListener("click", () => {
+      const values = $("sweepValues").value.split(",").map(s => s.trim() ? Number(s) : NaN);
+      if (values.length < 2 || !values.every(Number.isFinite)) {
+        showToast("Enter at least two numbers separated by commas.", "error");
+        return;
+      }
+      launchInLiveViewer({ parameter: $("sweepParameter").value, values });
+    });
     $("btnCancelSimulation").addEventListener("click", cancelSimulation);
     $("btnDeleteSelected").addEventListener("click", deleteSelected);
 
@@ -5894,6 +5931,7 @@
 
     loadTemplates();
     // Check if a run is already active
+    refreshSweeps();
     fetch("/api/builder/status")
       .then((r) => (r.ok ? r.json() : null))
       .then((st) => {

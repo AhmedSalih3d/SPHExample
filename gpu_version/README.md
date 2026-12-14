@@ -5326,6 +5326,66 @@ any `.vtkhdf` in the browser via **Open `.vtkhdf`**):
 viewer = open_vtkhdf_viewer("gpu_version/output/my_run/Result.vtkhdf")
 ```
 
+### Compare a parameter sweep
+
+In the browser, open **Case Builder → General → Parameter sweep**. Choose
+a parameter, enter comma-separated values and click **Run sweep**. For example,
+use the 2D dam break with artificial viscosity α set to `0.01, 0.02, 0.05`.
+The top bar shows the current run. **Cancel simulation** stops the queue.
+Click **Compare** under the sweep controls to view saved runs together.
+Completed runs remain available after cancellation and after restarting Julia.
+
+Browser sweeps always write single-file results to a fresh folder under
+`gpu_version/output/sweeps`, independently of the single-run save location.
+**Run in LiveViewer** still launches one case with the ordinary settings.
+The browser supports spacing, CFL, sound speed, reference density, gravity,
+density diffusion and viscosity coefficients. Select a matching model under
+**Physics** before sweeping a model coefficient.
+
+#### Julia API
+
+From the GPU package directory, run the three-viscosity dam-break example with
+`julia --project=. -t 1,1 example/ParameterSweep.jl`. Keep the terminal open
+while viewing. In the Julia REPL you can choose your own values.
+
+```julia
+include("example/ParameterSweep.jl")
+sweep = run_parameter_sweep(dam_break_case, "α", [0.01, 0.02, 0.05])
+println(sweep.url)
+println(sweep.runs)  # ordered labels and output paths
+close(sweep.viewer)  # when finished
+```
+
+For your own case, define a function taking the parameter value and a fresh
+output directory. Build fresh particles and settings for each call. Set
+`SaveLocation` to that directory, `ExportSingleVTKHDF = true` and
+`VisualizeInLiveViewer = false`. Run the simulation and return its metadata
+or the completed VTKHDF path. Runs execute sequentially and the grid opens
+after the last run. Pass `output_dir` to change the parent folder or
+`open_browser = false` to open `sweep.url` manually.
+
+Play or scrub the shared timeline to show the nearest saved frame in each
+tile. Each tile reports its own time and holds its last frame after it ends.
+Use **Inspect** for the full viewer, including measurements. Cameras and
+color scales are independent. Each tile uses a WebGPU renderer, so large
+sweeps may need to be viewed in subsets.
+
+The printed sweep folder contains one directory per run and a `sweep.json`
+index updated after each successful run. Keep these together. After closing
+the server the URL expires, but the data stays on disk.
+
+```julia
+replay = open_sweep_viewer("output/sweep-XXXXXX")  # use your saved folder
+subset = open_sweep_viewer(replay.runs[1:2]; port = 0)
+close(subset.viewer)
+close(replay.viewer)
+```
+
+You can also pass a vector of `"label" => "path/to/result.vtkhdf"` pairs.
+Run the CUDA regression with `julia --project=. -t 1,1 test/parameter_sweep.jl`.
+
+### Automatically open a completed simulation
+
 To **automatically open the full simulation** in `LiveViewer` after
 `RunSimulation` finishes (so every saved output frame and physical data point
 can be inspected at full fidelity without live-streaming during the run), set

@@ -1633,6 +1633,65 @@ function _handle_vtkhdf_delete!(v::LiveViewer, target::String, sock::TCPSocket)
 end
 
 """
+    run_parameter_sweep(run_case, parameter, values; output_dir = "output", kwargs...)
+
+Call `run_case(value, directory)` sequentially in fresh directories. Return the
+simulation metadata or the path to its single VTKHDF file from each callback.
+Viewer keywords go to `open_sweep_viewer`. Files persist after closing the viewer.
+"""
+function run_parameter_sweep(run_case, parameter, values; output_dir = "output", kwargs...)
+    parameters = collect(values)
+    isempty(parameters) && throw(ArgumentError("Supply at least one parameter value"))
+    root = mktempdir(mkpath(abspath(output_dir)); prefix = "sweep-", cleanup = false)
+    @info "Saving parameter sweep" root
+    runs = Pair{String,String}[]
+    for (i, value) in enumerate(parameters)
+        dir = mkdir(joinpath(root, "run-$i"))
+        label = "$parameter = $value"
+        result = run_case(value, dir)
+        path = result isa AbstractString ? abspath(result) :
+            abspath(result.SaveLocation, result.SimulationName * ".vtkhdf")
+        isfile(path) || throw(ArgumentError("Missing single VTKHDF output for $label at $path"))
+        first(splitpath(relpath(realpath(path), realpath(dir)))) == ".." &&
+            throw(ArgumentError("Save $label inside $dir to preserve earlier runs"))
+        push!(runs, label => path)
+        manifest = [(; label = name, file = relpath(file, root)) for (name, file) in runs]
+        write(joinpath(root, "sweep.json"), to_json(manifest))
+    end
+    return open_sweep_viewer(runs; kwargs...)
+end
+
+"""
+    open_sweep_viewer(runs; open_browser = true, kwargs...)
+
+Open ordered `label => filepath` pairs or a saved sweep directory. Returns a named tuple with
+`viewer`, `url` and `runs`. Call `close(result.viewer)` to release all sessions.
+"""
+function open_sweep_viewer(directory::AbstractString; kwargs...)
+    manifest = CaseBuilder.parse_json(read(joinpath(directory, "sweep.json"), String))
+    runs = [entry["label"] => joinpath(directory, entry["file"]) for entry in manifest]
+    return open_sweep_viewer(runs; kwargs...)
+end
+
+function open_sweep_viewer(runs; open_browser::Bool = true, kwargs...)
+    files = [string(label) => abspath(path) for (label, path) in runs]
+    isempty(files) && throw(ArgumentError("Supply at least one result"))
+    viewer = open_vtkhdf_viewer(; open_browser = false, kwargs...)
+    try
+        ids = [open_vtkhdf_session!(viewer, path; display_name = label).id for (label, path) in files]
+        url = live_viewer_url(viewer) * "sweep.html?runs=" * join(ids, ",")
+        if open_browser
+            viewer.browser_opened = true
+            _open_browser_url(url)
+        end
+        return (; viewer, url, runs = files)
+    catch
+        close(viewer)
+        rethrow()
+    end
+end
+
+"""
     open_vtkhdf_viewer(filepath = nothing; host = "127.0.0.1", port = 8088,
                        open_browser = true, keep_alive = true, title = nothing,
                        kwargs...) -> LiveViewer

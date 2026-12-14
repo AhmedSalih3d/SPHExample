@@ -4118,6 +4118,7 @@ function bindUI() {
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    if (document.body.classList.contains("sweep-tile")) return;
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
     if (e.key === "Escape") {
       if (vtkhdfPlayer.modalOpen) {
@@ -4615,17 +4616,24 @@ function bindStudioUI() {
 // Bootstrap
 // -----------------------------------------------------------------------------
 async function main() {
+  const query = new URLSearchParams(location.search);
+  if (query.has("tile")) document.body.classList.add("sweep-tile");
   bindUI();
   drawColorbar();
   showBanner("Initializing WebGPU…", "Requesting graphics adapter and connecting to SPHExampleGPU live server.");
   await renderer.init(appState.powerPreference);
-  connectWebSocket();
-  const initialVtkSession = new URLSearchParams(window.location.search).get("vtkhdf");
+  const initialVtkSession = query.get("vtkhdf");
+  if (query.has("retained") && initialVtkSession) {
+    vtkhdfPlayer.retainedId = initialVtkSession;
+  } else {
+    connectWebSocket();
+  }
   if (initialVtkSession) {
-    vtkhdfPlayer.attachSessionById(initialVtkSession);
+    await vtkhdfPlayer.attachSessionById(initialVtkSession);
   }
   // Expose lightweight debug hook for automated browser checks
   window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, lineProbe, measurementsPanel, vtkhdfPlayer };
+  return vtkhdfPlayer;
 }
 
-main();
+window.viewerReady = main();

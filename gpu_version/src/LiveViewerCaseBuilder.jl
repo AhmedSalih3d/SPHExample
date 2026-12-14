@@ -2498,6 +2498,98 @@ function _build_simulation_objects(spec::AbstractDict)
     )
 end
 
+const SWEEP_ROOT = normpath(joinpath(@__DIR__, "..", "output", "sweeps"))
+
+function _sweep_plan(spec, sweep; root = SWEEP_ROOT)
+    key = get(sweep, "parameter", "")
+    values = get(sweep, "values", nothing)
+    values isa AbstractVector && length(values) >= 2 || throw(ArgumentError("Enter at least two values"))
+    key in ("dx", "CFL", "c0", "rho0", "g", "deltaPhi", "alpha", "nu0") ||
+        throw(ArgumentError("Unsupported sweep parameter"))
+    positive = key in ("dx", "CFL", "c0", "rho0")
+    all(x -> x isa Real && !(x isa Bool) && isfinite(x) && (positive ? x > 0 : x >= 0), values) ||
+        throw(ArgumentError("Enter finite $(positive ? "positive" : "nonnegative") values for $key"))
+    model = get(get(spec, "viscosity", Dict()), "type", "ArtificialViscosity")
+    key == "alpha" && model != "ArtificialViscosity" && throw(ArgumentError("Select ArtificialViscosity under Physics for α"))
+    key == "nu0" && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for ν₀"))
+    name = _sanitize_ident(_get_str(spec, "simulationName", "Case"), "Case")
+    dir = mktempdir(mkpath(root); prefix = "sweep-$(name)-$(key)-", cleanup = false)
+    return (; key, values, name, dir)
+end
+
+function _sweep_case(spec, plan, i)
+    variant = deepcopy(spec)
+    group = plan.key == "dx" ? variant :
+        get!(variant, plan.key in ("alpha", "nu0") ? "viscosity" : "constants", Dict{String,Any}())
+    group[plan.key] = plan.values[i]
+    variant["simulationName"] = plan.name
+    variant["saveLocation"] = joinpath(plan.dir, "run-$i")
+    get!(variant, "gpu", Dict{String,Any}())["exportSingleVTKHDF"] = true
+    return variant
+end
+
+function _saved_sweeps(root = SWEEP_ROOT)
+    isdir(root) || return String[]
+    dirs = filter(d -> startswith(d, "sweep-") && isfile(joinpath(root, d, "sweep.json")), readdir(root))
+    return sort!(dirs; by = d -> mtime(joinpath(root, d, "sweep.json")), rev = true)
+end
+
+function _open_saved_sweep(viewer, folder; root = SWEEP_ROOT)
+    folder in _saved_sweeps(root) || throw(ArgumentError("Unknown sweep"))
+    pm = parentmodule(@__MODULE__)
+    dir = realpath(joinpath(root, folder))
+    dirname(dir) == realpath(root) || throw(ArgumentError("Invalid sweep directory"))
+    entries = parse_json(read(joinpath(dir, "sweep.json"), String))
+    return map(entries) do entry
+        path = realpath(joinpath(dir, entry["file"]))
+        dirname(dirname(path)) == dir && endswith(path, ".vtkhdf") || throw(ArgumentError("Invalid sweep output"))
+        lock(viewer.vtkhdf_lock) do
+            for session in values(viewer.vtkhdf_sessions)
+                session.filepath == path && session.filename == entry["label"] && return session.id
+            end
+            pm.open_vtkhdf_session!(viewer, path; display_name = entry["label"]).id
+        end
+    end
+end
+
+function _run_one_case(viewer, built)
+    root = _sph_root()
+    SL = root.SimulationLoggerConfiguration
+    PP = root.PreProcess
+    AF = root.AuxiliaryFunctions
+    CL = root.SPHCellList
+    sim_logger = nothing
+    try
+        mkpath(built.save_dir)
+        AF.CleanUpSimulationFolder(built.save_dir)
+        sim_logger = SL.SimulationLogger(built.save_dir)
+        sim_particles = PP.AllocateDataStructures(built.sim_geometries, built.sim_meta)
+        kwargs = Dict{Symbol, Any}(
+            :SimGeometry => built.sim_geometries,
+            :SimMetaData => built.sim_meta,
+            :SimConstants => built.sim_constants,
+            :SimLogger => sim_logger,
+            :SimParticles => sim_particles,
+            :SimKernel => built.sim_kernel,
+            :SimViscosity => built.sim_visc,
+            :SimDensityDiffusion => built.sim_dd,
+            :SimTimeStepping => built.sim_ts,
+            :SimDualGPU => built.sim_dual_gpu,
+            :SimLiveViewer => viewer,
+        )
+        if built.sim_meas !== nothing
+            kwargs[:SimMeasurements] = built.sim_meas
+        end
+        if built.sim_motion !== nothing
+            kwargs[:SimMotion] = built.sim_motion
+        end
+        result = CL.RunSimulation(; kwargs...)
+        return result.termination_reason === :cancelled
+    finally
+        sim_logger !== nothing && isopen(sim_logger.LoggerIo) && close(sim_logger.LoggerIo)
+    end
+end
+
 """
     run_builder_case!(viewer, spec::Dict)
 
@@ -2505,15 +2597,10 @@ Validate and build the SPH case from `spec` in memory and launch
 `RunSimulation(...; SimLiveViewer = viewer)` asynchronously on the GPU.
 Guarded against concurrent runs by `BUILDER_RUN_STATE`.
 """
-function run_builder_case!(viewer, spec::AbstractDict)
+function run_builder_case!(viewer, spec::AbstractDict; sweep_root = SWEEP_ROOT)
     root = _sph_root()
-    SL = root.SimulationLoggerConfiguration
-    PP = root.PreProcess
-    AF = root.AuxiliaryFunctions
-    CL = root.SPHCellList
-
-    # Validate & build objects synchronously before flipping state so errors return clean 400
-    built = _build_simulation_objects(spec)
+    plan = haskey(spec, "sweep") ? _sweep_plan(spec, spec["sweep"]; root = sweep_root) : nothing
+    built = _build_simulation_objects(plan === nothing ? spec : _sweep_case(spec, plan, 1))
     if built.sim_dual_gpu !== nothing && !(root.CUDA.functional() && length(root.CUDA.devices()) >= 2)
         throw(ArgumentError("Dual-GPU mode requires two visible CUDA devices. Disable Dual-GPU mode to run on one GPU."))
     end
@@ -2535,35 +2622,33 @@ function run_builder_case!(viewer, spec::AbstractDict)
     end
 
     t = Threads.@spawn begin
-        sim_logger = nothing
         cancelled = false
         try
             task_local_storage(:sph_builder_cancel, BUILDER_RUN_STATE.cancel_requested)
-            mkpath(built.save_dir)
-            AF.CleanUpSimulationFolder(built.save_dir)
-            sim_logger = SL.SimulationLogger(built.save_dir)
-            sim_particles = PP.AllocateDataStructures(built.sim_geometries, built.sim_meta)
-            kwargs = Dict{Symbol, Any}(
-                :SimGeometry => built.sim_geometries,
-                :SimMetaData => built.sim_meta,
-                :SimConstants => built.sim_constants,
-                :SimLogger => sim_logger,
-                :SimParticles => sim_particles,
-                :SimKernel => built.sim_kernel,
-                :SimViscosity => built.sim_visc,
-                :SimDensityDiffusion => built.sim_dd,
-                :SimTimeStepping => built.sim_ts,
-                :SimDualGPU => built.sim_dual_gpu,
-                :SimLiveViewer => viewer,
-            )
-            if built.sim_meas !== nothing
-                kwargs[:SimMeasurements] = built.sim_meas
+            if plan === nothing
+                cancelled = _run_one_case(viewer, built)
+            else
+                entries = NamedTuple[]
+                for (i, value) in enumerate(plan.values)
+                    if BUILDER_RUN_STATE.cancel_requested[]
+                        cancelled = true
+                        break
+                    end
+                    current = i == 1 ? built : _build_simulation_objects(_sweep_case(spec, plan, i))
+                    label = "$(plan.key) = $value"
+                    lock(BUILDER_RUN_STATE.lock) do
+                        BUILDER_RUN_STATE.simulationName = "$i/$(length(plan.values)) · $label"
+                        BUILDER_RUN_STATE.particleCount = current.total_n
+                        BUILDER_RUN_STATE.saveLocation = plan.dir
+                    end
+                    cancelled = _run_one_case(viewer, current)
+                    cancelled && break
+                    file = joinpath(current.save_dir, current.sim_name * ".vtkhdf")
+                    isfile(file) || error("Missing output for $label")
+                    push!(entries, (; label, file = relpath(file, plan.dir)))
+                    write(joinpath(plan.dir, "sweep.json"), _encode_json(entries))
+                end
             end
-            if built.sim_motion !== nothing
-                kwargs[:SimMotion] = built.sim_motion
-            end
-            result = CL.RunSimulation(; kwargs...)
-            cancelled = result.termination_reason === :cancelled
         catch err
             msg = sprint(showerror, err)
             @error "CaseBuilder live simulation failed" simulation = built.sim_name exception = (err, catch_backtrace())
@@ -2571,10 +2656,6 @@ function run_builder_case!(viewer, spec::AbstractDict)
                 BUILDER_RUN_STATE.lastError = msg
             end
         finally
-            try
-                sim_logger !== nothing && isopen(sim_logger.LoggerIo) && close(sim_logger.LoggerIo)
-            catch
-            end
             lock(BUILDER_RUN_STATE.lock) do
                 BUILDER_RUN_STATE.running[] = false
                 BUILDER_RUN_STATE.cancelled = cancelled
@@ -3260,6 +3341,11 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
                 "filename" => "$(sim_name).jl",
                 "script" => script,
             ))
+        elseif path_only == "/api/builder/sweeps" && method == "GET"
+            _send_json(sock, "200 OK", _saved_sweeps())
+        elseif path_only == "/api/builder/sweeps" && method == "POST"
+            payload = _parse_body_dict(body)
+            _send_json(sock, "200 OK", _open_saved_sweep(v, get(payload, "folder", "")))
         elseif path_only == "/api/builder/run" && method == "POST"
             spec = _parse_body_dict(body)
             res = run_builder_case!(v, spec)

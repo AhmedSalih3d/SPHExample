@@ -414,6 +414,18 @@ html, body {
 }
 
 /* Controls & Inputs */
+#savedSweeps {
+  display: grid;
+  gap: 6px;
+  max-height: 150px;
+  overflow: auto;
+}
+#savedSweeps a {
+  color: #63d7cf;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
 .field-grid {
   display: flex;
   flex-direction: column;
