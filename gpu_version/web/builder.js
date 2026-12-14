@@ -5558,7 +5558,89 @@
     $("pressureLegend").classList.toggle("hidden", state.colorMode !== "pressure" || !d.totalParticles);
   }
 
+  const draftKey = "sph.builder.draft.v1";
+  const draftFields = [
+    "selection", "viewMode", "cam", "camXZ", "camYZ", "orbit",
+    "undoStack", "redoStack", "measureLine", "measureSnap", "transformPivot", "dxScaleAnchor",
+  ];
+
+  function saveViewerDraft(event) {
+    if (!event.target.closest('a[href="/#builder-draft"]') || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const rows = Array.from(document.querySelectorAll(".sweep-row"), row => ({
+      parameter: row.selection.path, raw: row.querySelector("input").value,
+    }));
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        spec: state.spec, rows, allGPUs: $("sweepAllGPUs").checked,
+        editor: Object.fromEntries(draftFields.map(key => [key, state[key]])),
+      }));
+    } catch {
+      event.preventDefault();
+      showToast("Could not save this draft in browser storage. Open Live Viewer in a new tab to keep your work.", "warn");
+    }
+  }
+
+  async function readViewerSetup(mode) {
+    if (mode === "draft") {
+      const saved = sessionStorage.getItem(draftKey);
+      if (saved) return JSON.parse(saved);
+    }
+    if (mode !== "viewer" && mode !== "draft") return null;
+    const response = await fetch("/api/builder/setup", {
+      cache: "no-store", headers: { "X-Builder-Restore": "1" },
+    });
+    if (!response.ok) throw Error(`HTTP ${response.status}`);
+    const setup = await response.json();
+    if (!setup) return null;
+    // Keep sweep axes out of the next ordinary single-run request.
+    const { sweep, ...spec } = setup;
+    return { spec, rows: sweep?.parameters, allGPUs: sweep?.allGPUs };
+  }
+
+  function restoreViewerSetup(saved) {
+    applyTemplate(saved, false);
+    if (saved.editor) {
+      for (const key of draftFields) {
+        if (key in saved.editor) state[key] = saved.editor[key];
+      }
+      updateUndoButtons();
+      syncAllUIFromSpec();
+      renderCanvas();
+    }
+    if (saved.rows?.length) {
+      $("sweepRows").replaceChildren();
+      const groups = sweepFields(state.spec);
+      for (const axis of saved.rows) {
+        const row = addSweepRow();
+        const match = [...groups].find(([, group]) => group.fields.some(f => f.path === axis.parameter));
+        if (!match) continue;
+        row.querySelector(".sweep-group").value = match[0];
+        refreshSweepFields(row);
+        row.querySelector(".sweep-parameter").value = axis.parameter;
+        refreshSweepFields(row);
+        row.querySelector("input").value = axis.raw ?? axis.values.join(", ");
+      }
+      $("sweepAllGPUs").checked = !!saved.allGPUs;
+      $("sweepAllGPUs").dispatchEvent(new Event("change"));
+      updateSweepCount();
+    }
+  }
+
   async function loadTemplates() {
+    const mode = new URLSearchParams(location.search).get("restore");
+    let restored = false;
+    try {
+      const setup = await readViewerSetup(mode);
+      if (setup) {
+        restoreViewerSetup(setup);
+        restored = true;
+        showToast("Restored the editable setup from Live Viewer.", "success");
+      } else if (mode) {
+        showToast("No editable builder setup is attached to this viewer. Opening the default preset.", "warn");
+      }
+    } catch (err) {
+      showToast(`Could not restore the setup: ${escapeHtml(err.message)}. Opening the default preset.`, "warn");
+    }
     try {
       const resp = await fetch("/api/builder/templates");
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -5573,12 +5655,13 @@
         sel.appendChild(opt);
       }
       const first = state.templates.find((t) => t.id === "dam_break_2d") || state.templates[0];
-      if (first) {
+      if (first && !restored) {
         sel.value = first.id;
         applyTemplate(first, false);
       }
     } catch (err) {
-      showToast(`Could not load templates from server (${escapeHtml(err.message)}). Using default 2D Dam Break.`, "warn");
+      showToast(`Could not load templates from server (${escapeHtml(err.message)}).`, "warn");
+      if (restored) return;
       syncAllUIFromSpec();
       fitToGeometry();
       scheduleDiscretize(true);
@@ -5931,6 +6014,7 @@
     row.querySelector("input").addEventListener("input", updateSweepCount);
     row.querySelector("button").addEventListener("click", () => { row.remove(); updateSweepCount(); });
     updateSweepCount();
+    return row;
   }
 
   async function refreshSweeps() {
@@ -5970,7 +6054,7 @@
       showToast(
         (sweep ? `Started ${sweep.count} runs. Compare results under Parameter sweep when finished.<br/>` :
           `<strong>Launched ${escapeHtml(data.simulationName)}</strong> (${formatNumber(data.particleCount)} pts) on GPU!<br/>`) +
-        `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/">Switch to Live Viewer →</a>`,
+        `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/#builder-draft">Switch to Live Viewer →</a>`,
         "success",
         10000,
       );
@@ -6077,6 +6161,7 @@
   }
 
   function initUI() {
+    document.addEventListener("click", saveViewerDraft);
     initGizmo();
     // Tool buttons
     document.querySelectorAll(".tool-btn").forEach((btn) => {

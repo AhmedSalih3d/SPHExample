@@ -29,6 +29,10 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.runStatus = updateRunStatusPill;
     globalThis.cancel = cancelSimulation;
     globalThis.builderState = state;
+    globalThis.saveViewerDraft = saveViewerDraft;
+    globalThis.readViewerSetup = readViewerSetup;
+    globalThis.loadTemplates = loadTemplates;
+    showToast = () => {};
     globalThis.sweepFields = sweepFields;
     globalThis.sweepValues = sweepValues;
     globalThis.sweepParameters = sweepParameters;
@@ -183,4 +187,50 @@ async function checkCancel() {
     assert.equal(control("btnRunLive").disabled, false);
     assert.equal(control("runStatePill").textContent, "Cancelled");
 }
-checkCancel().catch(error => { console.error(error); process.exitCode = 1; });
+async function checkRestore() {
+    const state = context.builderState;
+    state.spec.simulationName = "Edited case";
+    state.spec.dimensions = 3;
+    state.viewMode = "xz";
+    state.camXZ.scale = 721;
+    state.selection = { kind: "shape", id: state.spec.shapes[0].id };
+    const expected = JSON.stringify(state.spec);
+    const storage = new Map();
+    context.sessionStorage = { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) };
+    context.saveViewerDraft({ target: { closest: () => true } });
+    const undoCount = state.undoStack.length;
+    state.undoStack = [];
+    state.spec.simulationName = "Changed";
+    state.camXZ.scale = 42;
+    context.URLSearchParams = URLSearchParams;
+    context.location = { search: "?restore=draft" };
+    document.createElement = () => ({});
+    control("selTemplate").appendChild = () => {};
+    context.fetch = async (url, opts) => {
+        if (url === "/api/builder/templates") {
+            return { ok: true, json: async () => ({ templates: [{ id: "dam_break_2d", spec: {} }] }) };
+        }
+        assert.equal(url, "/api/builder/setup");
+        assert.equal(opts.headers["X-Builder-Restore"], "1");
+        return { ok: true, json: async () => JSON.parse(expected) };
+    };
+    await context.loadTemplates();
+    assert.equal(JSON.stringify(state.spec), expected);
+    assert.equal(state.camXZ.scale, 721);
+    assert.ok(undoCount > 0);
+    assert.equal(state.undoStack.length, undoCount);
+    assert.equal(state.viewMode, "xz");
+    assert.equal(control("chkDualGPU").checked, true);
+    context.location.search = "?restore=viewer";
+    state.spec.probes.length = 0;
+    await context.loadTemplates();
+    assert.equal(JSON.stringify(state.spec), expected);
+    const sweep = { parameters: [{ parameter: "dx", values: [0.01, 0.02] }], allGPUs: true };
+    context.fetch = async () => ({ ok: true, json: async () => ({ ...JSON.parse(expected), sweep }) });
+    const saved = await context.readViewerSetup("viewer");
+    assert.equal(saved.spec.sweep, undefined);
+    assert.deepEqual(saved.rows, sweep.parameters);
+    assert.equal(saved.allGPUs, true);
+    assert.equal(await context.readViewerSetup(null), null);
+}
+checkCancel().then(checkRestore).catch(error => { console.error(error); process.exitCode = 1; });

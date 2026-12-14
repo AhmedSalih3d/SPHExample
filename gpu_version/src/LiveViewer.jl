@@ -523,6 +523,7 @@ mutable struct LiveViewer
     sim_paused::Threads.Atomic{Bool}
     sim_cancel::Threads.Atomic{Bool}
     sim_run_id::String
+    builder_setup_json::Union{Nothing, String}  # Original editable input, guarded by msg_lock
     pause_cond::Threads.Condition
 
     # Opt-in in-memory frame retention for fast/small simulations (bounded by retain_max_bytes)
@@ -600,7 +601,7 @@ function LiveViewer(;
         Vector{Float64}[],
         ReentrantLock(), Dict{String, AbstractVTKHDFSession}(),
         Threads.Atomic{Bool}(false), Channel{Nothing}(1),
-        Threads.Atomic{Bool}(start_paused), Threads.Atomic{Bool}(false), "", Threads.Condition(),
+        Threads.Atomic{Bool}(start_paused), Threads.Atomic{Bool}(false), "", nothing, Threads.Condition(),
         Threads.Atomic{Bool}(retain_frames), Int(retain_max_bytes),
         ReentrantLock(), Vector{UInt8}[],
         NamedTuple{(:frameIndex, :simTime, :particleCount, :byteLength), Tuple{Int, Float64, Int, Int}}[],
@@ -2773,6 +2774,8 @@ end
 
     lock(v.msg_lock) do
         v.sim_run_id = run_id
+        # A standalone solver run supersedes the previous builder case.
+        haskey(task_local_storage(), :sph_builder_cancel) || (v.builder_setup_json = nothing)
         # Share the builder token so either control can wake the same paused run.
         v.sim_cancel = get(task_local_storage(), :sph_builder_cancel, Threads.Atomic{Bool}(false))
         v.sim_status = v.sim_paused[] ? "paused" : "running"

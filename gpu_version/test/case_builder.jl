@@ -11,10 +11,10 @@ else
     Base.invokelatest(getfield, _harness, :CaseBuilder)
 end
 
-function _http_call(method::String, target::String, body::String = "")
+function _http_call(method::String, target::String, body::String = ""; viewer = nothing, headers = Dict{String, String}())
     io = IOBuffer()
     handled = CB.handle_builder_request!(
-        nothing, method, target, Dict{String, String}(),
+        viewer, method, target, headers,
         Vector{UInt8}(codeunits(body)), io,
     )
     raw = String(take!(io))
@@ -30,6 +30,16 @@ function _http_call(method::String, target::String, body::String = "")
 end
 
 @testset "LiveViewer Case Builder" begin
+    @testset "Restore viewer setup" begin
+        url = "/api/builder/setup"
+        headers = Dict("x-builder-restore" => "1")
+        viewer = LiveViewer(; auto_start = false)
+        @test occursin("403", _http_call("GET", url; viewer).status)
+        @test _http_call("GET", url; viewer, headers).body == "null"
+        spec = first(CB.builder_templates())["spec"]
+        viewer.builder_setup_json = CB._encode_json(spec)
+        @test CB.parse_json(_http_call("GET", url; viewer, headers).body) == CB.parse_json(CB._encode_json(spec))
+    end
     @testset "Zero-dependency JSON parser (parse_json)" begin
         @test CB.parse_json("null") === nothing
         @test CB.parse_json("true") === true
@@ -881,6 +891,8 @@ endsolid unit_box
                 st = CB.builder_run_status()
                 @test st["running"] === false
                 @test st["lastError"] === nothing
+                restored = _http_call("GET", "/api/builder/setup"; viewer, headers = Dict("x-builder-restore" => "1"))
+                @test CB.parse_json(restored.body) == CB.parse_json(CB._encode_json(spec))
                 vstats = live_viewer_stats(viewer)
                 @test vstats.frames_published >= 2
                 @test vstats.status == "completed"

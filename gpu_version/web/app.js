@@ -14,6 +14,9 @@ import { createCapture, saveSnap, exportReplay } from "./simulation_export.js";
 import { extractWallSdfMesh, interpolateWallSdfFields, WALL_SDF_VERTEX_STRIDE_F32 } from "./wall_sdf.js";
 
 const SPHV_MAGIC = 0x53504856;
+if (location.hash === "#builder-draft") {
+  document.getElementById("builderReturn").href = "/builder.html?restore=draft";
+}
 const SPHV_HEADER_BYTES = 96;
 const PARTICLE_STRIDE = 32;
 const GRID_CELL_STRIDE = 16;

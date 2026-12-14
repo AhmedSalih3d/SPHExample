@@ -5557,6 +5557,17 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
+  - Click **Back to Case Builder** in Live Viewer to reopen the editable
+    setup for the latest builder run on that viewer, even after cancellation
+    or completion. The viewer keeps the original setup in memory until a
+    new run replaces it or the viewer is discarded. Returning leaves a
+    running simulation alone. Edits apply to your next launch.
+    Switching via **Live Viewer** in the same tab also preserves unsent
+    edits, undo history, selection, cameras, ruler and sweep inputs in
+    browser session storage. If browser storage is full or disabled, the
+    builder keeps the tab open so you can open the viewer separately.
+    A standalone Julia simulation or saved particle file does not supply
+    an editable builder setup. Referenced STL files must remain available.
   - Choose **Select (V)** and click a region or probe in plan, elevation or
     3D orbit view to open **Properties**. Drag in orbit view to rotate the
     camera. Use the region or probe list to select obscured objects.

@@ -2906,6 +2906,7 @@ Guarded against concurrent runs by `BUILDER_RUN_STATE`.
 """
 function run_builder_case!(viewer, spec::AbstractDict; sweep_root = SWEEP_ROOT)
     root = _sph_root()
+    setup_json = viewer === nothing ? nothing : _encode_json(spec)
     plan = haskey(spec, "sweep") ? _sweep_plan(spec, spec["sweep"]; root = sweep_root) : nothing
     built = _build_simulation_objects(plan === nothing ? spec : _sweep_case(spec, plan, 1))
     if built.sim_dual_gpu !== nothing && !(root.CUDA.functional() && length(root.CUDA.devices()) >= 2)
@@ -2915,6 +2916,11 @@ function run_builder_case!(viewer, spec::AbstractDict; sweep_root = SWEEP_ROOT)
     run_id = lock(BUILDER_RUN_STATE.lock) do
         if BUILDER_RUN_STATE.running[]
             throw(ArgumentError("A simulation ('$(BUILDER_RUN_STATE.simulationName)') is already running. Wait for it to finish before launching another."))
+        end
+        if viewer !== nothing
+            lock(viewer.msg_lock) do
+                viewer.builder_setup_json = setup_json
+            end
         end
         BUILDER_RUN_STATE.running[] = true
         BUILDER_RUN_STATE.cancel_requested[] = false
@@ -3630,6 +3636,16 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
     try
         if path_only == "/api/builder/templates" && method == "GET"
             _send_json(sock, "200 OK", Dict{String, Any}("templates" => builder_templates()))
+        elseif path_only == "/api/builder/setup" && method == "GET"
+            # Require a same-origin request for case data including local paths.
+            if get(headers, "x-builder-restore", "") != "1"
+                _send_json(sock, "403 Forbidden", Dict("error" => "Missing builder restore header"))
+            else
+                setup = lock(v.msg_lock) do
+                    v.builder_setup_json
+                end
+                _send_http(sock, "200 OK", "application/json; charset=utf-8", something(setup, "null"))
+            end
         elseif path_only == "/api/builder/status" && method == "GET"
             _send_json(sock, "200 OK", builder_run_status())
         elseif path_only == "/api/builder/cancel" && method == "POST"
