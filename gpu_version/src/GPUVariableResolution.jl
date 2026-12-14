@@ -9,8 +9,10 @@ function copy_predictor_kernel!(x,v,rho,types,owners,groups,ghosts,normals,
     @inbounds begin
         x[i],v[i],rho[i] = xp[i],vp[i],rhop[i]
         types[i],groups[i] = accepted_types[i],accepted_groups[i]
-        ghosts[i],normals[i] = accepted_ghosts[i],accepted_normals[i]
-        owners[i] = i
+        if ghosts !== nothing && !isempty(ghosts)
+            ghosts[i],normals[i] = accepted_ghosts[i],accepted_normals[i]
+        end
+        owners[i] = eltype(owners)(i)
     end
     return nothing
 end
@@ -158,11 +160,13 @@ end
 
 function reconstruct_buffers_kernel!(position, velocity, density, types,
         source_position, source_velocity, source_density, source_types, starts, grid,
-        kernel, constants, limits, fine, source_fine, n, source_limits=limits, source_wall_starts=nothing)
+        kernel, constants, limits, fine, source_fine, n, source_limits=limits, source_wall_starts=nothing,
+        origin_delta=zero(SVector{length(eltype(position)),Float64}))
     i = thread_index()
     i > n && return nothing
     @inbounds if types[i] == Fluid && buffer_particle(position[i],limits,fine)
-        value, valid, _, _ = reconstruct_state(position[i],source_position,source_velocity,
+        query = SVector{length(eltype(position)),Float64}(position[i]) + origin_delta
+        value, valid, _, _ = reconstruct_state(query,source_position,source_velocity,
             source_density,source_types,starts,grid,kernel,constants,source_limits,source_fine,source_wall_starts,Val(false))
         if valid
             density[i] = value[1]
@@ -178,11 +182,12 @@ end
     in_grid(grid,coordinates) || return false
     cell = linear_cell(grid,coordinates)
     search_starts = wall_starts === nothing ? starts : resolve_wall_cell_start(wall_starts, grid)
+    D = length(query)
     for row in cell_rows(grid)
         first, last = row_range(grid,search_starts,cell,row)
         @inbounds for j in first:last
             (is_wall(types[j]) || types[j] == Floating) || continue
-            displacement = position[j] - query
+            displacement = SVector{D,Float64}(position[j]) - query
             distance_squared = dot(displacement,displacement)
             if distance_squared < dx^2 && (iszero(distance_squared) ||
                     dot(normal,displacement) < sqrt(0.5distance_squared))
@@ -198,20 +203,23 @@ function interface_flux_kernel!(points, normals, widths, accumulated_mass,
         target_starts, target_grid, target_kernel,
         source_position, source_velocity, source_density, source_types, starts, grid,
         kernel, constants, target_constants, fluid_marker, limits, source_fine, dt, n, pool = nothing,
-        source_limits=limits, id_stride=Int64(2), target_wall_starts=nothing, source_wall_starts=nothing)
+        source_limits=limits, id_stride=Int64(2), target_wall_starts=nothing, source_wall_starts=nothing,
+        target_origin=zero(SVector{length(eltype(position)),Float64}), source_origin=target_origin)
     i = thread_index()
     i > n && return nothing
     @inbounds begin
-        point,normal,interface_velocity = resolution_face(limits,points[i],normals[i],dt)
-        if blocked_interface(point,normal,position,types,target_starts,target_grid,target_kernel,target_constants.dx,target_wall_starts)
+        point_world,normal,interface_velocity = resolution_face(limits,points[i],normals[i],dt)
+        point_target = point_world - target_origin
+        point_source = point_world - source_origin
+        if blocked_interface(point_target,normal,position,types,target_starts,target_grid,target_kernel,target_constants.dx,target_wall_starts)
             accumulated_mass[i] = 0
             return nothing
         end
-        value, valid, saturation, nearest = reconstruct_state(point,source_position,source_velocity,
+        value, valid, saturation, nearest = reconstruct_state(point_source,source_position,source_velocity,
             source_density,source_types,starts,grid,kernel,constants,source_limits,source_fine,source_wall_starts)
         wet = saturation > 1.5 || nearest < min(constants.dx,target_constants.dx)^2
         valid && wet || return nothing
-        incoming_mass = -value[1] * dot(reconstructed_velocity(value, typeof(point)) - interface_velocity,
+        incoming_mass = -value[1] * dot(reconstructed_velocity(value, typeof(point_world)) - interface_velocity,
             normal) * widths[i] * dt
         m0 = Float64(target_constants.m₀)
         dx = Float64(target_constants.dx)
@@ -229,11 +237,11 @@ function interface_flux_kernel!(points, normals, widths, accumulated_mass,
                 break
             end
             inward = 0.5dx + (denom > 0 ? clamp((budget - m0) / denom, 0.0, dx) : 0.0)
-            position[slot] = point - inward * normal
+            position[slot] = eltype(position)(point_target - inward * normal)
             velocity[slot] = reconstructed_velocity(value, eltype(velocity))
             density[slot] = value[1]
             ids[slot] = CUDA.atomic_add!(pointer(next_id,1),id_stride)
-            groups[slot] = fluid_marker
+            groups[slot] = eltype(groups)(fluid_marker)
             types[slot] = Fluid
             budget -= m0
             CUDA.atomic_add!(pointer(events,1),Int64(1))

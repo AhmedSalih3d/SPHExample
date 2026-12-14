@@ -142,22 +142,45 @@ function resolution_geometry(particles,::Type{T}; normals_path=nothing,spacing) 
 end
 
 function _build_resolution_snapshot(x, v, rho, acc, types, ids, groups, ghosts, normals, domain, host_limits;
-        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine), pressure=nothing)
+        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine),
+        pressure=nothing, ghost_index=nothing)
     c = domain.constants
-    owned = [resolution_owned(position,host_limits,domain.fine) for position in x]
+    origin = domain.particles.origin
+    D = length(origin)
+    local_limits = shift_resolution_limits(host_limits, origin)
+    owned = [resolution_owned(position,local_limits,domain.fine) for position in x]
     keep = findall(i -> types[i] != Frozen && (include_buffers || owned[i]),eachindex(types))
     rho_k = rho[keep]
     pressure_k = pressure !== nothing ? pressure[keep] : [scheme isa DualSPHysicsSymplectic ? eltype(rho_k)(Float64(c.Cb)*((Float64(r)/c.ρ₀)^c.γ-1)+Float64(c.BackgroundPressure)) :
         GPUKernels.particle_pressure(r,types[i],c.c₀,c.ρ₀,domain.boundary_mode,inv(c.ρ₀),c.BackgroundPressure)
         for (i,r) in zip(keep,rho_k)]
+    pos_k = iszero(origin) && eltype(eltype(x)) === Float64 ? x[keep] :
+        [SVector{D, Float64}(x[i]) + origin for i in keep]
+    T = eltype(rho)
+    ghosts_k, normals_k = if isempty(ghosts)
+        zeros(SVector{D, Float64}, length(keep)), zeros(SVector{D, T}, length(keep))
+    elseif ghost_index !== nothing
+        n_full = length(x)
+        full_g = Vector{SVector{D, Float64}}(undef, n_full)
+        expand_boundary_field!(full_g, ghosts, ghost_index; origin = iszero(origin) ? nothing : origin)
+        full_n = Vector{SVector{D, T}}(undef, n_full)
+        expand_boundary_field!(full_n, normals, ghost_index)
+        full_g[keep], full_n[keep]
+    else
+        g_k = iszero(origin) && eltype(eltype(ghosts)) === Float64 ? ghosts[keep] :
+            [iszero(ghosts[i]) ? zero(SVector{D, Float64}) : SVector{D, Float64}(ghosts[i]) + origin for i in keep]
+        g_k, normals[keep]
+    end
+    ids_k = eltype(ids) === Int64 ? ids[keep] : Int64[Int64(ids[i]) for i in keep]
+    groups_k = eltype(groups) === UInt ? groups[keep] : UInt[UInt(groups[i]) for i in keep]
     return StructArray((;
-        Position=x[keep],Velocity=v[keep],Density=rho_k,
+        Position=pos_k,Velocity=v[keep],Density=rho_k,
         Pressure=pressure_k,
-        Acceleration=acc[keep],Type=types[keep],ID=ids[keep],
-        GroupMarker=groups[keep],GhostPoints=ghosts[keep],GhostNormals=normals[keep],
+        Acceleration=acc[keep],Type=types[keep],ID=ids_k,
+        GroupMarker=groups_k,GhostPoints=ghosts_k,GhostNormals=normals_k,
         Resolution=fill(resolution_level,length(keep)),Spacing=fill(c.dx,length(keep)),Mass=fill(c.m₀,length(keep)),
-        Owned=Int8.(owned[keep]),IsBuffer=Int8[types[i] == Fluid && buffer_particle(x[i],host_limits,domain.fine) for i in keep],
-        Cells=[CartesianIndex(Int.(cell_coords(position,domain.kernel.H⁻¹))) for position in x[keep]]))
+        Owned=Int8.(owned[keep]),IsBuffer=Int8[types[i] == Fluid && buffer_particle(x[i],local_limits,domain.fine) for i in keep],
+        Cells=[CartesianIndex(Int.(cell_coords(position,domain.kernel.H⁻¹))) for position in pos_k]))
 end
 
 function solver_resolution_snapshot(domain,region,limits; include_buffers=false,scheme=DualSPHysicsSymplectic(),
@@ -173,12 +196,13 @@ function solver_resolution_snapshot(domain,region,limits; include_buffers=false,
         rho = Array(p.Density)
     end
     acc = p.AccRate !== nothing ? [entry.acc for entry in Array(p.AccRate)] : Array(p.Acceleration)
+    ghost_index = p.BoundarySlot !== nothing ? Array(p.GhostIndex) : nothing
     return _build_resolution_snapshot(x, v, rho, acc, Array(p.Type), Array(p.ID),
         Array(p.GroupMarker), Array(p.GhostPoints), Array(p.GhostNormals), domain, resolution_host_limits(limits);
-        include_buffers, scheme, resolution_level, pressure)
+        include_buffers, scheme, resolution_level, pressure, ghost_index)
 end
 
-struct ResolutionDomainStaging{P,VR,V,R,AR,A,ID,GM,GN}
+struct ResolutionDomainStaging{P,VR,V,R,AR,A,ID,GM,GN,GI}
     position::P
     vel_rho::VR
     velocity::V
@@ -190,6 +214,7 @@ struct ResolutionDomainStaging{P,VR,V,R,AR,A,ID,GM,GN}
     group_marker::GM
     ghost_points::P
     ghost_normals::GN
+    ghost_index::GI
     events::Vector{Int64}
 end
 
@@ -230,13 +255,15 @@ function make_resolution_output_slot(domains, limits, floating, ::Val{D}) where 
                 ar = nothing
                 acc = _vr_pinned!(memory, eltype(p.Acceleration), n)
             end
+            gi = p.BoundarySlot !== nothing ? _vr_pinned!(memory, Int32, length(p.GhostIndex)) : nothing
             ResolutionDomainStaging(
                 pos, vr, vel, rho, ar, acc,
                 _vr_pinned!(memory, ParticleType, n),
                 _vr_pinned!(memory, eltype(p.ID), n),
                 _vr_pinned!(memory, eltype(p.GroupMarker), n),
-                _vr_pinned!(memory, eltype(p.GhostPoints), n),
-                _vr_pinned!(memory, eltype(p.GhostNormals), n),
+                _vr_pinned!(memory, eltype(p.GhostPoints), length(p.GhostPoints)),
+                _vr_pinned!(memory, eltype(p.GhostNormals), length(p.GhostNormals)),
+                gi,
                 _vr_pinned!(memory, Int64, length(d.events)),
             )
         end
@@ -289,8 +316,11 @@ function enqueue_resolution_download!(slot::ResolutionOutputSlot, domains, limit
         SPHCellList.copy_async!(ds.type, p.Type)
         SPHCellList.copy_async!(ds.id, p.ID)
         SPHCellList.copy_async!(ds.group_marker, p.GroupMarker)
-        SPHCellList.copy_async!(ds.ghost_points, p.GhostPoints)
-        SPHCellList.copy_async!(ds.ghost_normals, p.GhostNormals)
+        isempty(p.GhostPoints) || SPHCellList.copy_async!(ds.ghost_points, p.GhostPoints)
+        isempty(p.GhostNormals) || SPHCellList.copy_async!(ds.ghost_normals, p.GhostNormals)
+        if ds.ghost_index !== nothing && !isempty(p.GhostIndex)
+            SPHCellList.copy_async!(ds.ghost_index, p.GhostIndex)
+        end
         SPHCellList.copy_async!(ds.events, d.events)
     end
     if slot.frames !== nothing
@@ -307,7 +337,7 @@ function enqueue_resolution_download!(slot::ResolutionOutputSlot, domains, limit
 end
 
 function _staged_host_limits(limits, frames)
-    limits isa AttachedResolutionLimits && return AttachedResolutionLimits(limits.reference, copy(frames))
+    limits isa AttachedResolutionLimits && return AttachedResolutionLimits(limits.reference, copy(frames), limits.origin)
     return limits
 end
 
@@ -316,7 +346,7 @@ function _staged_hierarchy_levels(h::ResolutionHierarchy, frames)
         return map(resolution_host_limits, h.levels)
     end
     fcopy = copy(frames)
-    pairs_host = map(p -> AttachedResolutionLimits(p.reference, fcopy), h.pairs)
+    pairs_host = map(p -> AttachedResolutionLimits(p.reference, fcopy, p.origin), h.pairs)
     n = length(pairs_host) + 1
     return ntuple(i -> ResolutionLevelLimits(i == 1 ? nothing : pairs_host[i-1], i == n ? nothing : pairs_host[i]), n)
 end
@@ -328,12 +358,26 @@ function snapshot_from_staging(ds::ResolutionDomainStaging, domain, host_limits;
     acc = ds.acc_rate !== nothing ? [entry.acc for entry in ds.acc_rate] : ds.acceleration
     return _build_resolution_snapshot(ds.position, v, rho, acc, ds.type, ds.id,
         ds.group_marker, ds.ghost_points, ds.ghost_normals, domain, host_limits;
-        include_buffers, scheme, resolution_level)
+        include_buffers, scheme, resolution_level, ghost_index = ds.ghost_index)
 end
 
-function _staged_body_copy(body)
+function _staged_body_copy(body, origin = nothing)
     body === nothing && return nothing
-    return map(copy, body)
+    copied = map(copy, body)
+    if origin !== nothing && !iszero(origin)
+        D = length(origin)
+        return merge(copied, (; center = [SVector{D, Float64}(c) + origin for c in copied.center]))
+    end
+    return copied
+end
+
+function _world_host_springs(f)
+    springs = Array(f.springs)
+    origin = hasproperty(f, :origin) ? f.origin : nothing
+    (origin === nothing || iszero(origin)) && return springs
+    D = length(origin)
+    return [GPUFloating.DeviceSpring(SVector{D, Float64}(s.anchor) + origin, SVector{D, Float64}(s.offset),
+        s.stiffness, s.damping, s.rest_length, s.coulomb_force) for s in springs]
 end
 
 function _spring_records_from_state(body_state, springs, starts, nbodies::Int, ::Val{D}) where D
@@ -454,12 +498,19 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             partitioned = cfg.effective.partitioned_cell_list
             pack_vel_rho = cfg.effective.pack_vel_rho
             use_ghost_cache = !(boundary_mode isa NoMDBC)
+            use_origin_shift = cfg.effective.origin_shift
+            vr_pos_type = cfg.effective.position_type
+            compact = cfg.effective.compact_buffers
+            coarse_origin = resolution_coarse_origin(coarse_geometry, config.region, use_origin_shift)
+            fine_origin = resolution_box_origin(config.region, use_origin_shift)
             coarse = make_resolution_domain(coarse_geometry,SimConstants,SimKernel,limits,false,reserves[1];
                 resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
-                prescribed_system,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
+                prescribed_system,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
+                position_type=vr_pos_type,origin=coarse_origin,compact)
             fine = make_resolution_domain(config.fine_geometry,fine_constants,fine_kernel,limits,true,reserves[2];
                 resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
-                attachment_config,prescribed_system,time=initial_time,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
+                attachment_config,prescribed_system,time=initial_time,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
+                position_type=vr_pos_type,origin=fine_origin,compact)
             if config.follow !== nothing
                 limits = AttachedResolutionLimits(limits,CuArray(fill(identity_resolution_pose(),2)))
             end
@@ -499,7 +550,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                 if D == 2 && !isempty(floating_dev.springs)
                     spring_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Springs.csv"),"w")
                     println(spring_history,"Time,Body,Spring,Anchor:0,Anchor:1,Attachment:0,Attachment:1,Length,Extension,Force:0,Force:1,Torque")
-                    host_springs = Array(floating_dev.springs)
+                    host_springs = _world_host_springs(floating_dev)
                     host_spring_starts = Array(floating_dev.spring_starts)
                     host_nbodies = Int(floating_dev.nbodies)
                 end
@@ -642,7 +693,8 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                                 h_limits = _staged_host_limits(limits, slot.frames)
                                 cur_snaps = map((ds, d) -> snapshot_from_staging(ds, d, h_limits;
                                     include_buffers=config.include_buffers, scheme), slot.domains, domains)
-                                body_snap = _staged_body_copy(slot.body)
+                                body_origin = fine.attachment === nothing || fine.attachment.floating === nothing ? nothing : fine.attachment.floating.origin
+                                body_snap = _staged_body_copy(slot.body, body_origin)
                                 write_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap, job.write_body; dt=job.dt)
                             finally
                                 isopen(free_slots) && put!(free_slots, slot)

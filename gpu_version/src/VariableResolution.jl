@@ -19,14 +19,16 @@ using ..SPHKernels
 using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AbstractFourtakasDiffusion
 using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity, LaminarSPS
 using ..PreProcess: AllocateDataStructures
-using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step
+using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step,
+    origin_shift_enabled, compute_position_origin, group_marker_storage_type,
+    predictor_arrays, predictor_density, predictor_vel_rho, expand_boundary_field!
 using ..GPUCellGrid
 using ..GPUKernels
 using ..GPUPPE
 using ..GPUStepState: HostStep
 import ..GPUStepState
 using ..GPUReductions
-using ..DampingZones: launch_damping!
+using ..DampingZones: launch_damping!, shift_damping
 using ..ProduceHDFVTK: SaveVTKHDF
 using ..AuxiliaryFunctions: to_3d
 using ..GPUFloating
@@ -52,6 +54,40 @@ function resolution_limits(region, coarse_h, fine_h)
         fine_outer_hi = region.upper .+ region.buffer_h * fine_h,
         coarse_outer_lo = region.lower .+ overlap, coarse_outer_hi = region.upper .- overlap,
         coarse_inner_lo = region.lower .+ inset, coarse_inner_hi = region.upper .- inset)
+end
+
+function shift_resolution_limits(limits::NamedTuple, origin)
+    (origin === nothing || iszero(origin)) && return limits
+    return (;
+        fine_inner_lo = limits.fine_inner_lo .- origin,
+        fine_inner_hi = limits.fine_inner_hi .- origin,
+        fine_outer_lo = limits.fine_outer_lo .- origin,
+        fine_outer_hi = limits.fine_outer_hi .- origin,
+        coarse_outer_lo = limits.coarse_outer_lo .- origin,
+        coarse_outer_hi = limits.coarse_outer_hi .- origin,
+        coarse_inner_lo = limits.coarse_inner_lo .- origin,
+        coarse_inner_hi = limits.coarse_inner_hi .- origin,
+    )
+end
+
+resolution_box_origin(region::VariableResolutionBox{D}, use_origin_shift::Bool) where {D} =
+    use_origin_shift ? 0.5 .* (region.lower .+ region.upper) : zero(SVector{D, Float64})
+
+function resolution_coarse_origin(geometry, region::VariableResolutionBox{D}, use_origin_shift::Bool) where {D}
+    use_origin_shift || return zero(SVector{D, Float64})
+    lo = SVector{D, Float64}(ntuple(_ -> Inf, Val(D)))
+    hi = SVector{D, Float64}(ntuple(_ -> -Inf, Val(D)))
+    found = false
+    for g in geometry
+        for x in g.Particles.Position
+            xf = SVector{D, Float64}(x)
+            all(isfinite, xf) || continue
+            lo = min.(lo, xf)
+            hi = max.(hi, xf)
+            found = true
+        end
+    end
+    return found ? 0.5 .* (lo .+ hi) : 0.5 .* (region.lower .+ region.upper)
 end
 
 @inline function buffer_particle(x, limits, fine)
@@ -129,7 +165,10 @@ end
 
 function make_resolution_domain(geometry, constants::SimulationConstants{T}, kernel::SPHKernelInstance{K,D}, limits, fine, reserve;
         resident = false, standard = false, pairwise_timestep = standard, shifting = false, boundary_mode = SimpleMDBC(), attachment_config=nothing, prescribed_system=nothing, time=0.0,
-        id_stride=2, id_offset=fine ? 2 : 1, x_reach = 1, partitioned = false, pack_vel_rho = false, use_ghost_cache = false) where {T,K,D}
+        id_stride=2, id_offset=fine ? 2 : 1, x_reach = 1, partitioned = false, pack_vel_rho = false, use_ghost_cache = false,
+        position_type::Type{TP} = Float64, origin = nothing,
+        compact::Bool = false, allocate_predictor::Bool = true, isph::Bool = false) where {T,K,D,TP}
+    pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
     geometry isa AbstractVector && !isempty(geometry) && all(g -> g isa SPHGeometry{D,T},geometry) ||
         throw(ArgumentError("each domain needs a nonempty vector of $D-dimensional geometries matching its constants' precision"))
     geometry = SPHGeometry{D,T}[geometry...]
@@ -165,44 +204,90 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
     initial_count = sum(length(g.Particles) for g in geometry)
     initial_count > 0 || throw(ArgumentError("each domain needs initial fluid or wall particles"))
     reserve < typemax(Int32) - initial_count || throw(ArgumentError("particle capacity exceeds Int32 indexing"))
-    dormant = SPHGeometry{D,T}(fill(zero(SVector{D,Float64}), reserve);
+    dormant = SPHGeometry{D,T}(fill(pos_origin, reserve);
         Density = constants.ρ₀, Type = Frozen, GroupMarker = 0)
     host = AllocateDataStructures([geometry; dormant]; position_type = Float64, cells = false, kernel_output = false)
     # A residue class per level keeps IDs globally unique after creation.
     # The two-level default preserves the original odd/even namespaces.
     maximum(host.ID) <= typemax(Int64) ÷ (2id_stride) || throw(ArgumentError("particle IDs exceed the supported domain namespace"))
     host.ID .= id_stride .* (host.ID .- 1) .+ id_offset
-    use_vr = pack_vel_rho && D == 3 && T === Float32 && standard
-    gpu = upload_particles(host; position_type = Float64, kernel_output = false, pack_vel_rho = use_vr)
+    use_vr = !isph && pack_vel_rho && D == 3 && T === Float32 && standard
+    ghost_data = !(boundary_mode isa NoMDBC)
+    boundary_only = compact && !(boundary_mode isa NoMDBC)
+    gm_type = compact ? group_marker_storage_type(host.GroupMarker, UInt) : UInt
+    compact_gm = compact && (fluid_marker <= typemax(gm_type))
+    gpu = upload_particles(host; position_type = TP, compact_ids = false, compact_group_markers = compact_gm,
+        kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only,
+        pack_vel_rho = use_vr, origin = pos_origin)
     n = length(gpu)
-    cells = CellListWorkspace{D,Float64}(n; reach = 1, x_reach, partitioned)
+    cells = CellListWorkspace{D,TP}(n; reach = 1, x_reach, partitioned)
     # Dormant pool slots are excluded from grid bounds and all force sums.
     cells.frozen_total = reserve
-    support = GPUSupportArrays{D,T}(n; position_type = Float64, shifting, dual_time_stepping = !standard, pairwise_timestep,
-        updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = gpu.AccRate)
-    attachment = make_resolution_attachment(attachment_config,geometry,host,constants;time)
-    prescribed = make_resolution_prescribed(prescribed_system,geometry,host)
+    boundary_count = gpu.BoundarySlot === nothing ? n : length(gpu.GhostIndex)
+    support = if isph
+        use_visc_mirror = mirror_wall_viscosity(boundary_mode) || free_slip_wall_viscosity(boundary_mode)
+        use_visc_mirror ? (; boundary_data = (;
+            active = CUDA.ones(Bool, boundary_count),
+            velocity = CUDA.zeros(SVector{D, T}, boundary_count),
+            tangent_velocity = CUDA.zeros(SVector{D, T}, boundary_count),
+            slots = gpu.BoundarySlot)) : nothing
+    else
+        GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = gpu.AccRate,
+            reuse_predictors = compact && resident, share_pos_cells = compact,
+            boundary_slots = gpu.BoundarySlot, boundary_count)
+    end
+    attachment = make_resolution_attachment(attachment_config,geometry,host,constants;time,position_type=TP,origin=pos_origin)
+    prescribed = make_resolution_prescribed(prescribed_system,geometry,host;origin=pos_origin)
+    use_pos_cells = support !== nothing && hasproperty(support, :PosCells) && support.PosCells !== nothing
+    ghost_cache = (!isph && use_ghost_cache) ? _make_resolution_ghost_cache(host, gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
+    pool = if !resident
+        nothing
+    elseif compact && gpu.BoundarySlot !== nothing
+        ResolutionPool(host, initial_count; standard, owners = gpu.BoundarySlot, owner_scratch = gpu.scratch.BoundarySlot)
+    elseif compact && !ghost_data
+        ResolutionPool(host, initial_count; standard, owners = nothing, owner_scratch = nothing)
+    else
+        ResolutionPool(host, initial_count; standard)
+    end
     # Predictor neighbors are sorted independently. Keep their inputs dense and
     # scatter only the evaluated derivatives back to the accepted-state order.
-    pred_gpu = upload_particles(host; position_type = Float64, kernel_output = false, pack_vel_rho = use_vr)
-    pred_support = GPUSupportArrays{D,T}(n; position_type = Float64, shifting, dual_time_stepping = !standard, pairwise_timestep,
-        updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate)
-    use_pos_cells = support.PosCells !== nothing
-    ghost_cache = use_ghost_cache ? _make_resolution_ghost_cache(host, gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
-    pred_ghost_cache = (use_ghost_cache && (boundary_mode isa UpdatedMDBC || !standard)) ?
-        _make_resolution_ghost_cache(host, pred_gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
-    predictor = (; particles = pred_gpu,
-        cells = CellListWorkspace{D,Float64}(n; reach = 1, x_reach, partitioned),
-        support = pred_support,
-        kernel, constants, boundary_mode, attachment=predictor_attachment(attachment),prescribed=predictor_attachment(prescribed),
-        pool = resident ? ResolutionPool(host, initial_count) : nothing,
-        ghost_cache = pred_ghost_cache)
+    # ISPH does not use a predictor domain; omit it to save >50% VRISPH VRAM.
+    predictor = if !allocate_predictor
+        nothing
+    else
+        pred_gpu = upload_particles(host; position_type = TP, compact_ids = compact, compact_group_markers = compact_gm,
+            kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only,
+            pack_vel_rho = use_vr, origin = pos_origin)
+        pred_boundary_count = pred_gpu.BoundarySlot === nothing ? n : length(pred_gpu.GhostIndex)
+        pred_support = GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate,
+            reuse_predictors = true, share_pos_cells = true,
+            boundary_slots = pred_gpu.BoundarySlot, boundary_count = pred_boundary_count)
+        pred_ghost_cache = (use_ghost_cache && (boundary_mode isa UpdatedMDBC || !standard)) ?
+            _make_resolution_ghost_cache(host, pred_gpu, boundary_mode, Val(D), T, pred_support.PosCells !== nothing) : nothing
+        pred_pool = if !resident
+            nothing
+        elseif compact && pred_gpu.BoundarySlot !== nothing
+            ResolutionPool(host, initial_count; owners = pred_gpu.BoundarySlot, owner_scratch = pred_gpu.scratch.BoundarySlot)
+        elseif compact && !ghost_data
+            ResolutionPool(host, initial_count; owners = nothing, owner_scratch = nothing)
+        else
+            ResolutionPool(host, initial_count)
+        end
+        (; particles = pred_gpu,
+            cells = CellListWorkspace{D,TP}(n; reach = 1, x_reach, partitioned),
+            support = pred_support,
+            kernel, constants, boundary_mode, attachment=predictor_attachment(attachment),prescribed=predictor_attachment(prescribed),
+            pool = pred_pool,
+            ghost_cache = pred_ghost_cache)
+    end
     faces = interface_points(limits, fine, Float64(constants.dx))
     interface = (; points = CuArray(faces.points), normals = CuArray(faces.normals),
         widths = CuArray(faces.widths), mass = CUDA.zeros(Float64, length(faces.points)), fluid_marker)
     return ResolutionDomain(gpu, cells, support, kernel, constants, interface, predictor,
         CUDA.zeros(Int32, resident ? 0 : n), CUDA.zeros(Int32, 2), CuArray([Int64(maximum(host.ID) + id_stride)]), CUDA.zeros(Int64, 4), fine,
-        resident ? ResolutionPool(host, initial_count; standard) : nothing,boundary_mode,attachment,prescribed,Int64(id_stride),ghost_cache)
+        pool,boundary_mode,attachment,prescribed,Int64(id_stride),ghost_cache)
 end
 
 include("GPUVariableResolution.jl")
@@ -221,9 +306,10 @@ end
 function domain_force_stage!(domain, position, velocity, density, pairs, time; density_diffusion=LinearDensityDiffusion(), viscosity=ArtificialViscosity())
     (; particles, cells, support, kernel, constants) = domain
     step = HostStep(0.0, time)
-    launch_pos_cells!(pairs, position, particles.CellID, cells.grid_dev, step, kernel)
+    pairs === nothing || launch_pos_cells!(pairs, position, particles.CellID, cells.grid_dev, step, kernel)
     launch_mdbc!(density, position, particles.GhostPoints, particles.GhostIndex, particles.Type,
-        cells.CellStart, cells.grid_dev, step, kernel, constants; pos_cells = pairs)
+        cells.CellStart, cells.grid_dev, step, kernel, constants; pos_cells = pairs,
+        compact_ghosts = Val(particles.BoundarySlot !== nothing))
     launch_interactions!(support.dρdtI, particles.Acceleration, particles.Kernel, particles.KernelGradient,
         support.∇Cᵢ, support.∇◌rᵢ, position, density, velocity, particles.Type,
         cells.CellStart, particles.CellID, cells.grid_dev, step,
@@ -238,9 +324,12 @@ end
 function predictor_force_stage!(domain, time; density_diffusion=LinearDensityDiffusion(), viscosity=ArtificialViscosity())
     p,s,half = domain.particles,domain.support,domain.predictor
     q = half.particles
+    copy_ghosts = p.BoundarySlot === nothing && !isempty(p.GhostPoints)
     @cuda threads=128 blocks=cld(length(p),128) copy_predictor_kernel!(
-        q.Position,q.Velocity,q.Density,q.Type,q.ID,q.GroupMarker,q.GhostPoints,q.GhostNormals,
-        s.Positionₙ⁺,s.Velocityₙ⁺,s.ρₙ⁺,p.Type,p.GroupMarker,p.GhostPoints,p.GhostNormals,Int32(length(p)))
+        q.Position,q.Velocity,q.Density,q.Type,q.ID,q.GroupMarker,
+        copy_ghosts ? q.GhostPoints : nothing, copy_ghosts ? q.GhostNormals : nothing,
+        s.Positionₙ⁺,s.Velocityₙ⁺,s.ρₙ⁺,p.Type,p.GroupMarker,
+        copy_ghosts ? p.GhostPoints : nothing, copy_ghosts ? p.GhostNormals : nothing, Int32(length(p)))
     rebuild_domain!(half)
     limit = domain_force_stage!(half,q.Position,q.Velocity,q.Density,half.support.PosCells,time; density_diffusion, viscosity)
     @cuda threads=128 blocks=cld(length(p),128) scatter_predictor_kernel!(
@@ -250,14 +339,18 @@ end
 
 function exchange_buffers!(target, source, limits)
     p, s, c = target.particles, source.particles, source.cells
+    target_limits = shift_resolution_limits(limits, p.origin)
+    source_limits = shift_resolution_limits(limits, s.origin)
+    origin_delta = p.origin - s.origin
     @cuda threads=128 blocks=cld(length(p),128) reconstruct_buffers_kernel!(
         p.Position, p.Velocity, p.Density, p.Type, s.Position, s.Velocity, s.Density, s.Type,
-        c.CellStart, c.grid_dev, source.kernel, source.constants, limits, target.fine, source.fine, Int32(length(p)),
-        limits, c.partitioned ? wall_cell_start(c) : nothing)
+        c.CellStart, c.grid_dev, source.kernel, source.constants, target_limits, target.fine, source.fine, Int32(length(p)),
+        source_limits, c.partitioned ? wall_cell_start(c) : nothing, origin_delta)
 end
 
 function transfer_particles!(target, source, limits, dt)
     p, s, c = target.particles, source.particles, source.cells
+    source_limits = shift_resolution_limits(limits, s.origin)
     fill!(target.free_slots, Int32(0))
     compact_nonzero!(target.cells, p.Type, target.free_slots; predicate = is_dormant)
     fill!(target.allocation, Int32(0))
@@ -269,9 +362,9 @@ function transfer_particles!(target, source, limits, dt)
         target.cells.CellStart, target.cells.grid_dev, target.kernel,
         s.Position, s.Velocity, s.Density, s.Type, c.CellStart, c.grid_dev,
         source.kernel, source.constants, target.constants, face.fluid_marker, limits, source.fine, dt, Int32(length(face.points)),
-        nothing, limits, target.id_stride,
+        nothing, source_limits, target.id_stride,
         target.cells.partitioned ? wall_cell_start(target.cells) : nothing,
-        c.partitioned ? wall_cell_start(c) : nothing)
+        c.partitioned ? wall_cell_start(c) : nothing, p.origin, s.origin)
     allocation = Array(target.allocation)
     allocation[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
     return allocation[1] > 0
@@ -279,19 +372,22 @@ end
 
 function retire_particles!(domain, limits)
     p = domain.particles
+    local_limits = shift_resolution_limits(limits, p.origin)
     @cuda threads=128 blocks=cld(length(p),128) retire_particles_kernel!(
-        p.Position, p.Velocity, p.Density, p.Type, domain.events, limits, domain.fine, domain.constants.ρ₀, Int32(length(p)))
+        p.Position, p.Velocity, p.Density, p.Type, domain.events, local_limits, domain.fine, domain.constants.ρ₀, Int32(length(p)))
 end
 
 function resolution_snapshot(domain, region, limits; include_buffers = false)
     p = domain.particles
-    x, v, rho, types, ids = Array(p.Position), Array(p.Velocity), Array(p.Density), Array(p.Type), Array(p.ID)
+    x_local, v, rho, types, ids = Array(p.Position), Array(p.Velocity), Array(p.Density), Array(p.Type), Array(p.ID)
+    D = length(eltype(x_local))
+    x = iszero(p.origin) ? SVector{D,Float64}.(x_local) : [SVector{D,Float64}(pos) + p.origin for pos in x_local]
     owned = [inside_box(position, region.lower, region.upper) == domain.fine for position in x]
     keep = findall(i -> types[i] != Frozen && (include_buffers || owned[i]), eachindex(types))
     c = domain.constants
     pressure = [Float64(c.Cb) * ((Float64(rho[i]) / c.ρ₀)^c.γ - 1) + Float64(c.BackgroundPressure) for i in keep]
     return (; position = x[keep], velocity = to_3d(v[keep]), density = rho[keep], pressure,
-        type = Int8.(types[keep]), id = ids[keep], level = fill(Int8(domain.fine), length(keep)),
+        type = Int8.(types[keep]), id = Int64.(ids[keep]), level = fill(Int8(domain.fine), length(keep)),
         spacing = fill(c.dx, length(keep)), mass = fill(c.m₀, length(keep)), owned = Int8.(owned[keep]),
         buffer = Int8[types[i] == Fluid && buffer_particle(x[i], limits, domain.fine) for i in keep])
 end

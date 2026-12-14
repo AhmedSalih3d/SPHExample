@@ -18,28 +18,34 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV,DG}
     initialized::Bool
 end
 
+function _alloc_periodic_image_arrays(::Val{D}, ::Type{T}, ::Type{TP}, cap::Int;
+        use_vr::Bool, use_p4::Bool, shift_velocity::Bool) where {D,T,TP}
+    pos4 = use_p4 ? CuVector{Pos4{D,TP}}(undef, cap) : nothing
+    pos  = use_p4 ? Pos4PosView(pos4) : CuVector{SVector{D,TP}}(undef, cap)
+    sv   = shift_velocity ? CuVector{SVector{D,T}}(undef, cap) : nothing
+    if use_vr
+        vr = CuVector{VelRho{D,T}}(undef, cap)
+        return (; Position=pos, Pos4=pos4,
+            Velocity=VelRhoVelView(vr), Density=VelRhoRhoView(vr),
+            VelRho=vr, Type=CuVector{ParticleType}(undef, cap), ShiftVelocity=sv)
+    end
+    return (; Position=pos, Pos4=pos4,
+        Velocity=CuVector{SVector{D,T}}(undef, cap), Density=CuVector{T}(undef, cap),
+        VelRho=nothing, Type=CuVector{ParticleType}(undef, cap), ShiftVelocity=sv)
+end
+
 function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_000_000, deterministic=true,
         preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false, pack_position=false,
         image_factor=2, shift_velocity=false, density_gradient=false) where {D,T,TP}
-    cap = image_factor * n
-    0 < cap <= GPUCellGrid.CELL_INDEX_LIMIT || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
+    max_cap = image_factor * n
+    0 < max_cap <= GPUCellGrid.CELL_INDEX_LIMIT || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
+    # Start at 1.25N (clamped to image_factor*N) and grow on demand if more
+    # particles enter periodic face strips; saves 60-85% VRAM in PeriodicBox.
+    cap = min(max_cap, max(n + 64, ceil(Int, 1.25 * n)))
     use_vr = pack_vel_rho && D == 3 && T === Float32
     use_p4 = pack_position && D == 3 && TP === Float32
-    function arrays()
-        pos4 = use_p4 ? CuVector{Pos4{D,TP}}(undef, cap) : nothing
-        pos  = use_p4 ? Pos4PosView(pos4) : CuVector{SVector{D,TP}}(undef, cap)
-        sv   = shift_velocity ? CuVector{SVector{D,T}}(undef, cap) : nothing
-        if use_vr
-            vr = CuVector{VelRho{D,T}}(undef, cap)
-            return (; Position=pos, Pos4=pos4,
-                Velocity=VelRhoVelView(vr), Density=VelRhoRhoView(vr),
-                VelRho=vr, Type=CuVector{ParticleType}(undef, cap), ShiftVelocity=sv)
-        end
-        return (; Position=pos, Pos4=pos4,
-            Velocity=CuVector{SVector{D,T}}(undef, cap), Density=CuVector{T}(undef, cap),
-            VelRho=nothing, Type=CuVector{ParticleType}(undef, cap), ShiftVelocity=sv)
-    end
-    raw, sorted = arrays(), arrays()
+    raw = _alloc_periodic_image_arrays(Val(D), T, TP, cap; use_vr, use_p4, shift_velocity)
+    sorted = _alloc_periodic_image_arrays(Val(D), T, TP, cap; use_vr, use_p4, shift_velocity)
     cl = CellListWorkspace{D,TP}(cap; reach, x_reach, max_cells, deterministic, partitioned)
     pairs = TP === T ? nothing : CuVector{PosCell{D,T}}(undef, cap)
     dg = density_gradient ? CUDA.zeros(SVector{D,T}, cap) : nothing
@@ -51,6 +57,45 @@ function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_
         cache_fields ? CuVector{T}(undef,cap) : nothing,
         dg,
         CUDA.zeros(UInt32,2),cl,false)
+end
+
+function ensure_periodic_image_capacity!(images::PeriodicImageWorkspace, needed::Integer)
+    cur_cap = length(images.tags)
+    needed <= cur_cap && return false
+    new_cap = min(GPUCellGrid.CELL_INDEX_LIMIT, max(Int(needed), ceil(Int, 1.5 * needed)))
+    D, TP, R, Rx = typeof(images.cl).parameters[1:4]
+    T = eltype(images.raw.Density)
+    use_vr = images.raw.VelRho !== nothing
+    use_p4 = images.raw.Pos4 !== nothing
+    shift_velocity = images.raw.ShiftVelocity !== nothing
+    images.raw = _alloc_periodic_image_arrays(Val(D), T, TP, new_cap; use_vr, use_p4, shift_velocity)
+    images.sorted = _alloc_periodic_image_arrays(Val(D), T, TP, new_cap; use_vr, use_p4, shift_velocity)
+    images.tags = CuVector{Int32}(undef, new_cap)
+    images.cells = CuVector{Int32}(undef, new_cap)
+    images.pairs = images.pairs === nothing ? nothing : CuVector{PosCell{D,T}}(undef, new_cap)
+    if images.order !== nothing
+        images.order = (; owners=CuVector{Int32}(undef, new_cap), cells=CuVector{Int32}(undef, new_cap))
+    end
+    if images.inverse_density !== nothing
+        images.inverse_density = CuVector{T}(undef, new_cap)
+    end
+    if images.pressure !== nothing
+        images.pressure = CuVector{T}(undef, new_cap)
+    end
+    if images.density_gradient !== nothing
+        images.density_gradient = CUDA.zeros(SVector{D,T}, new_cap)
+    end
+    old_cl = images.cl
+    new_cl = CellListWorkspace{D,TP}(new_cap; reach=R, x_reach=Rx,
+        max_cells=old_cl.max_cells, deterministic=old_cl.deterministic, partitioned=old_cl.partitioned)
+    if images.initialized
+        GPUCellGrid.ensure_capacity!(new_cl, Int(old_cl.grid.ncells))
+        new_cl.grid = old_cl.grid
+        copyto!(new_cl.grid_dev, [old_cl.grid])
+    end
+    new_cl.generation = old_cl.generation + 1
+    images.cl = new_cl
+    return true
 end
 
 # Grow outside graph capture. Retaining an enclosing grid keeps graph launch
@@ -180,6 +225,11 @@ end
 
 @inline function _emit_periodic_copy!(raw, tags, count, invalid, copy_point, vi, ri, svi, kind, grid, scale, tag_val)
     slot = CUDA.atomic_add!(pointer(count), Int32(1)) + Int32(1)
+    if slot > length(tags)
+        # Signal capacity overflow (2) without overwriting an invalid-position flag (1).
+        CUDA.atomic_cas!(pointer(invalid), Int32(0), Int32(2))
+        return nothing
+    end
     copy_kind = kind
     if !periodic_source_inside(copy_point, grid, scale)
         CUDA.atomic_xchg!(pointer(invalid), Int32(1))
@@ -483,6 +533,12 @@ function build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
     @cuda threads=1 blocks=1 periodic_reset_kernel!(images.count,images.invalid,images.builds,Int32(n),step)
     @cuda threads=threads blocks=cld(n,threads) periodic_sources_kernel!(images.raw,images.tags,
         images.count,images.invalid,x,v,rho,src_vr,shift_velocity,types,periodicity,kernel.H,grid,scale,Int32(n),step)
+    if step isa HostStep && Array(images.invalid)[1] == Int32(2)
+        needed = Int(Array(images.count)[1])
+        ensure_periodic_image_capacity!(images, needed)
+        return build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
+            original_cells,constants,step,shift_velocity)
+    end
     publish_periodic_status!(images.invalid,step)
     if cl.partitioned
         total_cells = 2 * Int(grid.ncells)

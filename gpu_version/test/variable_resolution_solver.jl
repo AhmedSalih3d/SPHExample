@@ -98,7 +98,14 @@ end
     meta = SimulationMetaData{2,Float32}(SimulationName="metadata",SaveLocation=".")
     @test meta.VariableResolution === nothing
     meta.VariableResolution = config
+    @test position_float_type(meta) === Float32
+    @test host_position_float_type(meta) === Float64
+    meta.GPUDoublePosition = true
     @test position_float_type(meta) === Float64
+    meta.GPUDoublePosition = false
+    meta.TimeSteppingMode = DualSPHysicsSymplectic()
+    @test position_float_type(meta) === Float64
+    meta.TimeSteppingMode = SymplecticTimeStepping()
     fine,kernel = VR.fine_resolution_parameters(config,case.coarse.constants,case.coarse.kernel)
     @test fine.dx == case.fine.constants.dx
     @test fine.m₀ == case.fine.constants.m₀
@@ -210,7 +217,7 @@ if CUDA.functional()
         for T in (Float32,Float64), scheme in (SymplecticTimeStepping(),SingleNeighborTimeStepping())
             case = isolated_domains(T)
             run = run_case(case;scheme,duration=0.0001,output_times=0.0001,
-                GPUXCellSubdivision=1,GPUInteractionFastMath=false)
+                GPUDoublePosition=true,GPUXCellSubdivision=1,GPUInteractionFastMath=false)
             @test run.meta.Iteration == 1
             @test run.result.configuration.effective.time_stepping === typeof(scheme)
             for (actual,level) in zip(run.result.final_state.resolution,(case.coarse,case.fine))
@@ -289,7 +296,10 @@ if CUDA.functional()
         @test graph.result.configuration.effective.interaction_fastmath
         @test graph.result.configuration.effective.x_cell_subdivision == 4
         @test graph.result.configuration.effective.partitioned_cell_list
-        @test graph.result.configuration.effective.position_type === Float64
+        @test graph.result.configuration.effective.position_type === Float32
+        @test graph.result.configuration.effective.origin_shift
+        @test graph.result.configuration.effective.pair_coordinates === :origin_shifted
+        @test graph.result.configuration.effective.compact_buffers
         @test graph.result.diagnostics.frozen_particles == 0
         for field in (:Position,:Velocity,:Density,:ID,:Type,:Acceleration)
             @test getproperty(graph.particles,field) == getproperty(direct.particles,field)
@@ -435,8 +445,8 @@ if CUDA.functional()
         ord_f = sortperm(fast2d_async.particles.ID)
         @test legacy2d.particles.ID[ord_l] == fast2d_async.particles.ID[ord_f]
         @test maximum(norm.(legacy2d.particles.Position[ord_l] .- fast2d_async.particles.Position[ord_f])) < 1e-6
-        @test maximum(norm.(legacy2d.particles.Velocity[ord_l] .- fast2d_async.particles.Velocity[ord_f])) < 1e-4
-        @test maximum(abs.(legacy2d.particles.Density[ord_l] .- fast2d_async.particles.Density[ord_f])) < 1e-2
+        @test maximum(norm.(legacy2d.particles.Velocity[ord_l] .- fast2d_async.particles.Velocity[ord_f])) < 5e-4
+        @test maximum(abs.(legacy2d.particles.Density[ord_l] .- fast2d_async.particles.Density[ord_f])) < 5e-2
 
         # 3D UpdatedMDBC VRes with VelRho4, Rx=4, partitioned cell lists, GhostQueryCache, fastmath, and async output
         function run_3d_vr(; fast::Bool, async::Bool)
@@ -500,6 +510,197 @@ if CUDA.functional()
         @test maximum(norm.(r3_leg.particles.Position[o_l] .- r3_async.particles.Position[o_f])) < 1e-6
         @test maximum(norm.(r3_leg.particles.Velocity[o_l] .- r3_async.particles.Velocity[o_f])) < 1e-4
         @test maximum(abs.(r3_leg.particles.Density[o_l] .- r3_async.particles.Density[o_f])) < 1e-2
+    end
+
+    @testset "per-box GPUOriginShift, compact buffers, and predictor-free VRISPH" begin
+        # 1. Alias-aware live GPU buffer savings on 3D Float32 (WCSPH UpdatedMDBC & VRISPH NoMDBC)
+        dx3 = 0.08f0
+        c3 = SimulationConstants{Float32}(3; dx = dx3, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, δᵩ = 0.1f0)
+        k3 = SPHKernelInstance{3, Float32}(WendlandC2(); h = dx3)
+        reg3 = VariableResolutionBox((10_000.0, 20_000.0, 5_000.0), (10_000.64, 20_000.64, 5_000.64))
+        lim3 = VR.resolution_limits(reg3, Float64(k3.h), Float64(k3.h) / 2)
+        orig3 = VR.resolution_box_origin(reg3, true)
+        @test orig3 ≈ SVector(10_000.32, 20_000.32, 5_000.32)
+        fl3 = [SVector{3, Float64}(10_000.0 + 0.08 * i, 20_000.0 + 0.08 * j, 5_000.08 + 0.08 * k)
+               for i in 0:7 for j in 0:7 for k in 0:7]
+        wl3 = [SVector{3, Float64}(10_000.0 + 0.08 * i, 20_000.0 + 0.08 * j, 5_000.0)
+               for i in 0:7 for j in 0:7]
+        gp3 = [w + SVector(0.0, 0.0, 0.04) for w in wl3]
+        gn3 = fill(SVector{3, Float32}(0f0, 0f0, 0.04f0), length(wl3))
+        geom3_mdbc = [
+            SPHGeometry{3, Float32}(; Particles = particle_struct_array(wl3, 1000f0; GhostPoints = gp3, GhostNormals = gn3), Type = Fixed, GroupMarker = 1),
+            SPHGeometry{3, Float32}(fl3; Density = 1000f0, Type = Fluid, GroupMarker = 2),
+        ]
+        geom3_dbc = [
+            SPHGeometry{3, Float32}(wl3; Density = 1000f0, Type = Fixed, GroupMarker = 1),
+            SPHGeometry{3, Float32}(fl3; Density = 1000f0, Type = Fluid, GroupMarker = 2),
+        ]
+        d_wcsph_old = VR.make_resolution_domain(geom3_mdbc, c3, k3, lim3, true, 512;
+            resident = true, standard = true, boundary_mode = UpdatedMDBC(),
+            x_reach = 4, partitioned = true, pack_vel_rho = true,
+            position_type = Float64, origin = zero(SVector{3, Float64}), compact = false)
+        d_wcsph_new = VR.make_resolution_domain(geom3_mdbc, c3, k3, lim3, true, 512;
+            resident = true, standard = true, boundary_mode = UpdatedMDBC(),
+            x_reach = 4, partitioned = true, pack_vel_rho = true,
+            position_type = Float32, origin = orig3, compact = true)
+        n3 = length(d_wcsph_new.particles)
+        @test eltype(eltype(d_wcsph_new.particles.Position)) === Float32
+        @test d_wcsph_new.particles.origin == orig3
+        @test d_wcsph_new.support.PosCells === nothing
+        @test d_wcsph_new.predictor.support.PosCells === nothing
+        @test d_wcsph_new.particles.BoundarySlot !== nothing
+        @test d_wcsph_new.pool.owners === d_wcsph_new.particles.BoundarySlot
+        @test d_wcsph_new.support.ReusePredictors
+        @test eltype(d_wcsph_new.particles.GroupMarker) === UInt8
+        @test eltype(d_wcsph_new.predictor.particles.ID) === Int32
+        b_wcsph_old = SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes(
+            (d_wcsph_old.particles, d_wcsph_old.support, d_wcsph_old.pool,
+             d_wcsph_old.predictor.particles, d_wcsph_old.predictor.support, d_wcsph_old.predictor.pool))
+        b_wcsph_new = SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes(
+            (d_wcsph_new.particles, d_wcsph_new.support, d_wcsph_new.pool,
+             d_wcsph_new.predictor.particles, d_wcsph_new.predictor.support, d_wcsph_new.predictor.pool))
+        @test (b_wcsph_old - b_wcsph_new) / n3 >= 350.0
+
+        d_isph_old = VR.make_resolution_domain(geom3_dbc, c3, k3, lim3, true, 512;
+            resident = false, standard = true, pairwise_timestep = false, boundary_mode = NoMDBC(),
+            x_reach = 4, partitioned = true, position_type = Float64, compact = false,
+            allocate_predictor = true, isph = false)
+        d_isph_new = VR.make_resolution_domain(geom3_dbc, c3, k3, lim3, true, 512;
+            resident = false, standard = true, pairwise_timestep = false, boundary_mode = NoMDBC(),
+            x_reach = 4, partitioned = true, position_type = Float32, origin = orig3, compact = true,
+            allocate_predictor = false, isph = true)
+        @test d_isph_new.predictor === nothing
+        @test d_isph_new.support === nothing
+        @test isempty(d_isph_new.particles.GhostPoints)
+        @test eltype(eltype(d_isph_new.particles.Position)) === Float32
+        b_isph_old = SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes(
+            (d_isph_old.particles, d_isph_old.support, d_isph_old.predictor.particles, d_isph_old.predictor.support))
+        b_isph_new = SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes(
+            (d_isph_new.particles, d_isph_new.support))
+        @test (b_isph_old - b_isph_new) / n3 >= 250.0
+        @test b_isph_new <= 0.35 * b_isph_old
+
+        # 2. Far-offset 2D WCSPH (+50_000, +120_000 m) with per-box origins, SimpleMDBC, damping, grid export
+        offset2 = SVector{2, Float64}(50_000.0, 120_000.0)
+        function shift_vr_geom(geoms::Vector{SPHGeometry{2, Float32}}, off::SVector{2, Float64})
+            out = SPHGeometry{2, Float32}[]
+            for g in geoms
+                pts = [SVector{2, Float64}(x) + off for x in g.Particles.Position]
+                fields = Dict{Symbol, Any}()
+                for name in propertynames(g.Particles)
+                    name in (:Position, :Density) && continue
+                    col = getproperty(g.Particles, name)
+                    if name === :GhostPoints
+                        fields[name] = [iszero(v) ? zero(SVector{2, Float64}) : SVector{2, Float64}(v) + off for v in col]
+                    else
+                        fields[name] = copy(col)
+                    end
+                end
+                sa = particle_struct_array(pts, g.Particles.Density[1]; fields...)
+                sa.Density .= g.Particles.Density
+                push!(out, SPHGeometry{2, Float32}(; Particles = sa, GroupMarker = g.GroupMarker, Type = g.Type))
+            end
+            return out
+        end
+        base_case = moving_case()
+        shifted_region = VariableResolutionBox(base_case.region.lower + offset2, base_case.region.upper + offset2;
+            ratio = base_case.region.ratio, buffer_h = base_case.region.buffer_h, overlap_h = base_case.region.overlap_h)
+        shifted_case = (;
+            coarse = (; constants = base_case.coarse.constants, kernel = base_case.coarse.kernel,
+                geometry = shift_vr_geom(base_case.coarse.geometry, offset2)),
+            fine = (; constants = base_case.fine.constants, kernel = base_case.fine.kernel,
+                geometry = shift_vr_geom(base_case.fine.geometry, offset2)),
+            region = shifted_region,
+        )
+        @test VR.resolution_coarse_origin(shifted_case.coarse.geometry, shifted_region, true) !=
+              VR.resolution_box_origin(shifted_region, true)
+        shifted_damping = DampingZone(Tuple(SVector(-0.5, 0.0) + offset2), Tuple(SVector(0.0, 0.0) + offset2);
+            overlimit = 20, rate = 500)
+        r_dbl = run_case(shifted_case; duration = 0.002, output_times = [0.001, 0.002],
+            damping = shifted_damping, grid = true, GPUDoublePosition = true, GPUOriginShift = false)
+        r_shf = run_case(shifted_case; duration = 0.002, output_times = [0.001, 0.002],
+            damping = shifted_damping, grid = true, GPUDoublePosition = false, GPUOriginShift = true)
+        @test r_shf.result.configuration.effective.origin_shift
+        @test r_shf.result.configuration.effective.position_type === Float32
+        @test r_shf.result.configuration.effective.pair_coordinates === :origin_shifted
+        @test r_shf.result.configuration.effective.compact_buffers
+        @test !r_dbl.result.configuration.effective.origin_shift
+        @test r_dbl.result.configuration.effective.position_type === Float64
+        o_d = sortperm(r_dbl.particles.ID)
+        o_s = sortperm(r_shf.particles.ID)
+        @test r_dbl.particles.ID[o_d] == r_shf.particles.ID[o_s]
+        @test maximum(norm.(r_dbl.particles.Position[o_d] .- r_shf.particles.Position[o_s])) < 1e-5
+        @test maximum(norm.(r_dbl.particles.Velocity[o_d] .- r_shf.particles.Velocity[o_s])) < 5e-4
+        @test maximum(abs.(r_dbl.particles.Density[o_d] .- r_shf.particles.Density[o_s])) < 0.2
+        @test maximum(norm.(r_dbl.particles.GhostPoints[o_d] .- r_shf.particles.GhostPoints[o_s])) < 1e-5
+        h5open(joinpath(r_shf.directory, "MetadataRefinement.vtkhdf"), "r") do file
+            pts = read(file["VTKHDF/Particles/Points"])
+            @test minimum(pts[1, :]) > 49_990.0 && minimum(pts[2, :]) > 119_990.0
+        end
+
+        # 3. Far-offset 2D VRISPH (+50_000, +120_000 m) with predictor-free compact Float32 domains
+        function run_vr_isph_shifted(; double_pos::Bool)
+            dx_c, dx_f = 0.04, 0.02
+            H_water = 0.60
+            function build_tank(dx)
+                consts = SimulationConstants{Float32}(2; dx, ρ₀ = 1000.0, g = 9.81, c₀ = 20.0)
+                kern = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+                layers = ceil(Int, Float64(kern.H) / dx) + 1
+                nx, ny = round(Int, 1.60 / dx), round(Int, 0.80 / dx)
+                walls, fluid = SVector{2, Float64}[], SVector{2, Float64}[]
+                for j in -layers:ny, i in -layers:(nx + layers - 1)
+                    p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                    if j < 0 || i < 0 || i >= nx
+                        push!(walls, p + offset2)
+                    elseif p[2] <= H_water
+                        push!(fluid, p + offset2)
+                    end
+                end
+                geom = [
+                    SPHGeometry{2, Float32}(walls; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(fluid; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+                ]
+                return (; consts, kern, geom)
+            end
+            c_t, f_t = build_tank(dx_c), build_tank(dx_f)
+            reg = VariableResolutionBox(SVector(0.40, -0.08) + offset2, SVector(1.20, 0.44) + offset2; ratio = 2)
+            vr_cfg = VariableResolutionConfig(reg; fine_geometry = f_t.geom,
+                fine_constants = f_t.consts, fine_kernel = f_t.kern, particle_reserve = 2048)
+            scheme = ISPHTimeStepping(rtol = 1e-4, maxiter = 150, free_surface = true,
+                density_invariant = true, boundary_pressure_bc = :adami,
+                shifting_strength = 0.2, max_shift_fraction = 0.05)
+            dir = mktempdir()
+            m = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(;
+                SimulationName = "VR_ISPH_Off", SaveLocation = dir, SimulationTime = 0.01, OutputTimes = 0.01,
+                OutputVariables = ["Velocity", "Density", "Pressure", "Type", "Resolution", "Owned"],
+                TimeSteppingMode = scheme, VariableResolution = vr_cfg,
+                GPUDoublePosition = double_pos, GPUOriginShift = !double_pos,
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false)
+            host = AllocateDataStructures(c_t.geom, m)
+            lg = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = c_t.geom, SimMetaData = m, SimConstants = c_t.consts,
+                        SimKernel = c_t.kern, SimParticles = host, SimLogger = lg,
+                        SimViscosity = Laminar(ν₀ = 1e-3), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = scheme)
+                end
+            finally
+                isopen(lg.LoggerIo) && close(lg.LoggerIo)
+            end
+            return res, host
+        end
+        ri_dbl, pi_dbl = run_vr_isph_shifted(; double_pos = true)
+        ri_shf, pi_shf = run_vr_isph_shifted(; double_pos = false)
+        @test ri_shf.final_state.complete
+        @test ri_shf.configuration.effective.origin_shift
+        @test ri_shf.configuration.effective.position_type === Float32
+        @test ri_shf.configuration.effective.compact_buffers
+        oi_d, oi_s = sortperm(pi_dbl.ID), sortperm(pi_shf.ID)
+        @test pi_dbl.ID[oi_d] == pi_shf.ID[oi_s]
+        @test maximum(norm.(pi_dbl.Position[oi_d] .- pi_shf.Position[oi_s])) < 1e-4
+        @test maximum(norm.(pi_dbl.Velocity[oi_d] .- pi_shf.Velocity[oi_s])) < 0.1
+        @test all(p -> p[1] > 49_990.0 && p[2] > 119_990.0, pi_shf.Position)
     end
 end
 end

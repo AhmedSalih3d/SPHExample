@@ -99,7 +99,8 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
                             DV <: AbstractVector{T},
                             VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}},
                             AV <: AbstractVector{SVector{D, T}},
-                            AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
+                            AR <: Union{Nothing, CuVector{AccRate{D, T}}},
+                            CID <: AbstractVector{Int32}}
     Position::PV
     Pos4::P4
     Velocity::VV
@@ -112,7 +113,7 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
     GhostNormals::CuVector{SVector{D, T}}
     Acceleration::AV
     AccRate::AR
-    CellID::CuVector{Int32}
+    CellID::CID
     GhostIndex::CuVector{Int32}
     BoundarySlot::Union{Nothing, CuVector{Int32}}
 
@@ -125,7 +126,7 @@ end
 
 function GPUParticles{D, T, TP, S}(Position::PV, Pos4::P4, Velocity::VV, Density::DV, VelRho::VR,
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
-                                  GhostPoints, GhostNormals, Acceleration::AV, AccRate::AR, CellID,
+                                  GhostPoints, GhostNormals, Acceleration::AV, AccRate::AR, CellID::CID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
                                   scratch::S,
                                   origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
@@ -135,8 +136,9 @@ function GPUParticles{D, T, TP, S}(Position::PV, Pos4::P4, Velocity::VV, Density
                                                      DV <: AbstractVector{T},
                                                      VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}},
                                                      AV <: AbstractVector{SVector{D, T}},
-                                                     AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
-    return GPUParticles{D, T, TP, S, I, G, PV, P4, VV, DV, VR, AV, AR}(Position, Pos4, Velocity, Density, VelRho,
+                                                     AR <: Union{Nothing, CuVector{AccRate{D, T}}},
+                                                     CID <: AbstractVector{Int32}}
+    return GPUParticles{D, T, TP, S, I, G, PV, P4, VV, DV, VR, AV, AR, CID}(Position, Pos4, Velocity, Density, VelRho,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, AccRate, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
@@ -188,6 +190,8 @@ end
 @inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
 @inline has_canonical_vel_rho_p(gpu::GPUParticles) = gpu.VelRho isa CuVector{VelRhoP{2, Float32}}
 @inline has_canonical_acc_rate(gpu::GPUParticles) = gpu.AccRate !== nothing
+@inline cell_id_multi_cells_alias(cid::CuVector{Int32}) = cid
+@inline cell_id_multi_cells_alias(cid::CuPosCellIDView) = reinterpret(Int32, parent(cid))
 
 canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackPosition && D == 3 && position_float_type(meta) === Float32 && meta.VariableResolution === nothing &&
@@ -204,7 +208,7 @@ canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 function compute_position_origin(positions::AbstractVector{SVector{D, TP}}) where {D, TP}
     isempty(positions) && return zero(SVector{D, Float64})
@@ -349,11 +353,16 @@ sorting copies. The metadata form enables it with `GPUCompactBuffers`.
 """
 function upload_particles(@nospecialize(SimParticles::StructArray);
                           @nospecialize(position_type = eltype(eltype(SimParticles.Position))),
-                          compact_metadata::Bool = false, kernel_output::Bool = true,
+                          compact_metadata::Bool = false,
+                          compact_ids::Bool = compact_metadata,
+                          compact_group_markers::Bool = compact_metadata,
+                          kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
+                          reconstruct_density::Bool = false,
                           boundary_only::Bool = false, pack_vel_rho::Bool = false,
                           pack_vel_rho_p::Bool = false,
                           pack_position::Bool = false,
+                          pack_cell_id::Bool = false,
                           @nospecialize(origin = nothing))
     TP = position_type::DataType
     D = length(eltype(SimParticles.Position))
@@ -406,14 +415,14 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         Velocity = CuArray(SimParticles.Velocity)
         Density = CuArray(SimParticles.Density)
         scratch_velocity = CuVector{SVector{D, T}}(undef, n)
-        scratch_density = CuVector{T}(undef, n)
+        scratch_density = CuVector{T}(undef, reconstruct_density ? 0 : n)
         acc_rate_dev = nothing
         acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
         Acceleration = CuArray(SimParticles.Acceleration)
         scratch_acceleration = CuVector{SVector{D, T}}(undef, reconstruct_fields ? 0 : n)
     end
-    I = compact_metadata ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
-    G = compact_metadata ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
+    I = compact_ids ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
+    G = compact_group_markers ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
     has_host_ghosts = hasproperty(SimParticles, :GhostPoints) && hasproperty(SimParticles, :GhostNormals)
     owners = ghost_data && has_host_ghosts ? findall(!iszero, SimParticles.GhostPoints) : Int[]
     GhostIndex = CuArray(Int32.(owners))
@@ -454,6 +463,14 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         AccRate       = acc_rate_scratch,
     )
 
+    cell_id = if pack_cell_id && TP !== T
+        pos_cells = CuVector{PosCell{D, T}}(undef, n)
+        fill!(pos_cells, zero(PosCell{D, T}))
+        PosCellIDView(pos_cells)
+    else
+        CUDA.zeros(Int32, n)
+    end
+
     return GPUParticles{D, T, TP, typeof(scratch)}(
         Position,
         pos4_dev,
@@ -467,7 +484,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         GhostNormals,
         Acceleration,
         acc_rate_dev,
-        CUDA.zeros(Int32, n),
+        cell_id,
         GhostIndex,
         BoundarySlot,
         kernel_output ? (hasproperty(SimParticles, :Kernel) ? CuArray(SimParticles.Kernel) : CUDA.zeros(T, n)) :
@@ -486,11 +503,16 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
                           @nospecialize(origin = nothing))
     D, T, S, K, B = typeof(meta).parameters[1:5]
     compact = meta.GPUCompactBuffers
+    is_isph = meta.TimeSteppingMode isa ISPHTimeStepping
     pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
-        ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
-        pack_vel_rho, pack_vel_rho_p, pack_position, origin = pos_origin)
+        ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact,
+        reconstruct_density = is_isph,
+        boundary_only = compact,
+        pack_vel_rho, pack_vel_rho_p, pack_position,
+        pack_cell_id = compact && position_float_type(meta) !== T && !is_isph,
+        origin = pos_origin)
 end
 
 # Host copy of a device vector; converted element-wise when the host element
@@ -744,6 +766,8 @@ function copy_async!(dst::Vector{T}, src::CuVector{T}) where {T}
     GC.@preserve dst src unsafe_copyto!(pointer(dst), pointer(src), length(src); async = true)
     return dst
 end
+
+copy_async!(dst::Vector{Int32}, src::CuPosCellIDView) = copyto!(dst, src)
 
 @inline function _copy_async_raw!(dst::Ptr{UInt8}, src::CuVector{T}, nbytes::Int) where {T}
     nbytes == length(src) * sizeof(T) || throw(DimensionMismatch("host buffer of $nbytes bytes for $(length(src) * sizeof(T)) bytes"))
@@ -1219,8 +1243,8 @@ metadata constructor to resolve the short-period query fallback before allocatio
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
     updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
-    rk4::Bool
-    reuse_predictors::Bool; share_pos_cells::Bool
+    rk4::Bool; isph::Bool
+    reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
     acc_rate::Any; cache_interaction_fields::Bool
     fuse_predictor::Bool; fuse_corrector::Bool; fused_corrector_blocks::Int
@@ -1237,8 +1261,10 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
                               rk4::Bool = false,
+                              isph::Bool = false,
                               reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
+                              pos_cells = nothing,
                               pack_vel_rho::Bool = false,
                               pack_vel_rho_p::Bool = false,
                               pack_position::Bool = false,
@@ -1260,8 +1286,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
-    cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4
-    cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells
+    cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
+    cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
     cfg.pack_vel_rho = pack_vel_rho; cfg.pack_vel_rho_p = pack_vel_rho_p; cfg.pack_position = pack_position
     cfg.acc_rate = acc_rate; cfg.cache_interaction_fields = cache_interaction_fields
     cfg.fuse_predictor = fuse_predictor; cfg.fuse_corrector = fuse_corrector
@@ -1278,8 +1304,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4,
-       reuse_predictors, share_pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
+    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4, isph,
+       reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
        cache_periodic_queries, periodic_images, image_reach, image_x_reach,
@@ -1292,8 +1318,14 @@ end
         throw(ArgumentError("Fused predictors require nonperiodic or periodic-image ordinary stepping support"))
     !fuse_corrector || ((!periodic || periodic_images) && !dual_time_stepping && !symmetric_interactions) ||
         throw(ArgumentError("Fused correctors require nonperiodic or periodic-image ordinary gather support"))
-    pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
-    pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
+    pc = if TP === T || isph
+        nothing
+    elseif pos_cells !== nothing
+        pos_cells::CuVector{PosCell{D, T}}
+    else
+        CuVector{PosCell{D, T}}(undef, n)
+    end
+    pcₙ⁺ = (TP === T || isph) ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
     use_vrp = !use_vr && pack_vel_rho_p && D == 2 && T === Float32 && !dual_time_stepping && !updated_mdbc && !periodic
     use_any_vr = use_vr || use_vrp
@@ -1304,7 +1336,7 @@ end
         posₙ⁺ = Pos4PosView(pos4ₙ⁺)
     else
         pos4ₙ⁺ = nothing
-        posₙ⁺ = CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n)
+        posₙ⁺ = CUDA.zeros(SVector{D, TP}, (reuse_predictors || isph) ? 0 : n)
     end
     # Canonical VelRho4 / VelRhoP lives on GPUParticles (accepted) and either
     # gpu.scratch.VelRho (when ReusePredictors = true) or VelRhoₙ⁺ here (when
@@ -1320,8 +1352,8 @@ end
         rhoₙ⁺ = VelRhoRhoView(vrₙ⁺)
     else
         vrₙ⁺ = nothing
-        velₙ⁺ = CUDA.zeros(SVector{D, T}, reuse_predictors ? 0 : n)
-        rhoₙ⁺ = CUDA.zeros(T, (use_any_vr && reuse_predictors) ? 0 : n)
+        velₙ⁺ = CUDA.zeros(SVector{D, T}, (reuse_predictors || isph) ? 0 : n)
+        rhoₙ⁺ = CUDA.zeros(T, ((use_any_vr && reuse_predictors) || isph) ? 0 : n)
     end
     boundary_slots === nothing || length(boundary_slots) == n ||
         throw(DimensionMismatch("boundary slot map must have one entry per particle"))
@@ -1345,7 +1377,7 @@ end
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
     fused_partials = fuse_corrector ? CUDA.zeros(SVector{4, T}, max(1, Int(fused_corrector_blocks))) : nothing
-    rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
+    rate_buf = isph ? CUDA.zeros(T, 0) : (acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate))
     shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
     shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector || rk4)) ? CUDA.zeros(SVector{D, T}, n) : nothing
     density_grad = antuono_diffusion ? CUDA.zeros(SVector{D, T}, n) : nothing
@@ -1406,14 +1438,16 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         lanes = meta.GPULanesPerParticle <= 0 ? choose_lanes(length(gpu), Val(D)) : meta.GPULanesPerParticle
         cld(length(gpu) * lanes, meta.GPUInteractionThreads) + (partitioned_images ? 1 : 0)
     end
+    isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
-        shifting_metric = !meta.GPUCompactBuffers,
-        consistent_shifting = S <: ConsistentShifting,
+        shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
+        shifting_metric = !isph && !meta.GPUCompactBuffers,
+        consistent_shifting = !isph && S <: ConsistentShifting,
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
-        cache_interaction_fields = meta.GPUCacheInteractionFields,
+        isph,
+        cache_interaction_fields = !isph && meta.GPUCacheInteractionFields,
         fuse_predictor,
         fuse_corrector,
         fused_corrector_blocks = fc_blocks,
@@ -1422,15 +1456,16 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         pack_vel_rho_p = pack_vel_rho_p && meta.VariableResolution === nothing,
         pack_position = pack_position && meta.VariableResolution === nothing,
         acc_rate = gpu.AccRate,
-        periodic = meta.Periodicity !== nothing,
+        periodic = !isph && meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
-        pairwise_timestep = !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
+        pairwise_timestep = !isph && !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         cache_periodic_queries = meta.TimeSteppingMode isa DualSPHysicsSymplectic && meta.TimeSteppingMode.cache_periodic_queries,
         periodic_images = periodic_images_enabled(meta,kernel),
         image_reach = meta.GPUCellSubdivision, image_x_reach = meta.GPUXCellSubdivision,
         image_max_cells = meta.GPUMaxCells, image_deterministic = meta.GPUDeterministicSort,
         partitioned_images, image_factor = periodic_image_factor(meta.Periodicity),
         reuse_predictors = meta.GPUCompactBuffers, share_pos_cells = meta.GPUCompactBuffers,
+        pos_cells = gpu.CellID isa CuPosCellIDView{D, T} ? parent(gpu.CellID) : nothing,
         boundary_slots = gpu.BoundarySlot,
         boundary_count = gpu.BoundarySlot === nothing ? length(gpu) : length(gpu.GhostIndex))
 end
@@ -1482,21 +1517,23 @@ end
 
 function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaData); @nospecialize(kernel = nothing), antuono_diffusion::Bool = false) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
+    isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(n; position_type = position_float_type(meta),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
-        shifting_metric = !meta.GPUCompactBuffers,
-        consistent_shifting = S <: ConsistentShifting,
+        shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
+        shifting_metric = !isph && !meta.GPUCompactBuffers,
+        consistent_shifting = !isph && S <: ConsistentShifting,
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
+        isph,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
         pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         pack_position = meta.GPUPackPosition && meta.VariableResolution === nothing,
-        cache_interaction_fields = meta.GPUCacheInteractionFields,
-        periodic = meta.Periodicity !== nothing,
+        cache_interaction_fields = !isph && meta.GPUCacheInteractionFields,
+        periodic = !isph && meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
-        pairwise_timestep = !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
+        pairwise_timestep = !isph && !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         cache_periodic_queries = meta.TimeSteppingMode isa DualSPHysicsSymplectic && meta.TimeSteppingMode.cache_periodic_queries,
         periodic_images = periodic_images_enabled(meta,kernel),
         image_reach = meta.GPUCellSubdivision, image_x_reach = meta.GPUXCellSubdivision,
@@ -1696,6 +1733,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
+    reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
     canonical_pos4 = has_canonical_pos4(gpu)
     canonical_vr = has_canonical_vel_rho(gpu)
     canonical_ar = has_canonical_acc_rate(gpu) && !reconstruct
@@ -1718,7 +1756,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     gpu.scratch = (
         Position = gpu.Position,
         Pos4 = canonical_pos4 ? gpu.Pos4 : s.Pos4,
-        Velocity = gpu.Velocity, Density = gpu.Density,
+        Velocity = gpu.Velocity, Density = reconstruct_density ? s.Density : gpu.Density,
         VelRho = canonical_vr ? gpu.VelRho : s.VelRho,
         ID = gpu.ID, Type = gpu.Type,
         GroupMarker = gpu.GroupMarker,
@@ -1733,7 +1771,15 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         gpu.Pos4 = s.Pos4
     end
     gpu.Velocity      = s.Velocity
-    gpu.Density       = s.Density
+    if reconstruct_density
+        n_rho = Int32(length(gpu))
+        tmp_rho = view(reinterpret(eltype(gpu.Density), gpu.scratch.Velocity), 1:Int(n_rho))
+        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_rho, ELEMENTWISE_THREADS) gather_kernel!(
+            cl.Perm, (gpu.Density,), (tmp_rho,), n_rho)
+        copyto!(gpu.Density, tmp_rho)
+    else
+        gpu.Density = s.Density
+    end
     if canonical_vr
         gpu.VelRho = s.VelRho
     end
@@ -3504,7 +3550,7 @@ end
 function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::SPHViscosity, SimKernel,
                         SimMetaData::SimulationMetaData{Dimensions, FloatType},
                         SimConstants, gpu::GPUParticles{Dimensions, FloatType},
-                        cl::CellListWorkspace, sup::GPUSupportArrays, red::ReductionWorkspace,
+                        cl::CellListWorkspace, sup::GPUSupportArrays, red::Union{ReductionWorkspace, Nothing},
                         motion, state::StepState{FloatType};
                         floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing, logger = nothing, diagnostics = nothing,
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
@@ -3733,6 +3779,14 @@ function _advance_output_interval!(
                         use_symmetric, timed, generation, image_generation)
             end
         elseif stop == STOP_PERIODIC_IMAGES
+            imgs = ctx.sup.PeriodicImages
+            if imgs !== nothing && Array(imgs.invalid)[1] == Int32(2)
+                needed = Int(Array(imgs.count)[1])
+                ensure_periodic_image_capacity!(imgs, needed)
+                image_generation = imgs.cl.generation
+                CUDA.@allowscalar state.i[I_STOP] = STOP_NONE
+                continue
+            end
             throw(ArgumentError("An active periodic force source became nonfinite or left its grid; inspect particle motion and domain bounds"))
         elseif stop == STOP_OUTPUT || GPUStepState.output_time_reached(cur_time, t_out, clip_to_output)
             break
@@ -3788,7 +3842,9 @@ end
             SimMetaData, SimConstants, gpu, cl, sup, rotation, state, damping; sample_deadline)
     end
     if SimMetaData.TimeSteppingMode isa ISPHTimeStepping
-        st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity) : isph_state
+        scheme = SimMetaData.TimeSteppingMode
+        do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
+        st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity; shifting = do_shift) : isph_state
         return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
             gpu, cl, sup, motion, rotation, floating, external_forces, damping,
             state, st; open_boundary, logger, diagnostics, sample_deadline)
@@ -4867,7 +4923,7 @@ end
     @timeit HourGlass "00a Upload To GPU" begin
         gpu_origin = use_origin_shift ? compute_position_origin(SimParticles.Position) : zero(SVector{Dimensions, Float64})
         gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin)
-        red    = ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
+        red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
         divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
         diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
             nothing
@@ -4909,7 +4965,8 @@ end
                      fixed_grid = SimMetaData.GPUFixedGrid, expansion = SimMetaData.GPUGridExpansion,
                      periodicity = device_periodicity,
                      deterministic = SimMetaData.GPUDeterministicSort,
-                     partitioned, sparse)
+                     partitioned, sparse,
+                     multi_cells = cell_id_multi_cells_alias(gpu.CellID))
         if partitioned
             cl.n_fluid = count(==(Fluid), SimParticles.Type)
         end
@@ -5029,11 +5086,11 @@ end
         CUDA.synchronize()
     end
 
-    pair_signal = simulation_pair_signal(sup.PairSignal, NumberOfPoints, state.configuration.effective, red.nblocks;
+    pair_signal = simulation_pair_signal(sup.PairSignal, NumberOfPoints, state.configuration.effective, red === nothing ? 0 : red.nblocks;
         dynamic_partition = open_boundary !== nothing)
     occ_ws = SimMetaData.ExportGridCells ? OccupiedCellsWorkspace(NumberOfPoints) : nothing
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning, red === nothing ? nothing : red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
 
     initial_floating = has_floating ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]
@@ -5128,7 +5185,8 @@ end
     os.live_viewer = SimLiveViewer
     isph_state = if SimTimeStepping isa ISPHTimeStepping
         allocate_isph_state(gpu, SimViscosity;
-            initial_pressure = hasproperty(SimParticles, :Pressure) ? SimParticles.Pressure : nothing)
+            initial_pressure = hasproperty(SimParticles, :Pressure) ? SimParticles.Pressure : nothing,
+            shifting = SimTimeStepping.shifting_strength > 0.0 && SimTimeStepping.max_shift_fraction > 0.0)
     else
         nothing
     end

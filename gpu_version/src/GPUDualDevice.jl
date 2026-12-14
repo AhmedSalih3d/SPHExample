@@ -417,15 +417,15 @@ struct HaloStateRecord{D, T, TP}
     rho::T
 end
 
-struct HaloBoundaryState{D, T}
+struct HaloBoundaryState{D, T, CO}
     rho::T
     velocity::SVector{D, T}
     tangent_velocity::SVector{D, T}
-    contact_offset::SVector{D, T}
+    contact_offset::CO
     active::UInt8
 end
 
-struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned}
+struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned, GP, GN, SV}
     pos::SVector{D, TP}
     vel::SVector{D, T}
     rho::T
@@ -434,9 +434,9 @@ struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned}
     id::I
     ptype::ParticleType
     group::G
-    ghost_point::SVector{D, TP}
-    ghost_normal::SVector{D, T}
-    shift_vel::SVector{D, T}
+    ghost_point::GP
+    ghost_normal::GN
+    shift_vel::SV
 end
 
 #---------------------------------------------------------------
@@ -583,13 +583,13 @@ function dual_unpack_wall_rho_kernel!(Density, Velocity, vel_rho, InvDensity, Pr
     return nothing
 end
 
-function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{D, T}},
+function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{D, T, CO}},
                                           Density, vel_rho, BoundarySlot, bdata,
-                                          indices, n::Int32, step = nothing) where {D, T}
+                                          indices, n::Int32, step = nothing) where {D, T, CO}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
-    has_contact = hasproperty(bdata, :contact_offsets)
+    has_contact = CO !== Nothing && hasproperty(bdata, :contact_offsets)
     @inbounds begin
         s = indices[idx]
         bs = BoundarySlot === nothing ? s : BoundarySlot[s]
@@ -597,8 +597,8 @@ function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{
         act = UInt8(bdata.active[bs] ? 1 : 0)
         vel = bdata.velocity[bs]
         tvel = bdata.tangent_velocity[bs]
-        coff = has_contact ? bdata.contact_offsets[bs] : zero(SVector{D, T})
-        dst[idx] = HaloBoundaryState{D, T}(ρ, vel, tvel, coff, act)
+        coff = CO === Nothing ? nothing : (has_contact ? bdata.contact_offsets[bs] : zero(SVector{D, T}))
+        dst[idx] = HaloBoundaryState{D, T, CO}(ρ, vel, tvel, coff, act)
     end
     return nothing
 end
@@ -606,8 +606,8 @@ end
 function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensity, Pressure,
                                             ParticleType, BoundarySlot, bdata,
                                             SimConstants, boundary_mode,
-                                            src::CuDeviceVector{HaloBoundaryState{D, T}},
-                                            indices, n::Int32, step = nothing) where {D, T}
+                                            src::CuDeviceVector{HaloBoundaryState{D, T, CO}},
+                                            indices, n::Int32, step = nothing) where {D, T, CO}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -639,7 +639,7 @@ function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensi
         bdata.active[bs] = st.active != UInt8(0)
         bdata.velocity[bs] = st.velocity
         bdata.tangent_velocity[bs] = st.tangent_velocity
-        if has_contact
+        if has_contact && st.contact_offset !== nothing
             bdata.contact_offsets[bs] = st.contact_offset
         end
     end
@@ -678,15 +678,15 @@ function dual_scatter_migrate_kernel!(stay_slots, mig_slots,
     return nothing
 end
 
-function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, TP, I, G}},
+function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
                                    Position, Velocity, Density, vel_rho,
                                    Acceleration, dρdtI, ID, ParticleType, GroupMarker,
                                    GhostPoints, GhostNormals, BoundarySlot, ShiftVelocity,
-                                   slots, n::Int32) where {D, T, TP, I, G}
+                                   slots, n::Int32) where {D, T, TP, I, G, GP, GN, SV}
     idx = thread_index()
     idx > n && return nothing
-    has_ghosts = !isempty(GhostPoints)
-    has_sv = ShiftVelocity !== nothing
+    has_ghosts = GP !== Nothing && !isempty(GhostPoints)
+    has_sv = SV !== Nothing && ShiftVelocity !== nothing
     @inbounds begin
         s = slots[idx]
         x = load_vec(Position, s)
@@ -701,8 +701,8 @@ function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, 
         pid = ID[s]
         pt = ParticleType[s]
         grp = GroupMarker[s]
-        gp = zero(SVector{D, TP})
-        gn = zero(SVector{D, T})
+        gp = GP === Nothing ? nothing : zero(SVector{D, TP})
+        gn = GN === Nothing ? nothing : zero(SVector{D, T})
         if has_ghosts
             gslot = BoundarySlot === nothing ? s : BoundarySlot[s]
             if gslot != Int32(0)
@@ -710,16 +710,17 @@ function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, 
                 gn = GhostNormals[gslot]
             end
         end
-        sv = has_sv ? ShiftVelocity[s] : zero(SVector{D, T})
-        dst[idx] = DualParticleRecord{D, T, TP, I, G}(x, v, ρ, acc, rate, pid, pt, grp, gp, gn, sv)
+        sv = SV === Nothing ? nothing : (has_sv ? ShiftVelocity[s] : zero(SVector{D, T}))
+        dst[idx] = DualParticleRecord{D, T, TP, I, G, GP, GN, SV}(x, v, ρ, acc, rate, pid, pt, grp, gp, gn, sv)
     end
     return nothing
 end
 
 # Compute maximum distance any owned wall ghost point extends past `cut` toward the peer side.
 function dual_ghost_reach_kernel!(max_bits::CuDeviceVector{UInt32},
-                                  owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G}},
-                                  cut::Float64, axis::Int32, is_left::Bool, n::Int32) where {D, T, TP, I, G}
+                                  owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
+                                  cut::Float64, axis::Int32, is_left::Bool, n::Int32) where {D, T, TP, I, G, GP, GN, SV}
+    GP === Nothing && return nothing
     idx = thread_index()
     idx > n && return nothing
     @inbounds begin
@@ -738,9 +739,9 @@ end
 
 # Deterministically flag & pack owned particles within `reach_dist` of `cut` for export to peer GPU.
 function dual_flag_halo_kernel!(flags::CuDeviceVector{Int32},
-                                owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G}},
+                                owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
                                 cut::TP, reach_dist::TP, axis::Int32, is_left::Bool,
-                                n_owned::Int32) where {D, T, TP, I, G}
+                                n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV}
     idx = thread_index()
     idx > n_owned && return nothing
     @inbounds begin
@@ -751,12 +752,12 @@ function dual_flag_halo_kernel!(flags::CuDeviceVector{Int32},
     return nothing
 end
 
-function dual_scatter_halo_kernel!(send_buf::CuDeviceVector{DualParticleRecord{D, T, TP, I, G}},
+function dual_scatter_halo_kernel!(send_buf::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
                                    send_tags::CuDeviceVector{Int32},
                                    flags::CuDeviceVector{Int32},
                                    scan_inclusive::CuDeviceVector{Int32},
-                                   owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G}},
-                                   n_owned::Int32) where {D, T, TP, I, G}
+                                   owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
+                                   n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV}
     idx = thread_index()
     idx > n_owned && return nothing
     @inbounds if flags[idx] != Int32(0)
@@ -782,14 +783,14 @@ function dual_count_ghosts_kernel!(counts::CuDeviceVector{Int32},
     if idx <= n_owned
         @inbounds begin
             rec = owned_records[idx]
-            if is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
+            if rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
                 CUDA.atomic_add!(pointer(counts, 1), Int32(1))
             end
         end
     elseif idx <= n_owned + n_halo
         @inbounds begin
             rec = halo_records[idx - n_owned]
-            if is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
+            if rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
                 CUDA.atomic_add!(pointer(counts, 2), Int32(1))
             end
         end
@@ -829,11 +830,11 @@ function dual_unpack_records_to_gpu_kernel!(Position, Velocity, Density, vel_rho
         ID[idx] = rec.id
         ParticleType[idx] = rec.ptype
         GroupMarker[idx] = rec.group
-        if has_sv
+        if has_sv && rec.shift_vel !== nothing
             ShiftVelocity[idx] = rec.shift_vel
         end
         slot_tag[idx] = is_owned ? send_tags[idx] : -(idx - n_owned)
-        if use_mdbc
+        if use_mdbc && rec.ghost_point !== nothing
             has_g = is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
             if compact_ghosts
                 if has_g
@@ -1300,7 +1301,7 @@ function _count_captured_graphs(g::Union{Nothing, DualStepGraphs})
     return c
 end
 
-mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned}
+mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     rank::Int
     dev::CuDevice
     ctx::CuContext
@@ -1359,15 +1360,15 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned}
     recv_state_buf::CuVector{HaloStateRecord{D, T, TP}}
     send_wall_rho::CuVector{T}
     recv_wall_rho::CuVector{T}
-    send_bstate_buf::CuVector{HaloBoundaryState{D, T}}
-    recv_bstate_buf::CuVector{HaloBoundaryState{D, T}}
+    send_bstate_buf::CuVector{B}
+    recv_bstate_buf::CuVector{B}
     send_vec_buf::CuVector{SVector{D, T}}
     recv_vec_buf::CuVector{SVector{D, T}}
-    owned_stage::CuVector{DualParticleRecord{D, T, TP, I, G}}
-    mig_send_buf::CuVector{DualParticleRecord{D, T, TP, I, G}}
-    mig_recv_buf::CuVector{DualParticleRecord{D, T, TP, I, G}}
-    halo_send_buf::CuVector{DualParticleRecord{D, T, TP, I, G}}
-    halo_recv_buf::CuVector{DualParticleRecord{D, T, TP, I, G}}
+    owned_stage::CuVector{R}
+    mig_send_buf::CuVector{R}
+    mig_recv_buf::CuVector{R}
+    halo_send_buf::CuVector{R}
+    halo_recv_buf::CuVector{R}
     stay_slots::CuVector{Int32}
     mig_slots::CuVector{Int32}
     send_tags::CuVector{Int32}
@@ -1381,9 +1382,9 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned}
     # Portable pinned host staging for :host_staged transfer mode (owned by sender rank)
     host_state_stage::PortableHostBuffer{HaloStateRecord{D, T, TP}}
     host_wall_rho_stage::PortableHostBuffer{T}
-    host_bstate_stage::PortableHostBuffer{HaloBoundaryState{D, T}}
+    host_bstate_stage::PortableHostBuffer{B}
     host_vec_stage::PortableHostBuffer{SVector{D, T}}
-    host_rec_stage::PortableHostBuffer{DualParticleRecord{D, T, TP, I, G}}
+    host_rec_stage::PortableHostBuffer{R}
     # Dynamic rebalancing histogram buffer
     hist_dev::CuVector{Int32}
     # Output gather scratch on device
@@ -4091,7 +4092,12 @@ function SPHCellList.run_dual_gpu(;
     )
 
     # Partition initial host particles by `cut_dev` into Rank 1 (`x[axis] < cut_dev`) and Rank 2 (`x[axis] >= cut_dev`).
-    RecT = DualParticleRecord{Dimensions, FloatType, PositionType, id_type, grp_type}
+    GPType = UseMDBC ? SVector{Dimensions, PositionType} : Nothing
+    GNType = UseMDBC ? SVector{Dimensions, FloatType} : Nothing
+    SVType = consistent_shift ? SVector{Dimensions, FloatType} : Nothing
+    COType = no_penetration ? SVector{Dimensions, FloatType} : Nothing
+    RecT = DualParticleRecord{Dimensions, FloatType, PositionType, id_type, grp_type, GPType, GNType, SVType}
+    BStateT = HaloBoundaryState{Dimensions, FloatType, COType}
     recs1 = RecT[]
     recs2 = RecT[]
     sizehint!(recs1, cld(NumberOfPoints, 2) + 64)
@@ -4107,14 +4113,17 @@ function SPHCellList.run_dual_gpu(;
         pid = id_type(SimParticles.ID[i])
         pt = SimParticles.Type[i]
         grp = grp_type(SimParticles.GroupMarker[i])
-        gp = if UseMDBC && has_host_gp && !iszero(SimParticles.GhostPoints[i])
+        gp = if !UseMDBC
+            nothing
+        elseif has_host_gp && !iszero(SimParticles.GhostPoints[i])
             SVector{Dimensions, PositionType}(SVector{Dimensions, Float64}(SimParticles.GhostPoints[i]) - origin)
         else
             zero(SVector{Dimensions, PositionType})
         end
-        gn = UseMDBC && has_host_gn ? SVector{Dimensions, FloatType}(SimParticles.GhostNormals[i]) : zero(SVector{Dimensions, FloatType})
+        gn = !UseMDBC ? nothing : (has_host_gn ? SVector{Dimensions, FloatType}(SimParticles.GhostNormals[i]) : zero(SVector{Dimensions, FloatType}))
+        sv = consistent_shift ? zero(SVector{Dimensions, FloatType}) : nothing
         init_drho_or_p = (is_isph && hasproperty(SimParticles, :Pressure)) ? FloatType(SimParticles.Pressure[i]) : zero(FloatType)
-        rec = RecT(x_dev, v, ρ, a, init_drho_or_p, pid, pt, grp, gp, gn, zero(SVector{Dimensions, FloatType}))
+        rec = RecT(x_dev, v, ρ, a, init_drho_or_p, pid, pt, grp, gp, gn, sv)
         if x_dev[split_axis] < cut_tp
             push!(recs1, rec)
         else
@@ -4150,12 +4159,16 @@ function SPHCellList.run_dual_gpu(;
         end
 
         init_counts = (length(recs1), length(recs2))
+        init_ghosts = UseMDBC ? (
+            count(r -> !iszero(r.ghost_point), recs1),
+            count(r -> !iszero(r.ghost_point), recs2),
+        ) : (0, 0)
         ntuple(2) do r_idx
             dev = dev_info.devs[r_idx]
             ctx = dev_info.ctxs[r_idx]
             CUDA.device!(dev) do
                 est_n = max(64, ceil(Int, SimDualGPU.capacity_headroom * init_counts[r_idx]) + 512)
-                est_g = UseMDBC ? max(32, ceil(Int, 0.5 * est_n)) : 0
+                est_g = UseMDBC ? max(32, ceil(Int, SimDualGPU.capacity_headroom * init_ghosts[r_idx]) + 64) : 0
                 backing = _allocate_rank_backing(Val(Dimensions), FloatType, PositionType, id_type, grp_type,
                     est_n, est_g; alloc_opts...)
                 cl = CellListWorkspace{Dimensions, PositionType}(est_n;
@@ -4169,7 +4182,7 @@ function SPHCellList.run_dual_gpu(;
                 cstream, kstream = streams[r_idx]
                 ev_pr, ev_sd, ev_hr, ev_ud, ev_sr, ev_ss = rank_events[r_idx]
                 ev_hbf, ev_sf = peer_free_evs[r_idx]
-                DualRankState{Dimensions, FloatType, PositionType, id_type, grp_type}(
+                DualRankState{Dimensions, FloatType, PositionType, id_type, grp_type, RecT, BStateT}(
                     r_idx, dev, ctx, cstream, kstream,
                     ev_pr, ev_sd, ev_hr, ev_ud, ev_sr, ev_ss, ev_hbf, ev_sf,
                     backing, nothing, nothing, cl, red, ps, mot, ext, device_damping,
@@ -4185,8 +4198,8 @@ function SPHCellList.run_dual_gpu(;
                     CuVector{HaloStateRecord{Dimensions, FloatType, PositionType}}(undef, 1),
                     CuVector{HaloStateRecord{Dimensions, FloatType, PositionType}}(undef, 1),
                     CuVector{FloatType}(undef, 1), CuVector{FloatType}(undef, 1),
-                    CuVector{HaloBoundaryState{Dimensions, FloatType}}(undef, 1),
-                    CuVector{HaloBoundaryState{Dimensions, FloatType}}(undef, 1),
+                    CuVector{BStateT}(undef, 1),
+                    CuVector{BStateT}(undef, 1),
                     CuVector{SVector{Dimensions, FloatType}}(undef, 1),
                     CuVector{SVector{Dimensions, FloatType}}(undef, 1),
                     CuVector{RecT}(undef, 1),
@@ -4198,7 +4211,7 @@ function SPHCellList.run_dual_gpu(;
                     CUDA.zeros(FloatType, 5), PortableHostBuffer{FloatType}(5),
                     PortableHostBuffer{HaloStateRecord{Dimensions, FloatType, PositionType}}(0),
                     PortableHostBuffer{FloatType}(0),
-                    PortableHostBuffer{HaloBoundaryState{Dimensions, FloatType}}(0),
+                    PortableHostBuffer{BStateT}(0),
                     PortableHostBuffer{SVector{Dimensions, FloatType}}(0),
                     PortableHostBuffer{RecT}(0),
                     CuVector{Int32}(undef, 1),
@@ -4378,7 +4391,7 @@ function SPHCellList.run_dual_gpu(;
 
     # Exact per-step halo byte accounting helper for multi-step batches.
     rec_state_bytes = sizeof(HaloStateRecord{Dimensions, FloatType, PositionType})
-    wall_rec_bytes = cloned_boundary ? sizeof(HaloBoundaryState{Dimensions, FloatType}) : sizeof(FloatType)
+    wall_rec_bytes = cloned_boundary ? sizeof(BStateT) : sizeof(FloatType)
     vec_rec_bytes = sizeof(SVector{Dimensions, FloatType})
     function _record_batch_halo_telemetry!(n_steps::Int, skipped_first_accepted::Bool)
         n_steps <= 0 && return nothing
