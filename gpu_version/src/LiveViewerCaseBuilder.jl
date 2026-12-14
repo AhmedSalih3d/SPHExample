@@ -2547,7 +2547,8 @@ function _check_sweep_values(key, path, current, values)
     end
 end
 
-function _sweep_plan(spec, sweep; root = SWEEP_ROOT)
+function _sweep_axis(spec, sweep)
+    sweep isa AbstractDict || throw(ArgumentError("Invalid parameter row"))
     key = get(sweep, "parameter", "")
     values = get(sweep, "values", nothing)
     values isa AbstractVector && length(values) >= 2 || throw(ArgumentError("Enter at least two values"))
@@ -2562,21 +2563,49 @@ function _sweep_plan(spec, sweep; root = SWEEP_ROOT)
     full_key in ("viscosity.alpha", "viscosity.boundaryFactor") && model != "ArtificialViscosity" && throw(ArgumentError("Select ArtificialViscosity under Physics"))
     full_key == "viscosity.nu0" && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for ν₀"))
     full_key in ("viscosity.smagorinsky", "viscosity.blin") && model != "LaminarSPS" && throw(ArgumentError("Select LaminarSPS under Physics"))
+    return (; key, full_key, path, values)
+end
+
+function _sweep_plan(spec, sweep; root = SWEEP_ROOT)
+    rows = get(sweep, "parameters", [sweep])
+    rows isa AbstractVector && !isempty(rows) || throw(ArgumentError("Select at least one parameter"))
+    axes = [_sweep_axis(spec, row) for row in rows]
+    fields = [axis.full_key for axis in axes]
+    allunique(fields) || throw(ArgumentError("Select each parameter only once"))
+    count = 1
+    for axis in axes
+        count = Base.checked_mul(count, length(axis.values))
+    end
     name = _sanitize_ident(_get_str(spec, "simulationName", "Case"), "Case")
     all_gpus = _get_bool(sweep, "allGPUs", false)
-    all_gpus && (full_key == "gpu.dualGPU" || _get_bool(get(spec, "gpu", Dict()), "dualGPU", false)) &&
+    all_gpus && ("gpu.dualGPU" in fields || _get_bool(get(spec, "gpu", Dict()), "dualGPU", false)) &&
         throw(ArgumentError("Disable Dual-GPU under GPU to distribute separate runs across devices."))
     cuda = _sph_root().CUDA
     devices = all_gpus && cuda.functional() ? collect(cuda.devices()) : []
     all_gpus && isempty(devices) && throw(ArgumentError("No visible CUDA devices"))
-    dir = mktempdir(mkpath(root); prefix = "sweep-$(name)-$(_sanitize_ident(key, "field"))-", cleanup = false)
-    return (; key, path, values, name, dir, devices)
+    tag = length(axes) == 1 ? _sanitize_ident(first(axes).key, "field") : "$(count)runs"
+    dir = mktempdir(mkpath(root); prefix = "sweep-$(name)-$(tag)-", cleanup = false)
+    return (; axes, count, name, dir, devices)
+end
+
+# Decode one combination on demand, with the last parameter varying fastest.
+function _sweep_values(plan, i)
+    ordinal = i - 1
+    values = Vector{Any}(undef, length(plan.axes))
+    for j in reverse(eachindex(plan.axes))
+        choices = plan.axes[j].values
+        ordinal, offset = divrem(ordinal, length(choices))
+        values[j] = choices[offset + 1]
+    end
+    return values
 end
 
 function _sweep_case(spec, plan, i)
     variant = deepcopy(spec)
-    group, index = _sweep_target(variant, plan.path)
-    group[index] = plan.values[i]
+    for (axis, value) in zip(plan.axes, _sweep_values(plan, i))
+        group, index = _sweep_target(variant, axis.path)
+        group[index] = value
+    end
     variant["simulationName"] = plan.name
     variant["saveLocation"] = joinpath(plan.dir, "run-$i")
     get!(variant, "gpu", Dict{String,Any}())["exportSingleVTKHDF"] = true
@@ -2610,7 +2639,7 @@ end
 function _run_sweep(viewer, spec, plan, built)
     state = BUILDER_RUN_STATE
     cuda = _sph_root().CUDA
-    count = length(plan.values)
+    count = plan.count
     workers = clamp(length(plan.devices), 1, count)
     next = Threads.Atomic{Int}(workers + 1)
     entries = Dict{Int, NamedTuple}()
@@ -2621,7 +2650,8 @@ function _run_sweep(viewer, spec, plan, built)
         i = worker
         while i <= count && !state.cancel_requested[]
             current = i == 1 ? built : _build_simulation_objects(_sweep_case(spec, plan, i))
-            label = "$(plan.key) = $(plan.values[i])"
+            settings = [(; parameter = axis.key, value) for (axis, value) in zip(plan.axes, _sweep_values(plan, i))]
+            label = join(("$(s.parameter) = $(s.value)" for s in settings), " · ")
             gpu = Int(cuda.deviceid(cuda.device()))
             lock(state.lock) do
                 state.simulationName = workers == 1 ? "$i/$count · $label" : "$workers GPUs · $(length(entries))/$count complete"
@@ -2633,8 +2663,8 @@ function _run_sweep(viewer, spec, plan, built)
             file = joinpath(current.save_dir, current.sim_name * ".vtkhdf")
             isfile(file) || error("Missing output for $label")
             lock(state.lock) do
-                entries[i] = (; label, file = relpath(file, plan.dir), gpu)
-                ordered = [entries[j] for j in 1:count if haskey(entries, j)]
+                entries[i] = (; label, settings, file = relpath(file, plan.dir), gpu)
+                ordered = [entries[j] for j in sort!(collect(keys(entries)))]
                 write(joinpath(plan.dir, "sweep.json"), _encode_json(ordered))
                 workers > 1 && (state.simulationName = "$workers GPUs · $(length(entries))/$count complete")
             end

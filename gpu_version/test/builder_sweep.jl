@@ -30,6 +30,14 @@ using CUDA
         @test_throws ArgumentError variant("saveLocation", ["one", "two"])
         @test_throws ArgumentError variant("gpu.exportSingleVTKHDF", [true, false])
         @test_throws ArgumentError variant("sweep.parameter", ["alpha", "dx"])
+        width = Dict("parameter" => "shapes.1.width", "values" => [0.3, 0.6])
+        viscosity = Dict("parameter" => "viscosity.alpha", "values" => [0.01, 0.02, 0.03])
+        combo = Dict("parameters" => [width, viscosity], "allGPUs" => true)
+        grid = cb._sweep_plan(spec, combo; root)
+        @test grid.count == 6
+        @test [cb._sweep_values(grid, i) for i in 1:6] == [[w, a] for w in [0.3, 0.6] for a in [0.01, 0.02, 0.03]]
+        @test_throws ArgumentError cb._sweep_plan(spec, Dict("parameters" => [viscosity, spec["sweep"]]); root)
+        @test_throws ArgumentError cb._sweep_plan(spec, Dict("parameters" => []); root)
         viewer = LiveViewer(; port = 0, open_browser = false)
         try
             cb.run_builder_case!(viewer, spec; sweep_root = root)
@@ -74,12 +82,16 @@ using CUDA
                 saved = cb.parse_json(read(joinpath(status["saveLocation"], "sweep.json"), String))
                 @test [e["label"] for e in saved] == ["alpha = 0.03", "alpha = 0.05"]
             end
-            spec["sweep"] = Dict("parameter" => "shapes.1.width", "values" => [0.3, 0.6], "allGPUs" => true)
+            spec["sweep"] = combo
             cb.run_builder_case!(viewer, spec; sweep_root = root)
             wait(cb.BUILDER_RUN_STATE.task)
             status = cb.builder_run_status()
             @test status["lastError"] === nothing
-            small, large = cb._open_saved_sweep(viewer, basename(status["saveLocation"]); root)
+            runs = cb._open_saved_sweep(viewer, basename(status["saveLocation"]); root)
+            @test length(runs) == 6
+            @test [viewer.vtkhdf_sessions[id].filename for id in runs] ==
+                ["shapes.1.width = $w · viscosity.alpha = $a" for w in width["values"] for a in viscosity["values"]]
+            small, large = runs[1], runs[4]
             @test first(viewer.vtkhdf_sessions[small].point_counts) < first(viewer.vtkhdf_sessions[large].point_counts)
         finally
             close(viewer)

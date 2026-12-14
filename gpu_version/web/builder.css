@@ -414,6 +414,12 @@ html, body {
 }
 
 /* Controls & Inputs */
+.sweep-row {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+#sweepCount { font-size: 12px; color: #63d7cf; }
+
 #savedSweeps {
   display: grid;
   gap: 6px;

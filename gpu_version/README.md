@@ -5360,9 +5360,18 @@ motion first so its fields are present and active. Example sweeps include
 | kernel | type | `WendlandC2, CubicSpline` |
 | gpu | useGraph | `true, false` |
 
-Use the solver's exact option names for text choices. The picker varies one
-field at a time. Names, IDs, file paths and the single-file export setting
-are reserved. Solver and geometry constraints still apply to every variant.
+Click **+ Add parameter** to combine fields. Each row takes at least two
+comma-separated values. For example, two water column widths `0.3, 0.6`
+and three viscosity alpha values `0.01, 0.02, 0.03` give **2 × 3 = 6 runs**.
+The count updates before launch. The last row varies fastest, so the first
+three tiles show the three viscosities at width 0.3. Each tile lists its
+combination and the saved index records all parameter values for that run.
+Use **Remove** to drop a row.
+
+Use the solver's exact option names for text choices. Names, IDs, file paths
+and the single-file export setting are reserved. Solver and geometry
+constraints still apply to every combination. Choose compatible settings
+that are active across all runs.
 
 #### Julia API
 

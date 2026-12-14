@@ -31,6 +31,7 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.builderState = state;
     globalThis.sweepFields = sweepFields;
     globalThis.sweepValues = sweepValues;
+    globalThis.sweepParameters = sweepParameters;
     bindRightSidebarEvents();
     syncAllUIFromSpec();
 `), context);
@@ -49,6 +50,16 @@ assert.deepEqual([...context.sweepValues("true,false", true)], [true, false]);
 assert.deepEqual([...context.sweepValues("WendlandC2, CubicSpline", "")], ["WendlandC2", "CubicSpline"]);
 assert.throws(() => context.sweepValues("1,2", true));
 assert.throws(() => context.sweepValues("1,,2", null));
+const sweepRow = (path, value, raw) => ({
+    selection: { path, value }, querySelector: () => ({ value: raw }),
+});
+const alpha = sweepRow("viscosity.alpha", 0.02, "0.01,0.02,0.03");
+const graph = sweepRow("gpu.useGraph", true, "true,false");
+assert.deepEqual(JSON.parse(JSON.stringify(context.sweepParameters([alpha, graph]))), [
+    { parameter: "viscosity.alpha", values: [0.01, 0.02, 0.03] },
+    { parameter: "gpu.useGraph", values: [true, false] },
+]);
+assert.throws(() => context.sweepParameters([alpha, alpha]), /only once/);
 assert.equal(control("selSolver").value, "WCSPH");
 change("selTimeStepping", "RK4TimeStepping");
 change("selSolver", "ISPHTimeStepping");

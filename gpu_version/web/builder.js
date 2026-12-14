@@ -4738,7 +4738,8 @@
 
     updateDxStepTooltips();
     updateSnapStatus();
-    if ($("sweepGroup").options) refreshSweepFields();
+    for (const row of document.querySelectorAll(".sweep-row")) refreshSweepFields(row);
+    updateSweepCount();
     renderRegionsList();
     renderProbeList();
     renderInspector();
@@ -5467,8 +5468,8 @@
     return values;
   }
 
-  function refreshSweepFields(reset = false) {
-    const group = $("sweepGroup"), param = $("sweepParameter");
+  function refreshSweepFields(row, reset = false) {
+    const group = row.querySelector(".sweep-group"), param = row.querySelector(".sweep-parameter");
     const groups = sweepFields(state.spec);
     const previousGroup = group.value || "viscosity";
     const previousPath = param.value || "viscosity.alpha";
@@ -5478,7 +5479,7 @@
     param.replaceChildren(...fields.map(f => new Option(f.field, f.path)));
     const selected = fields.find(f => f.path === previousPath) || fields[0];
     param.value = selected.path;
-    const input = $("sweepValues");
+    const input = row.querySelector("input");
     if (reset || selected.path !== previousPath) input.value = "";
     const controls = {
       "kernel.type": "selKernel", "kernel.hMode": "selHMode", "viscosity.type": "selViscosity",
@@ -5495,9 +5496,66 @@
         (state.spec.timeStepping?.type || state.spec.timeStepping) !== "ISPHTimeStepping") ||
       (selected.path === "kernel.h" && state.spec.kernel.hMode !== "explicit") ||
       (selected.path === "kernel.hFactor" && (state.spec.kernel.hMode || "factor") !== "factor");
-    $("sweepHint").textContent = inactive ? "Activate this setting under Physics before sweeping." :
+    row.querySelector("small").textContent = inactive ? "Activate this setting under Physics before sweeping." :
       "Current value " + (selected.value ?? "automatic") + " · " + hint;
-    return { ...selected, inactive };
+    row.selection = { ...selected, inactive };
+  }
+
+  function sweepParameters(rows) {
+    const seen = new Set();
+    return rows.map(row => {
+      const { path, value, inactive } = row.selection;
+      if (inactive) throw Error("Activate " + path + " under Physics before sweeping.");
+      if (seen.has(path)) throw Error("Select each parameter only once.");
+      seen.add(path);
+      return { parameter: path, values: sweepValues(row.querySelector("input").value, value) };
+    });
+  }
+
+  function updateSweepCount() {
+    const rows = [...document.querySelectorAll(".sweep-row")];
+    if (!rows.length) return;
+    rows.forEach((row, i) => {
+      row.querySelector("strong").textContent = "Parameter " + (i + 1);
+      row.querySelector("button").hidden = rows.length === 1;
+    });
+    try {
+      const parameters = sweepParameters(rows);
+      const sizes = parameters.map(p => p.values.length);
+      const count = sizes.reduce((n, size) => n * size, 1);
+      if (!Number.isSafeInteger(count)) throw Error("Too many combinations.");
+      $("sweepCount").textContent = (sizes.length > 1 ? sizes.join(" × ") + " = " : "") + count + " runs";
+      return { parameters, count };
+    } catch (err) {
+      $("sweepCount").textContent = err.message;
+      return null;
+    }
+  }
+
+  function addSweepRow() {
+    const row = $("sweepRowTemplate").content.firstElementChild.cloneNode(true);
+    const used = new Set([...document.querySelectorAll(".sweep-row")].map(r => r.selection.path));
+    $("sweepRows").append(row);
+    refreshSweepFields(row);
+    if (!used.size && row.selection.path === "viscosity.alpha") row.querySelector("input").value = "0.01, 0.02, 0.05";
+    if (used.size) {
+      const groups = sweepFields(state.spec);
+      const choices = [...groups].flatMap(([group, g]) => g.fields.map(f => ({ group, path: f.path })));
+      const next = choices.find(f => f.path === "dx" && !used.has(f.path)) || choices.find(f => !used.has(f.path));
+      if (next) {
+        row.querySelector(".sweep-group").value = next.group;
+        refreshSweepFields(row);
+        row.querySelector(".sweep-parameter").value = next.path;
+        refreshSweepFields(row, true);
+      }
+    }
+    for (const select of row.querySelectorAll("select")) {
+      select.addEventListener("pointerdown", () => refreshSweepFields(row));
+      select.addEventListener("change", () => { refreshSweepFields(row, true); updateSweepCount(); });
+    }
+    row.querySelector("input").addEventListener("input", updateSweepCount);
+    row.querySelector("button").addEventListener("click", () => { row.remove(); updateSweepCount(); });
+    updateSweepCount();
   }
 
   async function refreshSweeps() {
@@ -5535,7 +5593,7 @@
       state.liveRunning = true;
       updateRunStatusPill({ ...data, running: true });
       showToast(
-        (sweep ? `Started ${sweep.values.length} runs. Compare results under Parameter sweep when finished.<br/>` :
+        (sweep ? `Started ${sweep.count} runs. Compare results under Parameter sweep when finished.<br/>` :
           `<strong>Launched ${escapeHtml(data.simulationName)}</strong> (${formatNumber(data.particleCount)} pts) on GPU!<br/>`) +
         `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/">Switch to Live Viewer →</a>`,
         "success",
@@ -5653,30 +5711,18 @@
         ? "One run per GPU. Live preview follows the first GPU. Compare all results after completion."
         : "Runs sequentially. Results stay in output/sweeps.";
     });
-    refreshSweepFields();
-    for (const id of ["sweepGroup", "sweepParameter"]) {
-      $(id).addEventListener("pointerdown", () => refreshSweepFields());
-      $(id).addEventListener("change", () => refreshSweepFields(true));
-    }
+    addSweepRow();
+    $("addSweepRow").addEventListener("click", addSweepRow);
     $("btnSweep").addEventListener("click", () => {
-      const selected = refreshSweepFields();
-      if (selected.inactive) {
-        showToast("Activate this setting under Physics before sweeping.", "error");
-        return;
-      }
-      let values;
-      try {
-        values = sweepValues($("sweepValues").value, selected.value);
-      } catch (err) {
-        showToast(escapeHtml(err.message), "error");
-        return;
-      }
+      for (const row of document.querySelectorAll(".sweep-row")) refreshSweepFields(row);
+      const sweep = updateSweepCount();
+      if (!sweep) return;
       const allGPUs = $("sweepAllGPUs").checked;
-      if (allGPUs && (state.spec.gpu?.dualGPU || selected.path === "gpu.dualGPU")) {
+      if (allGPUs && (state.spec.gpu?.dualGPU || sweep.parameters.some(p => p.parameter === "gpu.dualGPU"))) {
         showToast("Disable Dual-GPU in the GPU tab to assign one run to each device.", "error");
         return;
       }
-      launchInLiveViewer({ parameter: selected.path, values, allGPUs });
+      launchInLiveViewer({ ...sweep, allGPUs });
     });
     $("btnCancelSimulation").addEventListener("click", cancelSimulation);
     $("btnDeleteSelected").addEventListener("click", deleteSelected);

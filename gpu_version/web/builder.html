@@ -357,12 +357,20 @@
           <section class="panel-section" id="sweeps">
             <div class="section-header"><h3>Parameter sweep</h3></div>
             <div class="field-grid">
-              <label class="ctrl-row"><span>Group</span><select id="sweepGroup"></select></label>
-              <label class="ctrl-row"><span>Vary</span><select id="sweepParameter"></select></label>
-              <small id="sweepHint" style="overflow-wrap:anywhere"></small>
-              <label class="ctrl-row"><span>Values</span>
-                <input id="sweepValues" type="text" value="0.01, 0.02, 0.05" placeholder="Comma-separated" />
-              </label>
+              <template id="sweepRowTemplate">
+                <div class="field-grid sweep-row">
+                  <div class="ctrl-row"><strong></strong><button class="btn-mini" type="button">Remove</button></div>
+                  <label class="ctrl-row"><span>Group</span><select class="sweep-group"></select></label>
+                  <label class="ctrl-row"><span>Vary</span><select class="sweep-parameter"></select></label>
+                  <small style="overflow-wrap:anywhere"></small>
+                  <label class="ctrl-row"><span>Values</span>
+                    <input type="text" placeholder="Comma-separated" />
+                  </label>
+                </div>
+              </template>
+              <div id="sweepRows" class="field-grid"></div>
+              <button id="addSweepRow" class="btn" type="button">+ Add parameter</button>
+              <output id="sweepCount" aria-live="polite"></output>
               <label class="ctrl-row-inline">
                 <input id="sweepAllGPUs" type="checkbox" />
                 Use all available GPUs
