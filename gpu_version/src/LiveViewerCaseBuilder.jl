@@ -2800,11 +2800,46 @@ function _saved_sweeps(root = SWEEP_ROOT)
     return sort!(dirs; by = d -> mtime(joinpath(root, d, "sweep.json")), rev = true)
 end
 
-function _open_saved_sweep(viewer, folder; root = SWEEP_ROOT)
+function _saved_sweep_dir(root, folder)
+    folder isa AbstractString || throw(ArgumentError("Invalid sweep name"))
     folder in _saved_sweeps(root) || throw(ArgumentError("Unknown sweep"))
+    dir = joinpath(realpath(root), folder)
+    !islink(dir) && realpath(dir) == dir || throw(ArgumentError("Invalid sweep directory"))
+    return dir
+end
+
+function _delete_saved_sweep!(viewer, folder; root = SWEEP_ROOT)
+    state = BUILDER_RUN_STATE
+    lock(state.lock) do
+        dir = _saved_sweep_dir(root, folder)
+        if state.running[] && isdir(state.saveLocation) && realpath(state.saveLocation) == dir
+            throw(ArgumentError("Wait for this sweep to finish or cancel it first."))
+        end
+        for (base, dirs, files) in walkdir(dir)
+            for name in Iterators.flatten((dirs, files))
+                path = joinpath(base, name)
+                !islink(path) && realpath(path) == path || throw(ArgumentError("Cannot delete linked sweep data"))
+                if base == dir && name != "sweep.json" && !(isdir(path) && occursin(r"^run-[0-9]+$", name))
+                    throw(ArgumentError("Unexpected item in sweep directory"))
+                end
+            end
+        end
+        lock(viewer.vtkhdf_lock) do
+            for (id, session) in collect(viewer.vtkhdf_sessions)
+                path = session.filepath
+                isfile(path) && dirname(dirname(realpath(path))) == dir || continue
+                parentmodule(@__MODULE__)._close_vtkhdf_session!(session)
+                delete!(viewer.vtkhdf_sessions, id)
+            end
+            rm(dir; recursive = true)
+        end
+    end
+    return nothing
+end
+
+function _open_saved_sweep(viewer, folder; root = SWEEP_ROOT)
     pm = parentmodule(@__MODULE__)
-    dir = realpath(joinpath(root, folder))
-    dirname(dir) == realpath(root) || throw(ArgumentError("Invalid sweep directory"))
+    dir = _saved_sweep_dir(root, folder)
     entries = parse_json(read(joinpath(dir, "sweep.json"), String))
     return map(entries) do entry
         path = realpath(joinpath(dir, entry["file"]))
@@ -3699,6 +3734,10 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
             ))
         elseif path_only == "/api/builder/sweeps" && method == "GET"
             _send_json(sock, "200 OK", _saved_sweeps())
+        elseif path_only == "/api/builder/sweeps" && method == "DELETE"
+            get(headers, "x-builder-delete", "") == "1" || throw(ArgumentError("Missing builder delete header"))
+            _delete_saved_sweep!(v, get(_parse_body_dict(body), "folder", ""))
+            _send_json(sock, "200 OK", Dict("deleted" => true))
         elseif path_only == "/api/builder/sweeps" && method == "POST"
             payload = _parse_body_dict(body)
             _send_json(sock, "200 OK", _open_saved_sweep(v, get(payload, "folder", "")))

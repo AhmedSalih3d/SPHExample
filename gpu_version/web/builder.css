@@ -426,6 +426,12 @@ html, body {
   max-height: 150px;
   overflow: auto;
 }
+#savedSweeps > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 #savedSweeps a {
   color: #63d7cf;
   overflow-wrap: anywhere;

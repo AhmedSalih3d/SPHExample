@@ -5367,6 +5367,11 @@ sequential sweeps.
 
 Browser sweeps always write single-file results to a fresh folder under
 `gpu_version/output/sweeps`, independently of the single-run save location.
+Choose **Delete comparison** in a saved comparison or **Delete** beside it
+in the builder's sweep list. Confirming permanently removes that folder,
+including every run and its data, and closes its viewer sessions. Finish
+or cancel an active sweep first. Comparisons opened from external files
+have no delete button.
 **Run in LiveViewer** still launches one case with the ordinary settings.
 **Group** and **Vary** list the scalar fields in the current case, including
 individual array components. Select the corresponding model or configure
@@ -5497,8 +5502,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   single atomic integer load.
 - **Zero idle WebGPU usage & iGPU offload:** The browser renders strictly on
   demand (only when a new frame arrives or you interact with the camera/UI) and
-  defaults to `powerPreference = "low-power"` so dual-GPU laptops render WebGPU
-  on the integrated GPU while leaving the discrete NVIDIA GPU dedicated to CUDA.
+  requests the integrated GPU by default. In Case Builder, open **GPU → LiveViewer
+  rendering → Preferred GPU** and select **Dedicated (high performance)** before
+  opening a viewer or sweep. For an open viewer, use **Preferred GPU** in
+  **Zero-Slowdown Budget**. The browser remembers the choice for this server
+  address and port. Check the adapter badge for the actual WebGPU adapter.
+  The browser may choose the same GPU for both preferences. Switching clears
+  GPU frame caches and leaves CUDA device selection unchanged.
   Controls in the **Zero-Slowdown Budget** panel let you adjust render cadence
   (`On New Frame`, `10/20/60 Hz`, or `Telemetry Only`), server push rate
   (`5–60 Hz`), and preview particle striding live.

@@ -316,11 +316,11 @@
             <h3>Zero-Slowdown Budget</h3>
           </div>
           <div class="field-grid">
-            <label class="ctrl-row" title="Prefer low-power iGPU so discrete NVIDIA GPU stays 100% free for CUDA">
-              <span>WebGPU GPU</span>
+            <label class="ctrl-row" title="The browser chooses the adapter. Check the adapter badge after switching.">
+              <span>Preferred GPU</span>
               <select id="selPowerPref">
-                <option value="low-power" selected>Low-Power (iGPU first)</option>
-                <option value="high-performance">High-Perf (dGPU)</option>
+                <option value="low-power" selected>Integrated (low power)</option>
+                <option value="high-performance">Dedicated (high performance)</option>
               </select>
             </label>
             <label class="ctrl-row" title="Controls how often WebGPU submits draw calls during live streaming">

@@ -6080,7 +6080,18 @@
         link.target = "_blank";
         link.rel = "noopener";
         link.textContent = "Compare " + folder.slice(6) + " ↗";
-        list.append(link);
+        const row = document.createElement("div");
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "btn-danger-mini";
+        remove.textContent = "Delete";
+        remove.setAttribute("aria-label", "Delete comparison " + folder);
+        remove.onclick = async () => {
+          const { deleteSweep } = await import("./sweep_delete.js");
+          if (await deleteSweep(folder, remove)) await refreshSweeps();
+        };
+        row.append(link, remove);
+        list.append(row);
       }
     } catch {
       list.textContent = "Could not load saved sweeps.";
@@ -6605,6 +6616,7 @@
     loadTemplates();
     // Check if a run is already active
     refreshSweeps();
+    window.addEventListener("focus", refreshSweeps);
     fetch("/api/builder/status")
       .then((r) => (r.ok ? r.json() : null))
       .then((st) => {

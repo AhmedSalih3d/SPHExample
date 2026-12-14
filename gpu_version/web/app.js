@@ -9,6 +9,7 @@ import { MeasurementsPanel } from "./measurements_panel.js";
 import { ForceDiagramPanel } from "./force_diagram.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 import { initTunerModal } from "./tuner_modal.js";
+import { renderPreference, saveRenderPreference } from "./render_gpu.js";
 import { CompareController } from "./compare_controller.js";
 import { createCapture, saveSnap, exportReplay } from "./simulation_export.js";
 import { extractWallSdfMesh, interpolateWallSdfFields, WALL_SDF_VERTEX_STRIDE_F32 } from "./wall_sdf.js";
@@ -543,9 +544,9 @@ class WebGPURenderer {
       try { info = await adapter.requestAdapterInfo(); } catch {}
     }
     const label = info
-      ? [info.description || info.device, info.vendor].filter(Boolean).join(" · ") || info.architecture || "WebGPU Adapter"
+      ? [info.description || info.device || info.architecture, info.vendor].filter(Boolean).join(" · ") || "WebGPU Adapter"
       : "WebGPU Adapter";
-    this.onAdapterReady(label, info);
+    this.adapterLabel = label;
 
     const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 1073741824);
     const maxBuffer = Math.min(adapter.limits.maxBufferSize || 268435456, 2147483648);
@@ -562,17 +563,9 @@ class WebGPURenderer {
       }
     });
 
-    if (this.device) {
-      try { this.device.destroy(); } catch {}
-    }
     this.device = device;
     this.context = this.canvas.getContext("webgpu");
     this.format = navigator.gpu.getPreferredCanvasFormat();
-    this.context.configure({
-      device,
-      format: this.format,
-      alphaMode: "opaque",
-    });
 
     if (!this.shaderCode) {
       const resp = await fetch("/shaders.wgsl", { cache: "no-store" });
@@ -682,7 +675,10 @@ class WebGPURenderer {
 
     this.msaaWidth = 0;
     this.msaaHeight = 0;
+    // Keep the old canvas usable until the replacement device is ready.
+    this.context.configure({ device, format: this.format, alphaMode: "opaque" });
     this.ready = true;
+    this.onAdapterReady(label, powerPreference);
     return true;
   }
 
@@ -2202,7 +2198,7 @@ const appState = {
   clipFracMax: [1, 1, 1],
 
   // Zero-slowdown budget settings
-  powerPreference: "low-power",
+  powerPreference: renderPreference(),
   renderMode: "on-frame", // "on-frame" | "10" | "20" | "60" | "telemetry-only"
   maxFps: 20,
   maxParticles: 0,
@@ -2310,11 +2306,11 @@ function hideBanner() {
   $("viewportBanner").classList.add("hidden");
 }
 
-const renderer = new WebGPURenderer(
+let renderer = new WebGPURenderer(
   $("gpuCanvas"),
-  (label) => {
+  (label, preference) => {
     $("adapterName").textContent = label;
-    $("adapterBadge").title = `WebGPU Adapter (${appState.powerPreference}): ${label}`;
+    $("adapterBadge").title = `WebGPU adapter: ${label}. Requested ${preference}. The browser chooses the adapter.`;
     hideBanner();
   },
   (title, text) => {
@@ -3672,16 +3668,7 @@ function bindUI() {
   });
 
   // Zero-slowdown budget controls
-  $("selPowerPref").addEventListener("change", async (e) => {
-    appState.powerPreference = e.target.value;
-    $("adapterName").textContent = "Switching…";
-    const ok = await renderer.init(appState.powerPreference);
-    const activeFrame = getActiveFrame();
-    if (ok && activeFrame) {
-      renderer.uploadFrame(activeFrame);
-      requestRender(true);
-    }
-  });
+  $("selPowerPref").addEventListener("change", switchRenderGPU);
 
   $("selRenderMode").addEventListener("change", (e) => {
     appState.renderMode = e.target.value;
@@ -4690,13 +4677,65 @@ function bindStudioUI() {
 // -----------------------------------------------------------------------------
 // Bootstrap
 // -----------------------------------------------------------------------------
+async function switchRenderGPU() {
+  const select = $("selPowerPref");
+  const previous = renderer;
+  const preference = select.value;
+  select.disabled = true;
+  $("adapterName").textContent = "Switching…";
+  // Every bind group, texture and cached frame belongs to its original device.
+  const next = new WebGPURenderer(previous.canvas, previous.onAdapterReady, previous.onError);
+  next.shaderCode = previous.shaderCode;
+  next.sampleCount = previous.sampleCount;
+  try {
+    if (!await next.init(preference)) return;
+    next.gpuCacheEnabled = previous.gpuCacheEnabled;
+    next.gpuCacheMaxBytes = previous.gpuCacheMaxBytes;
+    next.vtkGpuMaxBytes = previous.vtkGpuMaxBytes;
+    vtkhdfPlayer.clearGpuPreload();
+    renderer = next;
+    previous.device?.destroy();
+    if (window.__sphLiveApp) window.__sphLiveApp.renderer = next;
+    appState.powerPreference = preference;
+    saveRenderPreference(preference);
+    const frame = getActiveFrame();
+    if (frame?.gpuResident) await vtkhdfPlayer.seekFrame(vtkhdfPlayer.currentIdx);
+    else if (frame) {
+      next.uploadFrame(frame);
+      refreshWallSdf(frame);
+      syncGridCellsForCurrentFrame(frame);
+    }
+    if (compareController.active && compareController.currentFrame)
+      compareController.onFrameBReady(compareController.currentFrame);
+    requestRender(true);
+  } catch (error) {
+    showBanner("Rendering GPU switch failed", error.message);
+  } finally {
+    if (renderer === previous) {
+      next.device?.destroy();
+      select.value = appState.powerPreference;
+      $("adapterName").textContent = previous.adapterLabel || "Unavailable";
+    }
+    select.disabled = false;
+  }
+}
+
 async function main() {
   const query = new URLSearchParams(location.search);
   if (query.has("tile")) document.body.classList.add("sweep-tile");
   bindUI();
   drawColorbar();
   showBanner("Initializing WebGPU…", "Requesting graphics adapter and connecting to SPHExampleGPU live server.");
-  await renderer.init(appState.powerPreference);
+  const select = $("selPowerPref");
+  select.value = appState.powerPreference;
+  select.disabled = true;
+  try {
+    await renderer.init(appState.powerPreference);
+  } catch (error) {
+    renderer.onError("WebGPU initialization failed", error.message);
+  } finally {
+    select.disabled = false;
+  }
   const initialVtkSession = query.get("vtkhdf");
   if (query.has("retained") && initialVtkSession) {
     vtkhdfPlayer.retainedId = initialVtkSession;

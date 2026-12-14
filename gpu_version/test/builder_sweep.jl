@@ -40,6 +40,9 @@ using CUDA
         @test_throws ArgumentError cb._sweep_plan(spec, Dict("parameters" => []); root)
         viewer = LiveViewer(; port = 0, open_browser = false)
         try
+            @test_throws ArgumentError cb._delete_saved_sweep!(viewer, ".."; root)
+            @test_throws ArgumentError cb._delete_saved_sweep!(viewer, basename(plan.dir); root)
+            @test isdir(plan.dir)
             cb.run_builder_case!(viewer, spec; sweep_root = root)
             wait(cb.BUILDER_RUN_STATE.task)
             @test cb.builder_run_status()["lastError"] === nothing
@@ -93,6 +96,11 @@ using CUDA
                 ["shapes.1.width = $w · viscosity.alpha = $a" for w in width["values"] for a in viscosity["values"]]
             small, large = runs[1], runs[4]
             @test first(viewer.vtkhdf_sessions[small].point_counts) < first(viewer.vtkhdf_sessions[large].point_counts)
+            cb._delete_saved_sweep!(viewer, folder; root)
+            @test !ispath(joinpath(root, folder))
+            @test all(id -> !haskey(viewer.vtkhdf_sessions, id), ids)
+            @test all(id -> haskey(viewer.vtkhdf_sessions, id), runs)
+            @test_throws ArgumentError cb._delete_saved_sweep!(viewer, folder; root)
         finally
             close(viewer)
         end

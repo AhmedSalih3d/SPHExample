@@ -754,6 +754,17 @@
         <!-- Tab 3: GPU & Output -->
         <div id="tab-gpu" class="tab-pane">
           <section class="panel-section">
+            <div class="section-header"><h3>LiveViewer rendering</h3></div>
+            <label class="ctrl-row">
+              <span>Preferred GPU</span>
+              <select id="builderRenderGPU">
+                <option value="low-power">Integrated (low power)</option>
+                <option value="high-performance">Dedicated (high performance)</option>
+              </select>
+            </label>
+            <small class="muted">Applies when opening a viewer or comparison. The browser chooses the adapter. CUDA settings are separate.</small>
+          </section>
+          <section class="panel-section">
             <div class="section-header"><h3>CUDA Execution &amp; Grid</h3></div>
             <div class="field-grid">
               <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor and ISPH."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU mode (CUDA devices 0 and 1)</span></label>
@@ -900,6 +911,7 @@
   </div>
 
   <script src="/builder_gizmo.js"></script>
+  <script type="module" src="/render_gpu.js"></script>
   <script src="/builder_probes.js"></script>
   <script src="/builder.js"></script>
 </body>

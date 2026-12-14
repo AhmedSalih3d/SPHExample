@@ -1,5 +1,6 @@
 import { connectSweepProbes } from "./sweep_probes.js";
 import { connectSweepViews } from "./sweep_views.js";
+import { deleteSweep } from "./sweep_delete.js";
 import { createCapture, saveSnap, exportReplay } from "./simulation_export.js";
 
 const grid = document.querySelector("main");
@@ -93,9 +94,20 @@ async function start() {
   const tiles = runs.map(run => run.tools);
   const snap = document.querySelector("#snap");
   const animation = document.querySelector("#animation");
+  const remove = document.querySelector("#deleteSweep");
+  if (query.has("folder")) {
+    remove.hidden = false;
+    remove.onclick = async () => {
+      pause();
+      if (await deleteSweep(query.get("folder"), remove)) {
+        location.replace("/builder.html#sweeps");
+      }
+    };
+  }
   const capture = () => createCapture(tiles.map(tile => tile.captureView), columns);
   const lock = active => {
     grid.inert = active;
+    remove.disabled = active;
     document.querySelector("#tools").disabled = active;
     slider.disabled = play.disabled = active || times.length < 2;
   };
