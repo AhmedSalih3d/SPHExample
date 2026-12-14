@@ -213,6 +213,8 @@ module SPHExampleGPU
            ExtrudedPolygon, PolygonSurface, prism
 
     using .ParticleGenerator
+    include("InletGeometry.jl")
+    export inlet_geometry
     export ParticleRegion, sample_particles, hydrostatic_density, write_particle_csv,
            MDBC_NORMAL_MODES, generate_mdbc_ghosts
 

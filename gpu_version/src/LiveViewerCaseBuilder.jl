@@ -1589,6 +1589,76 @@ function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
     return expr2d
 end
 
+function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
+    cfg = get(spec, "inlet", nothing)
+    cfg === nothing && return nothing
+    cfg isa AbstractDict || throw(ArgumentError("Expected inlet settings."))
+    mode = _get_str(cfg, "mode", "off")
+    mode == "off" && return nothing
+    jet = mode == "jet"
+    jet || mode == "channel" || throw(ArgumentError("Unknown inlet mode."))
+    jet && dims != 2 && throw(ArgumentError("The downward jet requires a 2D case."))
+    _builder_dual_gpu(spec) === nothing || throw(ArgumentError("Disable Dual-GPU for inlet boundaries."))
+    _get_str(spec, "shiftingMode", "NoShifting") == "NoShifting" || throw(ArgumentError("Inlets require NoShifting."))
+    periodic = get(spec, "periodicity", nothing)
+    periodic === nothing || _get_str(periodic, "mode", "off") == "off" ||
+        throw(ArgumentError("Turn off periodic boundaries before enabling an inlet."))
+    scheme = _resolve_time_stepping_name(spec)
+    scheme == "DualSPHysicsSymplectic" && throw(ArgumentError("DualSPHysicsSymplectic does not support inlets."))
+    isph = scheme == "ISPHTimeStepping"
+    boundary = _get_str(spec, "boundaryMode", "NoMDBC")
+    allowed = isph ? ("NoMDBC", "SimpleMDBC", "UpdatedMDBC", "FreeSlipMDBC") :
+        jet ? ("SimpleMDBC", "UpdatedMDBC") : ("NoMDBC",)
+    boundary in allowed || throw(ArgumentError("Choose BoundaryMode $(join(allowed, " or ")) for this inlet."))
+    markers = Int[]
+    fluid = Int[]
+    for (i, shape) in enumerate(spec["shapes"])
+        marker = _get_int(shape, "groupMarker", i)
+        push!(markers, marker)
+        kind = lowercase(_get_str(shape, "type", "Fixed"))
+        kind == "fluid" && push!(fluid, marker)
+        jet && (kind == "fluid" ? marker != 1 : marker <= 5) &&
+            throw(ArgumentError("Use group marker 1 for jet fluid and markers above 5 for walls."))
+        motion = get(shape, "motion", nothing)
+        kind == "moving" && motion isa AbstractDict && get(motion, "mode", "") == "prescribed" &&
+            throw(ArgumentError("Inlets cannot be combined with prescribed SimMotion."))
+    end
+    length(unique(fluid)) == 1 || throw(ArgumentError("Draw initial fluid with one shared fluid group marker."))
+    root = _sph_root()
+    kernel === nothing && (kernel = _build_kernel(root, spec, dims, T, dx))
+    function number(key)
+        v = get(cfg, key, nothing)
+        v isa Real && !(v isa Bool) && isfinite(v) || throw(ArgumentError("Enter a finite inlet value for $key."))
+        return Float64(v)
+    end
+    function layers(key)
+        n = number(key)
+        isinteger(n) && 2 <= n <= typemax(Int32) && (n - 1) * dx >= kernel.H ||
+            throw(ArgumentError("$key must be an integer covering the kernel support (at least $(ceil(Int, kernel.H / dx) + 1) layers)."))
+        return Int(n)
+    end
+    common = (; Velocity = number("velocity"), OutletPressure = isph ? _get_f64(cfg, "outletPressure", 0.0) : 0.0)
+    if jet
+        n = layers("inletLayers")
+        h = number("height")
+        options = (; common..., Inlet = (number("nozzleMin"), number("nozzleMax"), h),
+            Outlets = (number("left"), number("right")), OutletHeight = number("outletHeight"),
+            Layers = n, VerticalLimits = (-n * dx, h + n * dx))
+        flow = root.ImpingingJet{T}(; Spacing = dx, Duration = duration, options...)
+        return (; flow, name = "ImpingingJet", options, seeds = (;))
+    end
+    m = maximum(markers)
+    options = (; common..., Inlet = number("left"), Outlet = number("right"), WaterLevel = number("level"),
+        InletLayers = layers("inletLayers"), OutletLayers = layers("outletLayers"),
+        HydrostaticCorrection = _get_bool(cfg, "hydrostatic", false),
+        FluidMarker = first(fluid), InletMarker = m+1, OutletMarker = m+2, ReserveMarker = m+3)
+    flow = root.OpenChannel{T}(; Spacing = dx, Duration = duration, options...)
+    seeds = (; first_height = number("firstHeight"), lateral = dims == 3 ? (number("yMin"), number("yMax")) : nothing)
+    seeds.first_height <= flow.water_level || throw(ArgumentError("First inlet height exceeds the water level."))
+    dims == 3 && seeds.lateral[1] > seeds.lateral[2] && throw(ArgumentError("Inlet Y limits are reversed."))
+    return (; flow, name = "OpenChannel", options, seeds)
+end
+
 function _builder_periodicity(spec, dims, kernel = nothing)
     cfg = get(spec, "periodicity", nothing)
     cfg === nothing && return nothing
@@ -1676,6 +1746,7 @@ function generate_case_script(spec::AbstractDict)::String
     sim_time = _get_f64(spec, "simulationTime", 2.0)
     out_times = _get_f64(spec, "outputTimes", 0.02)
     save_loc = _get_str(spec, "saveLocation", "")
+    inlet = _builder_inlet(spec, dims, _resolve_float_type(ft_str), dx, sim_time)
 
     c = get(spec, "constants", Dict{String, Any}())
     c isa AbstractDict || (c = Dict{String, Any}())
@@ -1924,6 +1995,15 @@ function generate_case_script(spec::AbstractDict)::String
         end
     end
     println(io, "    SimulationGeometry = [$(join(geom_vars, ", "))]")
+    if inlet !== nothing
+        println(io, "    SimOpenBoundaries = $(inlet.name){FloatType}(; Spacing = dx, Duration = duration,")
+        for (key, value) in pairs(inlet.options)
+            println(io, "        $key = $(repr(value)),")
+        end
+        println(io, "    )")
+        seed_args = isempty(inlet.seeds) ? "" : "; " * join(("$k = $(repr(v))" for (k,v) in pairs(inlet.seeds)), ", ")
+        println(io, "    SimulationGeometry = inlet_geometry(SimulationGeometry, SimOpenBoundaries, SimConstants$seed_args)")
+    end
     has_sim_motion = !isempty(prescribed_motion_lines)
     if has_sim_motion
         println(io, "    SimMotion = MotionSystem([")
@@ -2038,6 +2118,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "            SimDensityDiffusion = SimDensityDiffusion,")
     println(io, "            SimTimeStepping = SimTimeStepping,")
     dual_gpu === nothing || println(io, "            SimDualGPU = DualGPUConfig(),")
+    inlet === nothing || println(io, "            SimOpenBoundaries = SimOpenBoundaries,")
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
     end
@@ -2506,6 +2587,12 @@ function _build_simulation_objects(spec::AbstractDict)
         end
     end
 
+    inlet = _builder_inlet(spec, dims, T, dx, sim_time, sim_kernel)
+    sim_open = inlet === nothing ? nothing : inlet.flow
+    if inlet !== nothing
+        sim_geometries = root.inlet_geometry(sim_geometries, sim_open, sim_constants; inlet.seeds...)
+        total_n = sum(g -> length(g.Particles.Position), sim_geometries)
+    end
     req_save = strip(_get_str(spec, "saveLocation", ""))
     save_dir = isempty(req_save) ?
         joinpath(mktempdir(; prefix = "sph_builder_", cleanup = false), _sanitize_ident(sim_name, "Case")) :
@@ -2548,7 +2635,7 @@ function _build_simulation_objects(spec::AbstractDict)
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_dual_gpu,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_dual_gpu, sim_open,
     )
 end
 
@@ -2770,6 +2857,7 @@ function _run_one_case(viewer, built)
             :SimDensityDiffusion => built.sim_dd,
             :SimTimeStepping => built.sim_ts,
             :SimDualGPU => built.sim_dual_gpu,
+            :SimOpenBoundaries => built.sim_open,
             :SimLiveViewer => viewer,
         )
         if built.sim_meas !== nothing
@@ -2893,7 +2981,7 @@ end
 Return starter case presets for the GUI Case Builder.
 """
 function builder_templates()
-    return Dict{String, Any}[
+    templates = Dict{String, Any}[
         # 1. 2D Dam Break (mDBC)
         Dict{String, Any}(
             "id" => "dam_break_2d",
@@ -3391,6 +3479,28 @@ function builder_templates()
             ),
         ),
     ]
+    for jet in (false, true)
+        spec = deepcopy(first(templates)["spec"])
+        spec["simulationName"] = jet ? "InletJet2D" : "InletChannel2D"
+        spec["boundaryMode"] = jet ? "SimpleMDBC" : "NoMDBC"
+        spec["simulationTime"] = 0.5
+        spec["probes"] = Any[]
+        wall, water = spec["shapes"]
+        merge!(wall, Dict("name" => "Floor", "groupMarker" => 10,
+            "points" => [[-0.16, 0.0], [1.16, 0.0]], "thickness" => 0.08))
+        merge!(water, Dict("name" => "Initial fluid", "groupMarker" => 1,
+            "x" => jet ? 0.42 : 0.02, "y" => jet ? 0.3 : 0.02,
+            "width" => jet ? 0.16 : 0.96, "height" => 0.18,
+            "includeSurface" => true, "hydrostatic" => !jet, "waterLevel" => 0.2))
+        spec["inlet"] = Dict{String,Any}("mode" => jet ? "jet" : "channel",
+            "left" => 0.0, "right" => 1.0, "velocity" => 0.5, "inletLayers" => 6,
+            "outletLayers" => 8, "level" => 0.2, "firstHeight" => 0.02, "hydrostatic" => true,
+            "nozzleMin" => 0.42, "nozzleMax" => 0.58, "height" => 0.5, "outletHeight" => 0.16)
+        push!(templates, Dict("id" => jet ? "inlet_jet_2d" : "inlet_channel_2d",
+            "title" => jet ? "2D Inlet · Downward jet" : "2D Inlet · Open channel",
+            "description" => "Prescribed inlet velocity with generated outlet buffers.", "spec" => spec))
+    end
+    return templates
 end
 
 # ------------------------------------------------------------------------------

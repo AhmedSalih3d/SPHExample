@@ -1507,6 +1507,37 @@
     return clean.toFixed(dec);
   }
 
+  function drawInletBounds(pane) {
+    const f = state.spec.inlet;
+    if (!f || f.mode === "off" || !["xy", "xz"].includes(pane.kind)) return;
+    const project = pane.kind === "xy" ? worldToScreen : (x, z) => elevWorldToScreen(pane, "x", x, z);
+    function segment(x0, y0, x1, y1, incoming) {
+      if (![x0, y0, x1, y1].every(Number.isFinite)) return;
+      const a = project(x0, y0), b = project(x1, y1);
+      ctx.strokeStyle = ctx.fillStyle = incoming ? "#38bdf8" : "#fb923c";
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.fillText(incoming ? "IN" : "OUT", (a.x + b.x)/2, Math.min(a.y, b.y) - 7);
+    }
+    ctx.save();
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.textAlign = "center";
+    ctx.font = "bold 11px sans-serif";
+    if (f.mode === "jet") {
+      segment(f.nozzleMin, f.height, f.nozzleMax, f.height, true);
+      for (const x of [f.left, f.right]) segment(x, 0, x, f.outletHeight, false);
+    } else {
+      const plan = Number(state.spec.dimensions) === 3 && pane.kind === "xy";
+      const [lo, hi] = plan ? [f.yMin, f.yMax] : [f.firstHeight, f.level];
+      segment(f.left, lo, f.left, hi, true);
+      segment(f.right, lo, f.right, hi, false);
+    }
+    ctx.restore();
+  }
+
   function drawPeriodicBounds(pane) {
     const cfg = state.spec.periodicity;
     if (!cfg || cfg.mode === "off" || pane.kind === "3d") return;
@@ -1558,6 +1589,7 @@
         renderOrbit3DPane(pane);
       }
       drawPeriodicBounds(pane);
+      drawInletBounds(pane);
       gizmo?.draw(pane);
       ctx.restore();
     }
@@ -4697,6 +4729,33 @@
   // ---------------------------------------------------------------------------
   const periodicAxes = ["x", "y", "z"];
 
+  const inletDefaults = {
+    left: 0, right: 1, velocity: 0.5, inletLayers: 6, outletLayers: 8,
+    level: 0.2, firstHeight: 0.02, yMin: 0.02, yMax: 0.18,
+    nozzleMin: 0.42, nozzleMax: 0.58, height: 0.5, outletHeight: 0.16, outletPressure: 0,
+  };
+
+  function syncInlet(sp, isIsph) {
+    const cfg = sp.inlet || { mode: "off" };
+    const jet = cfg.mode === "jet";
+    const is3D = Number(sp.dimensions) === 3;
+    $("selInlet").value = cfg.mode;
+    $("inletJetOption").disabled = is3D;
+    $("inletFields").classList.toggle("hidden", cfg.mode === "off");
+    $("inletChannel").classList.toggle("hidden", jet);
+    $("inletJet").classList.toggle("hidden", !jet);
+    $("inletWidth").classList.toggle("hidden", !is3D);
+    $("inletPressureRow").classList.toggle("hidden", !isIsph);
+    $("inletLabel_left").textContent = jet ? "Left outlet X (m)" : "Inlet X (m)";
+    $("inletLabel_right").textContent = jet ? "Right outlet X (m)" : "Outlet X (m)";
+    $("inletLabel_inletLayers").textContent = jet ? "Buffer layers" : "Inlet layers";
+    for (const key of Object.keys(inletDefaults)) $("inlet_" + key).value = cfg[key] ?? "";
+    $("inletHydrostatic").checked = !!cfg.hydrostatic;
+    $("inletHelp").textContent = jet
+      ? "Use fluid marker 1 and wall markers above 5. Nozzle width must be a multiple of dx. WCSPH requires SimpleMDBC or UpdatedMDBC."
+      : "Place fluid strictly between the X planes, using a single fluid marker. Heights are Y in 2D and Z in 3D. WCSPH requires NoMDBC.";
+  }
+
   function syncPeriodicity(sp) {
     const cfg = sp.periodicity;
     const mode = cfg?.mode || "off";
@@ -4773,6 +4832,7 @@
     $("selShifting").value = sp.shiftingMode || "NoShifting";
     const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
     const isIsph = stepping === "ISPHTimeStepping";
+    syncInlet(sp, isIsph);
     $("selSolver").value = isIsph ? stepping : "WCSPH";
     $("selTimeStepping").value = isIsph ? (sp.wcsphTimeStepping || "SymplecticTimeStepping") : stepping;
 
@@ -4950,6 +5010,12 @@
     wire("selDimensions", (e) => {
       const nextDim = Number(e.value);
       state.spec.dimensions = nextDim;
+      if (nextDim === 3 && state.spec.inlet) {
+        const f = state.spec.inlet;
+        if (f.mode === "jet") f.mode = "off";
+        f.yMin ??= inletDefaults.yMin;
+        f.yMax ??= inletDefaults.yMax;
+      }
       if (nextDim === 2 && state.spec.periodicity?.mode === "z") state.spec.periodicity.mode = "off";
       if (nextDim === 3) {
         if (state.viewMode === "xy") state.viewMode = "split";
@@ -5003,6 +5069,15 @@
     wire("inpHFactor", (e) => { state.spec.kernel.hFactor = Math.max(0.5, Number(e.value) || 1.3); }, true);
     wire("inpHExplicit", (e) => { state.spec.kernel.h = Math.max(0.001, Number(e.value) || 0.036); }, true);
     wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; updateOutputVariablesUI(); }, true);
+    wire("selInlet", e => {
+      state.spec.inlet = { ...inletDefaults, ...state.spec.inlet, mode: e.value };
+    }, false);
+    for (const key of Object.keys(inletDefaults)) {
+      wire("inlet_" + key, e => {
+        state.spec.inlet[key] = e.value === "" ? null : Number(e.value);
+      }, false);
+    }
+    wire("inletHydrostatic", e => { state.spec.inlet.hydrostatic = e.checked; }, false);
     wire("selPeriodic", e => {
       const cfg = state.spec.periodicity ??= {};
       cfg.mode = e.value;

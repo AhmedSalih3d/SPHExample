@@ -490,6 +490,48 @@
           </section>
 
           <section class="panel-section">
+            <div class="section-header"><h3>Inlet &amp; outlet</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row"><span>Flow</span>
+                <select id="selInlet">
+                  <option value="off">Off</option>
+                  <option value="channel">Open channel (+X)</option>
+                  <option id="inletJetOption" value="jet">Downward jet (2D)</option>
+                </select>
+              </label>
+              <div id="inletFields" class="field-grid hidden">
+                <div class="grid-2">
+                <label class="mini-field"><span id="inletLabel_left">Inlet X (m)</span><input id="inlet_left" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_right">Outlet X (m)</span><input id="inlet_right" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_velocity">Speed (m/s)</span><input id="inlet_velocity" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_inletLayers">Inlet layers</span><input id="inlet_inletLayers" type="number" step="1" min="2" /></label>
+                </div>
+                <div id="inletChannel" class="field-grid">
+                  <div class="grid-2">
+                <label class="mini-field"><span id="inletLabel_firstHeight">First height (m)</span><input id="inlet_firstHeight" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_level">Water level (m)</span><input id="inlet_level" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_outletLayers">Outlet layers</span><input id="inlet_outletLayers" type="number" step="1" min="2" /></label>
+                  </div>
+                  <div id="inletWidth" class="grid-2 hidden">
+                <label class="mini-field"><span id="inletLabel_yMin">First Y (m)</span><input id="inlet_yMin" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_yMax">Last Y (m)</span><input id="inlet_yMax" type="number" step="any" /></label>
+                  </div>
+                  <label class="check-row"><input id="inletHydrostatic" type="checkbox" /> Hydrostatic correction</label>
+                </div>
+                <div id="inletJet" class="grid-2 hidden">
+                <label class="mini-field"><span id="inletLabel_nozzleMin">Nozzle X min (m)</span><input id="inlet_nozzleMin" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_nozzleMax">Nozzle X max (m)</span><input id="inlet_nozzleMax" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_height">Nozzle Y (m)</span><input id="inlet_height" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_outletHeight">Outlet height (m)</span><input id="inlet_outletHeight" type="number" step="any" /></label>
+                </div>
+                <label id="inletPressureRow" class="ctrl-row"><span>Outlet pressure (Pa)</span><input id="inlet_outletPressure" type="number" step="any" /></label>
+                <small class="muted" id="inletHelp"></small>
+                <small class="muted">Blue marks inflow and orange marks outflow. Preview counts exclude buffers and reserve particles added at launch.</small>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel-section">
             <div class="section-header"><h3>Periodic boundaries</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">

@@ -5570,6 +5570,23 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back
     restores the previous WCSPH integrator. ISPH exposes the pressure
     Poisson equation controls.
+  - Under **Physics → Inlet & outlet**, choose **Open channel (+X)** in
+    2D or 3D, or **Downward jet** in 2D. Start with either **2D Inlet**
+    template to see the required geometry. Blue lines show inlet positions
+    and orange lines show outlets. Speeds are positive in m/s.
+    - For a channel, place initial fluid strictly between the X planes
+      using one shared fluid marker. Enter the first particle height and
+      water level (Y in 2D, Z in 3D). In 3D, set the first and last Y
+      positions across the channel. WCSPH requires NoMDBC.
+    - For a jet, use fluid marker 1, wall markers above 5 and a floor at
+      Y = 0. Set the nozzle width to a whole multiple of dx. WCSPH requires
+      SimpleMDBC or UpdatedMDBC. The two outlets extend up from the floor.
+    - Both models initialize the drawn fluid at the inlet velocity. Use
+      NoShifting, single-GPU mode and nonperiodic boundaries. ISPH exposes
+      outlet pressure in Pa. Each buffer must cover the kernel support.
+      Live runs and exported scripts call `inlet_geometry` to generate
+      buffers and reserve particles for the simulation duration. The
+      drawing preview counts only the original geometry.
   - Under **Physics → Periodic boundaries**, choose X, Y, Z (3D only) or
     **Box** for all axes. Off is the default. Enter physical limits in metres.
     For example, to match the shifted wrap in `example/Periodicity2d.jl`,
@@ -5780,6 +5797,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_dual_gpu.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_periodic.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_inlet.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
 node gpu_version/test/builder_gizmo.cjs
