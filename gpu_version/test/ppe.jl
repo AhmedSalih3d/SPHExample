@@ -2851,5 +2851,84 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test any(a -> norm(a) > 0.0, r_vk.final_state.particles.Acceleration[w_idx])
         @test all(a -> all(isfinite, a), r_vk.final_state.particles.Acceleration[w_idx])
     end
+
+    @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin
+        T = Float32
+        # Small dx = 0.002 m so raw w ~ 1/h^2 > 1e5 would overflow unscaled Float16
+        dx = T(0.002)
+        h = T(1.3) * dx
+        rho0 = T(1000.0)
+        for (D, n_side, n_wall, kmax) in ((2, 24, 2, 40), (3, 10, 2, 96))
+            m0 = rho0 * dx^D
+            consts = (; ρ₀ = rho0, m₀ = m0, g = T(9.81))
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            f_pos = SVector{D, T}[]
+            w_pos = SVector{D, T}[]
+            if D == 2
+                for iy in -n_wall:(n_side + n_wall - 1), ix in -n_wall:(n_side + n_wall - 1)
+                    p = SVector{2, T}(ix * dx, iy * dx)
+                    (0 <= ix < n_side && 0 <= iy < n_side) ? push!(f_pos, p) : push!(w_pos, p)
+                end
+            else
+                for iz in -n_wall:(n_side + n_wall - 1), iy in -n_wall:(n_side + n_wall - 1), ix in -n_wall:(n_side + n_wall - 1)
+                    p = SVector{3, T}(ix * dx, iy * dx, iz * dx)
+                    (0 <= ix < n_side && 0 <= iy < n_side && 0 <= iz < n_side) ? push!(f_pos, p) : push!(w_pos, p)
+                end
+            end
+            nf = length(f_pos)
+            nw = length(w_pos)
+            n = nf + nw
+            pos_h = vcat(f_pos, w_pos)
+            vel_h = [i <= nf ? SVector{D, T}(ntuple(d -> T(0.1) * sin(T(50.0) * pos_h[i][d]), D)) : zero(SVector{D, T}) for i in 1:n]
+            pt_h = vcat(fill(Fluid, nf), fill(Fixed, nw))
+
+            d_pos0 = CuArray(pos_h); d_vel0 = CuArray(vel_h); d_pt0 = CuArray(pt_h)
+            d_pos = similar(d_pos0); d_vel = similar(d_vel0); d_pt = similar(d_pt0)
+            cl = CellListWorkspace{D, T}(n; partitioned = true)
+            update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
+            ws = PPEWorkspace{T}(n)
+            dt = T(1e-4)
+
+            p_ref = CUDA.zeros(T, n)
+            it_ref, _ = solve_ppe!(p_ref, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                kernel, consts, dt;
+                WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true,
+                cache_weights = false)
+
+            p_f32 = CUDA.zeros(T, n)
+            it_f32, _ = solve_ppe!(p_f32, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                kernel, consts, dt;
+                WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true,
+                cache_weights = true, cache_weights_fp16 = false)
+
+            # Fluid-only allocation and SELL-32 compaction vs uniform ELLPACK
+            @test length(ws.nbr_count) == nf
+            @test length(ws.nbr_slice_ptr) == cld(nf, 32) + 1
+            @test ws.nbr_total_entries > 0
+            @test ws.nbr_total_entries < n * kmax ÷ 2
+
+            h_ref = Array(p_ref)[1:nf]
+            h_f32 = Array(p_f32)[1:nf]
+            @test all(isfinite, h_f32)
+            @test norm(h_f32 .- h_ref) / max(norm(h_ref), eps(T)) < 5e-3
+
+            # Optional Float16 weights: h^2-normalized so small dx never overflows Float16
+            p_f16 = CUDA.zeros(T, n)
+            solve_ppe!(p_f16, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                kernel, consts, dt;
+                WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true,
+                cache_weights = true, cache_weights_fp16 = true)
+            h_f16 = Array(p_f16)[1:nf]
+            @test length(ws.nbr_w16) >= ws.nbr_total_entries
+            @test all(isfinite, Array(@view(ws.nbr_w16[1:ws.nbr_total_entries])))
+            @test all(isfinite, h_f16)
+        end
+    end
 end
 
