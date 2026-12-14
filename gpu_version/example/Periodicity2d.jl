@@ -82,8 +82,8 @@ end
 """
     run_periodicity_2d(; dx = 0.002, simulation_time = 6, output_interval = 0.06, ...)
 
-Run the shifted-periodic dam-break case using symplectic stepping, Wendland C2,
-artificial viscosity and the solver's complex hydrostatic density diffusion. Returns a
+Run the shifted-periodic dam-break case using ISPH, Wendland C2,
+artificial viscosity and pressure-incremental projection. Returns a
 `SimulationResult`. Generated particles are kept in memory; no input files or
 DualSPHysics installation are required.
 """
@@ -155,15 +155,14 @@ function run_periodicity_2d(;
             SimKernel = SimKernel,
             SimLogger = SimLogger,
             SimTimeStepping = ISPHTimeStepping(
-                # Slightly relaxed PCG residual for a measured throughput gain.
                 rtol = 1.5e-2, maxiter = 50, pcg_check_every = 10,
                 free_surface = true, free_surface_detection = :geometric,
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
                 shifting_strength = 0.2, max_shift_fraction = 0.05,
                 preconditioner = :multigrid,
-                pressure_incremental = false,
-            ), # SymplecticTimeStepping(),
+                pressure_incremental = true,
+            ),
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimLiveViewer = SimLiveViewer,
