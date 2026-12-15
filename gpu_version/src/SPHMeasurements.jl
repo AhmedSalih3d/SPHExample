@@ -24,28 +24,64 @@ Optional `trajectory(time)` returns its world-coordinate location for that
 output frame. Moving probe coordinates are saved with each frame, including
 frames that repeat a previous sampled value via `sample_every`.
 """
+const _PROBE_METHODS = (:shepard, :sph, :nearest, :mean)
+const _COLUMN_METHODS = (:max, :mean)
+
+function _validate_probe_method(method::Symbol)
+    method in _PROBE_METHODS || throw(ArgumentError(
+        "probe method must be one of $(_PROBE_METHODS); got :$method",
+    ))
+    return method
+end
+
+function _validate_column_method(method::Symbol)
+    method in _COLUMN_METHODS || throw(ArgumentError(
+        "water-column method must be one of $(_COLUMN_METHODS); got :$method",
+    ))
+    return method
+end
+
 struct MeasurementProbe
     name::String
     location::Tuple{Vararg{Float64}}
     trajectory::Union{Nothing,Function}
-    function MeasurementProbe(name::AbstractString, location; trajectory::Union{Nothing,Function} = nothing)
-        return new(_measurement_name(name), _coordinates(location), trajectory)
+    method::Symbol
+    radius::Union{Nothing,Float64}
+    function MeasurementProbe(name::AbstractString, location;
+                              trajectory::Union{Nothing,Function} = nothing,
+                              method::Symbol = :shepard,
+                              radius = nothing)
+        r = radius === nothing ? nothing : Float64(radius)
+        if r !== nothing && (!isfinite(r) || r <= 0)
+            throw(ArgumentError("probe radius must be finite and positive"))
+        end
+        return new(
+            _measurement_name(name),
+            _coordinates(location),
+            trajectory,
+            _validate_probe_method(method),
+            r,
+        )
     end
 end
 
 """
-    WaterColumnProbe(name, location; radius = nothing)
+    WaterColumnProbe(name, location; radius = nothing, method = :max)
 
 Measure the fluid height above `location`'s vertical coordinate. The optional
 `radius` selects particles within this horizontal distance; by default the
-kernel support radius is used. The result is zero when the surface lies below
-the probe and `NaN` when no fluid particle is found within the radius.
+kernel support radius is used. `method` selects `:max` (highest fluid particle,
+default) or `:mean` (mean vertical position of fluid particles in the column).
+The result is zero when the surface lies below the probe and `NaN` when no
+fluid particle is found within the radius.
 """
 struct WaterColumnProbe
     name::String
     location::Tuple{Vararg{Float64}}
     radius::Union{Nothing, Float64}
-    function WaterColumnProbe(name::AbstractString, location; radius = nothing)
+    method::Symbol
+    function WaterColumnProbe(name::AbstractString, location;
+                              radius = nothing, method::Symbol = :max)
         column_radius = radius === nothing ? nothing : Float64(radius)
         if column_radius !== nothing &&
            (!isfinite(column_radius) || column_radius < 0)
@@ -55,6 +91,7 @@ struct WaterColumnProbe
             _measurement_name(name),
             _coordinates(location),
             column_radius,
+            _validate_column_method(method),
         )
     end
 end
@@ -165,12 +202,17 @@ struct ResolvedMeasurements
     pressure_names::Vector{String}
     pressure_locations::Matrix{Float64}
     pressure_trajectories::Vector{Union{Nothing,Function}}
+    pressure_methods::Vector{Symbol}
+    pressure_radii::Vector{Float64}
     velocity_names::Vector{String}
     velocity_locations::Matrix{Float64}
     velocity_trajectories::Vector{Union{Nothing,Function}}
+    velocity_methods::Vector{Symbol}
+    velocity_radii::Vector{Float64}
     column_names::Vector{String}
     column_locations::Matrix{Float64}
     column_radii::Vector{Float64}
+    column_methods::Vector{Symbol}
     surface_shape::Vector{Int}
     surface_axes::Vector{Int}
     surface_strides::Vector{Int}
@@ -329,12 +371,17 @@ function resolve_measurements(
         [probe.name for probe in config.pressure_probes],
         pressure_locations,
         Union{Nothing,Function}[probe.trajectory for probe in config.pressure_probes],
+        Symbol[probe.method for probe in config.pressure_probes],
+        Float64[something(probe.radius, 0.0) for probe in config.pressure_probes],
         [probe.name for probe in config.velocity_probes],
         velocity_locations,
         Union{Nothing,Function}[probe.trajectory for probe in config.velocity_probes],
+        Symbol[probe.method for probe in config.velocity_probes],
+        Float64[something(probe.radius, 0.0) for probe in config.velocity_probes],
         [probe.name for probe in config.water_column_probes],
         column_locations,
         column_radii,
+        Symbol[probe.method for probe in config.water_column_probes],
         surface_shape,
         surface_axes,
         _strides(surface_shape),
@@ -710,11 +757,13 @@ mutable struct MeasurementWriter{F,K,P}
     pressure_weights::Vector{Float64}
     velocity_weights::Vector{Float64}
     column_maximum::Vector{Float64}
+    column_counts::Vector{Int}
     surface_maximum::Vector{Float64}
     time_buffer::Vector{Float64}
     capacity::Int
     c₀::Float64
     ρ₀::Float64
+    m₀::Float64
     last_sample_time::Float64
     pending::Int
     frames_written::Int
@@ -743,6 +792,7 @@ function MeasurementWriter(root::HDF5.Group, plan::ResolvedMeasurements, fluid_t
     end
     c₀ = constants === nothing ? sqrt(9.81 * 2) * 20 : Float64(constants.c₀)
     ρ₀ = constants === nothing ? 1000.0 : Float64(constants.ρ₀)
+    m₀ = constants === nothing ? 1.0 : Float64(constants.m₀)
 
     common = Pair{String, Any}[
         "SampleEveryOutputFrames" => Int32(plan.sample_every),
@@ -842,11 +892,13 @@ function MeasurementWriter(root::HDF5.Group, plan::ResolvedMeasurements, fluid_t
         Vector{Float64}(undef, length(plan.pressure_names)),
         Vector{Float64}(undef, length(plan.velocity_names)),
         Vector{Float64}(undef, length(plan.column_names)),
+        Vector{Int}(undef, length(plan.column_names)),
         Vector{Float64}(undef, size(plan.surface_locations, 2)),
         Vector{Float64}(undef, capacity),
         Int(capacity),
         c₀,
         ρ₀,
+        m₀,
         NaN,
         0,
         0,
@@ -875,8 +927,7 @@ end
     return Float64(Wᵢⱼ(kernel, sqrt(distance²) * kernel.h⁻¹))
 end
 
-@inline function _probe_weight(kernel::SPHKernelInstance{K,D}, periodicity,
-                               position, locations, probe) where {K,D}
+@inline function _probe_displacement(periodicity, position, locations, probe, ::Val{D}) where {D}
     point = SVector{D,Float64}(ntuple(axis -> locations[axis, probe], Val(D)))
     delta = wrap_periodic_position(SVector{D,Float64}(position), periodicity) -
             wrap_periodic_position(point, periodicity)
@@ -885,6 +936,37 @@ end
             L = Float64(periodicity.lengths[d])
             delta[d] - round(delta[d] / L) * L
         end)
+    end
+    return delta
+end
+
+@inline function _probe_dist2(periodicity, position, locations, probe, ::Val{D}) where {D}
+    delta = _probe_displacement(periodicity, position, locations, probe, Val(D))
+    d2 = sum(abs2, delta)
+    if periodicity !== nothing && !(periodicity isa PeriodicBox)
+        d2 = min(d2, sum(abs2, delta + periodicity.translation))
+        d2 = min(d2, sum(abs2, delta - periodicity.translation))
+    end
+    return d2
+end
+
+@inline function _probe_weight(kernel::SPHKernelInstance{K,D}, periodicity,
+                               position, locations, probe, custom_radius::Float64 = 0.0) where {K,D}
+    delta = _probe_displacement(periodicity, position, locations, probe, Val(D))
+    if custom_radius > 0.0
+        scale = Float64(kernel.H) / custom_radius
+        scaled_delta = delta * scale
+        if periodicity isa PeriodicBox
+            return _kernel_weight(kernel, scaled_delta) * (scale^D)
+        end
+        weight = _kernel_weight(kernel, scaled_delta)
+        if periodicity !== nothing
+            weight += _kernel_weight(kernel, (delta + periodicity.translation) * scale)
+            weight += _kernel_weight(kernel, (delta - periodicity.translation) * scale)
+        end
+        return weight * (scale^D)
+    end
+    if periodicity isa PeriodicBox
         return _kernel_weight(kernel, delta)
     end
     weight = _kernel_weight(kernel, delta)
@@ -896,14 +978,21 @@ end
 end
 
 function _accumulate_samples!(writer, particles)
+    plan = writer.plan
     fill!(writer.pressure_values, 0.0)
     fill!(writer.velocity_values, 0.0)
-    fill!(writer.pressure_weights, 0.0)
-    fill!(writer.velocity_weights, 0.0)
-    fill!(writer.column_maximum, -Inf)
+    for i in eachindex(writer.pressure_weights)
+        writer.pressure_weights[i] = plan.pressure_methods[i] === :nearest ? Inf : 0.0
+    end
+    for i in eachindex(writer.velocity_weights)
+        writer.velocity_weights[i] = plan.velocity_methods[i] === :nearest ? Inf : 0.0
+    end
+    for i in eachindex(writer.column_maximum)
+        writer.column_maximum[i] = plan.column_methods[i] === :mean ? 0.0 : -Inf
+        writer.column_counts[i] = 0
+    end
     fill!(writer.surface_maximum, -Inf)
 
-    plan = writer.plan
     vertical_axis = plan.vertical_axis
     surface_lower = plan.surface_lower
     surface_upper = plan.surface_upper
@@ -911,6 +1000,8 @@ function _accumulate_samples!(writer, particles)
     positions = particles.Position
     has_probes = !isempty(writer.pressure_weights) || !isempty(writer.velocity_weights)
     has_pressure = hasproperty(particles, :Pressure)
+    H_default = writer.kernel === nothing ? 0.0 : Float64(writer.kernel.H)
+    dim_val = Val(plan.dimension)
 
     @inbounds for particle in eachindex(positions)
         particles.Type[particle] == writer.fluid_type || continue
@@ -924,27 +1015,77 @@ function _accumulate_samples!(writer, particles)
         end
 
         for probe in eachindex(writer.pressure_weights)
-            weight = inverse_density * _probe_weight(writer.kernel, writer.periodicity,
-                position, plan.pressure_locations, probe)
-            weight > 0 || continue
-            pressure = if has_pressure
-                Float64(particles.Pressure[particle])
+            method = plan.pressure_methods[probe]
+            rad = plan.pressure_radii[probe]
+            r_eff = rad > 0.0 ? rad : H_default
+            if method === :nearest
+                d2 = _probe_dist2(writer.periodicity, position, plan.pressure_locations, probe, dim_val)
+                (d2 <= r_eff * r_eff && d2 < writer.pressure_weights[probe]) || continue
+                pressure = if has_pressure
+                    Float64(particles.Pressure[particle])
+                else
+                    ρ = particles.Density[particle]
+                    T = typeof(ρ)
+                    Float64(EquationOfStateGamma7(ρ, T(writer.c₀), T(writer.ρ₀)))
+                end
+                writer.pressure_weights[probe] = d2
+                writer.pressure_values[probe] = pressure
+            elseif method === :mean
+                d2 = _probe_dist2(writer.periodicity, position, plan.pressure_locations, probe, dim_val)
+                d2 <= r_eff * r_eff || continue
+                pressure = if has_pressure
+                    Float64(particles.Pressure[particle])
+                else
+                    ρ = particles.Density[particle]
+                    T = typeof(ρ)
+                    Float64(EquationOfStateGamma7(ρ, T(writer.c₀), T(writer.ρ₀)))
+                end
+                writer.pressure_weights[probe] += 1.0
+                writer.pressure_values[probe] += pressure
             else
-                ρ = particles.Density[particle]
-                T = typeof(ρ)
-                Float64(EquationOfStateGamma7(ρ, T(writer.c₀), T(writer.ρ₀)))
+                w_k = _probe_weight(writer.kernel, writer.periodicity,
+                    position, plan.pressure_locations, probe, rad)
+                w_k > 0 || continue
+                weight = method === :sph ? (writer.m₀ * inverse_density * w_k) : (inverse_density * w_k)
+                pressure = if has_pressure
+                    Float64(particles.Pressure[particle])
+                else
+                    ρ = particles.Density[particle]
+                    T = typeof(ρ)
+                    Float64(EquationOfStateGamma7(ρ, T(writer.c₀), T(writer.ρ₀)))
+                end
+                writer.pressure_weights[probe] += weight
+                writer.pressure_values[probe] += weight * pressure
             end
-            writer.pressure_weights[probe] += weight
-            writer.pressure_values[probe] += weight * pressure
         end
 
         for probe in eachindex(writer.velocity_weights)
-            weight = inverse_density * _probe_weight(writer.kernel, writer.periodicity,
-                position, plan.velocity_locations, probe)
-            weight > 0 || continue
-            writer.velocity_weights[probe] += weight
-            for axis in 1:plan.dimension
-                writer.velocity_values[axis, probe] += weight * Float64(particles.Velocity[particle][axis])
+            method = plan.velocity_methods[probe]
+            rad = plan.velocity_radii[probe]
+            r_eff = rad > 0.0 ? rad : H_default
+            if method === :nearest
+                d2 = _probe_dist2(writer.periodicity, position, plan.velocity_locations, probe, dim_val)
+                (d2 <= r_eff * r_eff && d2 < writer.velocity_weights[probe]) || continue
+                writer.velocity_weights[probe] = d2
+                for axis in 1:plan.dimension
+                    writer.velocity_values[axis, probe] = Float64(particles.Velocity[particle][axis])
+                end
+            elseif method === :mean
+                d2 = _probe_dist2(writer.periodicity, position, plan.velocity_locations, probe, dim_val)
+                d2 <= r_eff * r_eff || continue
+                writer.velocity_weights[probe] += 1.0
+                for axis in 1:plan.dimension
+                    writer.velocity_values[axis, probe] += Float64(particles.Velocity[particle][axis])
+                end
+            else
+                w_k = _probe_weight(writer.kernel, writer.periodicity,
+                    position, plan.velocity_locations, probe, rad)
+                w_k > 0 || continue
+                weight = method === :sph ? (writer.m₀ * inverse_density * w_k) : (inverse_density * w_k)
+                writer.velocity_weights[probe] += weight
+                for axis in 1:plan.dimension
+                    writer.velocity_values[axis, probe] += weight * Float64(particles.Velocity[particle][axis])
+                end
             end
         end
 
@@ -957,8 +1098,13 @@ function _accumulate_samples!(writer, particles)
                 distance² += difference * difference
             end
             if distance² <= plan.column_radii[probe]^2
-                writer.column_maximum[probe] =
-                    max(writer.column_maximum[probe], Float64(position[vertical_axis]))
+                zval = Float64(position[vertical_axis])
+                if plan.column_methods[probe] === :mean
+                    writer.column_maximum[probe] += zval
+                    writer.column_counts[probe] += 1
+                else
+                    writer.column_maximum[probe] = max(writer.column_maximum[probe], zval)
+                end
             end
         end
 
@@ -1064,26 +1210,56 @@ function _sample!(writer::MeasurementWriter, particles)
 
     values = writer.pressure_values
     for probe in eachindex(writer.pressure_weights)
+        method = plan.pressure_methods[probe]
         weight = writer.pressure_weights[probe]
-        values[probe] = weight > 0 ? values[probe] / weight : NaN
+        if method === :nearest
+            values[probe] = isfinite(weight) ? values[probe] : NaN
+        elseif method === :sph
+            values[probe] = weight > 0 ? values[probe] : NaN
+        else
+            values[probe] = weight > 0 ? values[probe] / weight : NaN
+        end
     end
 
     velocity = writer.velocity_values
     for probe in eachindex(writer.velocity_weights)
+        method = plan.velocity_methods[probe]
         weight = writer.velocity_weights[probe]
-        for axis in 1:3
-            velocity[axis, probe] = weight > 0 ? velocity[axis, probe] / weight : NaN
+        if method === :nearest
+            if !isfinite(weight)
+                for axis in 1:3
+                    velocity[axis, probe] = NaN
+                end
+            end
+        elseif method === :sph
+            if !(weight > 0)
+                for axis in 1:3
+                    velocity[axis, probe] = NaN
+                end
+            end
+        else
+            for axis in 1:3
+                velocity[axis, probe] = weight > 0 ? velocity[axis, probe] / weight : NaN
+            end
         end
     end
 
     heights = writer.column_values
     fill!(heights, NaN)
     for probe in eachindex(writer.column_maximum)
-        height = writer.column_maximum[probe]
-        isfinite(height) &&
-            (heights[probe] = max(
-                0.0, height - plan.column_locations[plan.vertical_axis, probe],
-            ))
+        if plan.column_methods[probe] === :mean
+            cnt = writer.column_counts[probe]
+            if cnt > 0
+                mean_h = writer.column_maximum[probe] / cnt
+                heights[probe] = max(0.0, mean_h - plan.column_locations[plan.vertical_axis, probe])
+            end
+        else
+            height = writer.column_maximum[probe]
+            isfinite(height) &&
+                (heights[probe] = max(
+                    0.0, height - plan.column_locations[plan.vertical_axis, probe],
+                ))
+        end
     end
 
     surface = writer.surface_values

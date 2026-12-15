@@ -1022,6 +1022,31 @@ endsolid unit_box
         tg_script = CB.generate_case_script(tg_spec)
         @test occursin("Velocity =", tg_script)
         @test occursin("Taylor-Green", tg_script)
+
+        # Verify SPHERIC validation reference catalog & loader for Live Viewer comparison
+        refs = CB._validation_ref_catalog()
+        @test !isempty(refs)
+        tg_ref = CB._load_validation_ref("spheric_22_tgv_re100")
+        @test length(tg_ref["x"]) == 151
+        @test tg_ref["y"][1] ≈ 1.0
+        @test tg_ref["y"][end] < tg_ref["y"][1]
+
+        # Verify configurable probe math & radius in _build_measurements + script generation
+        pm_spec = deepcopy(tg_spec)
+        pm_spec["probes"] = Any[
+            Dict{String, Any}("id" => "p1", "name" => "P_Near", "probeType" => "pressure", "x" => 0.5, "y" => 0.5, "method" => "nearest", "radius" => 0.12),
+            Dict{String, Any}("id" => "v1", "name" => "V_Mean", "probeType" => "velocity", "x" => 0.5, "y" => 0.5, "method" => "mean"),
+            Dict{String, Any}("id" => "w1", "name" => "H_Mean", "probeType" => "water_column", "x" => 0.5, "y" => 0.0, "method" => "mean", "radius" => 0.08),
+        ]
+        pm_meas = CB._build_measurements(SPHExampleGPU, pm_spec, 2)
+        @test pm_meas.pressure_probes[1].method === :nearest
+        @test pm_meas.pressure_probes[1].radius == 0.12
+        @test pm_meas.velocity_probes[1].method === :mean
+        @test pm_meas.water_column_probes[1].method === :mean
+        pm_script = CB.generate_case_script(pm_spec)
+        @test occursin("method = :nearest", pm_script)
+        @test occursin("radius = 0.12", pm_script)
+        @test occursin("method = :mean", pm_script)
     end
 
     @testset "Saved Cases Persistence (Save / List / Reopen / Delete)" begin

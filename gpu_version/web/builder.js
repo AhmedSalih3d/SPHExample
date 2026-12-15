@@ -4334,6 +4334,19 @@
       if (!pr) { state.selection = null; renderInspector(); return; }
       $("inspectorTitle").textContent = `Probe: ${pr.name}`;
       const is3D = Number(state.spec.dimensions) === 3;
+      const isCol = pr.probeType === "water_column";
+      const curMethod = pr.method || (isCol ? "max" : "shepard");
+      const methodOpts = isCol
+        ? `
+            <option value="max" ${curMethod === "max" ? "selected" : ""}>Max Fluid Height (default)</option>
+            <option value="mean" ${curMethod === "mean" ? "selected" : ""}>Mean Column Height</option>
+          `
+        : `
+            <option value="shepard" ${curMethod === "shepard" ? "selected" : ""}>Shepard (∑ W/ρ f / ∑ W/ρ)</option>
+            <option value="sph" ${curMethod === "sph" ? "selected" : ""}>Standard SPH (∑ m/ρ W f)</option>
+            <option value="nearest" ${curMethod === "nearest" ? "selected" : ""}>Nearest Fluid Particle</option>
+            <option value="mean" ${curMethod === "mean" ? "selected" : ""}>Arithmetic Mean (1/N ∑ f)</option>
+          `;
       body.innerHTML = `
         <div class="field-grid">
           <label class="ctrl-row"><span>Name</span><input id="prName" type="text" value="${escapeHtml(pr.name)}" /></label>
@@ -4344,14 +4357,15 @@
               <option value="water_column" ${pr.probeType === "water_column" ? "selected" : ""}>Water Column</option>
             </select>
           </label>
+          <label class="ctrl-row"><span>Probe Math</span>
+            <select id="prMethod">${methodOpts}</select>
+          </label>
           <div class="${is3D ? "grid-3" : "grid-2"}">
             <label class="mini-field"><span>X (m)</span><input id="prX" type="number" step="0.01" value="${pr.x}" /></label>
             <label class="mini-field"><span>Y (m)</span><input id="prY" type="number" step="0.01" value="${pr.y}" /></label>
             ${is3D ? `<label class="mini-field"><span>Z (m)</span><input id="prZ" type="number" step="0.01" value="${pr.z ?? 0}" /></label>` : ""}
           </div>
-          ${pr.probeType === "water_column" ? `
-            <label class="ctrl-row"><span>Radius (m, optional)</span><input id="prRad" type="number" step="0.01" min="0" placeholder="default H" value="${pr.radius ?? ""}" /></label>
-          ` : ""}
+          <label class="ctrl-row"><span>Support Radius (m)</span><input id="prRad" type="number" step="0.01" min="0" placeholder="default H" value="${pr.radius ?? ""}" /></label>
         </div>
       `;
       const bindP = (id, fn) => {
@@ -4359,7 +4373,11 @@
         if (el) el.addEventListener("change", () => { pushUndo(); fn(el); renderProbeList(); renderInspector(); renderCanvas(); });
       };
       bindP("prName", (e) => { pr.name = e.value.trim() || "Probe"; });
-      bindP("prType", (e) => { pr.probeType = e.value; });
+      bindP("prType", (e) => {
+        pr.probeType = e.value;
+        pr.method = e.value === "water_column" ? "max" : "shepard";
+      });
+      bindP("prMethod", (e) => { pr.method = e.value; });
       bindP("prX", (e) => { pr.x = Number(e.value) || 0; });
       bindP("prY", (e) => { pr.y = Number(e.value) || 0; });
       bindP("prZ", (e) => { pr.z = Number(e.value) || 0; });

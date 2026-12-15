@@ -1018,13 +1018,17 @@ function _build_measurements(root, spec::AbstractDict, dims::Int)
         x = _get_f64(pr, "x", 0.0)
         y = _get_f64(pr, "y", 0.0)
         loc = dims == 2 ? (x, y) : (x, y, _get_f64(pr, "z", 0.0))
+        rad_raw = get(pr, "radius", nothing)
+        rad = (rad_raw === nothing || rad_raw == "") ? nothing : Float64(rad_raw)
         if ptype == "pressure"
-            push!(p_probes, MEAS.MeasurementProbe(name, loc))
+            meth = Symbol(lowercase(_get_str(pr, "method", "shepard")))
+            push!(p_probes, MEAS.MeasurementProbe(name, loc; method = meth, radius = rad))
         elseif ptype == "velocity"
-            push!(v_probes, MEAS.MeasurementProbe(name, loc))
+            meth = Symbol(lowercase(_get_str(pr, "method", "shepard")))
+            push!(v_probes, MEAS.MeasurementProbe(name, loc; method = meth, radius = rad))
         elseif ptype == "water_column"
-            rad = get(pr, "radius", nothing)
-            push!(w_probes, MEAS.WaterColumnProbe(name, loc; radius = rad === nothing ? nothing : Float64(rad)))
+            meth = Symbol(lowercase(_get_str(pr, "method", "max")))
+            push!(w_probes, MEAS.WaterColumnProbe(name, loc; radius = rad, method = meth))
         else
             throw(ArgumentError("Unsupported probeType '$ptype'"))
         end
@@ -2262,14 +2266,23 @@ function generate_case_script(spec::AbstractDict)::String
         x = _get_f64(pr, "x", 0.0)
         y = _get_f64(pr, "y", 0.0)
         loc_str = dims == 2 ? "($(_fmt_num(x)), $(_fmt_num(y)))" : "($(_fmt_num(x)), $(_fmt_num(y)), $(_fmt_num(_get_f64(pr, "z", 0.0))))"
-        if ptype == "pressure"
-            push!(p_lines, "            MeasurementProbe($(repr(pname)), $(loc_str)),")
-        elseif ptype == "velocity"
-            push!(v_lines, "            MeasurementProbe($(repr(pname)), $(loc_str)),")
+        rad_raw = get(pr, "radius", nothing)
+        rad = (rad_raw === nothing || rad_raw == "") ? nothing : Float64(rad_raw)
+        if ptype == "pressure" || ptype == "velocity"
+            meth = lowercase(_get_str(pr, "method", "shepard"))
+            kws = String[]
+            meth != "shepard" && push!(kws, "method = :$(meth)")
+            rad !== nothing && push!(kws, "radius = $(_fmt_num(rad))")
+            kw_str = isempty(kws) ? "" : "; " * join(kws, ", ")
+            line = "            MeasurementProbe($(repr(pname)), $(loc_str)$(kw_str)),"
+            push!(ptype == "pressure" ? p_lines : v_lines, line)
         elseif ptype == "water_column"
-            rad = get(pr, "radius", nothing)
-            rad_kw = rad === nothing ? "" : "; radius = $(_fmt_num(Float64(rad)))"
-            push!(w_lines, "            WaterColumnProbe($(repr(pname)), $(loc_str)$(rad_kw)),")
+            meth = lowercase(_get_str(pr, "method", "max"))
+            kws = String[]
+            rad !== nothing && push!(kws, "radius = $(_fmt_num(rad))")
+            meth != "max" && push!(kws, "method = :$(meth)")
+            kw_str = isempty(kws) ? "" : "; " * join(kws, ", ")
+            push!(w_lines, "            WaterColumnProbe($(repr(pname)), $(loc_str)$(kw_str)),")
         end
     end
     has_meas = !isempty(p_lines) || !isempty(v_lines) || !isempty(w_lines)
@@ -4333,6 +4346,111 @@ function _delete_builder_case!(id::AbstractString; root = CASES_ROOT)
 end
 
 # ------------------------------------------------------------------------------
+# 6c. SPHERIC Validation Reference Data Loader (for Live Viewer overlay & RMSE)
+# ------------------------------------------------------------------------------
+const VALIDATION_CASES_ROOT = joinpath(dirname(@__DIR__), "validation cases")
+
+function _validation_ref_specs()
+    return [
+        (; id = "spheric_02_h2", group = "SPHERIC 02 · MARIN 3D Dam Break", label = "MARIN Exp · H2 Water Height",
+           file = joinpath("spheric_test_02", "reference", "marin_exp_200hz.csv"), xcol = 1, ycol = 3, xLabel = "Time (s)", yLabel = "Height (m)"),
+        (; id = "spheric_02_h4", group = "SPHERIC 02 · MARIN 3D Dam Break", label = "MARIN Exp · H4 Water Height",
+           file = joinpath("spheric_test_02", "reference", "marin_exp_200hz.csv"), xcol = 1, ycol = 5, xLabel = "Time (s)", yLabel = "Height (m)"),
+        (; id = "spheric_02_p1", group = "SPHERIC 02 · MARIN 3D Dam Break", label = "MARIN Exp · P1 Impact Pressure",
+           file = joinpath("spheric_test_02", "reference", "marin_exp_200hz.csv"), xcol = 1, ycol = 6, xLabel = "Time (s)", yLabel = "Pressure (Pa)"),
+        (; id = "spheric_06_re50", group = "SPHERIC 06 · Moving Square", label = "SPHERIC 06 · Drag Force (Re=50)",
+           file = joinpath("spheric_test_06", "reference", "Force_Re050.dat"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Drag Force (N/m)"),
+        (; id = "spheric_06_re100", group = "SPHERIC 06 · Moving Square", label = "SPHERIC 06 · Drag Force (Re=100)",
+           file = joinpath("spheric_test_06", "reference", "Force_Re100.dat"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Drag Force (N/m)"),
+        (; id = "spheric_06_re150", group = "SPHERIC 06 · Moving Square", label = "SPHERIC 06 · Drag Force (Re=150)",
+           file = joinpath("spheric_test_06", "reference", "Force_Re150.dat"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Drag Force (N/m)"),
+        (; id = "spheric_10_lateral_water", group = "SPHERIC 10 · Sloshing Impact", label = "CEHINAV Exp · Lateral Water P1",
+           file = joinpath("spheric_test_10", "reference", "lateral_water.csv"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Pressure (Pa)"),
+        (; id = "spheric_10_lateral_oil", group = "SPHERIC 10 · Sloshing Impact", label = "CEHINAV Exp · Lateral Oil P1",
+           file = joinpath("spheric_test_10", "reference", "lateral_oil.csv"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Pressure (Pa)"),
+        (; id = "spheric_10_roof_water", group = "SPHERIC 10 · Sloshing Impact", label = "CEHINAV Exp · Roof Water P3",
+           file = joinpath("spheric_test_10", "reference", "roof_water.csv"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Pressure (Pa)"),
+        (; id = "spheric_12_elevation", group = "SPHERIC 12 · Floating Waves", label = "Hadzic Exp · Wave Elevation",
+           file = joinpath("spheric_test_12", "reference", "Elevation.dat"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Elevation (m)"),
+        (; id = "spheric_12_heave", group = "SPHERIC 12 · Floating Waves", label = "Hadzic Exp · Box Heave",
+           file = joinpath("spheric_test_12", "reference", "Motions.dat"), xcol = 1, ycol = 3, xLabel = "Time (s)", yLabel = "Heave (m)"),
+        (; id = "spheric_12_rotation", group = "SPHERIC 12 · Floating Waves", label = "Hadzic Exp · Box Pitch/Roll",
+           file = joinpath("spheric_test_12", "reference", "Rotation.dat"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Angle (deg)"),
+        (; id = "spheric_14_fl1_down", group = "SPHERIC 14 · Free Heave", label = "Exp · Float 1 (-74 mm Release)",
+           file = joinpath("spheric_test_14", "reference", "Fl1-0p074.txt"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Heave (m)"),
+        (; id = "spheric_14_fl1_up", group = "SPHERIC 14 · Free Heave", label = "Exp · Float 1 (+76 mm Release)",
+           file = joinpath("spheric_test_14", "reference", "Fl1+0p76.txt"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Heave (m)"),
+        (; id = "spheric_14_fl2_down", group = "SPHERIC 14 · Free Heave", label = "Exp · Float 2 (-88 mm Release)",
+           file = joinpath("spheric_test_14", "reference", "Fl2-0p088.txt"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Heave (m)"),
+        (; id = "spheric_22_tgv_re100", group = "SPHERIC 22 · Taylor-Green Vortex", label = "Analytical · Peak Velocity Decay (Re=100)",
+           file = "", xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "U_max (m/s)"),
+    ]
+end
+
+function _validation_ref_catalog(root = VALIDATION_CASES_ROOT)
+    out = Dict{String, Any}[]
+    for sp in _validation_ref_specs()
+        if !isempty(sp.file) && !isfile(joinpath(root, sp.file))
+            continue
+        end
+        push!(out, Dict{String, Any}(
+            "id" => sp.id,
+            "group" => sp.group,
+            "label" => sp.label,
+            "xLabel" => sp.xLabel,
+            "yLabel" => sp.yLabel,
+        ))
+    end
+    return out
+end
+
+function _load_validation_ref(ref_id::AbstractString; root = VALIDATION_CASES_ROOT)
+    clean = strip(String(ref_id))
+    idx = findfirst(s -> s.id == clean, _validation_ref_specs())
+    idx === nothing && throw(ArgumentError("Unknown validation reference '$clean'"))
+    sp = _validation_ref_specs()[idx]
+
+    xs = Float64[]
+    ys = Float64[]
+    if sp.id == "spheric_22_tgv_re100"
+        for k in 0:150
+            t = 0.01 * k
+            push!(xs, t)
+            push!(ys, exp(-8.0 * π^2 * 0.01 * t))
+        end
+    else
+        path = joinpath(root, sp.file)
+        isfile(path) || throw(ArgumentError("Reference file not found: $(sp.file)"))
+        for line in eachline(path)
+            s = strip(line)
+            (isempty(s) || startswith(s, '#') || startswith(s, '%')) && continue
+            parts = occursin(',', s) ? split(s, ',') : split(s)
+            (length(parts) >= max(sp.xcol, sp.ycol)) || continue
+            xv = tryparse(Float64, strip(parts[sp.xcol]))
+            yv = tryparse(Float64, strip(parts[sp.ycol]))
+            if xv !== nothing && yv !== nothing && isfinite(xv) && isfinite(yv)
+                push!(xs, xv)
+                push!(ys, yv)
+            end
+        end
+        # Downsample very dense experimental logs (> 1200 pts) for smooth 60fps chart rendering
+        if length(xs) > 1200
+            step = cld(length(xs), 1200)
+            xs = xs[1:step:end]
+            ys = ys[1:step:end]
+        end
+    end
+    return Dict{String, Any}(
+        "id" => sp.id,
+        "label" => sp.label,
+        "xLabel" => sp.xLabel,
+        "yLabel" => sp.yLabel,
+        "x" => xs,
+        "y" => ys,
+    )
+end
+
+# ------------------------------------------------------------------------------
 # 7. HTTP Request Handler for `/api/builder/*`
 # ------------------------------------------------------------------------------
 function _send_http(sock, status::String, content_type::String, body::String)
@@ -4455,6 +4573,18 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
             get(headers, "x-builder-delete", "") == "1" || throw(ArgumentError("Missing builder delete header"))
             payload = _parse_body_dict(body)
             _send_json(sock, "200 OK", _delete_builder_case!(_get_str(payload, "id", "")))
+        elseif path_only == "/api/builder/validation_refs" && method == "GET"
+            _send_json(sock, "200 OK", Dict{String, Any}("refs" => _validation_ref_catalog()))
+        elseif path_only == "/api/builder/validation_ref" && method == "GET"
+            qstr = occursin('?', String(target)) ? last(split(String(target), '?'; limit = 2)) : ""
+            ref_id = ""
+            for kv in split(qstr, '&')
+                if startswith(kv, "id=")
+                    ref_id = kv[4:end]
+                    break
+                end
+            end
+            _send_json(sock, "200 OK", _load_validation_ref(ref_id))
         elseif path_only == "/api/builder/setup" && method == "GET"
             # Require a same-origin request for case data including local paths.
             if get(headers, "x-builder-restore", "") != "1"

@@ -189,6 +189,8 @@ export class MeasurementsPanel {
 
     this.currentTime = 0;
     this.hoverInfo = null; // { canvasX, canvasY, xVal, sampleIdx, rows }
+    this.referenceOverlay = null; // { id, label, x, y }
+    this._initReferenceSelector();
     this._plotLayout = null;
     this._bound = false;
   }
@@ -873,6 +875,16 @@ export class MeasurementsPanel {
         }
       }
     }
+    const refOv = this.referenceOverlay;
+    if (refOv && Array.isArray(refOv.y) && refOv.y.length > 0) {
+      for (let i = 0; i < refOv.y.length; i++) {
+        const v = refOv.y[i];
+        if (Number.isFinite(v)) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
+      }
+    }
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) { yMin = 0; yMax = 1; }
     const ySpan = yMax - yMin;
     if (ySpan < 1e-12) {
@@ -1010,6 +1022,39 @@ export class MeasurementsPanel {
         ctx.arc(mapX(xVals[0]), mapY(s.values[0]), 3.5, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+
+    // Draw SPHERIC validation reference overlay (dashed gold curve) + live RMSE/MAE
+    if (refOv && Array.isArray(refOv.x) && refOv.x.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      let penDown = false;
+      for (let i = 0; i < refOv.x.length; i++) {
+        const xv = refOv.x[i], yv = refOv.y[i];
+        if (!Number.isFinite(xv) || !Number.isFinite(yv)) { penDown = false; continue; }
+        const px = mapX(xv), py = mapY(yv);
+        if (!penDown) { ctx.moveTo(px, py); penDown = true; }
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(17, 24, 38, 0.82)";
+      const tag = `--- Ref: ${refOv.label}`;
+      ctx.font = "11px 'Segoe UI', system-ui, sans-serif";
+      const tw = ctx.measureText(tag).width + 12;
+      ctx.fillRect(padL + plotW - tw - 6, padT + 6, tw, 20);
+      ctx.fillStyle = "#fbbf24";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, padL + plotW - 12, padT + 16);
+      ctx.restore();
+      this._updateReferenceMetrics(xVals, series[0]?.values, refOv);
+    } else {
+      const mEl = document.getElementById("measRefMetrics");
+      if (mEl) mEl.style.display = "none";
     }
 
     // Current-frame vertical time cursor (time-series mode)
@@ -1161,6 +1206,91 @@ export class MeasurementsPanel {
       );
     }
     el.innerHTML = items.join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // SPHERIC Validation Reference Overlay & Live RMSE/MAE Comparison
+  // ---------------------------------------------------------------------------
+  async _initReferenceSelector() {
+    if (typeof document === "undefined") return;
+    const sel = document.getElementById("measRefSelect");
+    if (!sel) return;
+    try {
+      const resp = await fetch("/api/builder/validation_refs");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const refs = Array.isArray(data.refs) ? data.refs : [];
+      const groups = new Map();
+      for (const r of refs) {
+        const g = r.group || "SPHERIC Validation";
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push(r);
+      }
+      sel.innerHTML = `<option value="">Compare Reference…</option>`;
+      for (const [gName, items] of groups.entries()) {
+        const grp = document.createElement("optgroup");
+        grp.label = gName;
+        for (const r of items) {
+          const opt = document.createElement("option");
+          opt.value = r.id;
+          opt.textContent = r.label;
+          grp.appendChild(opt);
+        }
+        sel.appendChild(grp);
+      }
+      sel.addEventListener("change", async () => {
+        const id = sel.value;
+        if (!id) {
+          this.referenceOverlay = null;
+          this.drawChart();
+          return;
+        }
+        try {
+          const r = await fetch(`/api/builder/validation_ref?id=${encodeURIComponent(id)}`);
+          if (!r.ok) return;
+          this.referenceOverlay = await r.json();
+          this.drawChart();
+        } catch (_) {
+          this.referenceOverlay = null;
+        }
+      });
+    } catch (_) {
+      // Offline / static preview without server
+    }
+  }
+
+  _updateReferenceMetrics(xVals, yVals, refOv) {
+    const mEl = document.getElementById("measRefMetrics");
+    if (!mEl) return;
+    if (!Array.isArray(yVals) || !refOv || refOv.x.length < 2) {
+      mEl.style.display = "none";
+      return;
+    }
+    const rx = refOv.x, ry = refOv.y;
+    const rMin = rx[0], rMax = rx[rx.length - 1];
+    let sqSum = 0, absSum = 0, count = 0;
+    let j = 0;
+    for (let i = 0; i < xVals.length; i++) {
+      const t = xVals[i], simY = yVals[i];
+      if (!Number.isFinite(t) || !Number.isFinite(simY) || t < rMin || t > rMax) continue;
+      while (j + 1 < rx.length && rx[j + 1] < t) j++;
+      const x0 = rx[j], x1 = rx[Math.min(j + 1, rx.length - 1)];
+      const y0 = ry[j], y1 = ry[Math.min(j + 1, ry.length - 1)];
+      const refY = (x1 > x0) ? y0 + ((t - x0) / (x1 - x0)) * (y1 - y0) : y0;
+      if (!Number.isFinite(refY)) continue;
+      const d = simY - refY;
+      sqSum += d * d;
+      absSum += Math.abs(d);
+      count++;
+    }
+    if (count === 0) {
+      mEl.style.display = "none";
+      return;
+    }
+    const rmse = Math.sqrt(sqSum / count);
+    const mae = absSum / count;
+    mEl.textContent = `RMSE: ${fmtCompact(rmse)} · MAE: ${fmtCompact(mae)}`;
+    mEl.style.display = "";
   }
 
   // ---------------------------------------------------------------------------
