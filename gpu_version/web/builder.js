@@ -5297,6 +5297,25 @@
     $("densityReference").value = sp.densityReference ?? "highest";
     $("maxInitialDensity").value = sp.maxInitialDensity ?? "";
     $("maxInitialDensity").min = c.rho0 ?? 1000;
+    const ifield = sp.initialField || {};
+    const ifMode = ifield.mode || "none";
+    if ($("selInitialField")) {
+      $("selInitialField").value = ifMode;
+      $("inpIfieldU0").value = ifield.U0 ?? 1.0;
+      $("inpIfieldL").value = ifield.L ?? 1.0;
+      $("inpIfieldRe").value = ifield.Re ?? 100.0;
+      $("inpIfieldMa").value = ifield.Ma ?? 0.1;
+      $("chkIfieldWC").checked = !!ifield.weaklyCompressible;
+      $("inpIfieldVx").value = ifield.vx ?? 0.0;
+      $("inpIfieldVy").value = ifield.vy ?? 0.0;
+      $("inpIfieldVz").value = ifield.vz ?? 0.0;
+      $("inpIfieldCx").value = ifield.cx ?? 0.5;
+      $("inpIfieldCy").value = ifield.cy ?? 0.5;
+      $("inpIfieldRadius").value = ifield.radius ?? 0.25;
+      $("ifieldTGParams").style.display = (ifMode === "taylor_green" || ifMode === "shear_flow" || ifMode === "vortex") ? "" : "none";
+      $("ifieldUniformParams").style.display = ifMode === "uniform_velocity" ? "" : "none";
+      $("ifieldVortexParams").style.display = ifMode === "vortex" ? "" : "none";
+    }
     $("inpG").value = c.g ?? 9.81;
     $("inpC0").value = c.c0 ?? 35;
     $("inpGamma").value = c.gamma ?? 7;
@@ -5544,6 +5563,25 @@
     wire("maxInitialDensity", e => {
       state.spec.maxInitialDensity = e.value === "" ? null : Number(e.value);
     });
+    const ensureIfield = () => (state.spec.initialField = state.spec.initialField || { mode: "none" });
+    wire("selInitialField", (e) => {
+      const f = ensureIfield();
+      f.mode = e.value;
+      $("ifieldTGParams").style.display = (e.value === "taylor_green" || e.value === "shear_flow" || e.value === "vortex") ? "" : "none";
+      $("ifieldUniformParams").style.display = e.value === "uniform_velocity" ? "" : "none";
+      $("ifieldVortexParams").style.display = e.value === "vortex" ? "" : "none";
+    }, true);
+    wire("inpIfieldU0", (e) => { ensureIfield().U0 = Number(e.value) || 0; }, true);
+    wire("inpIfieldL", (e) => { ensureIfield().L = Math.max(1e-4, Number(e.value) || 1); }, true);
+    wire("inpIfieldRe", (e) => { ensureIfield().Re = Math.max(1e-4, Number(e.value) || 100); }, true);
+    wire("inpIfieldMa", (e) => { ensureIfield().Ma = Math.max(1e-4, Number(e.value) || 0.1); }, true);
+    wire("chkIfieldWC", (e) => { ensureIfield().weaklyCompressible = !!e.checked; }, true);
+    wire("inpIfieldVx", (e) => { ensureIfield().vx = Number(e.value) || 0; }, true);
+    wire("inpIfieldVy", (e) => { ensureIfield().vy = Number(e.value) || 0; }, true);
+    wire("inpIfieldVz", (e) => { ensureIfield().vz = Number(e.value) || 0; }, true);
+    wire("inpIfieldCx", (e) => { ensureIfield().cx = Number(e.value) || 0; }, true);
+    wire("inpIfieldCy", (e) => { ensureIfield().cy = Number(e.value) || 0; }, true);
+    wire("inpIfieldRadius", (e) => { ensureIfield().radius = Math.max(1e-4, Number(e.value) || 0.25); }, true);
     wire("inpG", (e) => { state.spec.constants.g = Number(e.value) || 0; }, true);
     wire("inpC0", (e) => { state.spec.constants.c0 = Math.max(0.1, Number(e.value) || 35); }, true);
     wire("inpGamma", (e) => { state.spec.constants.gamma = Math.max(1, Number(e.value) || 7); }, true);

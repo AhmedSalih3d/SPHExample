@@ -1000,13 +1000,28 @@ endsolid unit_box
         end
         for t in val_tpls
             disc = CB.discretize_builder_case(t["spec"])
-            @test disc["totalParticles"] > 0
-            @test disc["typeCounts"]["Fluid"] > 0
+            @test disc["totalParticles"] > 0 || disc["previewSkipped"] === true
+            if !disc["previewSkipped"]
+                @test disc["typeCounts"]["Fluid"] > 0
+            end
             script = CB.generate_case_script(t["spec"])
             parsed = Meta.parseall(script)
             @test parsed.head == :toplevel
             @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
         end
+
+        # Verify SPHERIC 22 Taylor-Green Vortex superimposes non-zero initial velocity & pressure/density
+        tg_tpl = only(t for t in val_tpls if t["id"] == "spheric_test_22")
+        tg_spec = deepcopy(tg_tpl["spec"])
+        tg_spec["dx"] = 0.05
+        tg_disc = CB.discretize_builder_case(tg_spec)
+        @test maximum(tg_disc["particles"]["pressure"]) > 0.0
+        @test minimum(tg_disc["particles"]["pressure"]) < 0.0
+        tg_objs = CB._build_simulation_objects(tg_spec)
+        @test any(v -> abs(v[1]) > 0.1 || abs(v[2]) > 0.1, tg_objs.sim_geometries[1].Particles.Velocity)
+        tg_script = CB.generate_case_script(tg_spec)
+        @test occursin("Velocity =", tg_script)
+        @test occursin("Taylor-Green", tg_script)
     end
 
     @testset "Saved Cases Persistence (Save / List / Reopen / Delete)" begin

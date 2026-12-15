@@ -487,6 +487,40 @@
           </section>
 
           <section class="panel-section">
+            <div class="section-header"><h3>Superimpose Initial Field</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>Field Type</span>
+                <select id="selInitialField">
+                  <option value="none">None</option>
+                  <option value="taylor_green">Taylor-Green Vortex (SPHERIC 22)</option>
+                  <option value="uniform_velocity">Uniform Velocity</option>
+                  <option value="shear_flow">Sinusoidal Shear Flow</option>
+                  <option value="vortex">Gaussian Vortex</option>
+                </select>
+              </label>
+              <div id="ifieldTGParams" class="field-grid" style="display:none;">
+                <label class="ctrl-row"><span>U₀ (m/s)</span><input id="inpIfieldU0" type="number" step="0.1" value="1.0" /></label>
+                <label class="ctrl-row"><span>Domain L (m)</span><input id="inpIfieldL" type="number" step="0.1" min="0.01" value="1.0" /></label>
+                <label class="ctrl-row"><span>Reynolds Re</span><input id="inpIfieldRe" type="number" step="10" min="1" value="100" /></label>
+                <label class="ctrl-row"><span>Mach Ma</span><input id="inpIfieldMa" type="number" step="0.01" min="0.001" value="0.1" /></label>
+                <label class="check-row"><input id="chkIfieldWC" type="checkbox" /><span>Weakly-compressible O(Ma²) IC</span></label>
+              </div>
+              <div id="ifieldUniformParams" class="field-grid" style="display:none;">
+                <label class="ctrl-row"><span>vₓ (m/s)</span><input id="inpIfieldVx" type="number" step="0.1" value="0.0" /></label>
+                <label class="ctrl-row"><span>vᵧ (m/s)</span><input id="inpIfieldVy" type="number" step="0.1" value="0.0" /></label>
+                <label class="ctrl-row"><span>v_z (m/s)</span><input id="inpIfieldVz" type="number" step="0.1" value="0.0" /></label>
+              </div>
+              <div id="ifieldVortexParams" class="field-grid" style="display:none;">
+                <label class="ctrl-row"><span>Center X (m)</span><input id="inpIfieldCx" type="number" step="0.05" value="0.5" /></label>
+                <label class="ctrl-row"><span>Center Y (m)</span><input id="inpIfieldCy" type="number" step="0.05" value="0.5" /></label>
+                <label class="ctrl-row"><span>Radius (m)</span><input id="inpIfieldRadius" type="number" step="0.05" min="0.01" value="0.25" /></label>
+              </div>
+              <small class="muted">Superimposes initial velocity (and analytical pressure/density for Taylor-Green) onto all Fluid regions.</small>
+            </div>
+          </section>
+
+          <section class="panel-section">
             <div class="section-header"><h3>Kernel &amp; Boundaries</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">

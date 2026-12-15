@@ -1219,6 +1219,98 @@ function _initial_densities(PG, pts, sd, fluid, constants, highest, settings)
     return densities
 end
 
+function _parse_initial_field(spec::AbstractDict)
+    raw = get(spec, "initialField", nothing)
+    raw isa AbstractDict || return (; mode = "none")
+    mode = lowercase(strip(_get_str(raw, "mode", "none")))
+    (isempty(mode) || mode == "none") && return (; mode = "none")
+    mode in ("taylor_green", "uniform_velocity", "shear_flow", "vortex") ||
+        throw(ArgumentError("Unsupported initialField mode '$mode'"))
+    return (;
+        mode = mode,
+        U0 = _get_f64(raw, "U0", 1.0),
+        L = max(1e-6, _get_f64(raw, "L", 1.0)),
+        Re = _get_f64(raw, "Re", 100.0),
+        Ma = max(1e-4, _get_f64(raw, "Ma", 0.1)),
+        weaklyCompressible = _get_bool(raw, "weaklyCompressible", false),
+        vx = _get_f64(raw, "vx", 0.0),
+        vy = _get_f64(raw, "vy", 0.0),
+        vz = _get_f64(raw, "vz", 0.0),
+        cx = _get_f64(raw, "cx", 0.5),
+        cy = _get_f64(raw, "cy", 0.5),
+        radius = max(1e-6, _get_f64(raw, "radius", 0.25)),
+    )
+end
+
+function _apply_initial_field(pts::AbstractVector, densities::AbstractVector, constants, dims::Int, ifield)
+    ifield.mode == "none" && return (nothing, densities)
+    n = length(pts)
+    vels = Vector{SVector{dims, Float64}}(undef, n)
+    rho_out = Float64.(densities)
+    rho0 = Float64(constants.ρ₀)
+    c0 = Float64(constants.c₀)
+    p_bg = Float64(constants.BackgroundPressure)
+    inv_B = 7.0 / max(rho0 * c0 * c0, 1e-12)
+
+    if ifield.mode == "taylor_green"
+        U0 = ifield.U0
+        inv_L = 1.0 / ifield.L
+        eps_wc = ifield.Ma * ifield.Ma
+        nu_nd = (isfinite(ifield.Re) && ifield.Re > 0.0) ? (1.0 / ifield.Re) : 0.0
+        wc = ifield.weaklyCompressible
+        @inbounds for k in 1:n
+            x = Float64(pts[k][1]) * inv_L
+            y = Float64(pts[k][2]) * inv_L
+            s2x, c2x = sin(2π * x), cos(2π * x)
+            s2y, c2y = sin(2π * y), cos(2π * y)
+            s4x, c4x = sin(4π * x), cos(4π * x)
+            s4y, c4y = sin(4π * y), cos(4π * y)
+            u0 = s2x * c2y
+            v0 = -c2x * s2y
+            p0 = 0.25 * (c4x + c4y)
+            if wc
+                c8x, c8y = cos(8π * x), cos(8π * y)
+                u1 = nu_nd * π * s4x - (1.0 / 16.0) * s2x * c2y * (c4x - 5.0 * c4y + 5.0)
+                v1 = nu_nd * π * s4y + (1.0 / 16.0) * c2x * s2y * (-5.0 * c4x + c4y + 5.0)
+                p1 = (1.0 / 64.0) * (-5.0 * c4x - 5.0 * c4y + c8x + c8y + 12.0 * c4x * c4y - c8x * c4y - c4x * c8y)
+                u = U0 * (u0 + eps_wc * u1)
+                v = U0 * (v0 + eps_wc * v1)
+                p = rho0 * U0 * U0 * (p0 + eps_wc * p1)
+            else
+                u = U0 * u0
+                v = U0 * v0
+                p = rho0 * U0 * U0 * p0
+            end
+            vels[k] = dims == 2 ? SVector{2, Float64}(u, v) : SVector{3, Float64}(u, v, 0.0)
+            rho_p = rho0 * max(1.0 + (p - p_bg) * inv_B, 0.1)^(1.0 / 7.0)
+            rho_out[k] = rho_out[k] + (rho_p - rho0)
+        end
+    elseif ifield.mode == "uniform_velocity"
+        vvec = dims == 2 ? SVector{2, Float64}(ifield.vx, ifield.vy) : SVector{3, Float64}(ifield.vx, ifield.vy, ifield.vz)
+        fill!(vels, vvec)
+    elseif ifield.mode == "shear_flow"
+        U0 = ifield.U0
+        inv_L = 1.0 / ifield.L
+        @inbounds for k in 1:n
+            u = U0 * sin(2π * Float64(pts[k][2]) * inv_L)
+            vels[k] = dims == 2 ? SVector{2, Float64}(u, 0.0) : SVector{3, Float64}(u, 0.0, 0.0)
+        end
+    elseif ifield.mode == "vortex"
+        U0 = ifield.U0
+        cx, cy = ifield.cx, ifield.cy
+        rad = ifield.radius
+        inv_2r2 = 1.0 / (2.0 * rad * rad)
+        inv_r = 1.0 / rad
+        @inbounds for k in 1:n
+            dx_v = Float64(pts[k][1]) - cx
+            dy_v = Float64(pts[k][2]) - cy
+            fac = U0 * exp(-(dx_v * dx_v + dy_v * dy_v) * inv_2r2) * inv_r
+            vels[k] = dims == 2 ? SVector{2, Float64}(-fac * dy_v, fac * dx_v) : SVector{3, Float64}(-fac * dy_v, fac * dx_v, 0.0)
+        end
+    end
+    return (vels, rho_out)
+end
+
 """
     discretize_builder_case(spec::Dict)
 
@@ -1237,6 +1329,7 @@ function discretize_builder_case(spec::AbstractDict)
     T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
     sim_constants = _build_constants(root, spec, dims, Float64)
     density_settings = _density_settings(spec, sim_constants.ρ₀)
+    ifield = _parse_initial_field(spec)
     sim_kernel = _build_kernel(root, spec, dims, Float64, dx)
     bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
     _resolve_boundary_mode(root, bmode_str) # validate
@@ -1425,6 +1518,9 @@ function discretize_builder_case(spec::AbstractDict)
 
         densities = _initial_densities(PG, pts, sd, reg.type == SG.Fluid, sim_constants, fluid_hi_v, density_settings)
         if reg.type == SG.Fluid
+            if ifield.mode != "none"
+                _, densities = _apply_initial_field(pts, densities, sim_constants, dims, ifield)
+            end
             max_fluid_density = max(max_fluid_density, maximum(densities))
         end
 
@@ -1836,6 +1932,7 @@ function generate_case_script(spec::AbstractDict)::String
     g     = _get_f64(c, "g", 9.81)
     c0    = _get_f64(c, "c0", 35.0)
     density_settings = _density_settings(spec, rho0)
+    ifield = _parse_initial_field(spec)
     gamma = _get_f64(c, "gamma", 7.0)
     cfl   = _get_f64(c, "CFL", 0.2)
     dphi  = _get_f64(c, "deltaPhi", 0.1)
@@ -2079,10 +2176,55 @@ function generate_case_script(spec::AbstractDict)::String
             println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
             println(io, "    )")
         else
+        if ptype_str == "Fluid" && ifield.mode != "none"
+            if ifield.mode == "taylor_green"
+                println(io, "    # Superimpose Taylor-Green Vortex initial velocity & pressure/density field")
+                println(io, "    $(gvar)_vel = map(sampled[$idx].positions) do p")
+                println(io, "        _x = Float64(p[1]) / $(_fmt_num(ifield.L)); _y = Float64(p[2]) / $(_fmt_num(ifield.L))")
+                println(io, "        _u = $(_fmt_num(ifield.U0)) * sin(2π * _x) * cos(2π * _y)")
+                println(io, "        _v = -$(_fmt_num(ifield.U0)) * cos(2π * _x) * sin(2π * _y)")
+                println(io, dims == 2 ? "        SVector{2, FloatType}(FloatType(_u), FloatType(_v))" : "        SVector{3, FloatType}(FloatType(_u), FloatType(_v), zero(FloatType))")
+                println(io, "    end")
+                println(io, "    $(gvar)_rho = map(sampled[$idx].positions) do p")
+                println(io, "        _x = Float64(p[1]) / $(_fmt_num(ifield.L)); _y = Float64(p[2]) / $(_fmt_num(ifield.L))")
+                println(io, "        _p = 0.25 * Float64(SimConstants.ρ₀) * $(_fmt_num(ifield.U0))^2 * (cos(4π * _x) + cos(4π * _y))")
+                println(io, "        _rp = Float64(SimConstants.ρ₀) * max(1.0 + 7.0 * (_p - Float64(SimConstants.BackgroundPressure)) / (Float64(SimConstants.ρ₀) * Float64(SimConstants.c₀)^2), 0.1)^(1.0 / 7.0)")
+                println(io, "        FloatType(_rp)")
+                println(io, "    end")
+                println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(;")
+                println(io, "        Particles = StructArray((; Position = sampled[$idx].positions, Velocity = $(gvar)_vel, Density = $(gvar)_rho)),")
+                println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+                println(io, "    )")
+            elseif ifield.mode == "uniform_velocity"
+                v_lit = dims == 2 ? "SVector{2, FloatType}(FloatType($(_fmt_num(ifield.vx))), FloatType($(_fmt_num(ifield.vy))))" :
+                                    "SVector{3, FloatType}(FloatType($(_fmt_num(ifield.vx))), FloatType($(_fmt_num(ifield.vy))), FloatType($(_fmt_num(ifield.vz))))"
+                println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(;")
+                println(io, "        Particles = StructArray((; Position = sampled[$idx].positions, Velocity = fill($(v_lit), length(sampled[$idx].positions)), Density = $(dens_expr))),")
+                println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+                println(io, "    )")
+            elseif ifield.mode == "shear_flow"
+                println(io, "    $(gvar)_vel = [$(dims == 2 ? "SVector{2, FloatType}(FloatType($(_fmt_num(ifield.U0)) * sin(2π * Float64(p[2]) / $(_fmt_num(ifield.L)))), zero(FloatType))" : "SVector{3, FloatType}(FloatType($(_fmt_num(ifield.U0)) * sin(2π * Float64(p[2]) / $(_fmt_num(ifield.L)))), zero(FloatType), zero(FloatType))") for p in sampled[$idx].positions]")
+                println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(;")
+                println(io, "        Particles = StructArray((; Position = sampled[$idx].positions, Velocity = $(gvar)_vel, Density = $(dens_expr))),")
+                println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+                println(io, "    )")
+            elseif ifield.mode == "vortex"
+                println(io, "    $(gvar)_vel = map(sampled[$idx].positions) do p")
+                println(io, "        _dx = Float64(p[1]) - $(_fmt_num(ifield.cx)); _dy = Float64(p[2]) - $(_fmt_num(ifield.cy))")
+                println(io, "        _f = $(_fmt_num(ifield.U0)) * exp(-(_dx^2 + _dy^2) / (2.0 * $(_fmt_num(ifield.radius))^2)) / $(_fmt_num(ifield.radius))")
+                println(io, dims == 2 ? "        SVector{2, FloatType}(FloatType(-_f * _dy), FloatType(_f * _dx))" : "        SVector{3, FloatType}(FloatType(-_f * _dy), FloatType(_f * _dx), zero(FloatType))")
+                println(io, "    end")
+                println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(;")
+                println(io, "        Particles = StructArray((; Position = sampled[$idx].positions, Velocity = $(gvar)_vel, Density = $(dens_expr))),")
+                println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+                println(io, "    )")
+            end
+        else
             println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(sampled[$idx].positions;")
             println(io, "        Density = $(dens_expr),")
             println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
             println(io, "    )")
+        end
         end
     end
     println(io, "    SimulationGeometry = [$(join(geom_vars, ", "))]")
@@ -2608,6 +2750,7 @@ function _build_simulation_objects(spec::AbstractDict)
     fluid_n > 0 || _allows_dry_inlet(spec) || throw(ArgumentError("Simulation requires at least one Fluid particle."))
 
     use_mdbc = BMode !== SM.NoMDBC
+    ifield = _parse_initial_field(spec)
     sim_geometries = SG.SPHGeometry{dims, T}[]
     prescribed_motions = Any[]
     for (idx, reg) in enumerate(sampled)
@@ -2615,7 +2758,13 @@ function _build_simulation_objects(spec::AbstractDict)
         isempty(pts) && continue
         sd = shapes_specs[idx]
         gm = _get_int(sd, "groupMarker", idx)
-        densities = T.(_initial_densities(PG, pts, sd, reg.type == SG.Fluid, sim_constants_f64, fl_hi[end], density_settings))
+        densities_f64 = _initial_densities(PG, pts, sd, reg.type == SG.Fluid, sim_constants_f64, fl_hi[end], density_settings)
+        init_vels = nothing
+        if reg.type == SG.Fluid && ifield.mode != "none"
+            vels_f64, densities_f64 = _apply_initial_field(pts, densities_f64, sim_constants_f64, dims, ifield)
+            init_vels = SVector{dims, T}.(vels_f64)
+        end
+        densities = T.(densities_f64)
 
         motion_obj = nothing
         if reg.type == SG.Moving
@@ -2662,13 +2811,28 @@ function _build_simulation_objects(spec::AbstractDict)
                 Floating = floating_obj,
             ))
         else
-            push!(sim_geometries, SG.SPHGeometry{dims, T}(pts;
-                Density = densities,
-                GroupMarker = gm,
-                Type = reg.type,
-                Motion = motion_obj,
-                Floating = floating_obj,
-            ))
+            if init_vels !== nothing
+                sa = StructArray((;
+                    Position = pts,
+                    Velocity = init_vels,
+                    Density = densities,
+                ))
+                push!(sim_geometries, SG.SPHGeometry{dims, T}(;
+                    Particles = sa,
+                    GroupMarker = gm,
+                    Type = reg.type,
+                    Motion = motion_obj,
+                    Floating = floating_obj,
+                ))
+            else
+                push!(sim_geometries, SG.SPHGeometry{dims, T}(pts;
+                    Density = densities,
+                    GroupMarker = gm,
+                    Type = reg.type,
+                    Motion = motion_obj,
+                    Floating = floating_obj,
+                ))
+            end
         end
     end
 
@@ -3659,11 +3823,11 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC02_DamBreak3D",
             "dimensions" => 3,
             "floatType" => "Float32",
-            "dx" => 0.04,
-            "simulationTime" => 3.0,
+            "dx" => 0.02,
+            "simulationTime" => 6.0,
             "outputTimes" => 0.02,
             "saveLocation" => "",
-            "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+            "constants" => _base_constants(; c0 = round(16.0 * sqrt(9.81 * 0.55); digits = 2), cfl = 0.2),
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
             "boundaryMode" => "UpdatedMDBC",
             "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0),
@@ -3718,10 +3882,10 @@ function _spheric_validation_templates()
             "dimensions" => 2,
             "floatType" => "Float32",
             "dx" => 0.01,
-            "simulationTime" => 20.0,
+            "simulationTime" => 35.0,
             "outputTimes" => 0.2,
             "saveLocation" => "",
-            "constants" => _base_constants(; g = 0.0, c0 = 15.0, cfl = 0.2),
+            "constants" => _base_constants(; g = 0.0, c0 = 10.0, cfl = 0.2),
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
             "boundaryMode" => "SimpleMDBC",
             "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.001),
@@ -3765,13 +3929,13 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC05_WetBedDamBreak",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.005,
-            "simulationTime" => 1.2,
-            "outputTimes" => 0.02,
+            "dx" => 0.002,
+            "simulationTime" => 0.56,
+            "outputTimes" => 0.01,
             "saveLocation" => "",
-            "constants" => _base_constants(; c0 = 20.0, cfl = 0.2),
+            "constants" => _base_constants(; c0 = round(20.0 * sqrt(9.81 * 0.15); digits = 2), cfl = 0.2),
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
-            "boundaryMode" => "UpdatedMDBC",
+            "boundaryMode" => "NoMDBC",
             "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
             "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
             "shiftingMode" => "NoShifting",
@@ -3819,17 +3983,17 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC06_MovingSquare",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.05,
+            "dx" => 0.0125,
             "simulationTime" => 8.0,
             "outputTimes" => 0.05,
             "saveLocation" => "",
-            "constants" => _base_constants(; g = 0.0, c0 = 20.0, cfl = 0.2),
-            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.5, "h" => nothing),
-            "boundaryMode" => "UpdatedMDBC",
+            "constants" => _base_constants(; g = 0.0, c0 = 10.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 2.0, "h" => nothing),
+            "boundaryMode" => "NoMDBC",
             "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.01),
             "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
             "shiftingMode" => "ConsistentShifting",
-            "timeStepping" => "SymplecticTimeStepping",
+            "timeStepping" => "ISPHTimeStepping",
             "gpu" => _base_gpu_cfg(),
             "shapes" => Any[
                 Dict{String, Any}(
@@ -3865,14 +4029,14 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC10_SloshingImpact",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.004,
-            "simulationTime" => 4.0,
+            "dx" => 0.002,
+            "simulationTime" => 6.5,
             "outputTimes" => 0.02,
             "saveLocation" => "",
-            "constants" => _base_constants(; c0 = 20.0, cfl = 0.2),
+            "constants" => _base_constants(; rho0 = 998.0, c0 = round(20.0 * sqrt(9.81 * 0.093); digits = 2), cfl = 0.2),
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
             "boundaryMode" => "UpdatedMDBC",
-            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0),
+            "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 1.03e-6),
             "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
             "shiftingMode" => "NoShifting",
             "timeStepping" => "SymplecticTimeStepping",
@@ -3913,13 +4077,13 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC12_FloatingWaves",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.01,
-            "simulationTime" => 5.0,
+            "dx" => 0.004,
+            "simulationTime" => 10.0,
             "outputTimes" => 0.02,
             "saveLocation" => "",
             "constants" => _base_constants(; c0 = 25.0, cfl = 0.2),
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
-            "boundaryMode" => "UpdatedMDBC",
+            "boundaryMode" => "NoMDBC",
             "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
             "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
             "shiftingMode" => "NoShifting",
@@ -3972,12 +4136,12 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC14_FreeHeave2D",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.02,
+            "dx" => 0.0125,
             "simulationTime" => 4.0,
             "outputTimes" => 0.02,
             "saveLocation" => "",
-            "constants" => _base_constants(; c0 = 30.0, cfl = 0.2),
-            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "constants" => _base_constants(; c0 = 25.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "explicit", "hFactor" => 1.3, "h" => 1.3 * 0.0125),
             "boundaryMode" => "UpdatedMDBC",
             "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
             "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
@@ -4024,23 +4188,32 @@ function _spheric_validation_templates()
             "simulationName" => "SPHERIC22_TaylorGreen",
             "dimensions" => 2,
             "floatType" => "Float32",
-            "dx" => 0.02,
-            "simulationTime" => 2.0,
+            "dx" => 0.01,
+            "simulationTime" => 1.5,
             "outputTimes" => 0.05,
             "saveLocation" => "",
             "constants" => _base_constants(; g = 0.0, c0 = 10.0, cfl = 0.2),
-            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.5, "h" => nothing),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 2.0, "h" => nothing),
             "boundaryMode" => "NoMDBC",
             "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.01),
             "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
             "shiftingMode" => "ConsistentShifting",
-            "timeStepping" => "SymplecticTimeStepping",
+            "timeStepping" => "ISPHTimeStepping",
+            "isph" => Dict{String, Any}("pressure_gradient" => "difference"),
+            "initialField" => Dict{String, Any}(
+                "mode" => "taylor_green",
+                "U0" => 1.0,
+                "L" => 1.0,
+                "Re" => 100.0,
+                "Ma" => 0.1,
+                "weaklyCompressible" => false,
+            ),
             "periodicity" => Dict{String, Any}(
                 "enabled" => true,
                 "x" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
                 "y" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
             ),
-            "gpu" => _base_gpu_cfg(),
+            "gpu" => _base_gpu_cfg(; tic = true),
             "shapes" => Any[
                 Dict{String, Any}(
                     "id" => "fluid", "name" => "Periodic Fluid", "type" => "Fluid", "groupMarker" => 1,
