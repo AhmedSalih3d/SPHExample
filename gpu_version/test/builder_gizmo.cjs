@@ -423,3 +423,20 @@ assert.equal(state.spec.shapes.length, 2);
   close(state.spec.shapes[0].x, 0);
   close(state.spec.shapes[0].y, 0);
 }
+
+{
+  state.tool = "polyline";
+  state.draft = null;
+  state.gizmoScope = "off";
+  state.spec.shapes = [];
+  control("selDrawType").value = "Fixed";
+  control("selDrawWallSide").value = "right";
+  for (const [x,y] of [[0,0],[1,0],[1,1],[0,0]]) {
+    const p = worldToScreen(x,y);
+    events.mousedown(event(p.x,p.y));
+  }
+  const [loop] = state.spec.shapes;
+  assert.equal(loop.closed,true);
+  assert.equal(loop.points.length,3);
+  assert.equal(context.shapePreviewRings(loop).length,2);
+}

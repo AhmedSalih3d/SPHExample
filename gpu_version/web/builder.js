@@ -2595,22 +2595,25 @@
       drawCallout((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 18,
         `L=${dist.toFixed(4)}m  Δx=${dx.toFixed(3)}  Δy=${dy.toFixed(3)}  ${deg.toFixed(1)}°`);
     } else if (d.kind === "polygon" || d.kind === "polyline") {
-      const pts = d.points.concat([[state.cursorSnapped.x, state.cursorSnapped.y]]);
+      const closing = d.kind === "polyline" && state.cursorInCanvas &&
+        nearDraftStart(d, worldToScreen(state.cursorWorld.x, state.cursorWorld.y));
+      const pts = closing ? d.points : d.points.concat([[state.cursorSnapped.x, state.cursorSnapped.y]]);
       if (d.kind === "polyline" && pts.length >= 2) {
         const thick = 3 * (Number(state.spec.dx) || 0.02);
         const side = $("selDrawWallSide").value || "right";
-        const rings = computePolylineWallRings(pts, thick, side, false);
+        const rings = computePolylineWallRings(pts, thick, side, closing);
         if (rings.length) {
           ctx.beginPath();
-          const p0 = worldToScreen(rings[0][0][0], rings[0][0][1]);
-          ctx.moveTo(p0.x, p0.y);
-          for (let i = 1; i < rings[0].length; i++) {
-            const p = worldToScreen(rings[0][i][0], rings[0][i][1]);
-            ctx.lineTo(p.x, p.y);
+          for (const ring of rings) {
+            ring.forEach(([x, y], i) => {
+              const p = worldToScreen(x, y);
+              if (i === 0) ctx.moveTo(p.x, p.y);
+              else ctx.lineTo(p.x, p.y);
+            });
+            ctx.closePath();
           }
-          ctx.closePath();
           ctx.fillStyle = "rgba(148, 163, 184, 0.28)";
-          ctx.fill();
+          ctx.fill("evenodd");
           ctx.strokeStyle = "#94a3b8";
           ctx.lineWidth = 1.4;
           ctx.stroke();
@@ -2628,7 +2631,8 @@
         ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
         ctx.fill();
       }
-      ctx.strokeStyle = "#38bdf8";
+      if (closing) ctx.closePath();
+      ctx.strokeStyle = closing ? "#34d399" : "#38bdf8";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
       ctx.stroke();
@@ -3443,7 +3447,15 @@
     return base;
   }
 
-  function finalizeDraftPoly() {
+  function nearDraftStart(draft, pos) {
+    if (draft.points.length < 3) return false;
+    if (draft.kind === "polyline" &&
+        new Set(draft.points.map(point => point.map(roundCoord).join(","))).size < 3) return false;
+    const first = worldToScreen(...draft.points[0]);
+    return Math.hypot(pos.x - first.x, pos.y - first.y) <= 10;
+  }
+
+  function finalizeDraftPoly(closeWall = false) {
     const d = state.draft;
     if (!d) return;
     if (d.kind === "polygon" && d.points.length >= 3) {
@@ -3462,7 +3474,7 @@
       s.points = d.points.map(([x, y]) => [roundCoord(x), roundCoord(y)]);
       s.thickness = roundCoord(3 * (Number(state.spec.dx) || 0.02));
       s.side = $("selDrawWallSide").value || "right";
-      s.closed = false;
+      s.closed = closeWall;
       // Insert Fixed walls before Fluid regions by default so wall owns overlapping lattice points!
       const firstFluidIdx = state.spec.shapes.findIndex((sh) => sh.type === "Fluid");
       if (wallType !== "Fluid" && firstFluidIdx >= 0) {
@@ -3711,13 +3723,9 @@
       if (!state.draft) {
         state.draft = { kind: state.tool, points: [[sw.x, sw.y]] };
       } else {
-        // Click near first vertex of polygon (>=3 pts) closes it
-        if (state.tool === "polygon" && state.draft.points.length >= 3) {
-          const p0 = worldToScreen(state.draft.points[0][0], state.draft.points[0][1]);
-          if (Math.hypot(pos.x - p0.x, pos.y - p0.y) <= 10) {
-            finalizeDraftPoly();
-            return;
-          }
+        if (nearDraftStart(state.draft, pos)) {
+          finalizeDraftPoly(state.tool === "polyline");
+          return;
         }
         const last = state.draft.points[state.draft.points.length - 1];
         if (Math.hypot(sw.x - last[0], sw.y - last[1]) > 1e-7) {
@@ -4421,7 +4429,7 @@
     select:          { label: "Select (V)",  hint: "Drag empty space to box-select regions. Shift-click to toggle, Shift-drag to add. Drag handles to resize. Double-click an edge to add a vertex. Q opens operators." },
     rectangle:       { label: "Rect (R)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
     polygon:         { label: "Polygon (P)", hint: "Click vertices on the grid. Click first green vertex, double-click, or press Enter to close. Backspace removes last vertex, Esc cancels." },
-    polyline:        { label: "Wall (W)",    hint: "Click wall path vertices (live thick wall preview). Double-click or press Enter to finish. Choose Wall Side above (Right / Left / Center)." },
+    polyline:        { label: "Wall (W)",    hint: "Click at least three wall corners, then click the first corner to close the loop. Press Enter or double-click to finish an open wall." },
     circle:          { label: "Circle (C)",  hint: "Click center point on the grid and drag outward to set radius." },
     probe:           { label: "Probe (M)",   hint: "Click anywhere on the grid to place a Pressure, Velocity, or Water Column measurement probe." },
     regular_polygon: { label: "RegPoly (G)", hint: "Click center and drag outward to draw a regular N-sided polygon (adjust Sides above)." },

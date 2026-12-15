@@ -5569,7 +5569,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   drift, as in `example/Periodicity2d.jl`. **Internal** disables it.
   Both buttons preserve PCG settings and leave the fields editable.
   Draw rectangles, polygons, thick polyline walls, circles, and measurement
-  probes on a snap-to-grid metric canvas; inspect real-time Julia particle
+  probes on a snap-to-grid metric canvas. With **Wall (W)**, place at least
+  three corners and click the first corner to close the loop. Press Enter
+  or double-click to finish an open wall.
+  Inspect real-time Julia particle
   discretization (`PolygonDrawing` + `ParticleGenerator`), hydrostatic pressure,
   mDBC ghost normals (with per-shape `auto`/`both`/`inward`/`outward`/`left`/`right`
   direction control), and estimated GPU VRAM; configure all physics, kernel,
