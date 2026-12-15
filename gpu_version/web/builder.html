@@ -359,6 +359,29 @@
               <h3 id="inspectorTitle">Properties</h3>
               <button id="btnDeleteSelected" class="btn-danger-mini hidden" title="Delete selected (Del)">Delete</button>
             </div>
+            <div id="guideTransform" class="sub-card hidden">
+              <div class="sub-card-title">Construction Line Transform</div>
+              <label class="mini-field"><span>Reference Line</span><select id="guideReference"></select></label>
+              <label class="mini-field"><span>Operation</span>
+                <select id="guideOperation">
+                  <option value="rotate">Rotate in X-Y About Anchor</option>
+                  <option value="axis">Rotate About Line in 3D</option>
+                  <option value="mirror">Mirror Across Line</option>
+                  <option value="along">Move Along Line</option>
+                  <option value="normal">Move Perpendicular to Line</option>
+                </select>
+              </label>
+              <div class="grid-2">
+                <label class="mini-field" id="guideValueRow"><span id="guideValueLabel">Angle θ (°)</span>
+                  <input id="guideValue" type="number" step="any" value="90" required>
+                </label>
+                <label class="mini-field hidden" id="guideHeightRow"><span>Axis Z (m)</span>
+                  <input id="guideHeight" type="number" step="any" value="0" required>
+                </label>
+              </div>
+              <p id="guideExplanation"></p>
+              <button class="btn-mini" id="applyGuide">Apply Transform</button>
+            </div>
             <div id="inspectorBody"></div>
           </section>
         </div>

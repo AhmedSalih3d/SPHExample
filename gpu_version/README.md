@@ -5660,6 +5660,22 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     **Show & Snap to Construction Lines** to hide all guides. Select a line
     in the tool's list and click **Delete Line** to remove it. Guides support
     undo and redo, stay in the saved case and generate no particles.
+  - Select a region, group or probe and open **Properties → Construction
+    Line Transform**. Choose a visible reference line and click **Apply
+    Transform** after entering the angle or signed distance. Undo restores
+    the whole selection. As with other manual edits, changing a linked
+    dimension detaches its formula.
+    - **Rotate in X-Y About Anchor** pivots around the square at the start
+      of the line. Positive angles turn counterclockwise.
+    - **Rotate About Line in 3D** uses the entire line at **Axis Z** as
+      the rotation axis. Point your right thumb from the anchor toward the
+      drag endpoint to find the positive rotation direction. This works
+      with STL meshes and point probes. Vertical extrusions and water
+      columns cannot tilt.
+    - **Mirror Across Line** reflects planar shapes and probes, including
+      polygon holes and the side of polyline walls. STL reflection is unavailable.
+    - Move **Along** or **Perpendicular** to the line. Positive distances
+      follow the drawing direction or move to its left, respectively.
   - Enable **Snap Drawing to Geometry** for vertices, midpoints, straight-edge
     intersections, perpendicular projections from the current drawing anchor,
     circle centers and edges, and visible probes. Hold Alt to bypass snapping.

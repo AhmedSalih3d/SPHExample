@@ -128,7 +128,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
   }
 
   // Compose a world-space tilt with the STL's local X, Y, Z Euler rotations.
-  function tilt(s, a, b, rad) {
+  function tilt(s, a, b, rad, heading = 0) {
     const e = [s.rx, s.ry, s.rz].map(v => (Number(v) || 0) * Math.PI / 180);
     const rows = [[1,0,0], [0,1,0], [0,0,1]];
     function turn(i, j, t) {
@@ -137,7 +137,11 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       rows[i] = u.map((x, k) => c*x - sn*v[k]);
       rows[j] = v.map((y, k) => sn*u[k] + c*y);
     }
-    turn(1, 2, e[0]); turn(2, 0, e[1]); turn(0, 1, e[2]); turn(a, b, rad);
+    turn(1, 2, e[0]); turn(2, 0, e[1]); turn(0, 1, e[2]);
+    // Align the horizontal guide with X, tilt, then restore its heading.
+    turn(0, 1, -heading);
+    turn(a, b, rad);
+    turn(0, 1, heading);
     const [x, y, z] = rows;
     const cy = Math.hypot(x[0], y[0]);
     const deg = 180 / Math.PI;
@@ -245,5 +249,5 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       refresh();
     } else redraw();
   }
-  return { draw, start, move, finish, get active() { return !!drag; } };
+  return { draw, start, move, finish, tilt, get active() { return !!drag; } };
 }

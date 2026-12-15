@@ -1980,7 +1980,8 @@
       }
     }
 
-    for (const g of visibleGuides()) drawGuide(g);
+    visibleGuides().forEach((g, i) => drawGuide(g,
+      state.tool === "select" && state.selection && $("guideReference").selectedIndex === i));
     if (state.draft?.kind === "guide") drawGuide(state.draft, true);
     // Keep the last measurement visible after releasing the mouse.
     if (state.draft || state.measureLine || state.tool === "fillet" || state.tool === "chamfer") {
@@ -4112,6 +4113,7 @@
           state.spec.constructionLines.push({ x0:d.x0, y0:d.y0, x1:d.x1, y1:d.y1 });
           $("showGuides").checked = true;
           refreshGuideList();
+          renderGuideTransform();
         }
         renderCanvas();
       } else if (d.kind === "measure") {
@@ -4350,6 +4352,7 @@
         pushUndo();
         state.spec.constructionLines.splice(i, 1);
         refreshGuideList();
+        renderGuideTransform();
         renderCanvas();
       };
       return;
@@ -4889,7 +4892,117 @@
     });
   }
 
+  function transformByGuide(s, g, op, value, height = 0) {
+    const { x0, y0, x1, y1 } = g;
+    const heading = Math.atan2(y1-y0, x1-x0);
+    const u = Math.cos(heading), v = Math.sin(heading);
+    const rad = value * Math.PI / 180;
+    const c = Math.cos(rad), sn = Math.sin(rad);
+    const mesh = s.kind === "stl";
+    const keys = mesh ? ["tx", "ty", "tz"] : ["x", "y", "z"];
+    const [x, y, z] = keys.map(k => Number(s[k] ?? 0));
+    if (op === "axis") {
+      // Work in the guide's tangent, left normal and vertical frame.
+      const offset = (y-y0)*u - (x-x0)*v;
+      const change = (c-1)*offset - sn*(z-height);
+      s[keys[0]] = x - v*change;
+      s[keys[1]] = y + u*change;
+      s[keys[2]] = height + sn*offset + c*(z-height);
+      if (mesh) gizmo.tilt(s, 1, 2, rad, heading);
+    } else if (op === "rotate") {
+      if (mesh || !s.kind) {
+        s[keys[0]] = x0 + c*(x-x0) - sn*(y-y0);
+        s[keys[1]] = y0 + sn*(x-x0) + c*(y-y0);
+        if (mesh) s.rz = Number(s.rz ?? 0) + value;
+      } else applyRotateShapeAround(s, deepClone(s), rad, x0, y0);
+    } else if (op === "mirror") {
+      const reflect = ([a, b]) => {
+        const d = (b-y0)*u - (a-x0)*v;
+        return [roundCoord(a + 2*v*d), roundCoord(b - 2*u*d)];
+      };
+      if (s.kind === "polygon") {
+        s.vertices = s.vertices.map(reflect).reverse();
+        if (s.holes) s.holes = s.holes.map(ring => ring.map(reflect).reverse());
+      } else if (s.kind === "polyline") {
+        s.points = s.points.map(reflect);
+        if (s.side === "left") s.side = "right";
+        else if (s.side === "right") s.side = "left";
+      } else if (s.kind === "rectangle") {
+        // Reflection reverses local Y. The old upper-left becomes the new origin.
+        const origin = s.centered ? [x,y] : shapePreviewRings(s)[0][3];
+        [s.x, s.y] = reflect(origin);
+        s.angle = 2*heading - Number(s.angle ?? 0);
+      } else if (!s.kind) {
+        [s.x, s.y] = reflect([x,y]);
+      } else {
+        [s.cx, s.cy] = reflect([s.cx,s.cy]);
+        if (s.kind === "regular_polygon") s.angle = 2*heading - Number(s.angle ?? 0);
+      }
+    } else {
+      const dx = value * (op === "along" ? u : -v);
+      const dy = value * (op === "along" ? v : u);
+      if (s.kind) translateShape(s, dx, dy);
+      else { s.x = x + dx; s.y = y + dy; }
+      if (s.waterLevel != null && Number(state.spec.dimensions) === 2) s.waterLevel += dy;
+    }
+  }
+
+  function renderGuideTransform() {
+    const panel = $("guideTransform"), ref = $("guideReference"), operation = $("guideOperation");
+    const items = state.selection?.kind === "probe"
+      ? state.spec.probes.filter(p => p.id === state.selection.id) : selectedRegions();
+    const lines = visibleGuides();
+    panel.classList.toggle("hidden", !items.length || !lines.length);
+    if (!items.length || !lines.length) return;
+    const previous = ref.value;
+    ref.replaceChildren();
+    lines.forEach((g, i) => {
+      const angle = Math.atan2(g.y1-g.y0, g.x1-g.x0)*180/Math.PI;
+      ref.add(new Option("Line " + (i+1) + " · " + angle.toFixed(1) + "° · (" + g.x0 + ", " + g.y0 + ")", i));
+    });
+    ref.value = lines[previous] ? previous : "0";
+    const axis = Number(state.spec.dimensions) === 3 && items.every(s =>
+      s.kind === "stl" || (!s.kind && s.probeType !== "water_column"));
+    operation.querySelector('[value="axis"]').disabled = !axis;
+    operation.querySelector('[value="mirror"]').disabled = items.some(s => s.kind === "stl");
+    if (operation.selectedOptions[0]?.disabled) operation.value = "rotate";
+    const input = $("guideValue"), z = $("guideHeight");
+    function fields() {
+      const op = operation.value;
+      const distance = op === "along" || op === "normal";
+      const label = distance ? "Distance d (m)" : "Angle θ (°)";
+      if ($("guideValueLabel").textContent !== label) input.value = distance ? state.spec.dx : 90;
+      $("guideValueLabel").textContent = label;
+      $("guideValueRow").classList.toggle("hidden", op === "mirror");
+      $("guideHeightRow").classList.toggle("hidden", op !== "axis");
+      $("guideExplanation").textContent = {
+        axis: "Right-hand rotation along the drawn direction at height Z.",
+        rotate: "Positive angles turn counterclockwise about the square anchor.",
+        along: "Positive distance follows the drawn direction.",
+        normal: "Positive distance moves left of the drawn direction.",
+        mirror: "Reflect the selection in X-Y across the line."
+      }[op];
+    }
+    fields();
+    operation.onchange = fields;
+    ref.onchange = renderCanvas;
+    $("applyGuide").onclick = () => {
+      const op = operation.value;
+      if (op !== "mirror" && !input.reportValidity()) return;
+      if (op === "axis" && !z.reportValidity()) return;
+      const next = deepClone(items);
+      next.forEach(s => transformByGuide(s, lines[ref.selectedIndex], op, input.valueAsNumber, z.valueAsNumber));
+      const finite = value => typeof value === "number" ? Number.isFinite(value) :
+        !value || typeof value !== "object" || Object.values(value).every(finite);
+      if (!finite(next)) return showToast("Transform exceeds the numeric range.", "error");
+      pushUndo();
+      items.forEach((s, i) => Object.assign(s, next[i]));
+      refreshAfterGeometryEdit();
+    };
+  }
+
   function renderInspector() {
+    renderGuideTransform();
     // A pick creates a new selection. Keep the scroll position during edits and drags.
     if (state.selection !== inspectedSelection) {
       inspectedSelection = state.selection;
@@ -7441,7 +7554,7 @@
     // Grid & Preview options
     $("chkSnap").addEventListener("change", (e) => { state.snapEnabled = e.target.checked; updateSnapStatus(); });
     $("selSnapStep").addEventListener("change", (e) => { state.snapMode = e.target.value; updateSnapStatus(); });
-    $("showGuides").addEventListener("change", renderCanvas);
+    $("showGuides").addEventListener("change", () => { renderGuideTransform(); renderCanvas(); });
     $("chkAutoDiscretize").addEventListener("change", (e) => { state.autoDiscretize = e.target.checked; });
     $("selColorMode").addEventListener("change", (e) => {
       state.colorMode = e.target.value;

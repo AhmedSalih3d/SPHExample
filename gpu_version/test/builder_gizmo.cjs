@@ -9,7 +9,7 @@ const listen = (name, fn) => { events[name] = fn; };
 function control(id) {
   if (!controls.has(id)) controls.set(id, {
     getContext() {}, addEventListener(name, fn) { this[name] = fn; listen(name, fn); },
-    style: {}, classList: { add() {}, remove() {} }, querySelectorAll: () => [],
+    style: {}, classList: { add() {}, remove() {}, toggle() {} }, querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0 }),
   });
   return controls.get(id);
@@ -39,7 +39,7 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
   state.spec = makeDefaultSpec();
   renderRegionsList = renderProbeList = () => {};
   Object.assign(globalThis, { makeDefaultSpec, showSettingsTab, shapePreviewRings, getShapeHandles,
-    resizeRectangle, drawingPoint, finishBox, toggleRegion, combineRegions, deleteSelected });
+    resizeRectangle, drawingPoint, finishBox, toggleRegion, combineRegions, deleteSelected, transformByGuide });
   state.snapEnabled = false;
   state.cam = { cx: 0, cy: 0, scale: 100 };
   viewWidth = 800; viewHeight = 600;
@@ -48,6 +48,42 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
 `), context);
 const { state, gizmo, worldToScreen } = context;
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
+{
+  const transform = context.transformByGuide;
+  const line = { x0: 1, y0: 2, x1: 2, y1: 3 };
+  const mesh = { ...shape, ry: 23, rz: -31, tz: 4 };
+  const original = preview.geometry(mesh).xyz;
+  transform(mesh, line, "axis", 90, 3);
+  const result = preview.geometry(mesh).xyz;
+  for (let i = 0; i < original.length; i += 3) {
+    const x = original[i]-1, y = original[i+1]-2, z = original[i+2]-3;
+    close(result[i], 1 + (x+y)/2 + z/Math.SQRT2);
+    close(result[i+1], 2 + (x+y)/2 - z/Math.SQRT2);
+    close(result[i+2], 3 + (y-x)/Math.SQRT2);
+  }
+  const probe = {x: 2, y: 3, z: 3};
+  transform(probe, line, "axis", 45, 3);
+  close(probe.z, 3);
+  transform(probe, line, "rotate", 90);
+  close(probe.x, 0); close(probe.y, 3);
+  transform(probe, line, "along", Math.SQRT2);
+  transform(probe, line, "normal", -Math.SQRT2);
+  close(probe.x, 2); close(probe.y, 3);
+  const wall = {kind:"polyline", points:[[2,2],[4,2]], side:"left"};
+  transform(wall, line, "mirror", 0);
+  assert.equal(wall.side, "right");
+  close(wall.points[1][1], 5);
+  const polygon = {kind:"polygon", vertices:[[0,0],[6,0],[6,6]], holes:[[[2,1],[3,2],[3,1]]]};
+  transform(polygon, line, "mirror", 0);
+  close(polygon.holes[0][0][0], 0);
+  close(polygon.holes[0][0][1], 4);
+  const rect = {kind:"rectangle", x:2, y:3, angle:0.43, width:3, height:2};
+  const before = context.shapePreviewRings(rect)[0];
+  transform(rect, line, "mirror", 0);
+  context.shapePreviewRings(rect)[0].forEach(([x,y], i) => {
+    close(x, before[3-i][1]-1); close(y, before[3-i][0]+1);
+  });
+}
 const event = (x, y) => ({ clientX: x, clientY: y, button: 0, preventDefault() {} });
 const water = state.spec.shapes[1];
 assert.equal(water.waterLevel, null);
