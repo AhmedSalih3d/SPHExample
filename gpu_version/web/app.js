@@ -421,6 +421,7 @@ class WebGPURenderer {
     this.onAdapterReady = onAdapterReady;
     this.onError = onError;
     this.device = null;
+    this.pendingDraws = 0;
     this.context = null;
     this.format = null;
     this.shaderCode = null;
@@ -2319,11 +2320,24 @@ let renderer = new WebGPURenderer(
   }
 );
 
+// Leave room for the solver on a shared GPU. While both draws are busy,
+// retain the latest frame and camera state in the normal dirty flag.
+const MAX_PENDING_DRAWS = 2;
+
+function trackPreviewDraw(owner) {
+  owner.pendingDraws++;
+  const complete = () => {
+    owner.pendingDraws--;
+    if (owner === renderer && owner.ready && appState.dirty) requestRender();
+  };
+  owner.device.queue.onSubmittedWorkDone().then(complete, complete);
+}
+
 function requestRender(markLines = false) {
   if (markLines) appState.linesDirty = true;
   appState.dirty = true;
   if (appState.renderMode === "telemetry-only") return;
-  if (!appState.rafScheduled) {
+  if (!appState.rafScheduled && renderer.pendingDraws < MAX_PENDING_DRAWS) {
     appState.rafScheduled = true;
     requestAnimationFrame(renderTick);
   }
@@ -2470,6 +2484,7 @@ function renderTick(ts, capture = false) {
     );
   }
 
+  if (!capture) trackPreviewDraw(renderer);
   renderOverlay2D();
   if (studioState.liveCapture && curFrame) studioState.liveCapture.draw(false);
 
@@ -3800,6 +3815,10 @@ function bindUI() {
   let lineSnapRefWorld = null;
   let linePlaneNormal = [0, 0, 1];
 
+  window.addEventListener("blur", () => {
+    if (dragMode === "orbit" || dragMode === "pan") dragMode = null;
+  });
+
   function computeDragPlaneNormal(anchorWorld) {
     if (camera.is3D && anchorWorld) {
       const { eye } = camera.getMatrices(canvas.clientWidth / Math.max(canvas.clientHeight, 1));
@@ -4013,6 +4032,10 @@ function bindUI() {
   });
   window.addEventListener("mousemove", (e) => {
     if (!dragMode) return;
+    if ((dragMode === "orbit" || dragMode === "pan") && e.buttons === 0) {
+      dragMode = null;
+      return;
+    }
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
     movedPx += Math.hypot(dx, dy);

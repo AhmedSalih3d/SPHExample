@@ -6088,6 +6088,7 @@ Builder (JSON parser, 2D/3D discretization, mDBC ghosts, script export, and
 direct GPU launch):
 
 ```bash
+node gpu_version/test/live_camera.js  # camera drags with a simulated busy WebGPU queue
 julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
 julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_cancel.jl
