@@ -4931,6 +4931,23 @@
         ctx.strokeStyle = "#2dd4bf";
         ctx.fillRect(0,0,dx,dy);
         ctx.strokeRect(0,0,dx,dy);
+      } else {
+        const length = Math.hypot(dx,dy);
+        if (!length) { ctx.restore(); return; }
+        ctx.rotate(Math.atan2(dy,dx));
+        const extent = Math.hypot(viewWidth,viewHeight);
+        const gradient = ctx.createLinearGradient(0,0,length,0);
+        gradient.addColorStop(0,"rgba(251,146,60,0.03)");
+        gradient.addColorStop(1,"rgba(251,146,60,0.38)");
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0,-extent,length,2*extent);
+        ctx.strokeStyle = "#fb923c";
+        ctx.strokeRect(0,-extent,length,2*extent);
+        ctx.beginPath();
+        ctx.moveTo(0,0); ctx.lineTo(length,0);
+        ctx.lineTo(length-9,-5); ctx.moveTo(length,0); ctx.lineTo(length-9,5);
+        ctx.stroke();
+        ctx.rotate(-Math.atan2(dy,dx));
       }
       ctx.fillStyle = ctx.strokeStyle;
       ctx.font = "bold 12px sans-serif";
@@ -4938,6 +4955,7 @@
       ctx.restore();
     };
     (state.spec.refinement || []).forEach((z,i) => draw("refinement",z.lower,z.upper,"L"+(i+1)+" ×"+z.ratio));
+    (state.spec.dampingZones || []).forEach(z => draw("dampingZones",z.from,z.to,z.rate+" s⁻¹"));
     if (zoneTool?.end) draw(zoneTool.kind,zoneTool.start,zoneTool.end,"");
   }
 
@@ -4956,6 +4974,12 @@
       if (parent && (sp.dimensions === 3 || !lower.every((v,i) => v > parent.lower[i] && upper[i] < parent.upper[i])))
         return fail("Use one 3D box or nest each 2D box inside its parent.");
       zone = { lower, upper, ratio:Number($("zoneRatio").value) };
+    } else {
+      const rate = value("zoneRate"), overlimit = value("zoneExtra");
+      if (!(rate >= 0 && overlimit >= 0) || (a[0] === b[0] && a[1] === b[1]))
+        return fail("Use nonnegative values and drag between distinct points.");
+      if (sp.dimensions === 3) { a.push(0); b.push(0); }
+      zone = { from:a, to:b, rate, overlimit };
     }
     sceneChange(() => (sp[kind] ??= []).push(zone));
   }
@@ -4967,9 +4991,9 @@
     $("zoneZ").classList.toggle("hidden", sp.dimensions !== 3);
     status.textContent = "";
     const problem = sp.probes?.length || sp.shapes.some(s => !["Fixed","Fluid"].includes(s.type));
-    if (problem) status.textContent = "Refinement requires only fixed walls and fluid, without probes. Try the Local Refinement starter.";
+    if (problem) status.textContent = "Refinement requires only fixed walls and fluid, without probes. Try the Local Refinement starter. Damping is independent.";
     $("paintZone").disabled = !!problem;
-    for (const [id,kind] of [["paintZone","refinement"]]) {
+    for (const [id,kind] of [["paintZone","refinement"],["drawDamping","dampingZones"]]) {
       $(id).onclick = () => {
         setTool("select");
         zoneTool = {kind};
@@ -4979,15 +5003,19 @@
       (sp[kind] || []).forEach((z,i) => {
         const refine = kind === "refinement";
         if (refine) dx /= z.ratio;
-        const row = sceneRow(panel, "L"+(i+1)+" · Δx "+Number(dx.toPrecision(4))+" m");
+        const row = sceneRow(panel, refine ? "L"+(i+1)+" · Δx "+Number(dx.toPrecision(4))+" m" : "Ramp "+(i+1)+" · "+z.rate+" s⁻¹");
         row.title = JSON.stringify(z);
         const edit = sceneButton(row,"Edit", () => {
           if (refine) {
             const ratio = Number($("zoneRatio").value);
             sceneChange(() => z.ratio = ratio);
+          } else {
+            const rate = $("zoneRate").valueAsNumber, extra = $("zoneExtra").valueAsNumber;
+            if (!(rate >= 0 && extra >= 0)) return showToast("Use nonnegative damping values.", "warn");
+            sceneChange(() => Object.assign(z, {rate, overlimit:extra}));
           }
         });
-        edit.textContent = "Set Ratio";
+        edit.textContent = refine ? "Set Ratio" : "Set Rate & Limit";
         edit.title = "Apply the values above to this zone";
         sceneButton(row,"Remove",()=>sceneChange(()=>sp[kind].splice(i,1))).disabled = refine && i < sp[kind].length-1;
       });

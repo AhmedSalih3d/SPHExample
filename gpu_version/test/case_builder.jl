@@ -1273,10 +1273,13 @@ end
     sp["gpu"]["tensileInstabilityControl"] = false
     sp["gpu"]["cellSubdivision"] = 1
     sp["refinement"] = [Dict("lower"=>[0.15,0.05],"upper"=>[0.52,0.45],"ratio"=>2)]
+    sp["dampingZones"] = [Dict("from"=>[1.0,0.1],"to"=>[1.5,0.1],"rate"=>20.0,"overlimit"=>0.1)]
     built = CB._build_simulation_objects(sp)
     @test built.sim_meta.VariableResolution.region.ratio == 2
+    @test only(built.sim_damping).rate == 20
     script = CB.generate_case_script(sp)
     @test occursin("VariableResolution = SPHExampleGPU",script)
+    @test occursin("SimDamping = (DampingZone",script)
     @test !occursin("Expr(:error",string(Meta.parseall(script)))
     if CUDA.functional()
         mktempdir() do folder

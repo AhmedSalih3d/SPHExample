@@ -2483,6 +2483,8 @@ function generate_case_script(spec::AbstractDict)::String
     dual_gpu === nothing || println(io, "            SimDualGPU = DualGPUConfig(),")
     inlet === nothing || println(io, "            SimOpenBoundaries = SimOpenBoundaries,")
     joints = _builder_joints(spec, dims)
+    damping = _builder_damping(spec, dims)
+    damping.zones === nothing || println(io, "            SimDamping = ($(damping.code),),")
     joints === nothing || println(io, "            SimRigidBodyDynamics = $(joints.code),")
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
@@ -2915,6 +2917,21 @@ function builder_run_status()
     end
 end
 
+function _builder_damping(spec, dims)
+    root = _sph_root()
+    zones = Any[]
+    code = String[]
+    for z in get(spec, "dampingZones", [])
+        a, b = Tuple(Float64.(z["from"])), Tuple(Float64.(z["to"]))
+        length(a) == length(b) == dims || throw(ArgumentError("Redraw damping zones after changing dimensions."))
+        rate = _get_f64(z, "rate", 10.0)
+        extra = _get_f64(z, "overlimit", 0.0)
+        push!(zones, root.DampingZone(a, b; rate, overlimit = extra))
+        push!(code, "DampingZone($a, $b; rate = $rate, overlimit = $extra)")
+    end
+    return (; zones = isempty(zones) ? nothing : Tuple(zones), code = join(code, ", "))
+end
+
 function _builder_refinement(spec)
     boxes = get(spec, "refinement", [])
     isempty(boxes) && return nothing
@@ -3165,13 +3182,14 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     )
 
     joints = _builder_joints(spec, dims)
+    sim_damping = _builder_damping(spec, dims).zones
     sim_rigid = joints === nothing ? nothing : joints.dynamics
     sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
 
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_dual_gpu, sim_open,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_damping, sim_dual_gpu, sim_open,
     )
 end
 
@@ -3443,6 +3461,7 @@ function _run_one_case(viewer, built)
         if built.sim_motion !== nothing
             kwargs[:SimMotion] = built.sim_motion
         end
+        built.sim_damping === nothing || (kwargs[:SimDamping] = built.sim_damping)
         built.sim_rigid === nothing || (kwargs[:SimRigidBodyDynamics] = built.sim_rigid)
         result = CL.RunSimulation(; kwargs...)
         return result.termination_reason === :cancelled
@@ -4965,6 +4984,7 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
                 max_seconds = max_sec,
                 SimMotion = objs.sim_motion,
                 SimRigidBodyDynamics = objs.sim_rigid,
+                SimDamping = objs.sim_damping,
             )
             _send_json(sock, "200 OK", root.TunerModule.tune_result_to_dict(tune_res))
         else

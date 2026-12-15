@@ -5696,6 +5696,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       No Shifting, cell subdivision 1, timestep diagnostics off and tensile
       instability control off. Choose NoMDBC or SimpleMDBC with Symplectic
       or Single Neighbor in 2D. Use UpdatedMDBC and Symplectic in 3D.
+    - **Draw Damping Ramp** sets the two planes of a native `DampingZone`.
+      Drag from zero absorption to full strength. The ramp spans the
+      transverse plane, including depth in 3D. Set the rate in s⁻¹ and
+      the distance beyond the second plane in metres. Use **Set Rate &
+      Limit** to update an existing ramp. Press Escape to cancel drawing.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original

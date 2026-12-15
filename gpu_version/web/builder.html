@@ -367,7 +367,7 @@
             <div id="regionLayers"></div>
           </section>
           <section class="panel-section">
-            <h3>Local Resolution</h3>
+            <h3>Resolution &amp; Damping</h3>
             <div class="grid-2">
               <label class="mini-field">Refinement Ratio<select id="zoneRatio"><option>2</option><option>3</option><option>4</option></select></label>
               <button class="btn-mini" id="paintZone">Paint Refinement</button>
@@ -377,6 +377,12 @@
               <label class="mini-field">Z Max (m)<input id="zoneHi" type="number" step="any" value="0.4"></label>
             </div>
             <small>Drag an X-Y box. Nest finer boxes inside the previous level in 2D. Particle preview shows coarse spacing.</small>
+            <div class="grid-2">
+              <label class="mini-field">Rate (s⁻¹)<input id="zoneRate" type="number" min="0" step="any" value="10"></label>
+              <label class="mini-field">Overlimit (m)<input id="zoneExtra" type="number" min="0" step="any" value="0"></label>
+            </div>
+            <button class="btn-mini" id="drawDamping">Draw Damping Ramp</button>
+            <small>Drag from zero to full absorption. The ramp spans the entire transverse plane.</small>
             <div id="zoneStatus" role="status"></div>
             <div id="zoneRows"></div>
           </section>
