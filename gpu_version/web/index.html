@@ -75,7 +75,7 @@
               <select id="selColorField">
                 <option value="0" selected>Speed ‖v‖ (m/s)</option>
                 <option value="1">Pressure P (Pa)</option>
-                <option value="2">Density / Rhop ρ (kg/m³)</option>
+                <option value="2">Density ρ (kg/m³)</option>
                 <option value="3">Velocity X (m/s)</option>
                 <option value="4">Velocity Y (m/s)</option>
                 <option value="5">Velocity Z (m/s)</option>
@@ -109,11 +109,11 @@
             </div>
             <label class="check-row">
               <input id="chkAutoScale" type="checkbox" checked />
-              <span>Continuous auto-range (fluid)</span>
+              <span>Continuous Auto-Range (fluid)</span>
             </label>
             <label class="check-row">
               <input id="chkNeutralWalls" type="checkbox" checked />
-              <span>Keep Fixed walls neutral slate</span>
+              <span>Keep Fixed Walls Neutral Slate</span>
             </label>
             <div class="histogram-box">
               <div class="slider-top"><span class="mini-label">Fluid Field Histogram</span><span id="lblIsoRange" class="mono muted">0%–100%</span></div>
@@ -141,11 +141,11 @@
           </div>
           <div class="field-grid">
             <label class="slider-row">
-              <div class="slider-top"><span>Particle radius</span><span id="lblRadius" class="mono">0.62×dx</span></div>
+              <div class="slider-top"><span>Particle Radius</span><span id="lblRadius" class="mono">0.62×Δx</span></div>
               <input id="sldRadius" type="range" min="0.2" max="1.6" step="0.02" value="0.62" />
             </label>
             <label class="ctrl-row">
-              <span>Fixed walls</span>
+              <span>Fixed Walls</span>
               <select id="selWallMode">
                 <option value="solid" selected>Solid</option>
                 <option value="sdf">SDF Surface (Shapes)</option>
@@ -170,7 +170,7 @@
               </select>
             </label>
             <label id="foamThresholdRow" class="slider-row hidden">
-              <div class="slider-top"><span>Foam threshold</span><span id="lblFoamThreshold" class="mono">0.45</span></div>
+              <div class="slider-top"><span>Foam Threshold</span><span id="lblFoamThreshold" class="mono">0.45</span></div>
               <input id="sldFoamThreshold" type="range" min="0.10" max="0.95" step="0.02" value="0.45" />
             </label>
             <div class="type-toggles">
@@ -182,7 +182,7 @@
             </div>
             <label class="check-row">
               <input id="chkShaded2D" type="checkbox" checked />
-              <span>2D subtle 2.5D disc shading</span>
+              <span>2D Subtle 2.5D Disc Shading</span>
             </label>
           </div>
         </section>
@@ -194,18 +194,18 @@
           </div>
           <div class="field-grid">
             <div class="overlay-checks">
-              <label class="check-row"><input id="chkShowBbox" type="checkbox" checked /><span>Domain box &amp; axes</span></label>
-              <label class="check-row"><input id="chkShowFloor" type="checkbox" checked /><span>Reference grid</span></label>
-              <label class="check-row"><input id="chkShowDamping" type="checkbox" checked /><span>Damping / Flow zones</span></label>
-              <label class="check-row"><input id="chkShowFloating" type="checkbox" checked /><span>Floating centers &amp; forces</span></label>
-              <label class="check-row"><input id="chkShowMeasurements" type="checkbox" checked /><span>Measurement points</span></label>
-              <label class="check-row"><input id="chkShowCells" type="checkbox" /><span>Live SPH occupied cells</span></label>
-              <label class="check-row"><input id="chkShowVectors" type="checkbox" /><span>Velocity vector arrows</span></label>
-              <label class="check-row"><input id="chkShowPathlines" type="checkbox" /><span>Lagrangian pathlines (trails)</span></label>
+              <label class="check-row"><input id="chkShowBbox" type="checkbox" checked /><span>Domain Box &amp; Axes</span></label>
+              <label class="check-row"><input id="chkShowFloor" type="checkbox" checked /><span>Reference Grid</span></label>
+              <label class="check-row"><input id="chkShowDamping" type="checkbox" checked /><span>Damping / Flow Zones</span></label>
+              <label class="check-row"><input id="chkShowFloating" type="checkbox" checked /><span>Floating Centers &amp; Forces</span></label>
+              <label class="check-row"><input id="chkShowMeasurements" type="checkbox" checked /><span>Measurement Points</span></label>
+              <label class="check-row"><input id="chkShowCells" type="checkbox" /><span>Live SPH Occupied Cells</span></label>
+              <label class="check-row"><input id="chkShowVectors" type="checkbox" /><span>Velocity Vector Arrows</span></label>
+              <label class="check-row"><input id="chkShowPathlines" type="checkbox" /><span>Lagrangian Pathlines (trails)</span></label>
             </div>
             <div id="vectorControls" class="field-grid hidden" style="padding:6px 8px; border-radius:6px; background:rgba(15,23,42,0.45);">
               <label class="ctrl-row">
-                <span>Arrow stride</span>
+                <span>Arrow Stride</span>
                 <select id="selVectorStride">
                   <option value="4">Every 4th</option>
                   <option value="12">Every 12th</option>
@@ -215,11 +215,11 @@
                 </select>
               </label>
               <label class="slider-row">
-                <div class="slider-top"><span>Arrow scale</span><span id="lblVectorScale" class="mono">0.045</span></div>
+                <div class="slider-top"><span>Arrow Scale</span><span id="lblVectorScale" class="mono">0.045</span></div>
                 <input id="sldVectorScale" type="range" min="0.005" max="0.20" step="0.005" value="0.045" />
               </label>
               <label class="ctrl-row">
-                <span>Arrow color</span>
+                <span>Arrow Color</span>
                 <select id="selVectorColor">
                   <option value="1" selected>Cyan → White</option>
                   <option value="0">Active Colormap</option>
@@ -228,14 +228,14 @@
             </div>
             <div id="pathlineControls" class="field-grid hidden" style="padding:6px 8px; border-radius:6px; background:rgba(15,23,42,0.45);">
               <label class="slider-row">
-                <div class="slider-top"><span>Trail length</span><span id="lblTrailLength" class="mono">24 frames</span></div>
+                <div class="slider-top"><span>Trail Length</span><span id="lblTrailLength" class="mono">24 frames</span></div>
                 <input id="sldTrailLength" type="range" min="6" max="48" step="2" value="24" />
               </label>
               <button id="btnClearTrails" class="btn-mini" style="justify-self:start;">Clear Trails</button>
             </div>
             <label class="check-row">
               <input id="chkSliceEnable" type="checkbox" />
-              <span>Enable axis slice / cutaway</span>
+              <span>Enable Axis Slice / Cutaway</span>
             </label>
             <div id="sliceControls" class="slice-controls disabled">
               <div class="slice-axis">
@@ -269,7 +269,7 @@
             </label>
             <label class="check-row">
               <input id="chkProbeFluidOnly" type="checkbox" checked />
-              <span>Fluid particles only</span>
+              <span>Fluid Particles Only</span>
             </label>
             <label id="probeDepthRow" class="ctrl-row">
               <span>3D Pick</span>
@@ -296,10 +296,10 @@
           <div class="field-grid">
             <label class="check-row">
               <input id="chkTurntable" type="checkbox" />
-              <span>Auto-orbit turntable (3D)</span>
+              <span>Auto-Orbit Turntable (3D)</span>
             </label>
             <label class="slider-row">
-              <div class="slider-top"><span>Orbit speed</span><span id="lblTurntableSpeed" class="mono">0.45 rad/s</span></div>
+              <div class="slider-top"><span>Orbit Speed</span><span id="lblTurntableSpeed" class="mono">0.45 rad/s</span></div>
               <input id="sldTurntableSpeed" type="range" min="-1.5" max="1.5" step="0.05" value="0.45" />
             </label>
             <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:4px;">
@@ -324,7 +324,7 @@
               </select>
             </label>
             <label class="ctrl-row" title="Controls how often WebGPU submits draw calls during live streaming">
-              <span>Render mode</span>
+              <span>Render Mode</span>
               <select id="selRenderMode">
                 <option value="on-frame" selected>On New Frame (0% idle)</option>
                 <option value="10">Eco 10 Hz cap</option>
@@ -334,7 +334,7 @@
               </select>
             </label>
             <label class="ctrl-row" title="Maximum frames/sec pushed by Julia background task">
-              <span>Server push</span>
+              <span>Server Push</span>
               <select id="selMaxFps">
                 <option value="5">5 Hz</option>
                 <option value="10">10 Hz</option>
@@ -345,9 +345,9 @@
               </select>
             </label>
             <label class="ctrl-row" title="Deterministic uniform stride for previewing million-particle runs">
-              <span>Preview cap</span>
+              <span>Preview Cap</span>
               <select id="selMaxParticles">
-                <option value="0" selected>All particles</option>
+                <option value="0" selected>All Particles</option>
                 <option value="100000">100k preview</option>
                 <option value="250000">250k preview</option>
                 <option value="500000">500k preview</option>
@@ -355,7 +355,7 @@
             </label>
             <label class="check-row" title="Retain all frames of small simulations in GPU memory (up to 128 MiB) for instant scrubbing">
               <input id="chkRetainGpu" type="checkbox" />
-              <span>Retain frames in GPU (&le;128 MiB)</span>
+              <span>Retain Frames in GPU (&le;128 MiB)</span>
             </label>
             <div id="lblGpuCacheStatus" class="mono muted" style="font-size:11px;"></div>
           </div>
@@ -493,7 +493,7 @@
           <!-- Bottom Live / Scrub Ring-Buffer Timeline -->
           <div id="liveTimelineBar" class="timeline-bar">
             <button id="btnSimToggle" class="btn btn-sim-pause hidden" title="Pause / Start running simulation (Space)">⏸ Pause</button>
-            <button id="btnSimCancel" class="btn hidden" title="Stop at the next output boundary and keep saved frames">Cancel simulation</button>
+            <button id="btnSimCancel" class="btn hidden" title="Stop at the next output boundary and keep saved frames">Cancel Simulation</button>
             <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames">● LIVE</button>
             <button id="btnStepPrev" class="btn-icon" title="Previous buffered frame">◀</button>
             <button id="btnStepNext" class="btn-icon" title="Next buffered frame">▶</button>

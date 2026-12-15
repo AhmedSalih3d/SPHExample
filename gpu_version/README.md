@@ -5485,6 +5485,10 @@ You can also invoke `AutoOpenLiveViewer(SimMetaData)` directly. When run from
 a non-interactive terminal script, `AutoOpenLiveViewer` keeps the local HTTP
 server alive at script exit until you press Enter.
 
+The Case Builder and Live Viewer use Δx for particle spacing, h for smoothing
+length, H for support radius, ρ₀ for reference density, and c₀ for sound speed.
+Saved cases and exported Julia scripts retain their original parameter names.
+
 To launch the interactive **Case Builder GUI** for drawing geometries on a grid,
 previewing exact Julia particle discretization, configuring parameters,
 exporting validation-case-style `.jl` scripts, and running directly into the

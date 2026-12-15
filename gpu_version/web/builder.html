@@ -47,7 +47,7 @@
         <button id="btnExportJl" class="btn" title="Generate runnable Julia validation-case script">
           <span>&lt;/&gt; Export .jl</span>
         </button>
-        <button id="btnCancelSimulation" class="btn" style="display:none" title="Stop after the current output interval">Cancel simulation</button>
+        <button id="btnCancelSimulation" class="btn" style="display:none" title="Stop after the current output interval">Cancel Simulation</button>
         <button id="btnRunLive" class="btn btn-run" title="Launch simulation on NVIDIA GPU in LiveViewer">
           <span>▶ Run in LiveViewer</span>
         </button>
@@ -129,10 +129,10 @@
           <!-- Contextual Tool Options -->
           <div id="toolOptionsBar" class="tool-options hidden"></div>
           <label class="ctrl-row" style="margin-top:8px">
-            <span>Transform gizmo</span>
+            <span>Transform Gizmo</span>
             <select id="gizmoScope">
-              <option value="selected">Selected item</option>
-              <option value="all">All items</option>
+              <option value="selected">Selected Item</option>
+              <option value="all">All Items</option>
               <option value="off">Off</option>
             </select>
           </label>
@@ -163,8 +163,8 @@
           <div id="panel3DTools" class="panel-3d-tools hidden">
             <div class="sub-card-title" style="margin-top:8px;">3D New-Shape Z Range</div>
             <div class="grid-3">
-              <label class="mini-field"><span>zMin (m)</span><input id="inpDefZMin" type="number" step="0.02" value="0.0" /></label>
-              <label class="mini-field"><span>zMax (m)</span><input id="inpDefZMax" type="number" step="0.02" value="0.4" /></label>
+              <label class="mini-field"><span>z<sub>min</sub> (m)</span><input id="inpDefZMin" type="number" step="0.02" value="0.0" /></label>
+              <label class="mini-field"><span>z<sub>max</sub> (m)</span><input id="inpDefZMax" type="number" step="0.02" value="0.4" /></label>
               <label class="mini-field"><span>Probe Z</span><input id="inpDefProbeZ" type="number" step="0.02" value="0.1" /></label>
             </div>
             <div class="sub-card-title" style="margin-top:8px;">Quick 3D Builders</div>
@@ -188,10 +188,10 @@
           </div>
           <div class="field-grid">
             <div class="ctrl-row">
-              <label class="check-row"><input id="chkSnap" type="checkbox" checked /><span>Snap to grid</span></label>
+              <label class="check-row"><input id="chkSnap" type="checkbox" checked /><span>Snap to Grid</span></label>
               <select id="selSnapStep" style="width:110px;">
-                <option value="dx" selected>1 × dx</option>
-                <option value="0.5dx">0.5 × dx</option>
+                <option value="dx" selected>1 × Δx</option>
+                <option value="0.5dx">0.5 × Δx</option>
                 <option value="0.02">0.02 m</option>
                 <option value="0.05">0.05 m</option>
                 <option value="0.1">0.10 m</option>
@@ -201,18 +201,18 @@
             </div>
             <label class="check-row">
               <input id="chkAutoDiscretize" type="checkbox" checked />
-              <span>Auto-discretize on edits (250ms)</span>
+              <span>Auto-Discretize on Edits (250 ms)</span>
             </label>
             <label class="ctrl-row">
-              <span>STL mesh</span>
+              <span>STL Mesh</span>
               <select id="stlDisplay">
-                <option value="surface">Shaded surface</option>
+                <option value="surface">Shaded Surface</option>
                 <option value="wire">Wireframe</option>
                 <option value="off">Hidden</option>
               </select>
             </label>
             <label class="ctrl-row">
-              <span>Color particles</span>
+              <span>Color Particles</span>
               <select id="selColorMode">
                 <option value="type" selected>Particle Type</option>
                 <option value="group">Group Marker</option>
@@ -227,10 +227,10 @@
             </div>
             <label class="check-row" title="Draw shape geometry prominently on top of dimmed particles">
               <input id="chkHighlightShapes" type="checkbox" />
-              <span>Highlight shapes over particles</span>
+              <span>Highlight Shapes over Particles</span>
             </label>
             <label class="slider-row">
-              <div class="slider-top"><span>Particle dot size</span><span id="lblDotSize" class="mono">3.0 px</span></div>
+              <div class="slider-top"><span>Particle Dot Size</span><span id="lblDotSize" class="mono">3.0 px</span></div>
               <input id="sldDotSize" type="range" min="1.5" max="8" step="0.5" value="3" />
             </label>
           </div>
@@ -239,7 +239,7 @@
         <section class="panel-section">
           <div class="section-header">
             <h3>Regions (Priority Order)</h3>
-            <span class="muted" style="font-size:9.5px;">1st wins overlaps</span>
+            <span class="muted" style="font-size:9.5px;">1st Wins Overlaps</span>
           </div>
           <div id="regionList" class="region-list"></div>
         </section>
@@ -272,7 +272,7 @@
                 <button class="orbit-btn" data-orbit="front">Front</button>
                 <button class="orbit-btn" data-orbit="side">Side</button>
               </div>
-              <span id="dimModePill" class="dim-mode-pill">2D · X horizontal, Y vertical</span>
+              <span id="dimModePill" class="dim-mode-pill">2D · X Horizontal, Y Vertical</span>
             </div>
             <div class="canvas-hud-group mono" style="font-size:10.5px;">
               <span id="hudDiscretizeInfo" class="muted">Idle</span>
@@ -353,45 +353,45 @@
             <div class="section-header"><h3>Case &amp; Resolution</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">
-                <span>SimulationName</span>
+                <span>Simulation Name</span>
                 <input id="inpSimName" type="text" value="DamBreak2D" />
               </label>
               <label class="ctrl-row">
                 <span>Dimensions</span>
                 <select id="selDimensions">
-                  <option value="2" selected>2D (X-Y vertical)</option>
-                  <option value="3">3D (X-Y + Z prism)</option>
+                  <option value="2" selected>2D (X-Y Vertical)</option>
+                  <option value="3">3D (X-Y + Z Prism)</option>
                 </select>
               </label>
               <label class="ctrl-row">
-                <span>FloatType</span>
+                <span>Float Type</span>
                 <select id="selFloatType">
                   <option value="Float32" selected>Float32 (fast GPU)</option>
                   <option value="Float64">Float64 (reference)</option>
                 </select>
               </label>
               <div class="ctrl-row">
-                <label for="inpDx">Spacing dx (m)</label>
+                <label for="inpDx">Spacing Δx (m)</label>
                 <div class="dx-control">
                   <input id="inpDx" class="dx-input" type="number" step="any" min="1e-6" value="0.02" />
                   <div class="dx-step-btns">
-                    <button id="btnDxCoarser" type="button" class="dx-step-btn" aria-label="Increase spacing (half particle count)" title="Half particle count in 2D (coarser: dx × √2 ≈ ×1.414)">▲</button>
-                    <button id="btnDxFiner" type="button" class="dx-step-btn" aria-label="Decrease spacing (double particle count)" title="Double particle count in 2D (finer: dx ÷ √2 ≈ ×0.707)">▼</button>
+                    <button id="btnDxCoarser" type="button" class="dx-step-btn" aria-label="Increase spacing (half particle count)" title="Half particle count in 2D (coarser: Δx × √2 ≈ ×1.414)">▲</button>
+                    <button id="btnDxFiner" type="button" class="dx-step-btn" aria-label="Decrease spacing (double particle count)" title="Double particle count in 2D (finer: Δx ÷ √2 ≈ ×0.707)">▼</button>
                   </div>
                 </div>
               </div>
               <div class="ctrl-row">
-                <span>Particle count</span>
+                <span>Particle Count</span>
                 <div class="dx-res-group">
-                  <button id="btnResHalf" type="button" class="btn-mini dx-res-btn" title="Half particle count in 2D (coarser: dx × √2 ≈ ×1.414)">½× fewer</button>
-                  <button id="btnResDouble" type="button" class="btn-mini dx-res-btn" title="Double particle count in 2D (finer: dx ÷ √2 ≈ ×0.707)">2× more</button>
+                  <button id="btnResHalf" type="button" class="btn-mini dx-res-btn" title="Half particle count in 2D (coarser: Δx × √2 ≈ ×1.414)">½× Fewer</button>
+                  <button id="btnResDouble" type="button" class="btn-mini dx-res-btn" title="Double particle count in 2D (finer: Δx ÷ √2 ≈ ×0.707)">2× More</button>
                 </div>
               </div>
             </div>
           </section>
 
           <section class="panel-section" id="sweeps">
-            <div class="section-header"><h3>Parameter sweep</h3></div>
+            <div class="section-header"><h3>Parameter Sweep</h3></div>
             <div class="field-grid">
               <template id="sweepRowTemplate">
                 <div class="field-grid sweep-row">
@@ -405,14 +405,14 @@
                 </div>
               </template>
               <div id="sweepRows" class="field-grid"></div>
-              <button id="addSweepRow" class="btn" type="button">+ Add parameter</button>
+              <button id="addSweepRow" class="btn" type="button">+ Add Parameter</button>
               <output id="sweepCount" aria-live="polite"></output>
               <label class="ctrl-row-inline">
                 <input id="sweepAllGPUs" type="checkbox" />
                 Use all available GPUs
               </label>
               <small id="sweepGpuHint">Runs sequentially. Results stay in output/sweeps.</small>
-              <button id="btnSweep" class="btn btn-run">▶ Run sweep</button>
+              <button id="btnSweep" class="btn btn-run">▶ Run Sweep</button>
               <div id="savedSweeps"></div>
             </div>
           </section>
@@ -421,15 +421,15 @@
             <div class="section-header"><h3>Time &amp; Storage</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">
-                <span>SimulationTime (s)</span>
+                <span>End Time T (s)</span>
                 <input id="inpSimTime" type="number" step="0.1" min="0.001" value="1.6" />
               </label>
               <label class="ctrl-row">
-                <span>OutputTimes (s)</span>
+                <span>Output Δt<sub>out</sub> (s)</span>
                 <input id="inpOutTimes" type="number" step="0.005" min="0.0001" value="0.01" />
               </label>
               <label class="mini-field">
-                <span>SaveLocation (blank = auto temp dir)</span>
+                <span>Save Location (Auto if Blank)</span>
                 <input id="inpSaveLoc" type="text" placeholder="Optional output folder path" />
               </label>
             </div>
@@ -441,8 +441,8 @@
               <div class="ctrl-row"><span class="muted">Smoothing h</span><span id="sumH">--</span></div>
               <div class="ctrl-row"><span class="muted">Support H = 2h</span><span id="sumSupport">--</span></div>
               <div class="ctrl-row"><span class="muted">Recommended c₀</span><span id="sumRecC0">--</span></div>
-              <div class="ctrl-row"><span class="muted">Preview stride</span><span id="sumStride">1×</span></div>
-              <div class="ctrl-row"><span class="muted">Domain bounds</span><span id="sumBounds" style="font-size:10px;">--</span></div>
+              <div class="ctrl-row"><span class="muted">Preview Stride</span><span id="sumStride">1×</span></div>
+              <div class="ctrl-row"><span class="muted">Domain Bounds</span><span id="sumBounds" style="font-size:10px;">--</span></div>
             </div>
           </section>
         </div>
@@ -451,40 +451,40 @@
         <div id="tab-physics" class="tab-pane">
           <section class="panel-section">
             <label class="ctrl-row">
-              <span>SPH solver</span>
+              <span>SPH Solver</span>
               <select id="selSolver">
-                <option value="WCSPH" selected>WCSPH (weakly compressible)</option>
-                <option value="ISPHTimeStepping">ISPH (incompressible)</option>
+                <option value="WCSPH" selected title="Weakly Compressible SPH">WCSPH</option>
+                <option value="ISPHTimeStepping" title="Incompressible SPH">ISPH</option>
               </select>
             </label>
           </section>
           <section class="panel-section">
             <div class="section-header">
-              <h3>SimulationConstants</h3>
+              <h3>Simulation Constants</h3>
               <button id="btnAutoC0" class="btn-mini" title="Set c₀ from current water depth">Auto c₀</button>
             </div>
             <div class="grid-2">
-              <label class="mini-field"><span>ρ₀ (kg/m³)</span><input id="inpRho0" type="number" step="10" value="1000" /></label>
-              <label class="mini-field"><span>g (m/s²)</span><input id="inpG" type="number" step="0.01" value="9.81" /></label>
-              <label class="mini-field"><span>c₀ (m/s)</span><input id="inpC0" type="number" step="0.5" value="35" /></label>
-              <label class="mini-field"><span>γ (EOS)</span><input id="inpGamma" type="number" step="1" value="7" /></label>
+              <label class="mini-field"><span>Reference ρ₀ (kg/m³)</span><input id="inpRho0" type="number" step="10" value="1000" /></label>
+              <label class="mini-field"><span>Gravity g (m/s²)</span><input id="inpG" type="number" step="0.01" value="9.81" /></label>
+              <label class="mini-field"><span>Sound Speed c₀ (m/s)</span><input id="inpC0" type="number" step="0.5" value="35" /></label>
+              <label class="mini-field"><span>EOS Exponent γ</span><input id="inpGamma" type="number" step="1" value="7" /></label>
               <label class="mini-field"><span>CFL</span><input id="inpCFL" type="number" step="0.05" min="0.01" value="0.2" /></label>
-              <label class="mini-field"><span>δᵩ (diffusion)</span><input id="inpDeltaPhi" type="number" step="0.02" min="0" value="0.1" /></label>
+              <label class="mini-field"><span>Diffusion δᵩ</span><input id="inpDeltaPhi" type="number" step="0.02" min="0" value="0.1" /></label>
             </div>
             <label class="ctrl-row" style="margin-top:6px;">
-              <span>BackgroundPressure</span>
+              <span>Background P (Pa)</span>
               <input id="inpBgPressure" type="number" step="100" value="0" />
             </label>
           </section>
 
           <section class="panel-section">
-            <div class="section-header"><h3>Initial fluid density</h3></div>
+            <div class="section-header"><h3>Initial Fluid Density</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">
-                <span>Surface reference</span>
+                <span>Surface Reference</span>
                 <select id="densityReference">
-                  <option value="highest">Highest fluid point</option>
-                  <option value="region">Highest in each region</option>
+                  <option value="highest">Highest Fluid Point</option>
+                  <option value="region">Highest in Each Region</option>
                 </select>
               </label>
               <label class="ctrl-row">
@@ -512,14 +512,14 @@
               <div id="ifieldTGParams" class="field-grid" style="display:none;">
                 <label class="ctrl-row"><span>U₀ (m/s)</span><input id="inpIfieldU0" type="number" step="0.1" value="1.0" /></label>
                 <label class="ctrl-row"><span>Domain L (m)</span><input id="inpIfieldL" type="number" step="0.1" min="0.01" value="1.0" /></label>
-                <label class="ctrl-row"><span>Reynolds Re</span><input id="inpIfieldRe" type="number" step="10" min="1" value="100" /></label>
-                <label class="ctrl-row"><span>Mach Ma</span><input id="inpIfieldMa" type="number" step="0.01" min="0.001" value="0.1" /></label>
+                <label class="ctrl-row"><span>Reynolds Number Re</span><input id="inpIfieldRe" type="number" step="10" min="1" value="100" /></label>
+                <label class="ctrl-row"><span>Mach Number Ma</span><input id="inpIfieldMa" type="number" step="0.01" min="0.001" value="0.1" /></label>
                 <label class="check-row"><input id="chkIfieldWC" type="checkbox" /><span>Weakly-compressible O(Ma²) IC</span></label>
               </div>
               <div id="ifieldUniformParams" class="field-grid" style="display:none;">
                 <label class="ctrl-row"><span>vₓ (m/s)</span><input id="inpIfieldVx" type="number" step="0.1" value="0.0" /></label>
                 <label class="ctrl-row"><span>vᵧ (m/s)</span><input id="inpIfieldVy" type="number" step="0.1" value="0.0" /></label>
-                <label class="ctrl-row"><span>v_z (m/s)</span><input id="inpIfieldVz" type="number" step="0.1" value="0.0" /></label>
+                <label class="ctrl-row"><span>v<sub>z</sub> (m/s)</span><input id="inpIfieldVz" type="number" step="0.1" value="0.0" /></label>
               </div>
               <div id="ifieldVortexParams" class="field-grid" style="display:none;">
                 <label class="ctrl-row"><span>Center X (m)</span><input id="inpIfieldCx" type="number" step="0.05" value="0.5" /></label>
@@ -536,20 +536,20 @@
               <label class="ctrl-row">
                 <span>SPH Kernel</span>
                 <select id="selKernel">
-                  <option value="WendlandC2" selected>WendlandC2</option>
-                  <option value="CubicSpline">CubicSpline</option>
+                  <option value="WendlandC2" selected>Wendland C²</option>
+                  <option value="CubicSpline">Cubic Spline</option>
                 </select>
               </label>
               <label class="ctrl-row">
-                <span>h definition</span>
+                <span>Smoothing Length h</span>
                 <select id="selHMode">
-                  <option value="factor" selected>coefh × √D × dx</option>
-                  <option value="dx">2 × dx (default)</option>
+                  <option value="factor" selected>Cₕ × √D × Δx</option>
+                  <option value="dx">2 × Δx (default)</option>
                   <option value="explicit">Explicit h [m]</option>
                 </select>
               </label>
               <label id="rowHFactor" class="ctrl-row">
-                <span>coefh factor</span>
+                <span>Coefficient C<sub>h</sub></span>
                 <input id="inpHFactor" type="number" step="0.05" min="0.5" value="1.3" />
               </label>
               <label id="rowHExplicit" class="ctrl-row hidden">
@@ -557,12 +557,12 @@
                 <input id="inpHExplicit" type="number" step="0.002" min="0.001" value="0.036" />
               </label>
               <label class="ctrl-row">
-                <span>BoundaryMode</span>
+                <span>Boundary Mode</span>
                 <select id="selBoundaryMode">
-                  <option value="NoMDBC">NoMDBC (DBC)</option>
-                  <option value="SimpleMDBC" selected>SimpleMDBC</option>
-                  <option value="UpdatedMDBC">UpdatedMDBC</option>
-                  <option value="UpdatedMDBCNoPenetration">UpdatedMDBCNoPenetration</option>
+                  <option value="NoMDBC">DBC</option>
+                  <option value="SimpleMDBC" selected>Simple mDBC</option>
+                  <option value="UpdatedMDBC">Updated mDBC</option>
+                  <option value="UpdatedMDBCNoPenetration">Updated mDBC (No Penetration)</option>
                   <option value="DBCPlus">DBCPlus</option>
                 </select>
               </label>
@@ -570,26 +570,26 @@
           </section>
 
           <section class="panel-section">
-            <div class="section-header"><h3>Inlet &amp; outlet</h3></div>
+            <div class="section-header"><h3>Inlet &amp; Outlet</h3></div>
             <div class="field-grid">
               <label class="ctrl-row"><span>Flow</span>
                 <select id="selInlet">
                   <option value="off">Off</option>
-                  <option value="channel">Open channel (+X)</option>
-                  <option value="ports">Place inlet &amp; outlet</option>
-                  <option id="inletJetOption" value="jet">Downward jet (2D)</option>
-                  <option id="inletSpinOption" value="spinning">Spinning spray (3D)</option>
+                  <option value="channel">Open Channel (+X)</option>
+                  <option value="ports">Place Inlet &amp; Outlet</option>
+                  <option id="inletJetOption" value="jet">Downward Jet (2D)</option>
+                  <option id="inletSpinOption" value="spinning">Spinning Spray (3D)</option>
                 </select>
               </label>
               <div id="inletFields" class="field-grid hidden">
                 <div id="portFields" class="field-grid hidden">
                   <small id="portHint" class="muted" role="status"></small>
                   <small id="portSummary" class="mono"></small>
-                  <button type="button" class="btn" id="reversePorts">Reverse flow</button>
+                  <button type="button" class="btn" id="reversePorts">Reverse Flow</button>
                   <strong style="color:#38bdf8">Inlet</strong>
                   <div class="grid-2">
-                    <button id="place_in" type="button" class="btn">Place center</button>
-                    <button id="aim_in" type="button" class="btn">Aim flow</button>
+                    <button id="place_in" type="button" class="btn">Place Center</button>
+                    <button id="aim_in" type="button" class="btn">Aim Flow</button>
                   </div>
                   <div class="grid-2">
                     <label class="mini-field"><span>Center X (m)</span><input type="number" step="any" id="inlet_inX"></label>
@@ -602,8 +602,8 @@
                   </div>
                   <strong style="color:#fb923c">Outlet</strong>
                   <div class="grid-2">
-                    <button id="place_out" type="button" class="btn">Place center</button>
-                    <button id="aim_out" type="button" class="btn">Aim flow</button>
+                    <button id="place_out" type="button" class="btn">Place Center</button>
+                    <button id="aim_out" type="button" class="btn">Aim Flow</button>
                   </div>
                   <div class="grid-2">
                     <label class="mini-field"><span>Center X (m)</span><input type="number" step="any" id="inlet_outX"></label>
@@ -613,45 +613,45 @@
                     <label class="mini-field"><span>Elevation (°)</span><input type="number" step="any" id="inlet_outTilt"></label>
                     <label class="mini-field"><span>Span (m)</span><input type="number" step="any" id="inlet_outSpan"></label>
                     <label class="mini-field"><span>Width (m)</span><input type="number" step="any" id="inlet_outWidth"></label>
-                    <label class="mini-field"><span>Outlet speed (m/s)</span><input type="number" step="any" id="inlet_outSpeed"></label>
+                    <label class="mini-field"><span>Outlet Speed (m/s)</span><input type="number" step="any" id="inlet_outSpeed"></label>
                   </div>
                 </div>
                 <div class="grid-2">
                 <label id="inletLeftRow" class="mini-field"><span id="inletLabel_left">Inlet X (m)</span><input id="inlet_left" type="number" step="any" /></label>
                 <label id="inletRightRow" class="mini-field"><span id="inletLabel_right">Outlet X (m)</span><input id="inlet_right" type="number" step="any" /></label>
                 <label class="mini-field"><span id="inletLabel_velocity">Speed (m/s)</span><input id="inlet_velocity" type="number" step="any" /></label>
-                <label id="inletLayersRow" class="mini-field"><span id="inletLabel_inletLayers">Inlet layers</span><input id="inlet_inletLayers" type="number" step="1" min="2" /></label>
+                <label id="inletLayersRow" class="mini-field"><span id="inletLabel_inletLayers">Inlet Layers</span><input id="inlet_inletLayers" type="number" step="1" min="2" /></label>
                 </div>
                 <div id="inletSpin" class="grid-2 hidden">
                   <label class="mini-field"><span>Hub X (m)</span><input id="inlet_hubX" type="number" step="any" /></label>
                   <label class="mini-field"><span>Hub Y (m)</span><input id="inlet_hubY" type="number" step="any" /></label>
                   <label class="mini-field"><span>Hub Z (m)</span><input id="inlet_hubZ" type="number" step="any" /></label>
-                  <label class="mini-field"><span>Arm radius (m)</span><input id="inlet_armRadius" type="number" min="0" step="any" /></label>
+                  <label class="mini-field"><span>Arm Radius (m)</span><input id="inlet_armRadius" type="number" min="0" step="any" /></label>
                   <label class="mini-field"><span>Rotation (RPM)</span><input id="inlet_rpm" type="number" step="any" /></label>
                   <label class="mini-field"><span>Nozzles</span><input id="inlet_nozzles" type="number" min="1" step="1" /></label>
                   <label class="mini-field"><span>Diameter (m)</span><input id="inlet_diameter" type="number" min="0" step="any" /></label>
-                  <label class="mini-field"><span>Phase (deg)</span><input id="inlet_phase" type="number" step="any" /></label>
-                  <label class="mini-field"><span>Elevation (deg)</span><input id="inlet_elevation" type="number" min="-90" max="90" step="any" /></label>
+                  <label class="mini-field"><span>Phase (°)</span><input id="inlet_phase" type="number" step="any" /></label>
+                  <label class="mini-field"><span>Elevation (°)</span><input id="inlet_elevation" type="number" min="-90" max="90" step="any" /></label>
                 </div>
                 <div id="inletChannel" class="field-grid">
                   <div class="grid-2">
-                <label class="mini-field"><span id="inletLabel_firstHeight">First height (m)</span><input id="inlet_firstHeight" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_level">Water level (m)</span><input id="inlet_level" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_outletLayers">Outlet layers</span><input id="inlet_outletLayers" type="number" step="1" min="2" /></label>
+                <label class="mini-field"><span id="inletLabel_firstHeight">First Height (m)</span><input id="inlet_firstHeight" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_level">Water Level (m)</span><input id="inlet_level" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_outletLayers">Outlet Layers</span><input id="inlet_outletLayers" type="number" step="1" min="2" /></label>
                   </div>
                   <div id="inletWidth" class="grid-2 hidden">
                 <label class="mini-field"><span id="inletLabel_yMin">First Y (m)</span><input id="inlet_yMin" type="number" step="any" /></label>
                 <label class="mini-field"><span id="inletLabel_yMax">Last Y (m)</span><input id="inlet_yMax" type="number" step="any" /></label>
                   </div>
-                  <label class="check-row"><input id="inletHydrostatic" type="checkbox" /> Hydrostatic correction</label>
+                  <label class="check-row"><input id="inletHydrostatic" type="checkbox" /> Hydrostatic Correction</label>
                 </div>
                 <div id="inletJet" class="grid-2 hidden">
-                <label class="mini-field"><span id="inletLabel_nozzleMin">Nozzle X min (m)</span><input id="inlet_nozzleMin" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_nozzleMax">Nozzle X max (m)</span><input id="inlet_nozzleMax" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_nozzleMin">Nozzle x<sub>min</sub> (m)</span><input id="inlet_nozzleMin" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_nozzleMax">Nozzle x<sub>max</sub> (m)</span><input id="inlet_nozzleMax" type="number" step="any" /></label>
                 <label class="mini-field"><span id="inletLabel_height">Nozzle Y (m)</span><input id="inlet_height" type="number" step="any" /></label>
-                <label class="mini-field"><span id="inletLabel_outletHeight">Outlet height (m)</span><input id="inlet_outletHeight" type="number" step="any" /></label>
+                <label class="mini-field"><span id="inletLabel_outletHeight">Outlet Height (m)</span><input id="inlet_outletHeight" type="number" step="any" /></label>
                 </div>
-                <label id="inletPressureRow" class="ctrl-row"><span>Outlet pressure (Pa)</span><input id="inlet_outletPressure" type="number" step="any" /></label>
+                <label id="inletPressureRow" class="ctrl-row"><span>Outlet Pressure (Pa)</span><input id="inlet_outletPressure" type="number" step="any" /></label>
                 <small class="muted" id="inletHelp"></small>
                 <small class="muted">Blue marks inflow and orange marks outflow. Preview counts exclude buffers and reserve particles added at launch.</small>
               </div>
@@ -659,31 +659,31 @@
           </section>
 
           <section class="panel-section">
-            <div class="section-header"><h3>Periodic boundaries</h3></div>
+            <div class="section-header"><h3>Periodic Boundaries</h3></div>
             <div class="field-grid">
               <label class="ctrl-row">
-                <span>Wrap particles</span>
+                <span>Wrap Particles</span>
                 <select id="selPeriodic">
                   <option value="off">Off</option>
-                  <option value="x">X axis</option>
-                  <option value="y">Y axis</option>
-                  <option value="z" id="periodicZOption">Z axis</option>
+                  <option value="x">X Axis</option>
+                  <option value="y">Y Axis</option>
+                  <option value="z" id="periodicZOption">Z Axis</option>
                   <option value="box">Box · all axes</option>
                 </select>
               </label>
               <div id="periodicBoundsx" class="grid-2 hidden">
-                <label class="mini-field"><span>X min (m)</span><input id="periodicMinx" type="number" step="any" /></label>
-                <label class="mini-field"><span>X max (m)</span><input id="periodicMaxx" type="number" step="any" /></label>
+                <label class="mini-field"><span>x<sub>min</sub> (m)</span><input id="periodicMinx" type="number" step="any" /></label>
+                <label class="mini-field"><span>x<sub>max</sub> (m)</span><input id="periodicMaxx" type="number" step="any" /></label>
               </div>
               <label id="periodicOffsetx" class="ctrl-row hidden"><span>Shift X (m)</span><input id="periodicShiftx" type="number" step="any" /></label>
               <div id="periodicBoundsy" class="grid-2 hidden">
-                <label class="mini-field"><span>Y min (m)</span><input id="periodicMiny" type="number" step="any" /></label>
-                <label class="mini-field"><span>Y max (m)</span><input id="periodicMaxy" type="number" step="any" /></label>
+                <label class="mini-field"><span>y<sub>min</sub> (m)</span><input id="periodicMiny" type="number" step="any" /></label>
+                <label class="mini-field"><span>y<sub>max</sub> (m)</span><input id="periodicMaxy" type="number" step="any" /></label>
               </div>
               <label id="periodicOffsety" class="ctrl-row hidden"><span>Shift Y (m)</span><input id="periodicShifty" type="number" step="any" /></label>
               <div id="periodicBoundsz" class="grid-2 hidden">
-                <label class="mini-field"><span>Z min (m)</span><input id="periodicMinz" type="number" step="any" /></label>
-                <label class="mini-field"><span>Z max (m)</span><input id="periodicMaxz" type="number" step="any" /></label>
+                <label class="mini-field"><span>z<sub>min</sub> (m)</span><input id="periodicMinz" type="number" step="any" /></label>
+                <label class="mini-field"><span>z<sub>max</sub> (m)</span><input id="periodicMaxz" type="number" step="any" /></label>
               </div>
               <label id="periodicOffsetz" class="ctrl-row hidden"><span>Shift Z (m)</span><input id="periodicShiftz" type="number" step="any" /></label>
               <small id="periodicHint" class="muted hidden"></small>
@@ -696,19 +696,19 @@
               <label class="ctrl-row">
                 <span>Viscosity</span>
                 <select id="selViscosity">
-                  <option value="ArtificialViscosity" selected>ArtificialViscosity</option>
+                  <option value="ArtificialViscosity" selected>Artificial Viscosity</option>
                   <option value="Laminar">Laminar</option>
-                  <option value="LaminarSPS">LaminarSPS</option>
-                  <option value="ZeroViscosity">ZeroViscosity</option>
+                  <option value="LaminarSPS">Laminar SPS</option>
+                  <option value="ZeroViscosity">Zero Viscosity</option>
                 </select>
               </label>
               <div id="viscArtificialFields" class="grid-2">
                 <label class="mini-field"><span>α</span><input id="inpViscAlpha" type="number" step="0.005" min="0" value="0.02" /></label>
-                <label class="mini-field"><span>boundary_factor</span><input id="inpViscBF" type="number" step="0.1" min="0" value="1.0" /></label>
+                <label class="mini-field"><span>Boundary Factor</span><input id="inpViscBF" type="number" step="0.1" min="0" value="1.0" /></label>
               </div>
               <div id="viscLaminarFields" class="hidden">
                 <label class="ctrl-row">
-                  <span>ν₀ mode</span>
+                  <span>ν₀ Mode</span>
                   <select id="selViscNu0Mode">
                     <option value="nu0" selected>Direct (ν₀)</option>
                     <option value="reynolds">Reynolds (Re)</option>
@@ -719,7 +719,7 @@
                 </div>
                 <div id="viscReynoldsFields" class="hidden">
                   <div class="grid-2">
-                    <label class="mini-field"><span>Reynolds Re</span><input id="inpViscRe" type="number" step="any" min="0.000001" value="100" /></label>
+                    <label class="mini-field"><span>Reynolds Number Re</span><input id="inpViscRe" type="number" step="any" min="0.000001" value="100" /></label>
                     <label class="mini-field"><span>U (m/s)</span><input id="inpViscCharVel" type="number" step="any" min="0.000001" value="1" /></label>
                   </div>
                   <div class="grid-2">
@@ -732,10 +732,10 @@
                 </div>
               </div>
               <label class="ctrl-row">
-                <span>DensityDiffusion</span>
+                <span>Density Diffusion</span>
                 <select id="selDensityDiff">
                   <option value="LinearDensityDiffusion" selected>Linear</option>
-                  <option value="ZeroGravityLinearDensityDiffusion">ZeroGravityLinear</option>
+                  <option value="ZeroGravityLinearDensityDiffusion">Zero-Gravity Linear</option>
                   <option value="ComplexDensityDiffusion">Complex</option>
                   <option value="FourtakasDensityDiffusion">Fourtakas</option>
                   <option value="AntuonoDensityDiffusion">Antuono</option>
@@ -743,116 +743,116 @@
                 </select>
               </label>
               <label class="ctrl-row">
-                <span>ShiftingMode</span>
+                <span>Shifting Mode</span>
                 <select id="selShifting">
-                  <option value="NoShifting" selected>NoShifting</option>
-                  <option value="PlanarShifting">PlanarShifting</option>
-                  <option value="ConsistentShifting">ConsistentShifting</option>
+                  <option value="NoShifting" selected>No Shifting</option>
+                  <option value="PlanarShifting">Planar Shifting</option>
+                  <option value="ConsistentShifting">Consistent Shifting</option>
                 </select>
               </label>
               <label id="rowTimeStepping" class="ctrl-row">
-                <span>Time stepping</span>
+                <span>Time Stepping</span>
                 <select id="selTimeStepping">
                   <option value="SymplecticTimeStepping" selected>Symplectic</option>
-                  <option value="SingleNeighborTimeStepping">SingleNeighbor</option>
+                  <option value="SingleNeighborTimeStepping">Single Neighbor</option>
                   <option value="RK4TimeStepping">RK4</option>
-                  <option value="DualSPHysicsSymplectic">DualSPHysicsSymplectic</option>
+                  <option value="DualSPHysicsSymplectic">DualSPHysics Symplectic</option>
                 </select>
               </label>
               <div id="isphFields" class="sub-card hidden">
                 <div class="sub-card-title">ISPH (PPE) Parameters</div>
                 <div style="display:flex; gap:4px;">
                   <button id="btnIsphInternal" type="button" class="btn-mini" title="Closed flows. Disable surface detection and density correction, use Neumann walls and shifting strength 0.5.">Internal</button>
-                  <button id="btnIsphFreeSurface" type="button" class="btn-mini" title="Enable density invariance with geometric detection, Adami walls and shifting strength 0.2.">Free-surface</button>
+                  <button id="btnIsphFreeSurface" type="button" class="btn-mini" title="Enable density invariance with geometric detection, Adami walls and shifting strength 0.2.">Free-Surface</button>
                 </div>
                 <div class="grid-2">
                   <label class="mini-field" title="Wall pressure condition: :neumann sets p_wall = p_fluid; :adami extrapolates fluid pressure + hydrostatic/wall acceleration (Adami et al. 2012)">
-                    <span>boundary_pressure_bc</span>
+                    <span>Boundary Pressure BC</span>
                     <select id="selIsphBoundaryBC">
-                      <option value="neumann" selected>neumann</option>
-                      <option value="adami">adami</option>
+                      <option value="neumann" selected>Neumann</option>
+                      <option value="adami">Adami</option>
                     </select>
                   </label>
                   <label class="mini-field" title="Pressure gradient operator: :symmetric uses (pᵢ + pⱼ) for Newton's 3rd law; :difference uses (pⱼ - pᵢ)">
-                    <span>pressure_gradient</span>
+                    <span>Pressure Gradient</span>
                     <select id="selIsphPressureGrad">
-                      <option value="symmetric" selected>symmetric</option>
-                      <option value="difference">difference</option>
+                      <option value="symmetric" selected>Symmetric</option>
+                      <option value="difference">Difference</option>
                     </select>
                   </label>
                 </div>
                 <div class="grid-2">
                   <label class="mini-field" title="Relative Jacobi-PCG residual tolerance ‖r‖₂ / ‖b‖₂">
-                    <span>rtol</span>
+                    <span>Relative Tolerance</span>
                     <input id="inpIsphRtol" type="number" step="any" min="1e-12" max="1" value="0.001" />
                   </label>
                   <label class="mini-field" title="Maximum Jacobi-PCG iterations per timestep">
-                    <span>maxiter</span>
+                    <span>Max Iterations</span>
                     <input id="inpIsphMaxiter" type="number" step="10" min="1" value="150" />
                   </label>
                 </div>
                 <label class="check-row" title="Enable Dirichlet p = 0 free-surface detection for open-surface flows (dam breaks, sloshing, waves)">
                   <input id="chkIsphFreeSurface" type="checkbox" />
-                  <span>free_surface (Dirichlet p = 0)</span>
+                  <span>Free Surface (Dirichlet p = 0)</span>
                 </label>
                 <label id="rowIsphFsDetection" class="mini-field hidden" title="Free-surface detector: kernel_sum (∑ Vⱼ Wᵢⱼ &lt; threshold) or geometric (Marrone 2010 / Lind 2012 λ_min + cone-umbrella scan)">
-                  <span>free_surface_detection</span>
+                  <span>Free Surface Detection</span>
                   <select id="selIsphFsDetection">
-                    <option value="kernel_sum" selected>:kernel_sum (∑ Vⱼ Wᵢⱼ)</option>
-                    <option value="geometric">:geometric (λ_min + cone-umbrella)</option>
+                    <option value="kernel_sum" selected>Kernel Sum (∑ Vⱼ Wᵢⱼ)</option>
+                    <option value="geometric">Geometric (λₘᵢₙ + Cone-Umbrella)</option>
                   </select>
                 </label>
                 <label id="rowIsphFsThreshold" class="mini-field hidden" title="Normalized kernel-sum threshold for free-surface classification">
-                  <span>free_surface_threshold</span>
+                  <span>Free Surface Threshold</span>
                   <input id="inpIsphFsThreshold" type="number" step="0.05" min="0.01" max="2" value="0.75" />
                 </label>
                 <div id="rowIsphFsLambda" class="mini-grid-2 hidden">
                   <label class="mini-field" title="Lower λ_min threshold (≤ low → definite free surface / droplet)">
-                    <span>λ_min low</span>
+                    <span>λ<sub>min</sub> low</span>
                     <input id="inpIsphFsLambdaLow" type="number" step="0.05" min="0" max="1" value="0.20" />
                   </label>
                   <label class="mini-field" title="Upper λ_min threshold (≥ high → definite interior; between low &amp; high → cone-umbrella scan)">
-                    <span>λ_min high</span>
+                    <span>λ<sub>min</sub> high</span>
                     <input id="inpIsphFsLambdaHigh" type="number" step="0.05" min="0.05" max="1.5" value="0.75" />
                   </label>
                 </div>
                 <label class="check-row" title="Add Asai et al. (2012) density-error RHS term -α (ρ₀ - ρ*) / Δt² to prevent long-term volume drift">
                   <input id="chkIsphDensityInvariant" type="checkbox" />
-                  <span>density_invariant (Asai RHS)</span>
+                  <span>Density Invariant (Asai RHS)</span>
                 </label>
                 <label id="rowIsphDensityRelax" class="mini-field hidden" title="Blending factor α when density_invariant is enabled">
-                  <span>density_relaxation</span>
+                  <span>Density Relaxation</span>
                   <input id="inpIsphDensityRelax" type="number" step="0.005" min="0" max="1" value="0.01" />
                 </label>
                 <label class="check-row" title="Enable Bonet &amp; Lok (1999) kernel-gradient renormalization (∇̃Wᵢⱼ = Lᵢ ∇Wᵢⱼ) on PPE divergence and fluid pressure gradient for linear-field consistency near walls">
                   <input id="chkIsphKernelGradRenorm" type="checkbox" />
-                  <span>kernel_gradient_renormalization (Bonet &amp; Lok)</span>
+                  <span>Kernel Gradient Renormalization (Bonet &amp; Lok)</span>
                 </label>
                 <label id="rowIsphRenormMinEig" class="mini-field hidden" title="Minimum λ_min(Bᵢ) conditioning floor for Bonet &amp; Lok Lᵢ = Bᵢ⁻¹ (falls back to Lᵢ = I below threshold)">
-                  <span>renormalization_min_eigenvalue</span>
+                  <span>Renormalization min Eigenvalue</span>
                   <input id="inpIsphRenormMinEig" type="number" step="0.05" min="0.01" max="1" value="0.25" />
                 </label>
                 <div class="grid-2">
                   <label class="mini-field" title="Lind et al. (2012) Fickian shifting coefficient (0 disables)">
-                    <span>shifting_strength</span>
+                    <span>Shifting Strength</span>
                     <input id="inpIsphShiftStrength" type="number" step="0.05" min="0" value="0.5" />
                   </label>
-                  <label class="mini-field" title="Maximum shift distance per step in units of dx">
-                    <span>max_shift_fraction</span>
+                  <label class="mini-field" title="Maximum shift distance per step in units of Δx">
+                    <span>max Shift Fraction</span>
                     <input id="inpIsphMaxShift" type="number" step="0.01" min="0" value="0.05" />
                   </label>
                 </div>
                 <div class="grid-2">
                   <label class="mini-field" title="Matrix-free SPD PCG preconditioner: :jacobi diagonal, :chebyshev polynomial, or :multigrid 2-level cell-grid exact Galerkin">
-                    <span>preconditioner</span>
+                    <span>Preconditioner</span>
                     <select id="selIsphPreconditioner">
-                      <option value="jacobi" selected>jacobi</option>
-                      <option value="chebyshev">chebyshev</option>
-                      <option value="multigrid">multigrid</option>
+                      <option value="jacobi" selected>Jacobi</option>
+                      <option value="chebyshev">Chebyshev</option>
+                      <option value="multigrid">Multigrid</option>
                     </select>
                   </label>
                   <label class="mini-field" title="Pipelined PCG convergence-check interval &amp; CUDA graph chunk size">
-                    <span>pcg_check_every</span>
+                    <span>PCG Check Interval</span>
                     <input id="inpIsphCheckEvery" type="number" step="1" min="1" value="8" />
                   </label>
                 </div>
@@ -867,7 +867,7 @@
         <!-- Tab 3: GPU & Output -->
         <div id="tab-gpu" class="tab-pane">
           <section class="panel-section">
-            <div class="section-header"><h3>LiveViewer rendering</h3></div>
+            <div class="section-header"><h3>Live Viewer Rendering</h3></div>
             <label class="ctrl-row">
               <span>Preferred GPU</span>
               <select id="builderRenderGPU">
@@ -880,15 +880,15 @@
           <section class="panel-section">
             <div class="section-header"><h3>CUDA Execution &amp; Grid</h3></div>
             <div class="field-grid">
-              <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor and ISPH."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU mode (CUDA devices 0 and 1)</span></label>
+              <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor and ISPH."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU Mode (CUDA Devices 0 and 1)</span></label>
               <div class="grid-2">
-                <label class="mini-field"><span>GPUCellSubdivision</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
-                <label class="mini-field"><span>GPUXCellSubdivision</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>
+                <label class="mini-field"><span>Cell Subdivision R</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
+                <label class="mini-field"><span>X Subdivision Rₓ</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>
               </div>
-              <label class="check-row"><input id="chkUseGraph" type="checkbox" checked /><span>GPUUseGraph (CUDA graph batching)</span></label>
-              <label class="check-row"><input id="chkDoublePos" type="checkbox" /><span>GPUDoublePosition (Float64 pos)</span></label>
-              <label class="check-row"><input id="chkOriginShift" type="checkbox" checked /><span>GPUOriginShift (origin-centered Float32)</span></label>
-              <label class="check-row"><input id="chkTIC" type="checkbox" /><span>GPUTensileInstabilityControl (TIC)</span></label>
+              <label class="check-row"><input id="chkUseGraph" type="checkbox" checked /><span>CUDA Graph Batching</span></label>
+              <label class="check-row"><input id="chkDoublePos" type="checkbox" /><span>Float64 Positions</span></label>
+              <label class="check-row"><input id="chkOriginShift" type="checkbox" checked /><span>Origin Shift (Float32)</span></label>
+              <label class="check-row"><input id="chkTIC" type="checkbox" /><span>Tensile Instability Control (TIC)</span></label>
             </div>
           </section>
 
@@ -897,16 +897,16 @@
               <h3>Results &amp; VTKHDF Output</h3>
             </div>
             <div class="field-grid">
-              <label class="check-row"><input id="chkSingleVtk" type="checkbox" checked /><span>ExportSingleVTKHDF</span></label>
-              <label class="check-row"><input id="chkExportGrid" type="checkbox" /><span>ExportGridCells</span></label>
-              <label class="check-row" title="Compute and store SPH forces on boundary/wall particles"><input id="chkBoundaryForces" type="checkbox" /><span>GPUBoundaryForces (wall forces)</span></label>
+              <label class="check-row"><input id="chkSingleVtk" type="checkbox" checked /><span>Single VTKHDF File</span></label>
+              <label class="check-row"><input id="chkExportGrid" type="checkbox" /><span>Export Grid Cells</span></label>
+              <label class="check-row" title="Compute and store SPH forces on boundary/wall particles"><input id="chkBoundaryForces" type="checkbox" /><span>Boundary Forces</span></label>
               <label class="ctrl-row" title="Record limiting timestep criterion & particle ID to CSV every N output intervals (0 disables)">
-                <span>Timestep CSV every N</span>
+                <span>Timestep CSV Every N</span>
                 <input id="inpTsDiagEvery" type="number" min="0" step="1" value="0" />
               </label>
               <div style="margin-top:4px;">
                 <div class="section-header" style="margin-bottom:5px;">
-                  <span style="font-size:11px; color:var(--text-dim);">OutputVariables</span>
+                  <span style="font-size:11px; color:var(--text-dim);">Output Variables</span>
                   <div style="display:flex; gap:4px;">
                     <button id="btnOutVarDefault" type="button" class="btn-mini" title="Velocity, Density, Pressure, ID, Type, GroupMarker">Default</button>
                     <button id="btnOutVarSlim" type="button" class="btn-mini" title="Velocity, Pressure, Type (~38% smaller files)">Slim</button>
@@ -920,11 +920,11 @@
                   <label class="check-row"><input type="checkbox" value="Acceleration" /><span>Acceleration</span></label>
                   <label class="check-row"><input type="checkbox" value="ID" /><span>ID</span></label>
                   <label class="check-row"><input type="checkbox" value="Type" checked /><span>Type</span></label>
-                  <label class="check-row"><input type="checkbox" value="GroupMarker" checked /><span>GroupMarker</span></label>
+                  <label class="check-row"><input type="checkbox" value="GroupMarker" checked /><span>Group Marker</span></label>
                   <label class="check-row" title="Automatically enables StoreKernelOutput"><input type="checkbox" value="Kernel" /><span>Kernel</span></label>
-                  <label class="check-row" title="Automatically enables StoreKernelOutput"><input type="checkbox" value="KernelGradient" /><span>KernelGradient</span></label>
-                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostPoints" /><span>GhostPoints</span></label>
-                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostNormals" /><span>GhostNormals</span></label>
+                  <label class="check-row" title="Automatically enables StoreKernelOutput"><input type="checkbox" value="KernelGradient" /><span>Kernel Gradient ∇W</span></label>
+                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostPoints" /><span>Ghost Points</span></label>
+                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostNormals" /><span>Ghost Normals</span></label>
                 </div>
                 <div id="outVarHint" class="muted" style="font-size:10px; margin-top:4px;"></div>
               </div>
@@ -939,7 +939,7 @@
               <h3>Measurement Probes</h3>
             </div>
             <div class="ctrl-row" style="margin-bottom:8px;">
-              <span>Probe type</span>
+              <span>Probe Type</span>
               <select id="selProbeDefaultType">
                 <option value="pressure" selected>Pressure</option>
                 <option value="velocity">Velocity</option>
@@ -947,11 +947,11 @@
               </select>
             </div>
             <div class="field-grid">
-              <label class="ctrl-row"><span>Name / line prefix</span><input id="probePrefix" type="text" placeholder="Automatic" /></label>
-              <label class="ctrl-row"><span>Point / start (m)</span><input id="probeStart" type="text" placeholder="x, y" /></label>
+              <label class="ctrl-row"><span>Name / Line Prefix</span><input id="probePrefix" type="text" placeholder="Automatic" /></label>
+              <label class="ctrl-row"><span>Point / Start (m)</span><input id="probeStart" type="text" placeholder="x, y" /></label>
               <button id="btnAddProbe" class="btn-mini">+ Add Probe</button>
-              <label class="ctrl-row"><span>Line end (m)</span><input id="probeEnd" type="text" placeholder="x, y" /></label>
-              <label class="ctrl-row"><span>Samples incl. ends</span><input id="probeCount" type="number" min="2" max="512" step="1" value="11" /></label>
+              <label class="ctrl-row"><span>Line End (m)</span><input id="probeEnd" type="text" placeholder="x, y" /></label>
+              <label class="ctrl-row"><span>Samples incl. Ends</span><input id="probeCount" type="number" min="2" max="512" step="1" value="11" /></label>
               <button id="btnAddProbeLine" class="btn-mini">+ Add Probe Line</button>
               <small class="muted">A line creates evenly spaced, individually editable probes. Undo removes the entire new line.</small>
             </div>
@@ -981,7 +981,7 @@
       </div>
       <div class="modal-footer">
         <span class="mono" id="modalRunCmd">julia --project=gpu_version CustomCase.jl</span>
-        <span>Press Esc to close</span>
+        <span>Press Esc to Close</span>
       </div>
     </div>
   </div>
@@ -992,7 +992,7 @@
       <div class="modal-header">
         <div>
           <h2>Quick 3D Open Tank Builder</h2>
-          <span class="mono muted" style="font-size:10.5px;">Creates Floor + 4 Outer Walls (and optional Water Box)</span>
+          <span class="mono muted" style="font-size:10.5px;">Creates Floor + 4 Outer Walls (and Optional Water Box)</span>
         </div>
         <div class="modal-actions">
           <button id="btnCloseTank3d" class="btn">✕</button>
@@ -1009,7 +1009,7 @@
         </div>
         <label class="check-row" style="margin-bottom:8px;">
           <input id="t3dAddWater" type="checkbox" checked />
-          <span>Also add hydrostatic Water Box inside tank</span>
+          <span>Also Add Hydrostatic Water Box Inside Tank</span>
         </label>
         <div id="t3dWaterFields" class="grid-2" style="margin-bottom:10px;">
           <label class="mini-field"><span>Water Width X (m)</span><input id="t3dWaterW" type="number" step="0.1" min="0.02" value="0.6" /></label>
@@ -1029,7 +1029,7 @@
       <div class="modal-header">
         <div>
           <h2>Saved Cases</h2>
-          <span class="mono muted" style="font-size:10.5px;">Reopen a saved Case Builder setup or import/export JSON</span>
+          <span class="mono muted" style="font-size:10.5px;">Reopen a Saved Case Builder Setup or Import/Export JSON</span>
         </div>
         <div class="modal-actions">
           <button id="btnExportCaseJson" class="btn" title="Download current case as .json">Export .json</button>

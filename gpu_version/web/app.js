@@ -32,7 +32,7 @@ const MAX_RING_FRAMES = 90;
 const FIELD_META = [
   { name: "Speed ‖v‖", unit: "m/s", short: "Speed ‖v‖ (m/s)" },
   { name: "Pressure P", unit: "Pa", short: "Pressure P (Pa)" },
-  { name: "Density / Rhop ρ", unit: "kg/m³", short: "Density / Rhop ρ (kg/m³)" },
+  { name: "Density ρ", unit: "kg/m³", short: "Density ρ (kg/m³)" },
   { name: "Velocity X", unit: "m/s", short: "Vel X (m/s)" },
   { name: "Velocity Y", unit: "m/s", short: "Vel Y (m/s)" },
   { name: "Velocity Z", unit: "m/s", short: "Vel Z (m/s)" },
@@ -2578,7 +2578,7 @@ function updateSimToggleButton(status) {
   const pending = active && !!appState.liveRunId && appState.cancelPending === appState.liveRunId;
   cancel.classList.toggle("hidden", !active || !appState.liveRunId);
   cancel.disabled = pending;
-  cancel.textContent = pending ? "Cancelling…" : "Cancel simulation";
+  cancel.textContent = pending ? "Cancelling…" : "Cancel Simulation";
   if (!active || pending) {
     btn.classList.add("hidden");
     return;
@@ -2703,17 +2703,17 @@ function populateMetadata(init, { fitCamera = true } = {}) {
   const m = init.models || {};
   renderKV("metaPhysics", [
     ["Kernel", c.kernelType || m.kernel || "--"],
-    ["dx / h / H", `${formatCompact(c.dx)} / ${formatCompact(c.h)} / ${formatCompact(c.H)} m`],
+    ["Δx / h / H", `${formatCompact(c.dx)} / ${formatCompact(c.h)} / ${formatCompact(c.H)} m`],
     ["ρ₀ / c₀ / γ", `${formatCompact(c.rho0)} / ${formatCompact(c.c0)} / ${formatCompact(c.gamma)}`],
     ["Gravity g", `${formatCompact(c.g)} m/s²`],
     ["CFL / δᵩ", `${formatCompact(c.CFL)} / ${formatCompact(c.deltaPhi)}`],
-    ["Particle mass m₀", `${formatCompact(c.m0)} kg`],
-    ["Time stepping", m.timeStepping || "--"],
-    ["Boundary mode", m.boundaryMode || "--"],
+    ["Particle Mass m₀", `${formatCompact(c.m0)} kg`],
+    ["Time Stepping", m.timeStepping || "--"],
+    ["Boundary Mode", m.boundaryMode || "--"],
     ["Viscosity", m.viscosity || "--"],
-    ["Density diffusion", m.densityDiffusion || "--"],
+    ["Density Diffusion", m.densityDiffusion || "--"],
     ["Shifting", m.shiftingMode || "--"],
-    ["Output schedule", init.outputSchedule || "--"],
+    ["Output Schedule", init.outputSchedule || "--"],
     ["Precision", `${init.floatType || "--"} (pos: ${init.positionFloatType || "--"})`],
     ["Periodicity", init.periodicity ? `${init.periodicity.kind}` : "None"],
   ]);
@@ -2723,7 +2723,7 @@ function populateMetadata(init, { fitCamera = true } = {}) {
     renderKV("metaGpu", [
       ["CUDA Graphs", g.useGraph ? "Enabled" : "Disabled"],
       ["Async Output", g.asyncOutput ? "Enabled" : "Sync"],
-      ["Cell Subdivision", `R=${g.cellSubdivision}, Rx=${g.xCellSubdivision}`],
+      ["Cell Subdivision", `R=${g.cellSubdivision}, Rₓ=${g.xCellSubdivision}`],
       ["Partitioned Grid", g.partitionedCellList ? "Yes (Fluid/Wall)" : "No"],
       ["Sparse Brick Grid", g.sparseGrid ? "Enabled" : "Dense"],
       ["Spherical Row Clip", g.sphericalRowClip ? "Yes" : "No"],
@@ -3553,7 +3553,7 @@ function bindUI() {
   // Particles & walls
   $("sldRadius").addEventListener("input", (e) => {
     appState.radiusScale = parseFloat(e.target.value);
-    $("lblRadius").textContent = `${appState.radiusScale.toFixed(2)}×dx`;
+    $("lblRadius").textContent = `${appState.radiusScale.toFixed(2)}×Δx`;
     requestRender();
   });
 

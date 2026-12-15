@@ -4123,7 +4123,7 @@
     if (state.tool === "measure") {
       bar.classList.remove("hidden");
       bar.innerHTML = `
-        <label class="mini-field" style="grid-column: 1 / -1"><span>Measure snap</span>
+        <label class="mini-field" style="grid-column: 1 / -1"><span>Measure Snap</span>
           <select id="measureSnap">
             <option value="grid">Grid</option>
             <option value="both">Geometry + grid</option>
@@ -4782,8 +4782,8 @@
             <button id="btnOpRotCCW" class="btn-mini" title="Rotate +90° around center">Rotate +90°</button>
             <button id="btnOpMirrorX" class="btn-mini" title="Mirror horizontally">Mirror H</button>
             <button id="btnOpMirrorY" class="btn-mini" title="Mirror vertically">Mirror V</button>
-            <button id="btnOpGrow" class="btn-mini" title="Offset outward by +dx">Grow (+dx)</button>
-            <button id="btnOpShrink" class="btn-mini" title="Offset inward by -dx">Shrink (−dx)</button>
+            <button id="btnOpGrow" class="btn-mini" title="Offset outward by +Δx">Grow (+Δx)</button>
+            <button id="btnOpShrink" class="btn-mini" title="Offset inward by −Δx">Shrink (−Δx)</button>
             ${s.kind !== "polygon" && s.kind !== "polyline" ? `<button id="btnOpToPoly" class="btn-mini" style="grid-column: span 2;" title="Convert to editable vertex polygon">Convert to Polygon</button>` : ""}
           </div>
           ${s.kind === "polygon" && Array.isArray(s.holes) && s.holes.length > 0 ? `
@@ -5448,8 +5448,8 @@
   function updateDxStepTooltips() {
     const is3D = Number(state.spec.dimensions) === 3;
     const dimTag = is3D ? "3D" : "2D";
-    const coarserTitle = `Half particle count in ${dimTag} (coarser: dx × ${is3D ? "∛2 ≈ ×1.260" : "√2 ≈ ×1.414"})`;
-    const finerTitle = `Double particle count in ${dimTag} (finer: dx ÷ ${is3D ? "∛2 ≈ ×0.794" : "√2 ≈ ×0.707"})`;
+    const coarserTitle = `Half particle count in ${dimTag} (coarser: Δx × ${is3D ? "∛2 ≈ ×1.260" : "√2 ≈ ×1.414"})`;
+    const finerTitle = `Double particle count in ${dimTag} (finer: Δx ÷ ${is3D ? "∛2 ≈ ×0.794" : "√2 ≈ ×0.707"})`;
     for (const id of ["btnDxCoarser", "btnResHalf"]) {
       const el = $(id);
       if (el) el.title = coarserTitle;
@@ -5962,7 +5962,7 @@
     }
 
     if (d.previewSkipped) {
-      $("hudDiscretizeInfo").textContent = `Preview skipped (~${formatNumber(d.latticeEstimate || 0)} lattice nodes; dx = ${d.dx} saved for export/run)`;
+      $("hudDiscretizeInfo").textContent = `Preview skipped (~${formatNumber(d.latticeEstimate || 0)} lattice nodes; Δx = ${d.dx} saved for export/run)`;
       $("hudDiscretizeInfo").className = "muted";
     } else {
       const gCount = (d.ghosts && d.ghosts.px) ? d.ghosts.px.length : 0;
@@ -6363,15 +6363,26 @@
     return values;
   }
 
+  function sweepLabel(key) {
+    const labels = {
+      dx: "Spacing Δx", simulationTime: "End Time T", outputTimes: "Output Interval",
+      rho0: "Density ρ₀", c0: "Sound Speed c₀", g: "Gravity g", gamma: "EOS Exponent γ",
+      deltaPhi: "Diffusion δᵩ", alpha: "Viscosity α", nu0: "Kinematic Viscosity ν₀",
+      h: "Smoothing Length h", hFactor: "Coefficient Cₕ", hMode: "Smoothing Length Mode",
+      reynolds: "Reynolds Number Re", isph: "ISPH", gpu: "GPU",
+    };
+    return labels[key] ?? key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/\b[a-z]/g, c => c.toUpperCase());
+  }
+
   function refreshSweepFields(row, reset = false) {
     const group = row.querySelector(".sweep-group"), param = row.querySelector(".sweep-parameter");
     const groups = sweepFields(state.spec);
     const previousGroup = group.value || "viscosity";
     const previousPath = param.value || "viscosity.alpha";
-    group.replaceChildren(...Array.from(groups, ([id, g]) => new Option(g.title, id)));
+    group.replaceChildren(...Array.from(groups, ([id, g]) => new Option(id === g.title ? sweepLabel(id) : g.title, id)));
     if (groups.has(previousGroup)) group.value = previousGroup;
     const fields = groups.get(group.value).fields;
-    param.replaceChildren(...fields.map(f => new Option(f.field, f.path)));
+    param.replaceChildren(...fields.map(f => new Option(sweepLabel(f.field), f.path)));
     const selected = fields.find(f => f.path === previousPath) || fields[0];
     param.value = selected.path;
     const input = row.querySelector("input");
@@ -6650,7 +6661,7 @@
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-        showToast(`Saved case "${escapeHtml(data.name)}" (${data.dimensions}D, dx=${data.dx}).`, "success");
+        showToast(`Saved case "${escapeHtml(data.name)}" (${data.dimensions}D, Δx=${data.dx}).`, "success");
       } catch (err) {
         showToast(`Could not save case: ${escapeHtml(err.message)}`, "error");
       }
@@ -6675,7 +6686,7 @@
           row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid var(--border, #2a3342); border-radius:6px; background:rgba(255,255,255,0.02);";
           const info = document.createElement("div");
           info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(c.name || c.id)}</div>` +
-            `<div class="mono muted" style="font-size:10.5px;">${c.dimensions}D · dx=${c.dx} · ${c.shapeCount} shapes${c.savedAt ? " · " + escapeHtml(c.savedAt) : ""}</div>`;
+            `<div class="mono muted" style="font-size:10.5px;">${c.dimensions}D · Δx=${c.dx} · ${c.shapeCount} shapes${c.savedAt ? " · " + escapeHtml(c.savedAt) : ""}</div>`;
           const actions = document.createElement("div");
           actions.style.cssText = "display:flex; gap:6px; flex-shrink:0;";
           const btnOpen = document.createElement("button");

@@ -35,6 +35,7 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.loadTemplates = loadTemplates;
     showToast = () => {};
     globalThis.sweepFields = sweepFields;
+    globalThis.sweepLabel = sweepLabel;
     globalThis.sweepValues = sweepValues;
     globalThis.sweepParameters = sweepParameters;
     initPortFields();
@@ -51,6 +52,11 @@ for (const path of ["shapes.0.points.1.0", "shapes.1.width", "probes.0.radius", 
     assert.ok(paths.includes(path));
 }
 assert.ok(!paths.includes("saveLocation"));
+assert.ok(paths.includes("constants.rho0"));
+assert.equal(context.sweepLabel("rho0"), "Density ρ₀");
+assert.equal(context.sweepLabel("dx"), "Spacing Δx");
+assert.equal(context.sweepLabel("boundaryMode"), "Boundary Mode");
+assert.equal(context.sweepLabel("CFL"), "CFL");
 assert.deepEqual([...context.sweepValues("-1, 2e-2", 0)], [-1, 0.02]);
 assert.deepEqual([...context.sweepValues("true,false", true)], [true, false]);
 assert.deepEqual([...context.sweepValues("WendlandC2, CubicSpline", "")], ["WendlandC2", "CubicSpline"]);
