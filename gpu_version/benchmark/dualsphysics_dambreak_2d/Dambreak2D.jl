@@ -131,7 +131,7 @@ function run_dualsphysics_dambreak_2d(;
     dp::Float64 = parse(Float64, get(ENV, "SPH_DP", "0.01")),
     duration::Float64 = parse(Float64, get(ENV, "SPH_DURATION", "1.5")),
     mdbc_mode::AbstractString = get(ENV, "SPH_MDBC", "SimpleMDBC"),
-    open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "false") == "true",
+    open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true",
     dualsphysics_csv::AbstractString = get(
         ENV,
         "DUALSPHYSICS_CSV",
@@ -425,6 +425,8 @@ function run_dualsphysics_dambreak_2d(;
     )
 
     py_path(p) = repr(replace(abspath(p), '\\' => '/'))
+    default_ds_particles = "C:/DualSPHysics_v6.0.0/DualSPHysics_v6.0/examples/benchmarks/00_GettingStarted/Dambreak2D_out/particles"
+    ds_particles_dir = get(ENV, "DUALSPHYSICS_PARTICLES_DIR", isdir(default_ds_particles) ? default_ds_particles : "")
     sim_state_py = joinpath(save_dir, "Dambreak2D_SingleVTKHDFStateFile.py")
     state_file = joinpath(save_dir, "Dambreak2DComparison.py")
     write(state_file, """
@@ -436,6 +438,7 @@ args = SimpleNamespace(
     results=Path($(py_path(save_dir))),
     output=Path($(py_path(save_dir))),
     simulation_state=Path($(py_path(sim_state_py))),
+    dualsphysics_particles_dir=$(repr(replace(ds_particles_dir, '\\' => '/'))),
     z_gauge=$z_gauge,
     tank_length=$tank_length,
     tank_height=$tank_height,
@@ -466,6 +469,6 @@ runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_dambreak_2d.py"))))["make_
     return (; save_dir, swl_csv_path, pvsm_file, times, swlx, elapsed)
 end
 
-if abspath(PROGRAM_FILE) == @__FILE__
+# if abspath(PROGRAM_FILE) == @__FILE__
     run_dualsphysics_dambreak_2d()
-end
+# end

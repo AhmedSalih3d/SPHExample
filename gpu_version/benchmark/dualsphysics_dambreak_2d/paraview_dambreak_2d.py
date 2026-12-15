@@ -12,11 +12,14 @@ from pathlib import Path
 from paraview.simple import (
     AssignViewToLayout,
     CSVReader,
+    ColorBy,
     CreateLayout,
     CreateView,
     GetAnimationScene,
+    GetColorTransferFunction,
     GetLayout,
     GetViews,
+    LegacyVTKReader,
     Line,
     Render,
     RenderAllViews,
@@ -24,6 +27,7 @@ from paraview.simple import (
     SaveState,
     SetActiveView,
     Show,
+    Text,
 )
 
 
@@ -33,12 +37,15 @@ def make_dambreak_2d_comparison(args):
     output.mkdir(parents=True, exist_ok=True)
 
     sim_state = Path(args.simulation_state)
+    ds_particles_arg = getattr(args, "dualsphysics_particles_dir", "")
+    ds_particles_dir = Path(ds_particles_arg) if ds_particles_arg else None
     z_gauge = float(getattr(args, "z_gauge", 0.03))
     tank_length = float(getattr(args, "tank_length", 4.0))
     tank_height = float(getattr(args, "tank_height", 3.0))
     t_max_chart = float(getattr(args, "chart_t_max", 0.80))
     anim_time = float(getattr(args, "animation_time", 0.50))
 
+    particle_view = None
     if sim_state.is_file():
         runpy.run_path(str(sim_state.resolve()))
         render_views = [v for v in GetViews() if v.GetXMLName() == "RenderView"]
@@ -65,6 +72,62 @@ def make_dambreak_2d_comparison(args):
         disp_line.LineWidth = 2.5
 
         chart_hint = layout.SplitViewVertical(particle_view, 0.54)
+
+        # Add side-by-side DualSPHysics v6.0 particle RenderView if VTK files exist
+        if ds_particles_dir is not None and ds_particles_dir.is_dir():
+            fluid_vtks = sorted(ds_particles_dir.glob("PartFluid_*.vtk"))
+            bound_vtk = ds_particles_dir / "PartBound_0000.vtk"
+            if fluid_vtks:
+                ds_hint = layout.SplitViewHorizontal(particle_view, 0.5)
+                ds_view = CreateView("RenderView")
+                AssignViewToLayout(view=ds_view, layout=layout, hint=ds_hint)
+                ds_view.InteractionMode = "2D"
+                # DualSPHysics 2D lies in the X-Z plane (y = 0)
+                ds_view.CameraPosition = [0.5 * tank_length, -8.0, 0.5 * tank_height]
+                ds_view.CameraFocalPoint = [0.5 * tank_length, 0.0, 0.5 * tank_height]
+                ds_view.CameraViewUp = [0.0, 0.0, 1.0]
+                ds_view.CameraParallelScale = 0.60 * tank_height
+
+                ds_fluid = LegacyVTKReader(
+                    registrationName="DualSPHysics v6.0 Fluid",
+                    FileNames=[str(p.resolve()) for p in fluid_vtks],
+                )
+                ds_fluid.UpdatePipeline()
+                disp_f = Show(ds_fluid, ds_view, "GeometryRepresentation")
+                disp_f.Representation = "Points"
+                disp_f.PointSize = 3.0
+                ColorBy(disp_f, ("POINTS", "Vel", "Magnitude"))
+                vel_lut = GetColorTransferFunction("Vel")
+                vel_lut.RescaleTransferFunction(0.0, 6.0)
+                disp_f.SetScalarBarVisibility(ds_view, True)
+
+                if bound_vtk.is_file():
+                    ds_bound = LegacyVTKReader(
+                        registrationName="DualSPHysics v6.0 Bound",
+                        FileNames=[str(bound_vtk.resolve())],
+                    )
+                    ds_bound.UpdatePipeline()
+                    disp_b = Show(ds_bound, ds_view, "GeometryRepresentation")
+                    disp_b.Representation = "Points"
+                    disp_b.PointSize = 3.0
+                    disp_b.ColorArrayName = ["POINTS", ""]
+                    disp_b.DiffuseColor = [0.35, 0.35, 0.35]
+
+                ds_gauge = Line(registrationName="DSPH SWL Gauge (z = 0.03 m)")
+                ds_gauge.Point1 = [-0.05, -0.02, z_gauge]
+                ds_gauge.Point2 = [tank_length + 0.05, -0.02, z_gauge]
+                ds_gauge.Resolution = 1
+                disp_dg = Show(ds_gauge, ds_view, "GeometryRepresentation")
+                disp_dg.ColorArrayName = ["POINTS", ""]
+                disp_dg.DiffuseColor = [1.0, 0.90, 0.15]
+                disp_dg.AmbientColor = [1.0, 0.90, 0.15]
+                disp_dg.Ambient = 1.0
+                disp_dg.LineWidth = 2.5
+
+                ds_label = Text(registrationName="DualSPHysics Label")
+                ds_label.Text = "DualSPHysics v6.0 | mDBC No-slip | dp = 0.01 m"
+                disp_lbl = Show(ds_label, ds_view, "TextSourceRepresentation")
+                disp_lbl.WindowLocation = "Upper Left Corner"
     else:
         layout = CreateLayout(name="DualSPHysics 2D Dam Break")
         chart_hint = 0
