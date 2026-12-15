@@ -3436,6 +3436,10 @@
     }
     if (ev.button !== 0) return;
 
+    if (["rectangle", "regular_polygon", "circle"].includes(state.tool) && !updateDrawInputs()) {
+      $("drawDimensions").querySelector("input:invalid")?.reportValidity();
+      return;
+    }
     if (state.tool === "select") {
       if (ev.shiftKey) {
         state.box = { start: pos, end: pos, add: true };
@@ -3586,6 +3590,7 @@
         }
         if (bestIdx >= 0) {
           pushUndo();
+          GeometryParameters.shiftVertices(s, bestIdx, 1);
           pts.splice(bestIdx, 0, [sw.x, sw.y]);
           refreshAfterGeometryEdit();
         }
@@ -3891,6 +3896,7 @@
           s.height = roundCoord(h);
           s.angle = rectangleAngle();
           s.centered = false;
+          linkDrawInputs(s);
           state.spec.shapes.push(s);
           state.selection = { kind: "shape", id: s.id };
           refreshAfterGeometryEdit();
@@ -3907,6 +3913,7 @@
           s.radius = roundCoord(r);
           s.n = 64;
           if (s.type === "Floating" && state.spec.dimensions === 2) s.sampling = "conforming";
+          linkDrawInputs(s);
           state.spec.shapes.push(s);
           state.selection = { kind: "shape", id: s.id };
           refreshAfterGeometryEdit();
@@ -3923,6 +3930,7 @@
           s.radius = roundCoord(r);
           s.sides = Math.max(3, Math.round(state.regPolySides) || 6);
           s.angle = roundCoord(Math.atan2(d.y1 - d.cy, d.x1 - d.cx));
+          linkDrawInputs(s);
           state.spec.shapes.push(s);
           state.selection = { kind: "shape", id: s.id };
           refreshAfterGeometryEdit();
@@ -4264,8 +4272,13 @@
     }
   }
 
+  function drawValue(id) {
+    const input = $(id);
+    return input?.type === "text" ? input.resolved : input?.valueAsNumber;
+  }
+
   function rectangleAngle() {
-    return state.tool === "rectangle" ? ($("drawAngle")?.valueAsNumber || 0) * Math.PI / 180 : 0;
+    return state.tool === "rectangle" ? (drawValue("drawAngle") || 0) * Math.PI / 180 : 0;
   }
 
   function drawingPoint(w, alt) {
@@ -4274,11 +4287,10 @@
     const pt = measurePoint(w.x, w.y, alt, $("geometrySnap").checked ? "both" : "grid");
     const d = state.draft;
     if (!d) return pt;
-    const value = id => $(id)?.valueAsNumber;
-    const length = value("drawLength"), degrees = value("drawAngle");
+    const length = drawValue("drawLength"), degrees = drawValue("drawAngle");
     const [x, y] = d.points?.at(-1) ?? [d.x0 ?? d.cx, d.y0 ?? d.cy];
     if (d.kind === "rectangle" || d.cutoutKind === "rect") {
-      const height = value("drawHeight");
+      const height = drawValue("drawHeight");
       if (!(length > 0 || height > 0)) return pt;
       return { x: length > 0 ? x + (pt.x < x ? -length : length) : pt.x,
                y: height > 0 ? y + (pt.y < y ? -height : height) : pt.y };
@@ -4287,6 +4299,43 @@
     const angle = Number.isFinite(degrees) ? degrees * Math.PI / 180 : Math.atan2(pt.y - y, pt.x - x);
     const r = length > 0 ? length : Math.hypot(pt.x - x, pt.y - y);
     return { x: x + r * Math.cos(angle), y: y + r * Math.sin(angle) };
+  }
+
+  function updateDrawInputs() {
+    const panel = $("drawDimensions");
+    let valid = true;
+    for (const input of panel.querySelectorAll("[data-dimension]")) {
+      const text = input.value.trim();
+      input.resolved = undefined;
+      const hint = input.nextElementSibling;
+      hint.textContent = "";
+      input.classList.toggle("linked-field", !!text && !GeometryParameters.literal(text));
+      try {
+        if (text) {
+          const env = GeometryParameters.parameters(state.spec.geometryParameters ?? "", state.spec.dx);
+          const n = env.calculate(text);
+          if (input.dataset.dimension !== "angle" && n <= 0) throw Error("Must be positive");
+          input.resolved = n;
+          if (!GeometryParameters.literal(text)) hint.textContent = "= " + formatParameter(n);
+        }
+        input.setCustomValidity("");
+      } catch (error) {
+        valid = false;
+        input.setCustomValidity(error.message);
+        hint.textContent = error.message;
+      }
+    }
+    return valid;
+  }
+
+  function linkDrawInputs(shape) {
+    for (const input of $("drawDimensions").querySelectorAll("[data-dimension]")) {
+      const expression = input.value.trim();
+      if (!expression || GeometryParameters.literal(expression)) continue;
+      shape.formulas ??= {};
+      shape.formulas[input.dataset.dimension] = expression;
+    }
+    if (shape.formulas) GeometryParameters.resolve({ shapes: [shape] }, state.spec.geometryParameters, state.spec.dx);
   }
 
   function renderDimensions() {
@@ -4303,6 +4352,19 @@
         (rect ? input("drawHeight", "Height (m)", 'min="0"') : "") +
         (segment || ["rectangle", "arc", "regular_polygon"].includes(state.tool) ? input("drawAngle", "Angle θ (°)") : "")
       : "";
+    if (["rectangle", "regular_polygon", "circle"].includes(state.tool)) {
+      for (const el of panel.querySelectorAll("input")) {
+        el.type = "text";
+        el.spellcheck = false;
+        el.maxLength = 256;
+        el.dataset.dimension = el.id === "drawAngle" ? "angle" : el.id === "drawHeight" ? "height" : rect ? "width" : "radius";
+        el.placeholder = "Auto or Formula";
+        const hint = document.createElement("small");
+        hint.className = "formula-result";
+        el.after(hint);
+        el.addEventListener("change", updateDrawInputs);
+      }
+    }
   }
 
   function setTool(tool) {
@@ -4417,7 +4479,15 @@
     refreshAfterGeometryEdit();
   }
 
+  function reconcileFormulas() {
+    const count = GeometryParameters.detachChanged(state.spec);
+    showFormulaCount();
+    if (count) showToast(`Manual edit unlinked ${count} formula(s). Undo to restore.`, "info", 3000);
+    return count;
+  }
+
   function refreshAfterGeometryEdit() {
+    reconcileFormulas();
     renderRegionsList();
     renderProbeList();
     renderInspector();
@@ -4524,6 +4594,153 @@
     $("settingsSidebar").scrollTop = 0;
   }
 
+  const geometryFields = {
+    shX: "x", shY: "y", shW: "width", shH: "height", shAng: "angle",
+    shCx: "cx", shCy: "cy", shRad: "radius", shThick: "thickness",
+    shZMin: "zMin", shZMax: "zMax", shOff: "offset", shWL: "waterLevel",
+    shStlScale: "scale", shStlTx: "tx", shStlTy: "ty", shStlTz: "tz",
+    prX: "x", prY: "y", prZ: "z", prRad: "radius",
+  };
+
+  function formatParameter(value) {
+    return String(Number(value.toPrecision(8)));
+  }
+
+  function showFormulaCount() {
+    const count = [...state.spec.shapes, ...(state.spec.probes || [])]
+      .reduce((n, item) => n + (item.formulas ? Object.keys(item.formulas).length : 0), 0);
+    $("geometryLinks").textContent = count ? count + (count === 1 ? " linked field" : " linked fields") : "";
+    $("sweepFormulaHint").hidden = !count;
+  }
+
+  function displayParameters(reset = false) {
+    showFormulaCount();
+    const input = $("geometryDefinitions");
+    const source = state.spec.geometryParameters || "";
+    if (reset || input.defaultValue !== source) {
+      input.defaultValue = source;
+      input.value = source;
+      $("geometryMessage").textContent = "";
+    }
+    $("parameterExample").disabled = !!input.value.trim();
+    const env = GeometryParameters.parameters(source, state.spec.dx);
+    updateDrawInputs();
+    const list = $("geometryValues");
+    list.replaceChildren();
+    for (const [name, value] of env.values) {
+      if (name === "dx") continue;
+      const label = document.createElement("span"), result = document.createElement("span");
+      label.textContent = name;
+      result.textContent = formatParameter(value);
+      list.append(label, result);
+    }
+  }
+
+  function applyParameters(source, dx) {
+    const next = deepClone(state.spec);
+    try {
+      GeometryParameters.resolve(next, source, dx);
+    } catch (error) {
+      const message = $("geometryMessage");
+      message.classList.add("invalid");
+      message.textContent = error.message;
+      showToast(escapeHtml(error.message), "warn");
+      $("inpDx").value = state.spec.dx;
+      return false;
+    }
+    if ((source || "") === (state.spec.geometryParameters || "") && dx === state.spec.dx) return true;
+    pushUndo();
+    state.spec = next;
+    syncAllUIFromSpec();
+    renderCanvas();
+    scheduleDiscretize();
+    return true;
+  }
+
+  function initParameters() {
+    const input = $("geometryDefinitions"), message = $("geometryMessage");
+    const edited = () => {
+      $("parameterExample").disabled = !!input.value.trim();
+      message.classList.remove("invalid");
+      message.textContent = input.value === (state.spec.geometryParameters || "") ? "" : "Unapplied edits";
+    };
+    input.addEventListener("input", edited);
+    $("parameterExample").onclick = () => {
+      input.value = "L = 2\nH = 1\nWaterDepth = 0.4H\nWallThickness = 4Δx";
+      edited();
+      input.focus();
+    };
+    $("resetGeometry").onclick = () => displayParameters(true);
+    $("applyGeometry").onclick = () => {
+      if (applyParameters(input.value.trim(), state.spec.dx)) {
+        displayParameters(true);
+        message.classList.remove("invalid");
+        message.textContent = "Parameters applied";
+      }
+    };
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        $("applyGeometry").click();
+      }
+    });
+  }
+
+  function bindGeometryFields(item, prefix) {
+    for (const [id, key] of Object.entries(geometryFields)) {
+      if (id.startsWith(prefix)) bindFormula($(id), item, key);
+    }
+  }
+
+  function bindFormula(el, item, key) {
+    if (!key || !el) return;
+    const expression = item.formulas?.[key];
+    const resolved = el.value;
+    el.type = "text";
+    el.spellcheck = false;
+    el.maxLength = 256;
+    el.title = "Number or formula, e.g. 0.3L or 4Δx";
+    if (expression) {
+      el.value = expression;
+      el.classList.add("linked-field");
+      el.title = expression + " = " + resolved;
+      if (el.closest(".mini-field")) {
+        const output = document.createElement("small");
+        output.className = "formula-result";
+        output.textContent = "= " + formatParameter(Number(resolved));
+        el.after(output);
+      }
+    }
+    el.addEventListener("keydown", e => {
+      if (e.key === "Enter") el.blur();
+      if (e.key === "Escape") { e.stopPropagation(); el.value = expression ?? resolved; el.blur(); }
+    });
+    el.addEventListener("change", () => {
+      const text = el.value.trim();
+      const next = deepClone(item);
+      next.formulas ??= {};
+      const optional = key === "waterLevel" || (key === "radius" && !item.kind);
+      try {
+        if (!text && optional) {
+          delete next.formulas[key];
+          next[key] = null;
+        } else {
+          next.formulas[key] = text;
+          GeometryParameters.resolve({ shapes: [next] }, state.spec.geometryParameters, state.spec.dx);
+          if (GeometryParameters.literal(text)) delete next.formulas[key];
+        }
+      } catch (error) {
+        el.value = expression ?? resolved;
+        showToast(escapeHtml(error.message), "warn");
+        return;
+      }
+      pushUndo();
+      Object.assign(item, next);
+      if (!Object.keys(item.formulas).length) delete item.formulas;
+      refreshAfterGeometryEdit();
+    });
+  }
+
   function renderInspector() {
     // A pick creates a new selection. Keep the scroll position during edits and drags.
     if (state.selection !== inspectedSelection) {
@@ -4603,6 +4820,7 @@
           <label class="ctrl-row"><span>Support Radius (m)</span><input id="prRad" type="number" step="0.01" min="0" placeholder="default H" value="${pr.radius ?? ""}" /></label>
         </div>
       `;
+      bindGeometryFields(pr, "pr");
       const bindP = (id, fn) => {
         const el = $(id);
         if (el) el.addEventListener("change", () => { pushUndo(); fn(el); renderProbeList(); renderInspector(); renderCanvas(); });
@@ -4613,10 +4831,6 @@
         pr.method = e.value === "water_column" ? "max" : "shepard";
       });
       bindP("prMethod", (e) => { pr.method = e.value; });
-      bindP("prX", (e) => { pr.x = Number(e.value) || 0; });
-      bindP("prY", (e) => { pr.y = Number(e.value) || 0; });
-      bindP("prZ", (e) => { pr.z = Number(e.value) || 0; });
-      bindP("prRad", (e) => { pr.radius = e.value === "" ? null : Math.max(0, Number(e.value)); });
       return;
     }
 
@@ -5030,6 +5244,7 @@
       </div>
     `;
 
+    bindGeometryFields(s, "sh");
     const bind = (id, fn, rebuildInspector = false) => {
       const el = $(id);
       if (!el) return;
@@ -5037,7 +5252,7 @@
         pushUndo();
         fn(el);
         renderRegionsList();
-        if (rebuildInspector) renderInspector();
+        if (reconcileFormulas() || rebuildInspector) renderInspector();
         renderCanvas();
         scheduleDiscretize();
       });
@@ -5060,11 +5275,9 @@
     }, true);
     bind("shGM", (e) => { s.groupMarker = Math.max(1, Math.round(Number(e.value) || 1)); });
     bind("shSamp", (e) => { s.sampling = e.value; });
-    bind("shOff", (e) => { s.offset = Number(e.value) || 0; });
     bind("shIncSurf", (e) => { s.includeSurface = e.checked; });
     bind("shNormalMode", (e) => { s.normalMode = e.value || "auto"; });
 
-    bind("shX", (e) => { s.x = Number(e.value) || 0; });
     bind("shCentered", (e) => {
       // Change the anchor without moving the rotated rectangle.
       const [a, , c] = shapePreviewRings(s)[0];
@@ -5072,18 +5285,10 @@
       s.x = s.centered ? (a[0] + c[0]) / 2 : a[0];
       s.y = s.centered ? (a[1] + c[1]) / 2 : a[1];
     }, true);
-    bind("shY", (e) => { s.y = Number(e.value) || 0; });
-    bind("shW", (e) => { s.width = Math.max(1e-4, Number(e.value) || 0.1); });
-    bind("shH", (e) => { s.height = Math.max(1e-4, Number(e.value) || 0.1); });
-    bind("shAng", (e) => { s.angle = ((Number(e.value) || 0) * Math.PI) / 180; });
 
-    bind("shCx", (e) => { s.cx = Number(e.value) || 0; });
-    bind("shCy", (e) => { s.cy = Number(e.value) || 0; });
-    bind("shRad", (e) => { s.radius = Math.max(1e-4, Number(e.value) || 0.1); });
     bind("shSegs", (e) => { s.n = Math.max(8, Math.round(Number(e.value) || 48)); s.segments = s.n; });
     bind("shSides", (e) => { s.sides = Math.max(3, Math.round(Number(e.value) || 6)); });
 
-    bind("shThick", (e) => { s.thickness = Math.max(1e-4, Number(e.value) || 0.04); });
     bind("shSide", (e) => { s.side = e.value; });
     bind("shClosed", (e) => {
       s.closed = e.checked;
@@ -5092,8 +5297,6 @@
       }
     }, true);
 
-    bind("shZMin", (e) => { s.zMin = Number(e.value) || 0; });
-    bind("shZMax", (e) => { s.zMax = Number(e.value) || 0.4; });
     const btnFloor = $("btnAddMatchingFloor");
     if (btnFloor) {
       btnFloor.addEventListener("click", () => {
@@ -5116,7 +5319,6 @@
       });
     }
     bind("shHydro", (e) => { s.hydrostatic = e.checked; });
-    bind("shWL", (e) => { s.waterLevel = e.value === "" ? null : Number(e.value); });
 
     const parseOptNum = (v) => (v === "" || v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
     const ensureMot = () => { if (!s.motion) s.motion = { mode: "linear", velocity: 0.5, startTime: 0, duration: Number(state.spec.simulationTime) || 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true }; return s.motion; };
@@ -5127,11 +5329,7 @@
       delete s.triangleCount;
       loadMeshPreview(s);
     }, true);
-    bind("shStlScale", (e) => { s.scale = Math.max(1e-6, Number(e.value) || 1.0); });
     bind("shStlClosed", (e) => { s.checkClosed = e.checked; });
-    bind("shStlTx", (e) => { s.tx = Number(e.value) || 0; });
-    bind("shStlTy", (e) => { s.ty = Number(e.value) || 0; });
-    bind("shStlTz", (e) => { s.tz = Number(e.value) || 0; });
     bind("shStlRx", (e) => { s.rx = Number(e.value) || 0; });
     bind("shStlRy", (e) => { s.ry = Number(e.value) || 0; });
     bind("shStlRz", (e) => { s.rz = Number(e.value) || 0; });
@@ -5256,14 +5454,8 @@
     if (vt) {
       const arr = s.kind === "polygon" ? s.vertices : s.points;
       vt.querySelectorAll("input[data-vidx]").forEach((inp) => {
-        inp.addEventListener("change", () => {
-          pushUndo();
-          const vi = Number(inp.dataset.vidx);
-          const ax = Number(inp.dataset.axis);
-          arr[vi][ax] = Number(inp.value) || 0;
-          renderCanvas();
-          scheduleDiscretize();
-        });
+        const list = s.kind === "polygon" ? "vertices" : "points";
+        bindFormula(inp, s, [list, inp.dataset.vidx, inp.dataset.axis].join("."));
       });
       vt.querySelectorAll("button[data-vdel]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -5271,10 +5463,9 @@
           const minPts = s.kind === "polygon" ? 3 : 2;
           if (arr.length <= minPts) return;
           pushUndo();
+          GeometryParameters.shiftVertices(s, vi, -1);
           arr.splice(vi, 1);
-          renderInspector();
-          renderCanvas();
-          scheduleDiscretize();
+          refreshAfterGeometryEdit();
         });
       });
     }
@@ -5324,6 +5515,7 @@
           ev.stopPropagation();
           pushUndo();
           state.spec.probes.splice(idx, 1);
+          showFormulaCount();
           if (state.selection && state.selection.id === pr.id) state.selection = null;
           renderProbeList();
           renderInspector();
@@ -5537,6 +5729,7 @@
     $("selDimensions").value = String(sp.dimensions || 2);
     $("selFloatType").value = sp.floatType || "Float32";
     $("inpDx").value = sp.dx;
+    displayParameters();
     $("inpSimTime").value = sp.simulationTime;
     $("inpOutTimes").value = sp.outputTimes;
     $("inpSaveLoc").value = sp.saveLocation || "";
@@ -5710,12 +5903,7 @@
       showToast(`Minimum particle spacing is <strong>${MIN_DX} m</strong>.`, "warn", 2500);
       return;
     }
-    anchor.steps = nextSteps;
-    pushUndo();
-    state.spec.dx = nextDx;
-    syncAllUIFromSpec();
-    renderCanvas();
-    scheduleDiscretize();
+    if (applyParameters(state.spec.geometryParameters, nextDx)) anchor.steps = nextSteps;
   }
 
   function updateKernelFieldsVisibility() {
@@ -5823,11 +6011,15 @@
       fitToGeometry();
     }, true);
     wire("selFloatType", (e) => { state.spec.floatType = e.value; }, true);
-    wire("inpDx", (e) => {
-      const v = Number(e.value);
-      state.spec.dx = (Number.isFinite(v) && v > 0) ? v : 0.02;
-      state.dxScaleAnchor = null;
-    }, true);
+    $("inpDx").addEventListener("change", e => {
+      const v = Number(e.target.value);
+      if (!Number.isFinite(v) || v < MIN_DX) {
+        e.target.value = state.spec.dx;
+        showToast("Enter a positive particle spacing of at least 0.000001 m.", "warn");
+        return;
+      }
+      if (applyParameters(state.spec.geometryParameters, v)) state.dxScaleAnchor = null;
+    });
     $("btnDxCoarser").addEventListener("click", () => scaleParticleResolution(-1));
     $("btnDxFiner").addEventListener("click", () => scaleParticleResolution(+1));
     $("btnResHalf").addEventListener("click", () => scaleParticleResolution(-1));
@@ -6336,8 +6528,13 @@
 
   function applyTemplate(tpl, recordUndo = true) {
     if (!tpl || !tpl.spec) return;
+    const next = deepClone(tpl.spec);
+    if (next.geometryParameters || next.shapes?.some(s => s.formulas) || next.probes?.some(p => p.formulas)) {
+      GeometryParameters.resolve(next);
+    }
     if (recordUndo) pushUndo();
-    state.spec = deepClone(tpl.spec);
+    state.spec = next;
+    displayParameters(true);
     if (!state.spec.notes && tpl.description) state.spec.notes = tpl.description;
     if (!state.spec.noteCategory && tpl.category) state.spec.noteCategory = tpl.category;
     state.viewMode = Number(state.spec.dimensions) === 3 ? "split" : "xy";
@@ -6552,7 +6749,7 @@
   function sweepFields(spec) {
     const groups = new Map();
     const reserved = new Set(["id", "name", "path", "simulationName", "saveLocation",
-      "sweep", "exportSingleVTKHDF", "wcsphTimeStepping"]);
+      "sweep", "geometryParameters", "formulas", "exportSingleVTKHDF", "wcsphTimeStepping"]);
     function visit(value, path, group, title, field) {
       if (value !== null && typeof value === "object") {
         for (const [k, child] of Object.entries(value)) {
@@ -6858,6 +7055,7 @@
   }
 
   function initUI() {
+    initParameters();
     initPortFields();
     document.addEventListener("click", saveViewerDraft);
     initGizmo();

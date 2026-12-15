@@ -1316,3 +1316,35 @@ input[type="range"] {
 }
 .pie-menu .pie-slice-icon { font-size: 19px; fill: #7dd3fc; }
 .pie-menu .accent text, .pie-menu .has-pivot text { fill: #fcd34d; }
+
+/* Formula editor and resolved values in the geometry inspector. */
+#geometryDefinitions {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  padding: 7px;
+  background: #080f1c;
+  color: #e0f2fe;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font: 12px/1.5 "Cascadia Code", monospace;
+}
+#geometryDefinitions:focus { outline: 1px solid #38bdf8; }
+.parameter-actions { display: flex; gap: 6px; }
+.parameter-actions button { flex: 1; }
+#applyGeometry { background: #0c4668; color: #e0f2fe; }
+#geometryMessage, #geometryValues, .formula-result {
+  font: 11px/1.45 "Cascadia Code", monospace;
+  color: #7dd3fc;
+  overflow-wrap: anywhere;
+}
+#geometryMessage:empty, #geometryLinks:empty { display: none; }
+#geometryLinks { font-size: 11px; }
+#geometryMessage.invalid { color: #fda4af; }
+#geometryValues { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 6px; }
+#geometryValues span:nth-child(even) { text-align: right; color: #e2e8f0; }
+#drawDimensions input:invalid { border-color: #fb7185; }
+#drawDimensions input:invalid + small { color: #fda4af; }
+#drawDimensions input.linked-field:valid, #inspectorBody input.linked-field { color: #67e8f9; border-color: #0e7490; }
+.formula-result { display: block; font-size: 10px; }
+#geometryPanel button:disabled { opacity: .5; cursor: default; }

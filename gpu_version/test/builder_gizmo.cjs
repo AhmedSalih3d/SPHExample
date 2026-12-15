@@ -33,6 +33,7 @@ assert.ok(preview.contains(shape, 3.5, 0.5, 0, 2));
 assert.ok(!preview.contains(shape, 3.5, 0.5));
 assert.equal(preview.geometry(shape).max[2], 2);
 vm.runInNewContext(read("builder_gizmo.js"), context);
+vm.runInNewContext(read("builder_parameters.js"), context);
 vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
   renderCanvas = refreshAfterGeometryEdit = syncAllUIFromSpec = scheduleDiscretize = () => {};
   state.spec = makeDefaultSpec();

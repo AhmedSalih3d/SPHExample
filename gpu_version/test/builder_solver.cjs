@@ -9,7 +9,7 @@ const controls = new Map();
 function control(id) {
     if (!controls.has(id)) {
         controls.set(id, {
-            getContext() {},
+            getContext() {}, replaceChildren() {}, append() {},
             closest() { return this; },
             addEventListener(event, callback) { this[event] = callback; },
             querySelectorAll: () => [],
@@ -19,10 +19,11 @@ function control(id) {
     }
     return controls.get(id);
 }
-const document = { getElementById: control, querySelectorAll: () => [], addEventListener() {} };
+const document = { createElement: () => ({}), getElementById: control, querySelectorAll: () => [], addEventListener() {} };
 const context = { document, window: { addEventListener() {} } };
 vm.runInNewContext(read("builder_probes.js"), context);
 // Replace the page startup with just the real control bindings and UI sync.
+vm.runInNewContext(read("builder_parameters.js"), context);
 vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
     renderRegionsList = renderProbeList = renderInspector = renderCanvas = scheduleDiscretize = fitToGeometry = () => {};
     state.spec = makeDefaultSpec();

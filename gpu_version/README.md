@@ -5600,6 +5600,41 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     applicable boundary, hydrostatic, motion or floating settings. Probes
     expose their measurement type and coordinates. Click empty space to
     return to the previous settings tab.
+  - **Parametric Geometry** links dimensions and probe positions to named
+    values. In **General → Parametric Geometry**, click **Example** or enter
+    one definition per line, then click **Apply Parameters** (Ctrl+Enter).
+
+    ```text
+    L = 2
+    H = 1
+    WaterDepth = 0.4H
+    WallThickness = 4Δx
+    ```
+
+    Select a rectangle and enter `0.3L` for Width and `WaterDepth` for Height
+    in **Properties**. Use `WallThickness` on a wall or `0.75L` for a probe's
+    X coordinate. Changing L to 2.5 and applying updates the width to 0.75 m
+    and the probe position to 1.875 m. The existing spacing control supplies
+    both `Δx` and `dx`. Changing it to 0.025 m sets the wall thickness to 0.1 m.
+    The particle preview follows the Auto-Discretize setting.
+
+    Rectangle, circle and regular polygon drawing fields also accept formulas.
+    Properties supports coordinates, polygon and wall vertices, dimensions,
+    rotation angles, Z limits, offsets, water levels, STL scale and translation,
+    and probe coordinates and support radius. Enter a number to unlink a field.
+    Dragging or transforming geometry unlinks changed fields. Converting a shape
+    to a polygon drops formulas for fields that no longer exist. Undo restores
+    the previous values and links.
+
+    Names are case-sensitive. Use metres for lengths and degrees for angle
+    fields. Expressions support parentheses, `+ - * / ^`, implicit multiplication
+    such as `4Δx`, `π` or `pi`, `sqrt`, `abs`, `min`, `max`, `floor`, `ceil`,
+    `round` and `sin`, `cos`, `tan` (radians). Forward references are allowed.
+    Circular references, unknown names and invalid results leave the applied
+    geometry unchanged. **Revert Edits** discards unapplied definitions.
+    Save or export case JSON to keep formulas. Julia export uses the current
+    numerical values. Parameter sweeps operate on the resolved numeric snapshot,
+    so sweep axes do not re-evaluate formulas for each run.
   - In plan view, enter optional dimensions under the drawing tools before
     placing a shape. Blank fields follow the pointer. Positive lengths in
     metres override snapping. Angles are in degrees counterclockwise from +X.
@@ -5933,6 +5968,7 @@ julia --project=gpu_version -t 1,1 gpu_version/test/case_builder_density.jl
 node gpu_version/test/builder_probes.js
 node gpu_version/test/builder_solver.cjs
 node gpu_version/test/builder_gizmo.cjs
+node gpu_version/test/builder_parameters.cjs
 node gpu_version/test/live_viewer_cancel.cjs
 ```
 

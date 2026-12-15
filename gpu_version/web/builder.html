@@ -395,6 +395,28 @@
             </div>
           </section>
 
+          <section class="panel-section" id="geometryPanel">
+            <div class="section-header">
+              <h3>Parametric Geometry</h3>
+              <button id="parameterExample" class="btn-mini">Example</button>
+            </div>
+            <div class="field-grid">
+              <label class="mini-field">
+                <span>Parameters · One Definition per Line</span>
+                <textarea id="geometryDefinitions" rows="4" spellcheck="false" maxlength="8192"
+                  placeholder="L = 2&#10;WaterDepth = 0.4&#10;WallThickness = 4Δx"></textarea>
+              </label>
+              <div class="parameter-actions">
+                <button id="applyGeometry" class="btn-mini">Apply Parameters</button>
+                <button id="resetGeometry" class="btn-mini">Revert Edits</button>
+              </div>
+              <output id="geometryMessage" aria-live="polite"></output>
+              <div id="geometryValues"></div>
+              <output id="geometryLinks" class="muted"></output>
+              <small class="muted">Δx follows particle spacing. Enter expressions such as 0.3L in Properties. Replace a formula with a number to unlink it.</small>
+            </div>
+          </section>
+
           <section class="panel-section" id="sweeps">
             <div class="section-header"><h3>Parameter Sweep</h3></div>
             <div class="field-grid">
@@ -411,6 +433,7 @@
               </template>
               <div id="sweepRows" class="field-grid"></div>
               <button id="addSweepRow" class="btn" type="button">+ Add Parameter</button>
+              <small id="sweepFormulaHint" hidden>Sweeps start from the applied geometry. Formulas stay fixed across runs, including Δx sweeps.</small>
               <output id="sweepCount" aria-live="polite"></output>
               <label class="ctrl-row-inline">
                 <input id="sweepAllGPUs" type="checkbox" />
@@ -1054,6 +1077,7 @@
   <script src="/builder_probes.js"></script>
   <script src="/builder_stl.js"></script>
   <script src="/vendor/polygon-clipping-0.15.7.min.js"></script>
+  <script src="/builder_parameters.js"></script>
   <script src="/builder.js"></script>
 </body>
 </html>
