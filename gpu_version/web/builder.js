@@ -8455,6 +8455,10 @@
         const file = ev.target.files && ev.target.files[0];
         if (!file) return;
         try {
+          const isOBJ = /\.obj$/i.test(file.name);
+          if (!isOBJ && !/\.stl$/i.test(file.name)) throw Error("Export the CAD model as STL or triangulated OBJ.");
+          const mesh = isOBJ ? BuilderSTL.triangulatedOBJ(await file.text()) : file;
+          const filename = isOBJ ? file.name.replace(/\.obj$/i, ".stl") : file.name;
           const b64 = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => {
@@ -8463,12 +8467,12 @@
               resolve(comma >= 0 ? res.slice(comma + 1) : res);
             };
             reader.onerror = () => reject(reader.error || new Error("Failed to read STL file"));
-            reader.readAsDataURL(file);
+            reader.readAsDataURL(mesh);
           });
           const resp = await fetch("/api/builder/upload_stl", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ filename: file.name, contentBase64: b64 }),
+            body: JSON.stringify({ filename, contentBase64: b64 }),
           });
           const rawText = await resp.text();
           let data;

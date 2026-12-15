@@ -1,5 +1,36 @@
 // Raw facets stay outside the JSON case, undo history, and sweep parameter picker.
 const BuilderSTL = (() => {
+  function triangulatedOBJ(source) {
+    const vertices = [], faces = [];
+    for (const [index, raw] of source.split(/\r?\n/).entries()) {
+      const [tag, ...fields] = raw.split("#", 1)[0].trim().split(/\s+/);
+      if (tag === "v") {
+        const point = fields.slice(0, 3).map(Number);
+        if (point.length !== 3 || !point.every(x => Number.isFinite(Math.fround(x)))) {
+          throw Error("Invalid OBJ vertex on line " + (index + 1));
+        }
+        vertices.push(point);
+      } else if (tag === "f") {
+        if (fields.length !== 3) throw Error("Export the OBJ with triangulated faces before importing.");
+        faces.push(fields.map(field => {
+          const value = Number(field.split("/")[0]);
+          const id = value < 0 ? vertices.length + value : value - 1;
+          if (!Number.isInteger(value) || id < 0 || !vertices[id]) {
+            throw Error("Invalid OBJ face index on line " + (index + 1));
+          }
+          return vertices[id];
+        }));
+      }
+    }
+    if (!faces.length) throw Error("The OBJ contains no triangle faces.");
+    const buffer = new ArrayBuffer(84 + faces.length * 50);
+    const view = new DataView(buffer);
+    view.setUint32(80, faces.length, true);
+    faces.forEach((face, i) => face.flat().forEach((value, j) => {
+      view.setFloat32(84 + i*50 + 12 + j*4, value, true);
+    }));
+    return new Blob([buffer], { type: "application/octet-stream" });
+  }
   const meshes = new Map();
   const transformed = new WeakMap();
 
@@ -102,5 +133,5 @@ const BuilderSTL = (() => {
     ctx.restore();
   }
 
-  return { store, geometry, contains, draw, has: path => meshes.has(path) };
+  return { store, geometry, contains, draw, triangulatedOBJ, has: path => meshes.has(path) };
 })();
