@@ -5804,6 +5804,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     polygon or STL mesh along its own axes. Grid snapping measures distance
     along the arrow. The white center still moves in the view plane.
     Groups and regions without a stored orientation use world axes.
+    The **Q** menu also switches between **Local Axes** and **World Axes**.
     Choose **World** to show the axis resize handles.
     Hold Shift after starting a drag for 15° rotation steps, 5% scale steps or unsnapped movement.
     Escape cancels a drag. Undo reverses one drag. Choose **Off** to reach

@@ -1435,6 +1435,7 @@
       { id: "pick_pivot",icon: "⌖", label: "Set Pivot", disabled: false,   accent: true  },
       { id: "mirror_x",  icon: "⇆", label: "Mirror X",  disabled: !hasSel, accent: false },
       { id: "duplicate", icon: "⧉", label: "Duplicate", disabled: !hasSel, accent: false },
+      { id: "toggle_axes", icon: "⊕", label: state.gizmoCoordinates === "local" ? "World Axes" : "Local Axes", disabled: false, accent: true },
     ];
 
     const N = items.length;
@@ -1480,6 +1481,10 @@
 
   function handlePieAction(action) {
     if (action === "close") return;
+    if (action === "toggle_axes") {
+      setGizmoCoordinates(state.gizmoCoordinates === "local" ? "world" : "local");
+      return;
+    }
     if (action === "reset_pivot") {
       state.transformPivot = null;
       showToast("Transform pivot reset to shape center.", "info", 2000);
@@ -8143,6 +8148,12 @@
   // ---------------------------------------------------------------------------
   // Wire All UI Event Listeners
   // ---------------------------------------------------------------------------
+  function setGizmoCoordinates(value) {
+    state.gizmoCoordinates = value;
+    $("gizmoCoordinates").value = value;
+    setTool("select");
+  }
+
   function initGizmo() {
     gizmo = createBuilderGizmo({
       state, ctx, editable, bounds: shapeAxisBounds, translate: translateShape,
@@ -8158,10 +8169,7 @@
       state.gizmoScope = ev.target.value;
       setTool("select");
     });
-    $("gizmoCoordinates").addEventListener("change", ev => {
-      state.gizmoCoordinates = ev.target.value;
-      setTool("select");
-    });
+    $("gizmoCoordinates").addEventListener("change", ev => setGizmoCoordinates(ev.target.value));
   }
 
   function initUI() {
