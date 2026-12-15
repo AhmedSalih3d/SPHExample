@@ -990,6 +990,51 @@ endsolid unit_box
         end
     end
 
+    @testset "SPHERIC Validation Templates" begin
+        tpls = CB.builder_templates()
+        val_tpls = [t for t in tpls if get(t, "category", "starter") == "validation"]
+        val_ids = Set(t["id"] for t in val_tpls)
+        for expected in ("spheric_test_02", "spheric_test_03", "spheric_test_05", "spheric_test_06",
+                         "spheric_test_10", "spheric_test_12", "spheric_test_14", "spheric_test_22")
+            @test expected in val_ids
+        end
+        for t in val_tpls
+            disc = CB.discretize_builder_case(t["spec"])
+            @test disc["totalParticles"] > 0
+            @test disc["typeCounts"]["Fluid"] > 0
+            script = CB.generate_case_script(t["spec"])
+            parsed = Meta.parseall(script)
+            @test parsed.head == :toplevel
+            @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
+        end
+    end
+
+    @testset "Saved Cases Persistence (Save / List / Reopen / Delete)" begin
+        mktempdir() do tmp_cases
+            @test isempty(CB._saved_cases(tmp_cases))
+            tpl = first(CB.builder_templates())
+            saved = CB._save_builder_case!(tpl["spec"]; name = "My Test Case", root = tmp_cases)
+            @test saved["id"] == "My_Test_Case"
+            @test saved["name"] == "My Test Case"
+            @test saved["dimensions"] == tpl["spec"]["dimensions"]
+            listed = CB._saved_cases(tmp_cases)
+            @test length(listed) == 1
+            @test listed[1]["id"] == "My_Test_Case"
+
+            opened = CB._open_builder_case("My_Test_Case"; root = tmp_cases)
+            @test opened["name"] == "My Test Case"
+            @test opened["spec"]["simulationName"] == tpl["spec"]["simulationName"]
+            @test length(opened["spec"]["shapes"]) == length(tpl["spec"]["shapes"])
+
+            @test_throws ArgumentError CB._open_builder_case("../escape"; root = tmp_cases)
+            @test_throws ArgumentError CB._delete_builder_case!("../escape"; root = tmp_cases)
+
+            del = CB._delete_builder_case!("My_Test_Case"; root = tmp_cases)
+            @test del["deleted"] === true
+            @test isempty(CB._saved_cases(tmp_cases))
+        end
+    end
+
     @testset "Coordinator Hook Auto-Registration" begin
         mock_mod = Module(:_MockLiveViewerModule)
         Core.eval(mock_mod, :(const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)))

@@ -1353,16 +1353,18 @@ function discretize_builder_case(spec::AbstractDict)
                     c = Float64(p[d])
                     c < fl_lo[d] && (fl_lo[d] = c)
                     c > fl_hi[d] && (fl_hi[d] = c)
+                    c < dom_lo[d] && (dom_lo[d] = c)
+                    c > dom_hi[d] && (dom_hi[d] = c)
                 end
             end
         else
             bound_n += cnt
-        end
-        for p in pts
-            for d in 1:dims
-                c = Float64(p[d])
-                c < dom_lo[d] && (dom_lo[d] = c)
-                c > dom_hi[d] && (dom_hi[d] = c)
+            for p in pts
+                for d in 1:dims
+                    c = Float64(p[d])
+                    c < dom_lo[d] && (dom_lo[d] = c)
+                    c > dom_hi[d] && (dom_hi[d] = c)
+                end
             end
         end
     end
@@ -1376,12 +1378,24 @@ function discretize_builder_case(spec::AbstractDict)
     # Compute densities, pressures, and optional mDBC ghosts per region
     stride = total_n > MAX_PREVIEW_PARTICLES ? cld(total_n, MAX_PREVIEW_PARTICLES) : 1
     ghost_stride = bound_n > MAX_PREVIEW_GHOSTS ? cld(bound_n, MAX_PREVIEW_GHOSTS) : 1
+    est_preview = total_n > 0 ? cld(total_n, stride) : 0
+    est_ghosts = (bmode_str != "NoMDBC" && bound_n > 0) ? cld(bound_n, ghost_stride) : 0
 
-    px_out = Float64[]; py_out = Float64[]; pz_out = Float64[]
-    ty_out = Int[]; gr_out = Int[]; rho_out = Float64[]; pr_out = Float64[]
-    g_px = Float64[]; g_py = Float64[]; g_pz = Float64[]
-    g_gx = Float64[]; g_gy = Float64[]; g_gz = Float64[]
+    px_out = Float64[]; sizehint!(px_out, est_preview)
+    py_out = Float64[]; sizehint!(py_out, est_preview)
+    pz_out = Float64[]; sizehint!(pz_out, est_preview)
+    ty_out = Int[];     sizehint!(ty_out, est_preview)
+    gr_out = Int[];     sizehint!(gr_out, est_preview)
+    rho_out = Float64[]; sizehint!(rho_out, est_preview)
+    pr_out = Float64[];  sizehint!(pr_out, est_preview)
+    g_px = Float64[]; sizehint!(g_px, est_ghosts)
+    g_py = Float64[]; sizehint!(g_py, est_ghosts)
+    g_pz = Float64[]; sizehint!(g_pz, est_ghosts)
+    g_gx = Float64[]; sizehint!(g_gx, est_ghosts)
+    g_gy = Float64[]; sizehint!(g_gy, est_ghosts)
+    g_gz = Float64[]; sizehint!(g_gz, est_ghosts)
     region_summaries = Dict{String, Any}[]
+    sizehint!(region_summaries, length(sampled))
 
     rho0 = Float64(sim_constants.ρ₀)
     c0   = Float64(sim_constants.c₀)
@@ -1432,10 +1446,10 @@ function discretize_builder_case(spec::AbstractDict)
         end
 
         if use_mdbc && reg.type != SG.Fluid
-            ghosts = _compute_region_ghosts(sd, geoms[idx], pts, dims, dx, fluid_geoms, dom_lo, dom_hi, fl_lo, fl_hi)
-            for k in 1:cnt
-                ghost_global_idx += 1
-                if (ghost_global_idx - 1) % ghost_stride == 0
+            if ghost_stride == 1
+                ghosts = _compute_region_ghosts(sd, geoms[idx], pts, dims, dx, fluid_geoms, dom_lo, dom_hi, fl_lo, fl_hi)
+                for k in 1:cnt
+                    ghost_global_idx += 1
                     p = pts[k]
                     g = ghosts[k]
                     push!(g_px, Float64(p[1]))
@@ -1445,6 +1459,24 @@ function discretize_builder_case(spec::AbstractDict)
                     push!(g_gy, Float64(g[2]))
                     push!(g_gz, dims == 3 ? Float64(g[3]) : 0.0)
                 end
+            else
+                # Only compute mDBC ghosts for the strided subset shown in the preview.
+                first_k = rem(ghost_stride - rem(ghost_global_idx, ghost_stride), ghost_stride) + 1
+                if first_k <= cnt
+                    sub_pts = pts[first_k:ghost_stride:cnt]
+                    ghosts = _compute_region_ghosts(sd, geoms[idx], sub_pts, dims, dx, fluid_geoms, dom_lo, dom_hi, fl_lo, fl_hi)
+                    for m in eachindex(sub_pts)
+                        p = sub_pts[m]
+                        g = ghosts[m]
+                        push!(g_px, Float64(p[1]))
+                        push!(g_py, Float64(p[2]))
+                        push!(g_pz, dims == 3 ? Float64(p[3]) : 0.0)
+                        push!(g_gx, Float64(g[1]))
+                        push!(g_gy, Float64(g[2]))
+                        push!(g_gz, dims == 3 ? Float64(g[3]) : 0.0)
+                    end
+                end
+                ghost_global_idx += cnt
             end
         end
     end
@@ -2558,14 +2590,17 @@ function _build_simulation_objects(spec::AbstractDict)
                     v = Float64(p[d])
                     v < fl_lo[d] && (fl_lo[d] = v)
                     v > fl_hi[d] && (fl_hi[d] = v)
+                    v < dom_lo[d] && (dom_lo[d] = v)
+                    v > dom_hi[d] && (dom_hi[d] = v)
                 end
             end
-        end
-        for p in pts
-            for d in 1:dims
-                v = Float64(p[d])
-                v < dom_lo[d] && (dom_lo[d] = v)
-                v > dom_hi[d] && (dom_hi[d] = v)
+        else
+            for p in pts
+                for d in 1:dims
+                    v = Float64(p[d])
+                    v < dom_lo[d] && (dom_lo[d] = v)
+                    v > dom_hi[d] && (dom_hi[d] = v)
+                end
             end
         end
     end
@@ -3604,7 +3639,518 @@ function builder_templates()
         "velocity" => 1.5, "nozzles" => 2, "elevation" => 45.0, "phase" => 0.0)
     push!(templates, Dict("id" => "spinning_spray_3d", "title" => "3D Inlet · Spinning spray",
         "description" => "Two rotating nozzles above a shallow pool.", "spec" => spray))
+    for t in templates
+        haskey(t, "category") || (t["category"] = "starter")
+    end
+    append!(templates, _spheric_validation_templates())
     return templates
+end
+
+function _spheric_validation_templates()
+    val = Dict{String, Any}[]
+
+    # SPHERIC Test 02: 3D Dam Break with Box Obstacle (MARIN / Kleefsman et al. 2005)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_02",
+        "category" => "validation",
+        "title" => "SPHERIC 02 · 3D Dam Break Obstacle (MARIN)",
+        "description" => "3D dam break impacting a box obstacle vs MARIN / Kleefsman et al. (2005), with pressure and water-column probes.",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC02_DamBreak3D",
+            "dimensions" => 3,
+            "floatType" => "Float32",
+            "dx" => 0.04,
+            "simulationTime" => 3.0,
+            "outputTimes" => 0.02,
+            "saveLocation" => "",
+            "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0),
+            "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "walls", "name" => "Tank Walls", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.0, 0.0], Any[3.22, 0.0], Any[3.22, 1.0], Any[0.0, 1.0]],
+                    "closed" => true, "thickness" => 0.08, "side" => "outward",
+                    "zMin" => -0.08, "zMax" => 1.0,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "floor", "name" => "Tank Floor", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "rectangle", "x" => -0.08, "y" => -0.08, "width" => 3.38, "height" => 1.16,
+                    "zMin" => -0.08, "zMax" => 0.0,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "obstacle", "name" => "Box Obstacle", "type" => "Fixed", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 2.3955, "y" => 0.2985, "width" => 0.161, "height" => 0.403,
+                    "zMin" => 0.0, "zMax" => 0.161,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                ),
+                Dict{String, Any}(
+                    "id" => "water", "name" => "Water Column", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 0.04, "y" => 0.04, "width" => 1.188, "height" => 0.92,
+                    "zMin" => 0.04, "zMax" => 0.55,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.55,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "p1", "name" => "P1", "probeType" => "pressure", "x" => 2.3955, "y" => 0.5, "z" => 0.021),
+                Dict{String, Any}("id" => "h2", "name" => "H2", "probeType" => "water_column", "x" => 2.228, "y" => 0.5, "z" => 0.0),
+                Dict{String, Any}("id" => "h4", "name" => "H4", "probeType" => "water_column", "x" => 0.582, "y" => 0.5, "z" => 0.0),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 03: 2D Lid-Driven Cavity (Ghia et al. 1982, Re = 1000)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_03",
+        "category" => "validation",
+        "title" => "SPHERIC 03 · 2D Lid-Driven Cavity (Re=1000)",
+        "description" => "2D lid-driven square cavity without gravity vs Ghia et al. (1982) at Re = 1000.",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC03_LidDrivenCavity",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.01,
+            "simulationTime" => 20.0,
+            "outputTimes" => 0.2,
+            "saveLocation" => "",
+            "constants" => _base_constants(; g = 0.0, c0 = 15.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "SimpleMDBC",
+            "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.001),
+            "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
+            "shiftingMode" => "ConsistentShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "walls", "name" => "Cavity Walls", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.0, 1.0], Any[0.0, 0.0], Any[1.0, 0.0], Any[1.0, 1.0]],
+                    "closed" => false, "thickness" => 0.04, "side" => "right",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "lid", "name" => "Moving Lid", "type" => "Moving", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => -0.04, "y" => 1.0, "width" => 1.08, "height" => 0.04,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                    "motion" => Dict{String, Any}("mode" => "linear", "velocity" => 1.0, "startTime" => 0.0, "duration" => 20.0, "dirX" => 1.0, "dirY" => 0.0, "moveParticles" => false),
+                ),
+                Dict{String, Any}(
+                    "id" => "fluid", "name" => "Cavity Fluid", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 0.01, "y" => 0.01, "width" => 0.98, "height" => 0.98,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => false,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "vc", "name" => "CenterVel", "probeType" => "velocity", "x" => 0.5, "y" => 0.5),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 05: 2D Wet-Bed Dam Break (Janosi et al. 2004)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_05",
+        "category" => "validation",
+        "title" => "SPHERIC 05 · 2D Wet-Bed Dam Break (Janosi 2004)",
+        "description" => "2D dam break over a shallow wet bed (d = 18 mm) with rising gate vs Janosi et al. (2004).",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC05_WetBedDamBreak",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.005,
+            "simulationTime" => 1.2,
+            "outputTimes" => 0.02,
+            "saveLocation" => "",
+            "constants" => _base_constants(; c0 = 20.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
+            "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "tank", "name" => "Flume Tank", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.0, 0.25], Any[0.0, 0.0], Any[2.0, 0.0], Any[2.0, 0.25]],
+                    "closed" => false, "thickness" => 0.02, "side" => "right",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "gate", "name" => "Rising Gate", "type" => "Moving", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 0.38, "y" => 0.005, "width" => 0.015, "height" => 0.20,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                    "motion" => Dict{String, Any}("mode" => "linear", "velocity" => 1.5, "startTime" => 0.0, "duration" => 0.25, "dirX" => 0.0, "dirY" => 1.0, "moveParticles" => true),
+                ),
+                Dict{String, Any}(
+                    "id" => "reservoir", "name" => "Reservoir Water", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 0.005, "y" => 0.005, "width" => 0.37, "height" => 0.145,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.15,
+                ),
+                Dict{String, Any}(
+                    "id" => "wetbed", "name" => "Wet Bed Layer", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 0.40, "y" => 0.005, "width" => 1.59, "height" => 0.018,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.023,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "w1", "name" => "Wave_x08", "probeType" => "water_column", "x" => 0.8, "y" => 0.0),
+                Dict{String, Any}("id" => "w2", "name" => "Wave_x12", "probeType" => "water_column", "x" => 1.2, "y" => 0.0),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 06: 2D Moving Square (Re = 100)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_06",
+        "category" => "validation",
+        "title" => "SPHERIC 06 · 2D Moving Square (Re=100)",
+        "description" => "2D square body translating through a closed viscous tank at Re = 100 without gravity.",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC06_MovingSquare",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.05,
+            "simulationTime" => 8.0,
+            "outputTimes" => 0.05,
+            "saveLocation" => "",
+            "constants" => _base_constants(; g = 0.0, c0 = 20.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.5, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.01),
+            "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
+            "shiftingMode" => "ConsistentShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "tank", "name" => "Closed Tank", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.0, 0.0], Any[10.0, 0.0], Any[10.0, 5.0], Any[0.0, 5.0]],
+                    "closed" => true, "thickness" => 0.2, "side" => "outward",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "square", "name" => "Moving Square", "type" => "Moving", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 1.0, "y" => 2.0, "width" => 1.0, "height" => 1.0,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                    "motion" => Dict{String, Any}("mode" => "linear", "velocity" => 1.0, "startTime" => 0.0, "duration" => 8.0, "dirX" => 1.0, "dirY" => 0.0, "moveParticles" => true),
+                ),
+                Dict{String, Any}(
+                    "id" => "fluid", "name" => "Tank Fluid", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 0.05, "y" => 0.05, "width" => 9.9, "height" => 4.9,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => false,
+                ),
+            ],
+            "probes" => Any[],
+        ),
+    ))
+
+    # SPHERIC Test 10: 2D Rolling Sloshing Tank Impact
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_10",
+        "category" => "validation",
+        "title" => "SPHERIC 10 · 2D Sloshing Tank Impact",
+        "description" => "2D rolling sloshing tank with prescribed sinusoidal rotation and impact wall pressure sensor.",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC10_SloshingImpact",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.004,
+            "simulationTime" => 4.0,
+            "outputTimes" => 0.02,
+            "saveLocation" => "",
+            "constants" => _base_constants(; c0 = 20.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0),
+            "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "tank", "name" => "Rolling Tank", "type" => "Moving", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[-0.45, 0.0], Any[0.45, 0.0], Any[0.45, 0.508], Any[-0.45, 0.508]],
+                    "closed" => true, "thickness" => 0.016, "side" => "outward",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                    "motion" => Dict{String, Any}(
+                        "mode" => "prescribed", "startTime" => 0.0, "duration" => 4.0,
+                        "center" => Any[0.0, 0.184],
+                        "translationMode" => "none",
+                        "rotationMode" => "sinusoidal", "rotAmplitude" => 0.0698, "rotFrequency" => 0.52, "rotPhase" => 0.0,
+                    ),
+                ),
+                Dict{String, Any}(
+                    "id" => "water", "name" => "Water Layer", "type" => "Fluid", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => -0.446, "y" => 0.004, "width" => 0.892, "height" => 0.093,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.093,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "p1", "name" => "ImpactSensor", "probeType" => "pressure", "x" => -0.442, "y" => 0.093),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 12: 2D Floating Body in Waves (Hadzic et al. 2005)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_12",
+        "category" => "validation",
+        "title" => "SPHERIC 12 · 2D Floating Body in Waves",
+        "description" => "2D wave flume with oscillating wavemaker paddle and freely floating rectangular box (Hadzic et al. 2005).",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC12_FloatingWaves",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.01,
+            "simulationTime" => 5.0,
+            "outputTimes" => 0.02,
+            "saveLocation" => "",
+            "constants" => _base_constants(; c0 = 25.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
+            "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "flume", "name" => "Wave Flume", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.0, 0.7], Any[0.0, 0.0], Any[4.5, 0.0], Any[5.5, 0.7]],
+                    "closed" => false, "thickness" => 0.04, "side" => "right",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "paddle", "name" => "Wavemaker Paddle", "type" => "Moving", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 0.12, "y" => 0.01, "width" => 0.03, "height" => 0.65,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                    "motion" => Dict{String, Any}(
+                        "mode" => "prescribed", "startTime" => 0.0, "duration" => 5.0,
+                        "center" => Any[0.135, 0.335],
+                        "translationMode" => "sinusoidal", "transAmplitude" => Any[0.04, 0.0], "transFrequency" => 1.0, "transPhase" => 0.0,
+                        "rotationMode" => "none",
+                    ),
+                ),
+                Dict{String, Any}(
+                    "id" => "box", "name" => "Floating Box", "type" => "Floating", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => 2.1, "y" => 0.35, "width" => 0.10, "height" => 0.05,
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                    "floating" => Dict{String, Any}("relativeWeight" => 0.68, "pauseTime" => 0.0, "constraintMode" => "free"),
+                ),
+                Dict{String, Any}(
+                    "id" => "water", "name" => "Flume Water", "type" => "Fluid", "groupMarker" => 4,
+                    "kind" => "rectangle", "x" => 0.16, "y" => 0.01, "width" => 4.34, "height" => 0.39,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.40,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "wg1", "name" => "WaveGauge", "probeType" => "water_column", "x" => 1.5, "y" => 0.0),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 14: 2D Free Heave of Rounded Float
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_14",
+        "category" => "validation",
+        "title" => "SPHERIC 14 · 2D Free Heave Float",
+        "description" => "2D planar free heave decay of a floating cylinder released above equilibrium.",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC14_FreeHeave2D",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.02,
+            "simulationTime" => 4.0,
+            "outputTimes" => 0.02,
+            "saveLocation" => "",
+            "constants" => _base_constants(; c0 = 30.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+            "boundaryMode" => "UpdatedMDBC",
+            "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0),
+            "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "tank", "name" => "Heave Tank", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[-1.2, 1.4], Any[-1.2, 0.0], Any[1.2, 0.0], Any[1.2, 1.4]],
+                    "closed" => false, "thickness" => 0.08, "side" => "right",
+                    "sampling" => "lattice", "includeSurface" => true, "hydrostatic" => false, "normalMode" => "auto",
+                ),
+                Dict{String, Any}(
+                    "id" => "float", "name" => "Heaving Float", "type" => "Floating", "groupMarker" => 2,
+                    "kind" => "circle", "cx" => 0.0, "cy" => 0.92, "radius" => 0.16,
+                    "sampling" => "conforming", "layers" => 3, "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
+                    "floating" => Dict{String, Any}(
+                        "relativeWeight" => 0.5, "pauseTime" => 0.0,
+                        "constraintMode" => "dof",
+                        "linearFree" => Any[false, true], "angularFree" => Any[false],
+                    ),
+                ),
+                Dict{String, Any}(
+                    "id" => "water", "name" => "Tank Water", "type" => "Fluid", "groupMarker" => 3,
+                    "kind" => "rectangle", "x" => -1.18, "y" => 0.02, "width" => 2.36, "height" => 0.88,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => true, "waterLevel" => 0.90,
+                ),
+            ],
+            "probes" => Any[
+                Dict{String, Any}("id" => "wg", "name" => "RadiatedWave", "probeType" => "water_column", "x" => 0.6, "y" => 0.0),
+            ],
+        ),
+    ))
+
+    # SPHERIC Test 22: 2D Taylor-Green Vortex (Bi-Periodic Torus)
+    push!(val, Dict{String, Any}(
+        "id" => "spheric_test_22",
+        "category" => "validation",
+        "title" => "SPHERIC 22 · 2D Taylor-Green Vortex (Periodic)",
+        "description" => "2D weakly-compressible Taylor-Green vortex on a bi-periodic unit torus (Re = 100).",
+        "spec" => Dict{String, Any}(
+            "simulationName" => "SPHERIC22_TaylorGreen",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.02,
+            "simulationTime" => 2.0,
+            "outputTimes" => 0.05,
+            "saveLocation" => "",
+            "constants" => _base_constants(; g = 0.0, c0 = 10.0, cfl = 0.2),
+            "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.5, "h" => nothing),
+            "boundaryMode" => "NoMDBC",
+            "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.01),
+            "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
+            "shiftingMode" => "ConsistentShifting",
+            "timeStepping" => "SymplecticTimeStepping",
+            "periodicity" => Dict{String, Any}(
+                "enabled" => true,
+                "x" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
+                "y" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
+            ),
+            "gpu" => _base_gpu_cfg(),
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "fluid", "name" => "Periodic Fluid", "type" => "Fluid", "groupMarker" => 1,
+                    "kind" => "rectangle", "x" => 0.01, "y" => 0.01, "width" => 0.98, "height" => 0.98,
+                    "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => false,
+                ),
+            ],
+            "probes" => Any[],
+        ),
+    ))
+
+    return val
+end
+
+const _TEMPLATES_JSON_CACHE = Ref{Union{Nothing, String}}(nothing)
+function _templates_json()::String
+    cached = _TEMPLATES_JSON_CACHE[]
+    if cached === nothing
+        cached = _encode_json(Dict{String, Any}("templates" => builder_templates()))
+        _TEMPLATES_JSON_CACHE[] = cached
+    end
+    return cached
+end
+
+# ------------------------------------------------------------------------------
+# 6b. Persistent Saved Cases (save / list / reopen / delete)
+# ------------------------------------------------------------------------------
+const CASES_ROOT = joinpath(dirname(@__DIR__), "output", "builder_cases")
+
+function _saved_cases(root = CASES_ROOT)
+    isdir(root) || return Dict{String, Any}[]
+    entries = Tuple{Float64, Dict{String, Any}}[]
+    for fname in readdir(root)
+        endswith(fname, ".json") || continue
+        path = joinpath(root, fname)
+        isfile(path) || continue
+        id = first(splitext(fname))
+        mt = mtime(path)
+        meta = try
+            raw = parse_json(read(path, String))
+            spec = raw isa AbstractDict ? get(raw, "spec", raw) : Dict{String, Any}()
+            spec isa AbstractDict || (spec = Dict{String, Any}())
+            shapes = get(spec, "shapes", Any[])
+            Dict{String, Any}(
+                "id" => id,
+                "name" => _get_str(raw isa AbstractDict ? raw : spec, "name", _get_str(spec, "simulationName", id)),
+                "savedAt" => _get_str(raw isa AbstractDict ? raw : Dict{String, Any}(), "savedAt", ""),
+                "dimensions" => _get_int(spec, "dimensions", 2),
+                "dx" => _get_f64(spec, "dx", 0.02),
+                "shapeCount" => shapes isa AbstractVector ? length(shapes) : 0,
+            )
+        catch
+            Dict{String, Any}("id" => id, "name" => id, "savedAt" => "", "dimensions" => 2, "dx" => 0.0, "shapeCount" => 0)
+        end
+        push!(entries, (mt, meta))
+    end
+    sort!(entries; by = first, rev = true)
+    return [e[2] for e in entries]
+end
+
+function _saved_case_path(root, id::AbstractString)
+    clean = strip(String(id))
+    !isempty(clean) && all(c -> isletter(c) || isdigit(c) || c in ('_', '-'), clean) ||
+        throw(ArgumentError("Invalid saved case id '$id'"))
+    path = joinpath(root, "$(clean).json")
+    isfile(path) || throw(ArgumentError("Saved case not found: $clean"))
+    return path
+end
+
+function _save_builder_case!(spec::AbstractDict; name::AbstractString = "", root = CASES_ROOT)
+    mkpath(root)
+    display_name = isempty(strip(name)) ? _get_str(spec, "simulationName", "CustomSPHCase") : strip(String(name))
+    id = _sanitize_ident(display_name, "CustomSPHCase")
+    saved_at = Dates.format(Dates.now(), "yyyy-mm-dd HH:MM:SS")
+    record = Dict{String, Any}(
+        "id" => id,
+        "name" => display_name,
+        "savedAt" => saved_at,
+        "spec" => spec,
+    )
+    write(joinpath(root, "$(id).json"), _encode_json(record))
+    shapes = get(spec, "shapes", Any[])
+    return Dict{String, Any}(
+        "id" => id,
+        "name" => display_name,
+        "savedAt" => saved_at,
+        "dimensions" => _get_int(spec, "dimensions", 2),
+        "dx" => _get_f64(spec, "dx", 0.02),
+        "shapeCount" => shapes isa AbstractVector ? length(shapes) : 0,
+    )
+end
+
+function _open_builder_case(id::AbstractString; root = CASES_ROOT)
+    path = _saved_case_path(root, id)
+    raw = parse_json(read(path, String))
+    raw isa AbstractDict || throw(ArgumentError("Corrupted saved case file"))
+    spec = get(raw, "spec", raw)
+    spec isa AbstractDict || throw(ArgumentError("Saved case is missing 'spec'"))
+    return Dict{String, Any}(
+        "id" => strip(String(id)),
+        "name" => _get_str(raw, "name", _get_str(spec, "simulationName", String(id))),
+        "savedAt" => _get_str(raw, "savedAt", ""),
+        "spec" => spec,
+    )
+end
+
+function _delete_builder_case!(id::AbstractString; root = CASES_ROOT)
+    path = _saved_case_path(root, id)
+    rm(path; force = true)
+    return Dict{String, Any}("deleted" => true, "id" => strip(String(id)))
 end
 
 # ------------------------------------------------------------------------------
@@ -3664,7 +4210,7 @@ function _handle_upload_stl(payload::AbstractDict)
         safe_stem = _sanitize_ident(stem, "mesh")
         safe_ext = isempty(ext) ? ".stl" : ext
         dest = joinpath(upload_dir, "$(safe_stem)_$(bytes2hex(reinterpret(UInt8, [hash(bytes)]))[1:8])$(safe_ext)")
-        write(dest, bytes)
+        isfile(dest) || write(dest, bytes)
         dest
     elseif !isempty(raw_path)
         isfile(raw_path) || throw(ArgumentError("STL file not found: $raw_path"))
@@ -3714,7 +4260,22 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
 
     try
         if path_only == "/api/builder/templates" && method == "GET"
-            _send_json(sock, "200 OK", Dict{String, Any}("templates" => builder_templates()))
+            _send_http(sock, "200 OK", "application/json; charset=utf-8", _templates_json())
+        elseif path_only == "/api/builder/cases" && method == "GET"
+            _send_json(sock, "200 OK", Dict{String, Any}("cases" => _saved_cases()))
+        elseif path_only == "/api/builder/cases/save" && method == "POST"
+            payload = _parse_body_dict(body)
+            spec = get(payload, "spec", payload)
+            spec isa AbstractDict || throw(ArgumentError("Expected JSON object with 'spec'"))
+            cname = _get_str(payload, "name", "")
+            _send_json(sock, "200 OK", _save_builder_case!(spec; name = cname))
+        elseif path_only == "/api/builder/cases/open" && method == "POST"
+            payload = _parse_body_dict(body)
+            _send_json(sock, "200 OK", _open_builder_case(_get_str(payload, "id", "")))
+        elseif path_only == "/api/builder/cases" && method == "DELETE"
+            get(headers, "x-builder-delete", "") == "1" || throw(ArgumentError("Missing builder delete header"))
+            payload = _parse_body_dict(body)
+            _send_json(sock, "200 OK", _delete_builder_case!(_get_str(payload, "id", "")))
         elseif path_only == "/api/builder/setup" && method == "GET"
             # Require a same-origin request for case data including local paths.
             if get(headers, "x-builder-restore", "") != "1"

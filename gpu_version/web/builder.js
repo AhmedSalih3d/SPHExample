@@ -5957,12 +5957,22 @@
       state.templates = Array.isArray(data.templates) ? data.templates : [];
       const sel = $("selTemplate");
       sel.innerHTML = `<option value="">Load Preset…</option>`;
-      for (const tpl of state.templates) {
-        const opt = document.createElement("option");
-        opt.value = tpl.id;
-        opt.textContent = tpl.title;
-        sel.appendChild(opt);
-      }
+      const starters = state.templates.filter((t) => (t.category || "starter") !== "validation");
+      const validations = state.templates.filter((t) => t.category === "validation");
+      const appendGroup = (label, items) => {
+        if (!items.length) return;
+        const grp = document.createElement("optgroup");
+        grp.label = label;
+        for (const tpl of items) {
+          const opt = document.createElement("option");
+          opt.value = tpl.id;
+          opt.textContent = tpl.title;
+          grp.appendChild(opt);
+        }
+        sel.appendChild(grp);
+      };
+      appendGroup("Starter Presets", starters);
+      appendGroup("SPHERIC Validation Cases", validations);
       const first = state.templates.find((t) => t.id === "dam_break_2d") || state.templates[0];
       if (first && !restored) {
         sel.value = first.id;
@@ -6504,6 +6514,128 @@
 
     $("btnDiscretize").addEventListener("click", () => scheduleDiscretize(true));
     $("btnExportJl").addEventListener("click", openExportScriptModal);
+
+    async function saveCurrentCase() {
+      const defaultName = (state.spec.simulationName || "CustomSPHCase").trim() || "CustomSPHCase";
+      try {
+        const resp = await fetch("/api/builder/cases/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: defaultName, spec: state.spec }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        showToast(`Saved case "${escapeHtml(data.name)}" (${data.dimensions}D, dx=${data.dx}).`, "success");
+      } catch (err) {
+        showToast(`Could not save case: ${escapeHtml(err.message)}`, "error");
+      }
+    }
+
+    async function refreshSavedCasesList() {
+      const list = $("savedCasesList");
+      if (!list) return;
+      list.innerHTML = `<div class="muted mono" style="font-size:11px;">Loading saved cases…</div>`;
+      try {
+        const resp = await fetch("/api/builder/cases");
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        const cases = Array.isArray(data.cases) ? data.cases : [];
+        if (!cases.length) {
+          list.innerHTML = `<div class="muted" style="font-size:12px; padding:8px 0;">No saved cases yet. Click <b>Save</b> in the top bar to save your current case.</div>`;
+          return;
+        }
+        list.innerHTML = "";
+        for (const c of cases) {
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid var(--border, #2a3342); border-radius:6px; background:rgba(255,255,255,0.02);";
+          const info = document.createElement("div");
+          info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(c.name || c.id)}</div>` +
+            `<div class="mono muted" style="font-size:10.5px;">${c.dimensions}D · dx=${c.dx} · ${c.shapeCount} shapes${c.savedAt ? " · " + escapeHtml(c.savedAt) : ""}</div>`;
+          const actions = document.createElement("div");
+          actions.style.cssText = "display:flex; gap:6px; flex-shrink:0;";
+          const btnOpen = document.createElement("button");
+          btnOpen.className = "btn btn-accent";
+          btnOpen.textContent = "Open";
+          btnOpen.addEventListener("click", async () => {
+            try {
+              const r = await fetch("/api/builder/cases/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: c.id }),
+              });
+              const d = await r.json();
+              if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+              applyTemplate({ spec: d.spec }, true);
+              $("savedCasesModal").classList.add("hidden");
+              showToast(`Opened saved case "${escapeHtml(d.name)}".`, "success");
+            } catch (err) {
+              showToast(`Could not open case: ${escapeHtml(err.message)}`, "error");
+            }
+          });
+          const btnDel = document.createElement("button");
+          btnDel.className = "btn";
+          btnDel.textContent = "✕";
+          btnDel.title = "Delete saved case";
+          btnDel.addEventListener("click", async () => {
+            try {
+              const r = await fetch("/api/builder/cases", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json", "x-builder-delete": "1" },
+                body: JSON.stringify({ id: c.id }),
+              });
+              const d = await r.json();
+              if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+              refreshSavedCasesList();
+            } catch (err) {
+              showToast(`Could not delete case: ${escapeHtml(err.message)}`, "error");
+            }
+          });
+          actions.append(btnOpen, btnDel);
+          row.append(info, actions);
+          list.appendChild(row);
+        }
+      } catch (err) {
+        list.innerHTML = `<div class="muted" style="font-size:12px;">Could not load saved cases: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    $("btnSaveCase")?.addEventListener("click", saveCurrentCase);
+    $("btnOpenCase")?.addEventListener("click", () => {
+      $("savedCasesModal")?.classList.remove("hidden");
+      refreshSavedCasesList();
+    });
+    $("btnCloseSavedCases")?.addEventListener("click", () => $("savedCasesModal")?.classList.add("hidden"));
+    $("btnExportCaseJson")?.addEventListener("click", () => {
+      const name = (state.spec.simulationName || "CustomSPHCase").replace(/[^A-Za-z0-9_-]/g, "_");
+      const blob = new Blob([JSON.stringify({ name: state.spec.simulationName || name, spec: state.spec }, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${name}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+    $("btnImportCaseJson")?.addEventListener("click", () => $("inpImportCaseJson")?.click());
+    $("inpImportCaseJson")?.addEventListener("change", (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result || "{}"));
+          const spec = parsed && typeof parsed === "object" && parsed.spec ? parsed.spec : parsed;
+          if (!spec || typeof spec !== "object" || !Array.isArray(spec.shapes)) {
+            throw new Error("Invalid case JSON (missing 'shapes' array)");
+          }
+          applyTemplate({ spec }, true);
+          $("savedCasesModal")?.classList.add("hidden");
+          showToast(`Imported case "${escapeHtml(spec.simulationName || file.name)}".`, "success");
+        } catch (err) {
+          showToast(`Could not import case JSON: ${escapeHtml(err.message)}`, "error");
+        }
+        ev.target.value = "";
+      };
+      reader.readAsText(file);
+    });
     $("btnRunLive").addEventListener("click", () => launchInLiveViewer());
     $("sweepAllGPUs").addEventListener("change", () => {
       $("sweepGpuHint").textContent = $("sweepAllGPUs").checked

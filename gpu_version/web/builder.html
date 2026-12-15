@@ -38,6 +38,12 @@
         <button id="btnAutoTune" class="btn" title="Auto-tune GPU &amp; solver parameters for Speed or Precision (≤ 10s)">
           <span>⚡ Auto-Tune</span>
         </button>
+        <button id="btnSaveCase" class="btn" title="Save current case to reopen later">
+          <span>💾 Save</span>
+        </button>
+        <button id="btnOpenCase" class="btn" title="Open a saved case or import JSON">
+          <span>📂 Open</span>
+        </button>
         <button id="btnExportJl" class="btn" title="Generate runnable Julia validation-case script">
           <span>&lt;/&gt; Export .jl</span>
         </button>
@@ -950,6 +956,27 @@
           <button id="btnCancelTank3d" class="btn">Cancel</button>
           <button id="btnCreateTank3d" class="btn btn-accent">Create 3D Tank</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Saved Cases Modal -->
+  <div id="savedCasesModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-header">
+        <div>
+          <h2>Saved Cases</h2>
+          <span class="mono muted" style="font-size:10.5px;">Reopen a saved Case Builder setup or import/export JSON</span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnExportCaseJson" class="btn" title="Download current case as .json">Export .json</button>
+          <button id="btnImportCaseJson" class="btn" title="Load a .json case file from disk">Import .json</button>
+          <input id="inpImportCaseJson" type="file" accept=".json,application/json" style="display:none" />
+          <button id="btnCloseSavedCases" class="btn">✕</button>
+        </div>
+      </div>
+      <div class="modal-body-pad">
+        <div id="savedCasesList" style="display:flex; flex-direction:column; gap:6px; max-height:360px; overflow-y:auto;"></div>
       </div>
     </div>
   </div>
