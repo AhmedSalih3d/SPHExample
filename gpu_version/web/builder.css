@@ -1076,6 +1076,9 @@ input[type="range"] {
 .scene-row { display: flex; gap: 6px; align-items: center; margin: 5px 0; }
 .scene-row > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scene-row select { max-width: 38%; }
+#motionClock { color: #5eead4; font-variant-numeric: tabular-nums; }
+#motionTracks .track { height: 6px; background: #273549; margin: 5px 0 10px; }
+#motionTracks .track div { height: 100%; background: #38bdf8; }
 
 .tab-btn {
   background: transparent;

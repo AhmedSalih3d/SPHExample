@@ -4911,6 +4911,46 @@
     }
   }
 
+  function renderTimeline() {
+    const tracks = $("motionTracks"), duration = Number(state.spec.simulationTime);
+    tracks.replaceChildren();
+    const moving = state.spec.shapes.filter(s => s.type === "Moving" && s.motion &&
+      (s.motion.mode === "prescribed" || s.motion.moveParticles !== false));
+    for (const s of moving) {
+      const m = s.motion, start = m.startTime ?? 0, length = m.duration ?? duration;
+      const title = document.createElement("strong");
+      title.textContent = s.name;
+      tracks.append(title);
+      const fields = document.createElement("div");
+      fields.className = "grid-2";
+      for (const [key,label,value] of [["startTime","Start (s)",start],["duration","Duration (s)",length]]) {
+        const field = document.createElement("label");
+        field.className = "mini-field";
+        field.textContent = label;
+        const input = document.createElement("input");
+        Object.assign(input,{type:"number",step:"any",min:key === "duration" ? 0.000001 : 0,value,required:true,disabled:!editable(s)});
+        input.onchange = () => {
+          if (!input.reportValidity() || (key === "duration" && m.wavePaddle && input.valueAsNumber < 2*m.waveRamp)) {
+            input.value = value;
+            return showToast("Check timing and paddle ramps.", "warn");
+          }
+          pushUndo();
+          m[key] = input.valueAsNumber;
+          renderTimeline();
+          renderInspector();
+        };
+        field.append(input);
+        fields.append(field);
+      }
+      const bar = document.createElement("div"), span = document.createElement("div");
+      bar.className = "track";
+      span.style.marginLeft = Math.min(100,100*start/duration)+"%";
+      span.style.width = Math.max(0,100*Math.min(length,duration-start)/duration)+"%";
+      bar.append(span);
+      tracks.append(fields,bar);
+    }
+  }
+
   let zoneTool = null;
 
   function zonePoint(ev) {
@@ -5024,6 +5064,7 @@
 
   function renderWorkspace() {
     renderLayers();
+    renderTimeline();
     renderZones();
   }
 

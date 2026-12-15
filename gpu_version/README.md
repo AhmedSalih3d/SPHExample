@@ -5701,6 +5701,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       transverse plane, including depth in 3D. Set the rate in s⁻¹ and
       the distance beyond the second plane in metres. Use **Set Rate &
       Limit** to update an existing ramp. Press Escape to cancel drawing.
+    - **Motion Timeline** edits start times and durations for physical
+      linear and prescribed motion, including wave paddles.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original
