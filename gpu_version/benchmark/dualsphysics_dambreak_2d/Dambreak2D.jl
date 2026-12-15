@@ -29,7 +29,7 @@ using Statistics: mean
 #                        Laminar(ν₀ = 1e-6), ZeroDensityDiffusion, NoMDBC).
 # Override via environment variable SPH_PHYSICS_PRESET.
 # ==============================================================================
-const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "standard_visco")) #dualsphysics_xml"))
+const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "isph")) #dualsphysics_xml"))
 
 function _wendland_c2_2d(r::Float64, h::Float64)
     q = r / h
@@ -153,7 +153,7 @@ function run_dualsphysics_dambreak_2d(;
         ENV,
         "SPH_MDBC",
         physics_preset == :standard_visco ? "UpdatedMDBCNoPenetration" :
-        physics_preset == :isph ? "NoMDBC" : "SimpleMDBC",
+        physics_preset == :isph ? "UpdatedMDBCNoPenetration" : "SimpleMDBC",
     ),
     open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true",
     dualsphysics_csv::AbstractString = get(
@@ -317,8 +317,10 @@ function run_dualsphysics_dambreak_2d(;
             rtol = 1e-3,
             maxiter = 150,
             free_surface = true,
-            free_surface_detection = :geometric,
+            free_surface_detection = :kernel_sum,
+            free_surface_threshold = 0.80,
             density_invariant = false,
+            pressure_gradient = :symmetric,
             boundary_pressure_bc = :adami,
             shifting_strength = 0.2,
             max_shift_fraction = 0.05,

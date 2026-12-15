@@ -18,7 +18,8 @@ using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_co
     FastU32Div, fast_u32_div, fast_udiv
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
-    prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!
+    prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!,
+    contact_offsets, normal_contact_rate
 
 export PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
        launch_isph_viscous!, launch_isph_wall_velocity!, launch_adami_wall_pressure!, launch_isph_shift!,
@@ -879,6 +880,8 @@ function isph_mdbc_wall_velocity_kernel!(
         active = isfinite(divergence) && divergence > zero(T) && A[1, 1] > zero(T)
         data.active[state_slot] = active
         raw_normal = (pti == Int32(Floating) || pti == Int32(Moving)) ? SVector{D, T}(gp - xi) : n0
+        offsets = contact_offsets(data)
+        offsets === nothing || (offsets[state_slot] = raw_normal)
         nlen = sqrt(sum(abs2, raw_normal))
         normal = nlen > zero(T) ? (raw_normal / nlen) : zero(raw_normal)
         ghost_vel = active ? updated_ghost_velocity(A, b_vel, dx) : zero(normal)
@@ -1071,6 +1074,7 @@ function isph_viscous_kernel!(
     m0::T,
     rho0::T,
     c0::T,
+    dx::T,
     grav::SVector{D, T},
     boundary_forces::Bool,
     boundary_data,
@@ -1124,6 +1128,8 @@ function isph_viscous_kernel!(
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
     vol0 = m0 / rho0
+    offsets = contact_offsets(boundary_data)
+    bslots = (offsets !== nothing && hasproperty(boundary_data, :slots)) ? boundary_data.slots : nothing
     av = is_fluid ? grav : zero(SVector{D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
@@ -1164,6 +1170,15 @@ function isph_viscous_kernel!(
                     nu_j = use_sps ? nu_sps[j] : zero(T)
                     av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
                         SimKernel.h, c0, nu_i, nu_j, !is_fluid || (!Partitioned && ptj != Int32(Fluid)))
+                    if offsets !== nothing
+                        if is_fluid && !Partitioned && ptj != Int32(Fluid)
+                            slot_j = bslots === nothing ? j : bslots[j]
+                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                        elseif !is_fluid && ptj == Int32(Fluid)
+                            slot_i = bslots === nothing ? i : bslots[i]
+                            av -= normal_contact_rate(offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c0)
+                        end
+                    end
                 end
             end
         end
@@ -1197,6 +1212,10 @@ function isph_viscous_kernel!(
                         vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
                         av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
                             SimKernel.h, c0, nu_i, zero(T), true)
+                        if offsets !== nothing
+                            slot_j = bslots === nothing ? j : bslots[j]
+                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                        end
                     end
                 end
             else
@@ -1224,6 +1243,10 @@ function isph_viscous_kernel!(
                             vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
                             av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
                                 SimKernel.h, c0, nu_i, zero(T), true)
+                            if offsets !== nothing
+                                slot_j = bslots === nothing ? j : bslots[j]
+                                av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                            end
                         end
                     end
                 end
@@ -5688,7 +5711,7 @@ function launch_isph_viscous!(
             @cuda always_inline=always_inline fastmath=fm threads=threads blocks=fluid_blocks isph_viscous_kernel!(
                 Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                 WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
-                ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
+                ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
                 grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(1), clip_val,
             )
         end
@@ -5698,7 +5721,7 @@ function launch_isph_viscous!(
                 @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_nw, threads) isph_viscous_kernel!(
                     Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                     WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
-                    ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
+                    ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
                     grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(2), clip_val,
                 )
             end
@@ -5707,7 +5730,7 @@ function launch_isph_viscous!(
         @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n, threads) isph_viscous_kernel!(
             Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
             nothing, nothing, nothing, grid, SimKernel, visc,
-            ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
+            ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
             grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(0), clip_val,
         )
     end
