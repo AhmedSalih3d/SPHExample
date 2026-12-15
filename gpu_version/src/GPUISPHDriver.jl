@@ -78,6 +78,29 @@ function _isph_pressure_diff_kernel!(
     return nothing
 end
 
+function _isph_cell_overflow_kernel!(
+    cell_overflow::CuDeviceVector{UInt32},
+    Position,
+    CellID,
+    gridarg,
+    H::T,
+    n::Int32,
+) where {T}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    ov = zero(T)
+    if i <= n
+        grid = load_grid(gridarg)
+        c = @inbounds CellID[i]
+        if c > Int32(1)
+            s = cell_size(grid, H)
+            pc = pos_cell(@inbounds(Position[i]), c, grid, s)
+            ov = cell_overflow_distance(pc.rel, s)
+        end
+    end
+    block_update_cell_overflow!(cell_overflow, ov, Int32(1))
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
@@ -130,7 +153,11 @@ end
     fastmath = meta.GPUInteractionFastMath
     always_inline = meta.GPUInteractionAlwaysInline
     use_graph = meta.GPUUseGraph && !meta.GPUSyncTimers
-    use_sph_clip = D == 3 && meta.GPUSphericalRowClip && per === nothing && meta.GPUCellSubdivision >= 2
+    use_skin = meta.GPURebuildSkin > 0.0 && !has_open
+    skin_limit = use_skin ? Float32(meta.GPURebuildSkin * Float64(kernel.H)) : 0.0f0
+    ov_host = use_skin ? Vector{UInt32}(undef, 1) : nothing
+    # GPUPPE's spherical row clipping assumes zero cell-face overflow; disable it when reusing cells via skin.
+    use_sph_clip = !use_skin && D == 3 && meta.GPUSphericalRowClip && per === nothing && meta.GPUCellSubdivision >= 2
     has_active_walls = boundary_forces || floats || motion.active || rotation !== nothing
 
     if cl.nrebuilds == 0
@@ -305,14 +332,31 @@ end
             end
         end
 
-        # 2. Rebuild cell list at intermediate positions x* (and reorder ISPH pressure!)
+        # 2. Rebuild cell list at intermediate positions x* (and reorder ISPH pressure!),
+        # or reuse the existing cell list & captured PPE graphs while max cell-face overflow < GPURebuildSkin * H.
         @timeit HourGlass "02 ISPH CellList" begin
-            rebuild_cell_list!(
-                gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
-                logger, time = t_cur + dt, iteration = meta.Iteration + 1,
-                inactive_particles = has_open, sort_inactive = !has_open,
-            )
-            _reorder_isph_pressure!(isph_state, cl.Perm)
+            need_rebuild = true
+            if use_skin
+                CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))
+                n_chk = (cl.partitioned && !has_active_walls && cl.n_fluid >= 0) ? Int32(cl.n_fluid) : Int32(length(gpu))
+                if n_chk > Int32(0)
+                    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_chk, ELEMENTWISE_THREADS) _isph_cell_overflow_kernel!(
+                        cl.cell_overflow, gpu.Position, gpu.CellID, cl.grid_dev, kernel.H, n_chk,
+                    )
+                    CUDA.copyto!(ov_host, 1, cl.cell_overflow, 1, 1)
+                    need_rebuild = reinterpret(Float32, ov_host[1]) >= skin_limit
+                else
+                    need_rebuild = false
+                end
+            end
+            if need_rebuild
+                rebuild_cell_list!(
+                    gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
+                    logger, time = t_cur + dt, iteration = meta.Iteration + 1,
+                    inactive_particles = has_open, sort_inactive = !has_open,
+                )
+                _reorder_isph_pressure!(isph_state, cl.Perm)
+            end
         end
 
         # Refresh partitioned handles after rebuild (CellStart/WallCellStart may have grown)

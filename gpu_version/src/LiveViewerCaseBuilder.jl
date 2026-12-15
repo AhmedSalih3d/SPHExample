@@ -2439,6 +2439,10 @@ function generate_case_script(spec::AbstractDict)::String
     periodicity === nothing || println(io, "        Periodicity = $(_periodicity_code(periodicity, dims)),")
     println(io, "        GPUCellSubdivision = $(r_sub),")
     println(io, "        GPUXCellSubdivision = $(rx_sub),")
+    rebuild_skin = max(0.0, _get_f64(gpu_cfg, "rebuildSkin", 0.0))
+    if rebuild_skin > 0.0
+        println(io, "        GPURebuildSkin = $(_fmt_num(rebuild_skin)),")
+    end
     println(io, "        GPUUseGraph = $(use_gr),")
     println(io, "        GPUDoublePosition = $(dbl_pos),")
     println(io, "        GPUOriginShift = $(orig_sh),")
@@ -3201,6 +3205,7 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
         TimeSteppingMode = sim_ts,
         GPUCellSubdivision = max(1, _get_int(gpu_cfg, "cellSubdivision", 1)),
         GPUXCellSubdivision = max(1, _get_int(gpu_cfg, "xCellSubdivision", 4)),
+        GPURebuildSkin = max(0.0, _get_f64(gpu_cfg, "rebuildSkin", 0.0)),
         GPUUseGraph = _get_bool(gpu_cfg, "useGraph", true),
         GPUDoublePosition = _get_bool(gpu_cfg, "doublePosition", false),
         GPUOriginShift = _get_bool(gpu_cfg, "originShift", true),

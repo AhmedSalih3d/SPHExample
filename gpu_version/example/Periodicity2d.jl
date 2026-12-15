@@ -134,6 +134,7 @@ function run_periodicity_2d(;
         GPUUseGraph = use_graph,
         GPUDoublePosition = double_position,
         GPUCellSubdivision = 1,
+        GPURebuildSkin = 0.04,
         ExportGridCells = true,
     )
 
@@ -180,3 +181,4 @@ run_periodicity_2d(;
     dx = length(ARGS) >= 2 ? parse(Float64, ARGS[2]) : 0.002,
     simulation_time = length(ARGS) >= 3 ? parse(Float64, ARGS[3]) : 6.0,
 )
+

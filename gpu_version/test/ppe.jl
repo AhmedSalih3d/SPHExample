@@ -1924,6 +1924,61 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test maximum(norm(p1.Position[o1[k]] - p2.Position[o2[k]]) for k in fl) < 1e-4
             @test maximum(norm(p1.Velocity[o1[k]] - p2.Velocity[o2[k]]) for k in fl) < 5e-3
             @test sqrt(mean(abs2, p1.Pressure[o1[k]] - p2.Pressure[o2[k]] for k in fl)) < 15.0
+
+            # GPURebuildSkin > 0 skips per-step rebuild_cell_list! while overflow < skin * H
+            r_skin = begin
+                dir = mktempdir()
+                meta = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "ISPH_3D_Skin",
+                    SaveLocation = dir,
+                    SimulationTime = 0.015,
+                    OutputTimes = 0.015,
+                    VisualizeInParaview = false,
+                    OpenLogFile = false,
+                    GPUUseGraph = true,
+                    GPUCellSubdivision = 2,
+                    GPUPartitionedCellList = true,
+                    GPUSphericalRowClip = true,
+                    GPURebuildSkin = 0.04,
+                    GPUInteractionFastMath = true,
+                    GPUInteractionAlwaysInline = true,
+                    GPUAsyncOutput = false,
+                    GPUSyncTimers = false,
+                )
+                logger = SimulationLogger(dir)
+                pts = AllocateDataStructures(geoms, meta)
+                res = redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms,
+                        SimMetaData = meta,
+                        SimConstants = constants,
+                        SimKernel = kernel,
+                        SimLogger = logger,
+                        SimParticles = pts,
+                        SimViscosity = Laminar(ν₀ = 0.01),
+                        SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = ISPHTimeStepping(
+                            rtol = 1e-4, maxiter = 200, free_surface = true,
+                            free_surface_detection = :geometric,
+                            density_invariant = true, density_relaxation = 0.01,
+                            boundary_pressure_bc = :adami,
+                            shifting_strength = 0.2, max_shift_fraction = 0.05,
+                            fixed_dt = 0.0025,
+                            preconditioner = :multigrid,
+                        ),
+                    )
+                end
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                rm(dir; force = true, recursive = true)
+                res
+            end
+            @test r_skin.performance.steps == r_ref.performance.steps
+            @test r_skin.diagnostics.cell_list_rebuilds < r_ref.diagnostics.cell_list_rebuilds
+            p3 = r_skin.final_state.particles
+            o3 = sortperm(p3.ID)
+            @test maximum(norm(p1.Position[o1[k]] - p3.Position[o3[k]]) for k in fl) < 1e-4
+            @test maximum(norm(p1.Velocity[o1[k]] - p3.Velocity[o3[k]]) for k in fl) < 5e-3
+            @test sqrt(mean(abs2, p1.Pressure[o1[k]] - p3.Pressure[o3[k]] for k in fl)) < 15.0
         end
     end
 

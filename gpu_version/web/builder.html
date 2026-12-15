@@ -1054,6 +1054,7 @@
                 <label class="mini-field"><span>Cell Subdivision R</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
                 <label class="mini-field"><span>X Subdivision Rₓ</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>
               </div>
+              <label class="mini-field" title="Cell-list rebuild skin in units of H (0 = rebuild every step in ISPH / standard WCSPH; e.g. 0.04 reuses cell lists and PPE graphs while overflow &lt; 0.04 H)"><span>Rebuild Skin (×H)</span><input id="inpRebuildSkin" type="number" min="0" max="0.5" step="0.01" value="0" /></label>
               <label class="check-row"><input id="chkUseGraph" type="checkbox" checked /><span>CUDA Graph Batching</span></label>
               <label class="check-row"><input id="chkDoublePos" type="checkbox" /><span>Float64 Positions</span></label>
               <label class="check-row"><input id="chkOriginShift" type="checkbox" checked /><span>Origin Shift (Float32)</span></label>

@@ -237,6 +237,7 @@
         dualGPU: false,
         cellSubdivision: 1,
         xCellSubdivision: 4,
+        rebuildSkin: 0.0,
         useGraph: true,
         doublePosition: false,
         originShift: true,
@@ -6887,6 +6888,7 @@
     $("chkDualGPU").checked = !!g.dualGPU;
     $("inpCellSub").value = g.cellSubdivision ?? 1;
     $("inpXCellSub").value = g.xCellSubdivision ?? 4;
+    $("inpRebuildSkin").value = g.rebuildSkin ?? 0;
     $("chkUseGraph").checked = g.useGraph !== false;
     $("chkDoublePos").checked = Boolean(g.doublePosition);
     $("chkOriginShift").checked = g.originShift !== false;
@@ -7275,6 +7277,7 @@
 
     wire("inpCellSub", (e) => { state.spec.gpu.cellSubdivision = Math.max(1, Math.round(Number(e.value) || 1)); }, true);
     wire("inpXCellSub", (e) => { state.spec.gpu.xCellSubdivision = Math.max(1, Math.round(Number(e.value) || 4)); }, false);
+    wire("inpRebuildSkin", (e) => { state.spec.gpu.rebuildSkin = Math.max(0, Number(e.value) || 0); }, false);
     wire("chkUseGraph", (e) => { state.spec.gpu.useGraph = e.checked; }, false);
     wire("chkDualGPU", (e) => { state.spec.gpu.dualGPU = e.checked; }, false);
     wire("chkDoublePos", (e) => { state.spec.gpu.doublePosition = e.checked; }, true);
