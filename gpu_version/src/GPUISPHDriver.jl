@@ -15,6 +15,7 @@ function allocate_isph_state(
     @nospecialize(gpu::GPUParticles{D, T}),
     @nospecialize(viscosity);
     @nospecialize(initial_pressure = nothing),
+    shifting::Bool = true,
 ) where {D, T}
     n = length(gpu)
     ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS)
@@ -28,7 +29,7 @@ function allocate_isph_state(
     end
     pressure_scratch = CUDA.zeros(T, n)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
-    shift = CUDA.zeros(SVector{D, T}, n)
+    shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
     return ISPHRuntimeState{D, T}(ppe, pressure, pressure_scratch, acc_proj, shift, 0.0, 0.0, false)
 end
 
@@ -541,6 +542,7 @@ end
                 end
             end
             if do_shift
+                isempty(isph_state.shift) && (isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu)))
                 # Reuse `isph_state.acc_proj` as the Taylor velocity-remap scratch buffer
                 # (its lifetime ended in `launch_isph_corrector_update!` above).
                 GPUPPE.launch_isph_shift!(

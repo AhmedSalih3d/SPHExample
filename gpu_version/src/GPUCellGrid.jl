@@ -58,7 +58,7 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        row_has_fluid_bricks, row_has_wall_bricks,
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
        morton3d_u64, morton_radix_sort!,
-       PosCell, Pos4, Pos4PosView, load_pos4, store_pos4!,
+       PosCell, PosCellIDView, CuPosCellIDView, Pos4, Pos4PosView, load_pos4, store_pos4!,
        AbstractVelRho, VelRho, VelRhoP, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
        AccRate, AccRateAccView, AccRateRateView, load_acc_rate, store_acc_rate!, store_acc!,
        load_vec, store_vec!, SCAN_OFFSET_THREADS,
@@ -1351,6 +1351,101 @@ function Base.copyto!(dst::CuPos4PosView, bc::Base.Broadcast.Broadcasted)
     return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 end
 
+"""
+    PosCellIDView(data)
+
+Zero-allocation `AbstractVector{Int32}` view of the `.cell` field of a
+`PosCell{D, T}` array. Lets `GPUParticles.CellID` share storage with
+`GPUSupportArrays.PosCells` in `GPUDoublePosition` WCSPH/ICSPH runs without
+allocating a separate `CuVector{Int32}` cell-index buffer.
+"""
+struct PosCellIDView{D, T, A <: AbstractVector{PosCell{D, T}}} <: AbstractVector{Int32}
+    data::A
+end
+
+Adapt.adapt_structure(to, v::PosCellIDView{D, T}) where {D, T} = PosCellIDView(Adapt.adapt(to, v.data))
+
+Base.parent(v::PosCellIDView) = v.data
+Base.size(v::PosCellIDView) = size(v.data)
+Base.IndexStyle(::Type{<:PosCellIDView}) = IndexLinear()
+Base.similar(v::PosCellIDView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::PosCellIDView, i::Int)
+    return v.data[i].cell
+end
+
+Base.@propagate_inbounds @inline function Base.setindex!(v::PosCellIDView{D, T}, val, i::Int) where {D, T}
+    v.data[i] = PosCell{D, T}(v.data[i].rel, Int32(val))
+    return v
+end
+
+const CuPosCellIDView{D, T} = PosCellIDView{D, T, <:CuVector}
+
+function Base.Array(v::CuPosCellIDView)
+    h = Array(v.data)
+    out = Vector{Int32}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].cell
+    end
+    return out
+end
+
+Base.collect(v::CuPosCellIDView) = Array(v)
+
+function _fill_poscell_id_view_kernel!(dst, val::Int32, n::Int32)
+    i = thread_index()
+    i <= n && (@inbounds dst[i] = val)
+    return nothing
+end
+
+function Base.fill!(v::CuPosCellIDView, val)
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_poscell_id_view_kernel!(v, Int32(val), Int32(n))
+    return v
+end
+
+function Base.copy(v::CuPosCellIDView)
+    out = CuVector{Int32}(undef, length(v))
+    copyto!(out, v)
+    return out
+end
+
+function _host_copy_from_poscell_id_view!(dst::AbstractVector, src::CuPosCellIDView)
+    h = Array(src.data)
+    length(dst) >= length(h) || throw(BoundsError(dst, length(h)))
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].cell
+    end
+    return dst
+end
+
+function _host_copy_to_poscell_id_view!(dst::CuPosCellIDView, src::AbstractVector)
+    length(dst) == length(src) || throw(DimensionMismatch("destination length $(length(dst)) does not match source length $(length(src))"))
+    src_dev = CuArray(Int32.(src))
+    _device_copy_view!(dst, src_dev)
+    return dst
+end
+
+Base.copyto!(dst::CuVector, src::CuPosCellIDView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuPosCellIDView, src::CuVector) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuPosCellIDView, src::CuPosCellIDView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::Vector, src::CuPosCellIDView) = _host_copy_from_poscell_id_view!(dst, src)
+Base.copyto!(dst::AbstractVector, src::CuPosCellIDView) = _host_copy_from_poscell_id_view!(dst, src)
+Base.copyto!(dst::CuPosCellIDView, src::Vector) = _host_copy_to_poscell_id_view!(dst, src)
+Base.copyto!(dst::CuPosCellIDView, src::AbstractVector) = _host_copy_to_poscell_id_view!(dst, src)
+Base.Broadcast.BroadcastStyle(::Type{PosCellIDView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+function Base.copyto!(dst::CuPosCellIDView, bc::Base.Broadcast.Broadcasted{Nothing})
+    n = length(dst)
+    n == 0 && return dst
+    bc′ = Base.Broadcast.preprocess(dst, bc)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _broadcast_vel_rho_view_kernel!(dst, bc′, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::CuPosCellIDView, bc::Base.Broadcast.Broadcasted)
+    return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
+end
+
 abstract type AbstractVelRho{D, T} end
 
 """
@@ -1920,7 +2015,7 @@ function Base.copyto!(dst::Union{CuVelRhoVelView, CuVelRhoRhoView},
     return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 end
 
-const PackedFieldView = Union{Pos4PosView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView}
+const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView}
 Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
 Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
 Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)
@@ -2166,7 +2261,8 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
                                  expansion::NTuple{D, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), D),
                                  periodicity::Union{Nothing, AbstractPeriodicBoundary{D}} = nothing,
                                  partitioned::Bool = false,
-                                 sparse::Bool = false) where {D, T}
+                                 sparse::Bool = false,
+                                 multi_cells::Union{Nothing, CuVector{Int32}} = nothing) where {D, T}
     reach >= 1 || throw(ArgumentError("the cell list reach must be at least 1, got $reach"))
     reach <= typemax(Int32) || throw(ArgumentError("the cell list reach is too large: $reach"))
     x_reach >= 1 || throw(ArgumentError("the cell list x_reach must be at least 1, got $x_reach"))
@@ -2189,6 +2285,15 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     M = wall_row_mask_type(D, R)
     wall_mask = (partitioned && wall_row_mask_supported(D, R)) ? CuVector{M}(undef, counts_capacity) : CuVector{M}(undef, 0)
     sparse_ws = sparse ? SparseBrickWorkspace{D, R, Rx}(cell_start, counts_capacity, partitioned) : nothing
+    multi_cells_buf = if !deterministic
+        CuVector{Int32}(undef, 0)
+    elseif multi_cells !== nothing
+        n == 0 || length(multi_cells) >= max(1, cld(n, 2)) ||
+            throw(ArgumentError("multi_cells alias has length $(length(multi_cells)), need at least $(max(1, cld(n, 2)))"))
+        multi_cells
+    else
+        CuVector{Int32}(undef, max(1, cld(n, 2)))
+    end
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx, M}(
         grid,
@@ -2215,7 +2320,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         CUDA.zeros(UInt32, (D == 3 && R >= 2) ? CELL_OVERFLOW_SLAB_LEN : 2),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
-        deterministic ? CuVector{Int32}(undef, max(1, cld(n, 2))) : CuVector{Int32}(undef, 0),
+        multi_cells_buf,
         deterministic ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         bbox_ws,
         IntScanWorkspace(max(n, partitioned ? 2 * counts_capacity : counts_capacity)),

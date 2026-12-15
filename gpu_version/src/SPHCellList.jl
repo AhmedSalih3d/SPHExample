@@ -3646,6 +3646,16 @@ end
     if SingleNeighbor || froze_particles || cl.periodicity !== nothing || initialize_external_forces
         enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
             total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
+        if sup.PeriodicImages !== nothing && Array(sup.PeriodicImages.invalid)[1] == Int32(2)
+            needed = Int(Array(sup.PeriodicImages.count)[1])
+            if ensure_periodic_image_capacity!(sup.PeriodicImages, needed)
+                invalidate_graphs!(state)
+                image_generation = sup.PeriodicImages.cl.generation
+                GPUStepState.set_slot!(state.i, state.ih, I_STOP, STOP_NONE)
+                enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
+                    total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
+            end
+        end
     end
     if froze_particles || cl.periodicity !== nothing || initialize_external_forces
         launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position, SimKernel;
@@ -3782,10 +3792,12 @@ function _advance_output_interval!(
             imgs = ctx.sup.PeriodicImages
             if imgs !== nothing && Array(imgs.invalid)[1] == Int32(2)
                 needed = Int(Array(imgs.count)[1])
-                ensure_periodic_image_capacity!(imgs, needed)
-                image_generation = imgs.cl.generation
-                CUDA.@allowscalar state.i[I_STOP] = STOP_NONE
-                continue
+                if ensure_periodic_image_capacity!(imgs, needed)
+                    invalidate_graphs!(state)
+                    image_generation = imgs.cl.generation
+                    GPUStepState.set_slot!(state.i, state.ih, I_STOP, STOP_NONE)
+                    continue
+                end
             end
             throw(ArgumentError("An active periodic force source became nonfinite or left its grid; inspect particle motion and domain bounds"))
         elseif stop == STOP_OUTPUT || GPUStepState.output_time_reached(cur_time, t_out, clip_to_output)

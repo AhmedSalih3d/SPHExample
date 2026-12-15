@@ -179,13 +179,32 @@ end
                 sizeof(T) + sizeof(SVector{D, T}) + sizeof(T) + sizeof(SVector{D, T}) +
                 2 * (sizeof(Int) - sizeof(Int32)) + 2 * (sizeof(UInt) - sizeof(UInt8)) +
                 sizeof(SVector{D, T}) +
-                (uses_pos_cells(support) ? sizeof(PosCell{D, T}) : 0) -
+                (uses_pos_cells(support) ? sizeof(Int32) : 0) -
                 (vel_rho_active ? sizeof(T) : 0)) - pair_signal_bytes
             full_bytes = GPUMemoryBenchmark.device_buffer_bytes((full, full_support))
             compact_bytes = GPUMemoryBenchmark.device_buffer_bytes((compact, support))
             @test full_bytes - compact_bytes == expected
             @test compact_bytes < 0.75 * full_bytes
             device_support = GPUSupportArrays{D, T}(compact, f.metadata)
+            if uses_pos_cells(device_support)
+                @test compact.CellID isa SPHExampleGPU.GPUCellGrid.CuPosCellIDView{D, T}
+                @test parent(compact.CellID) === device_support.PosCells
+                @test GPUMemoryBenchmark.device_buffer_bytes((compact, support)) -
+                      GPUMemoryBenchmark.device_buffer_bytes((compact, device_support)) ==
+                      n * (sizeof(PosCell{D, T}) + sizeof(SVector{D, position_float_type(f.metadata)}) +
+                           sizeof(SVector{D, T}) + (vel_rho_active ? sizeof(T) + sizeof(T) : 0))
+            else
+                @test compact.CellID isa CuVector{Int32}
+            end
+            cl_aliased = SPHExampleGPU.GPUCellGrid.CellListWorkspace{D, position_float_type(f.metadata)}(n;
+                deterministic = true,
+                multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(compact.CellID))
+            cl_standalone = SPHExampleGPU.GPUCellGrid.CellListWorkspace{D, position_float_type(f.metadata)}(n;
+                deterministic = true)
+            @test Base.mightalias(cl_aliased.MultiCells, compact.CellID)
+            @test GPUMemoryBenchmark.device_buffer_bytes((compact, device_support, cl_standalone)) -
+                  GPUMemoryBenchmark.device_buffer_bytes((compact, device_support, cl_aliased)) ==
+                  max(1, cld(n, 2)) * sizeof(Int32)
             @test device_support.VelRho === nothing && device_support.VelRhoₙ⁺ === nothing
             @test isempty(device_support.ρₙ⁺) == vel_rho_active
             f.metadata.GPUPackVelRho = false

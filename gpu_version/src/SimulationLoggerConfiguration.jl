@@ -128,6 +128,10 @@ module SimulationLoggerConfiguration
         x in seen && return 0
         push!(seen, x)
         if x isa CuArray
+            isempty(x) && return 0
+            ptr = UInt(pointer(x))
+            ptr in seen && return 0
+            push!(seen, ptr)
             return length(x) * sizeof(eltype(x))
         elseif x isa AbstractArray
             p = parent(x)

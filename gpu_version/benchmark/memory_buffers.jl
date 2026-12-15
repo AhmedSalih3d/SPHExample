@@ -28,7 +28,8 @@ end
 function allocation_bytes(geometry::Vector{SPHGeometry{D, T}}, metadata, kernel, constants) where {D, T}
     host = AllocateDataStructures(geometry, metadata)
     gpu = upload_particles(host, metadata)
-    cells = CellListWorkspace{D, position_float_type(metadata)}(length(host))
+    cells = CellListWorkspace{D, position_float_type(metadata)}(length(host);
+        multi_cells = metadata.GPUCompactBuffers ? SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(gpu.CellID) : nothing)
     support = GPUSupportArrays{D, T}(gpu, metadata)
     SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cells, kernel.H⁻¹; support, constants, kernel)
     CUDA.synchronize()
