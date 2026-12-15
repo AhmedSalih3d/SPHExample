@@ -24,10 +24,12 @@ using Statistics: mean
 #                        EXP RMSE = 0.2480 m.
 #   :standard_visco   -> Standard WCSPH violent-flow viscosity + no-slip mDBC
 #                        (ArtificialViscosity(α = 0.01), UpdatedMDBCNoPenetration).
-#                        Adds realistic floor shear drag; EXP RMSE = 0.2117 m.
+#                        Adds realistic floor shear drag; EXP RMSE = 0.2144 m.
+#   :isph             -> Matrix-free GPU ISPH (free_surface = true, Adami wall BC,
+#                        Laminar(ν₀ = 1e-6), ZeroDensityDiffusion, NoMDBC).
 # Override via environment variable SPH_PHYSICS_PRESET.
 # ==============================================================================
-const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "dualsphysics_xml"))
+const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "standard_visco")) #dualsphysics_xml"))
 
 function _wendland_c2_2d(r::Float64, h::Float64)
     q = r / h
@@ -150,7 +152,8 @@ function run_dualsphysics_dambreak_2d(;
     mdbc_mode::AbstractString = get(
         ENV,
         "SPH_MDBC",
-        physics_preset == :standard_visco ? "UpdatedMDBCNoPenetration" : "SimpleMDBC",
+        physics_preset == :standard_visco ? "UpdatedMDBCNoPenetration" :
+        physics_preset == :isph ? "NoMDBC" : "SimpleMDBC",
     ),
     open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true",
     dualsphysics_csv::AbstractString = get(
@@ -303,10 +306,25 @@ function run_dualsphysics_dambreak_2d(;
         LaminarSPS(ν₀ = 1e-6)
     elseif physics_preset == :standard_visco
         ArtificialViscosity(α = 0.01; boundary_factor = 1)
+    elseif physics_preset == :isph
+        ArtificialViscosity(α = 0.02; boundary_factor = 1)
     else
-        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, or :standard_visco)"))
+        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, :standard_visco, or :isph)"))
     end
-    SimDensityDiffusion = FourtakasDensityDiffusion()
+    SimDensityDiffusion = physics_preset == :isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion()
+    SimTimeStepping = physics_preset == :isph ?
+        ISPHTimeStepping(
+            rtol = 1e-3,
+            maxiter = 150,
+            free_surface = true,
+            free_surface_detection = :geometric,
+            density_invariant = false,
+            boundary_pressure_bc = :adami,
+            shifting_strength = 0.2,
+            max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -329,7 +347,7 @@ function run_dualsphysics_dambreak_2d(;
             SimParticles = SimParticles,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
