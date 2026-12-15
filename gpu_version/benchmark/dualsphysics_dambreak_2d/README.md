@@ -37,6 +37,13 @@ Set `SPH_OPEN_PARAVIEW=true` to launch ParaView directly with `Dambreak2DCompari
 
 ## Baseline Results (`SimpleMDBC`, `Float32`, `Dp = 0.01 m`)
 
-- **Runtime**: 21.96 s for 1.50 s physical time (50,223 steps, 54.97 M particle-steps/s, 4.31 MiB live GPU buffers).
-- **Koshizuka & Oka (1996) front position** (14 experimental points before the right wall, measured from `x = 0.005 m`):
-  - `RMSE = 0.2558 m`, `MAE = 0.2402 m`, `Max |err| = 0.3276 m`.
+Compared on the same GPU (`NVIDIA RTX A1000 Laptop GPU`) against DualSPHysics v6.0.36 (`Dambreak2D_Def.xml`, `GaugesSWL_Swl_z003.csv` stored in `reference/DualSPHysics_GaugesSWL_Swl_z003.csv`):
+
+| Metric | `SPHExampleGPU` (`SimpleMDBC`) | DualSPHysics v6.0.36 (`mDBC No-slip`) |
+| --- | --- | --- |
+| Total runtime (1.50 s physical) | **19.61 s** | 116.68 s |
+| Total steps | 50,223 | 53,222 |
+| Live GPU memory | 4.31 MiB | 5.81 MiB |
+| Excluded particles (`z > 3.0 m`) | 0 (open domain) | 1,181 |
+| Front vs Koshizuka & Oka (14 pts) | **RMSE = 0.2558 m**, MAE = 0.2402 m | RMSE = 0.2667 m, MAE = 0.2507 m |
+| `SPHExampleGPU` vs DualSPHysics v6.0 (`t ≤ 0.75 s`, 75 frames) | **RMSE = 0.0106 m** (~1 `Dp`), MAE = 0.0094 m, Max `|diff|` = 0.0209 m | — |
