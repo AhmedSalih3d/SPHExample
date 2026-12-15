@@ -5683,6 +5683,19 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       neighbour support and simulation. Locked regions remain visible and
       can serve as snap references. Removing a layer returns its regions to
       Default. Layer order does not change particle sampling priority.
+    - **Paint Refinement** draws a stationary X-Y rectangle. Choose 2×, 3×
+      or 4× finer spacing per level. Try **2D Dam Break · Local Refinement**
+      first. Nested 2D boxes require clearance for the child buffer and
+      one parent support radius. Remove the innermost box first. In 3D,
+      specify Z bounds for one box. The canvas shows the coarse particles
+      and box outlines. Fine geometry is resampled and cropped with support
+      margins at launch and export, subject to the builder lattice budget.
+      The exported script uses the package's Case Builder refinement helper.
+    - The refinement editor supports nonperiodic, single-GPU, fixed-wall
+      and fluid cases without probes, joints or inlets. Use Wendland C2,
+      No Shifting, cell subdivision 1, timestep diagnostics off and tensile
+      instability control off. Choose NoMDBC or SimpleMDBC with Symplectic
+      or Single Neighbor in 2D. Use UpdatedMDBC and Symplectic in 3D.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original

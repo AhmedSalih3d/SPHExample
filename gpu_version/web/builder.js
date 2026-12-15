@@ -2033,6 +2033,7 @@
       }
     }
 
+    drawZones();
     drawJointAnchors();
     visibleGuides().forEach((g, i) => drawGuide(g,
       state.tool === "select" && state.selection && $("guideReference").selectedIndex === i));
@@ -3461,6 +3462,12 @@
   canvas.addEventListener("mousedown", (ev) => {
     const pos = getCanvasPos(ev);
     const pane = paneAt(pos.x, pos.y);
+    if (zoneTool && ev.button === 0 && !state.spaceDown) {
+      ev.preventDefault();
+      if (pane.kind !== "xy") return showToast("Draw in X-Y.", "info");
+      zoneTool.start = zonePoint(ev);
+      return;
+    }
     if (jointPick && ev.button === 0 && !state.spaceDown) {
       ev.preventDefault();
       if (pane.kind !== "xy") return showToast("Pick an anchor in X-Y.", "info");
@@ -3776,6 +3783,11 @@
 
   window.addEventListener("mousemove", (ev) => {
     const pos = getCanvasPos(ev);
+    if (zoneTool?.start) {
+      zoneTool.end = zonePoint(ev);
+      renderCanvas();
+      return;
+    }
     if (gizmo?.active) {
       gizmo.move(pos, ev.shiftKey);
       return;
@@ -3976,6 +3988,7 @@
     renderCanvas();
   });
   window.addEventListener("mouseup", (ev) => {
+    if (zoneTool?.start && ev.button === 0) return finishZone(ev);
     if (gizmo?.active) {
       if (ev.button === 0) gizmo.finish(true);
       return;
@@ -4240,6 +4253,7 @@
   }
 
   window.addEventListener("keydown", (ev) => {
+    if (zoneTool && ev.key === "Escape") { renderZones(); renderCanvas(); return; }
     if (portAction && ev.key === "Escape") {
       setPortAction(null);
       return;
@@ -4589,6 +4603,7 @@
   }
 
   function setTool(tool) {
+    zoneTool = null;
     state.box = null;
     state.tool = tool;
     state.draft = null;
@@ -4896,8 +4911,92 @@
     }
   }
 
+  let zoneTool = null;
+
+  function zonePoint(ev) {
+    const pos = getCanvasPos(ev), w = screenToWorld(pos.x,pos.y);
+    const pt = measurePoint(w.x,w.y,ev.altKey,"both");
+    return [pt.x,pt.y];
+  }
+
+  function drawZones() {
+    const draw = (kind, a, b, label) => {
+      const p = worldToScreen(...a), q = worldToScreen(...b);
+      const dx = q.x-p.x, dy = q.y-p.y;
+      ctx.save();
+      ctx.translate(p.x,p.y);
+      ctx.lineWidth = 2;
+      if (kind === "refinement") {
+        ctx.fillStyle = "rgba(45,212,191,0.16)";
+        ctx.strokeStyle = "#2dd4bf";
+        ctx.fillRect(0,0,dx,dy);
+        ctx.strokeRect(0,0,dx,dy);
+      }
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(label,4,-6);
+      ctx.restore();
+    };
+    (state.spec.refinement || []).forEach((z,i) => draw("refinement",z.lower,z.upper,"L"+(i+1)+" ×"+z.ratio));
+    if (zoneTool?.end) draw(zoneTool.kind,zoneTool.start,zoneTool.end,"");
+  }
+
+  function finishZone(ev) {
+    const {kind,start:a} = zoneTool, b = zonePoint(ev), sp = state.spec;
+    zoneTool = null;
+    const status = $("zoneStatus");
+    function fail(msg) { status.textContent = msg; renderCanvas(); }
+    const value = id => $(id).valueAsNumber;
+    let zone;
+    if (kind === "refinement") {
+      const lower = a.map((v,i)=>Math.min(v,b[i])), upper = a.map((v,i)=>Math.max(v,b[i]));
+      if (sp.dimensions === 3) { lower.push(value("zoneLo")); upper.push(value("zoneHi")); }
+      if (!lower.every((v,i) => v < upper[i])) return fail("Draw a box with positive width, height and depth.");
+      const parent = sp.refinement?.at(-1);
+      if (parent && (sp.dimensions === 3 || !lower.every((v,i) => v > parent.lower[i] && upper[i] < parent.upper[i])))
+        return fail("Use one 3D box or nest each 2D box inside its parent.");
+      zone = { lower, upper, ratio:Number($("zoneRatio").value) };
+    }
+    sceneChange(() => (sp[kind] ??= []).push(zone));
+  }
+
+  function renderZones() {
+    const sp = state.spec, panel = $("zoneRows"), status = $("zoneStatus");
+    zoneTool = null;
+    panel.replaceChildren();
+    $("zoneZ").classList.toggle("hidden", sp.dimensions !== 3);
+    status.textContent = "";
+    const problem = sp.probes?.length || sp.shapes.some(s => !["Fixed","Fluid"].includes(s.type));
+    if (problem) status.textContent = "Refinement requires only fixed walls and fluid, without probes. Try the Local Refinement starter.";
+    $("paintZone").disabled = !!problem;
+    for (const [id,kind] of [["paintZone","refinement"]]) {
+      $(id).onclick = () => {
+        setTool("select");
+        zoneTool = {kind};
+        status.textContent = "Drag in X-Y to draw. Press Esc to cancel.";
+      };
+      let dx = sp.dx;
+      (sp[kind] || []).forEach((z,i) => {
+        const refine = kind === "refinement";
+        if (refine) dx /= z.ratio;
+        const row = sceneRow(panel, "L"+(i+1)+" · Δx "+Number(dx.toPrecision(4))+" m");
+        row.title = JSON.stringify(z);
+        const edit = sceneButton(row,"Edit", () => {
+          if (refine) {
+            const ratio = Number($("zoneRatio").value);
+            sceneChange(() => z.ratio = ratio);
+          }
+        });
+        edit.textContent = "Set Ratio";
+        edit.title = "Apply the values above to this zone";
+        sceneButton(row,"Remove",()=>sceneChange(()=>sp[kind].splice(i,1))).disabled = refine && i < sp[kind].length-1;
+      });
+    }
+  }
+
   function renderWorkspace() {
     renderLayers();
+    renderZones();
   }
 
   let jointPick = false;
@@ -5078,7 +5177,7 @@
   function showSettingsTab(name) {
     if (name !== "properties") previousSettingsTab = name;
     const leavingJoints = settingsTab === "joints";
-    if (settingsTab === "scene") {   }
+    if (settingsTab === "scene") {  zoneTool = null; }
     if (name === "scene") renderWorkspace();
     settingsTab = name;
     jointPick = false;

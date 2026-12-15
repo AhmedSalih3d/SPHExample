@@ -366,6 +366,20 @@
             <div id="layerRows"></div>
             <div id="regionLayers"></div>
           </section>
+          <section class="panel-section">
+            <h3>Local Resolution</h3>
+            <div class="grid-2">
+              <label class="mini-field">Refinement Ratio<select id="zoneRatio"><option>2</option><option>3</option><option>4</option></select></label>
+              <button class="btn-mini" id="paintZone">Paint Refinement</button>
+            </div>
+            <div id="zoneZ" class="grid-2">
+              <label class="mini-field">Z Min (m)<input id="zoneLo" type="number" step="any" value="0"></label>
+              <label class="mini-field">Z Max (m)<input id="zoneHi" type="number" step="any" value="0.4"></label>
+            </div>
+            <small>Drag an X-Y box. Nest finer boxes inside the previous level in 2D. Particle preview shows coarse spacing.</small>
+            <div id="zoneStatus" role="status"></div>
+            <div id="zoneRows"></div>
+          </section>
         </div>
         <div id="tab-joints" class="tab-pane">
           <section class="panel-section">

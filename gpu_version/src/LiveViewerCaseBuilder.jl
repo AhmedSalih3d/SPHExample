@@ -2427,6 +2427,10 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        boundary_mode,")
     println(io, "        StoreLog,")
     println(io, "    }(")
+    if _builder_refinement(spec) !== nothing
+        builder = "SPHExampleGPU.LiveViewerModule.CaseBuilder"
+        println(io, "        VariableResolution = $builder._builder_refinement($builder.parse_json($(repr(_encode_json(spec))))),")
+    end
     println(io, "        SimulationName = $(repr(sim_name)),")
     println(io, "        SaveLocation = $(save_expr),")
     println(io, "        SimulationTime = duration,")
@@ -2911,14 +2915,62 @@ function builder_run_status()
     end
 end
 
-function _build_simulation_objects(spec::AbstractDict)
+function _builder_refinement(spec)
+    boxes = get(spec, "refinement", [])
+    isempty(boxes) && return nothing
+    root = _sph_root()
+    dims = _get_int(spec, "dimensions", 2)
+    all(s -> s["type"] in ("Fluid","Fixed"), spec["shapes"]) &&
+        isempty(get(spec,"probes",[])) && isempty(get(spec,"joints",[])) ||
+        throw(ArgumentError("Stationary refinement needs only Fluid and Fixed regions and no measurement probes or joints."))
+    inlet = get(spec, "inlet", nothing)
+    _builder_periodicity(spec,dims) === nothing && _builder_dual_gpu(spec) === nothing &&
+        (inlet === nothing || get(inlet, "mode", "off") in ("off","none")) ||
+        throw(ArgumentError("Refinement requires a nonperiodic, single-GPU case without inlets."))
+    gpu = get(spec, "gpu", Dict())
+    _get_int(gpu, "cellSubdivision", 1) == 1 && _get_int(gpu, "timestepDiagnosticsEvery", 0) == 0 &&
+        !_get_bool(gpu, "tensileInstabilityControl", false) ||
+        throw(ArgumentError("Refinement needs cell subdivision 1, timestep diagnostics off and tensile instability control off."))
+    boundary = get(spec,"boundaryMode","NoMDBC")
+    scheme = _resolve_time_stepping_name(spec)
+    if dims == 3
+        length(boxes) == 1 && boundary == "UpdatedMDBC" && scheme == "SymplecticTimeStepping" ||
+            throw(ArgumentError("3D refinement requires one box, UpdatedMDBC and Symplectic time stepping."))
+    else
+        boundary in ("NoMDBC","SimpleMDBC") && scheme in ("SymplecticTimeStepping","SingleNeighborTimeStepping") ||
+            throw(ArgumentError("2D refinement requires NoMDBC or SimpleMDBC and Symplectic or Single Neighbor stepping."))
+    end
+    get(spec,"shiftingMode","NoShifting") == "NoShifting" && get(get(spec,"kernel",Dict()),"type","WendlandC2") == "WendlandC2" ||
+        throw(ArgumentError("Select No Shifting and Wendland C2 for stationary refinement."))
+    fine = deepcopy(spec)
+    delete!(fine, "refinement")
+    levels = Any[]
+    for zone in boxes
+        box = root.VariableResolutionBox(zone["lower"], zone["upper"]; ratio = zone["ratio"])
+        length(box.lower) == dims || throw(ArgumentError("Refinement dimension mismatch."))
+        fine["dx"] /= box.ratio
+        kernel = get(fine, "kernel", Dict())
+        get(kernel,"hMode","") == "explicit" && get(kernel,"h",nothing) !== nothing && (kernel["h"] /= box.ratio)
+        built = _build_simulation_objects(fine; patch = box)
+        isempty(built.sim_geometries) && throw(ArgumentError("Draw the refinement box over fluid or a fixed wall."))
+        push!(levels, (box, built.sim_geometries, built.sim_kernel))
+    end
+    child = nothing
+    for (box, geometry, kernel) in reverse(levels)
+        child = root.VariableResolutionConfig(box; fine_geometry = geometry, fine_kernel = kernel, child)
+    end
+    return child
+end
+
+function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     root = _sph_root()
     sim_dual_gpu = _builder_dual_gpu(spec)
     PG = root.ParticleGenerator
     SG = root.SimulationGeometry
     SM = root.SimulationMetaDataConfiguration
 
-    res = _sample_spec_regions(spec; enforce_preview_budget = false)
+    res = _sample_spec_regions(spec; enforce_preview_budget = patch !== nothing)
+    res.preview_skipped && throw(ArgumentError("Fine lattice exceeds builder sampling budget. Increase spacing or reduce the ratio."))
     (; dims, dx, shapes_specs, geoms, sampled) = res
     isempty(sampled) && throw(ArgumentError("Cannot launch simulation with zero shapes."))
 
@@ -2983,6 +3035,10 @@ function _build_simulation_objects(spec::AbstractDict)
     prescribed_motions = Any[]
     for (idx, reg) in enumerate(sampled)
         pts = reg.positions
+        if patch !== nothing
+            margin = patch.buffer_h * sim_kernel.h + (reg.type == SG.Fluid ? 0 : sim_kernel.H)
+            pts = filter(p -> all(patch.lower .- margin .<= p) && all(p .<= patch.upper .+ margin), pts)
+        end
         isempty(pts) && continue
         sd = shapes_specs[idx]
         gm = _get_int(sd, "groupMarker", idx)
@@ -3091,6 +3147,7 @@ function _build_simulation_objects(spec::AbstractDict)
         SimulationTime = sim_time,
         OutputTimes = out_times,
         OutputVariables = out_vars,
+        VariableResolution = _builder_refinement(spec),
         Periodicity = _builder_periodicity(spec, dims, sim_kernel),
         TimeSteppingMode = sim_ts,
         GPUCellSubdivision = max(1, _get_int(gpu_cfg, "cellSubdivision", 1)),
@@ -4040,6 +4097,13 @@ function builder_templates()
         "velocity" => 1.5, "nozzles" => 2, "elevation" => 45.0, "phase" => 0.0)
     push!(templates, Dict("id" => "spinning_spray_3d", "title" => "3D Inlet · Spinning spray",
         "description" => "Two rotating nozzles above a shallow pool.", "spec" => spray))
+    refined = deepcopy(only(t["spec"] for t in templates if t["id"] == "dam_break_2d"))
+    refined["simulationName"] = "RefinedDamBreak2D"
+    empty!(refined["probes"])
+    refined["boundaryMode"] = "NoMDBC"
+    refined["refinement"] = Any[Dict("lower"=>[0.15,0.05], "upper"=>[0.52,0.45], "ratio"=>2)]
+    push!(templates, Dict("id"=>"refined_dam_break_2d", "title"=>"2D Dam Break · Local Refinement",
+        "description"=>"Open Scene to edit the 2× refinement box. No measurement probes.", "spec"=>refined))
     tank = deepcopy(only(t["spec"] for t in templates if t["id"] == "wave_tank_2d"))
     tank["simulationName"] = "RegularWavePaddle2D"
     tank["simulationTime"] = 8.0

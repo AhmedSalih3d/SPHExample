@@ -1075,6 +1075,7 @@ input[type="range"] {
 #tab-scene :is(input, select) { min-width: 0; }
 .scene-row { display: flex; gap: 6px; align-items: center; margin: 5px 0; }
 .scene-row > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scene-row select { max-width: 38%; }
 
 .tab-btn {
   background: transparent;

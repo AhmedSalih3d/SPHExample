@@ -1264,6 +1264,30 @@ end
 
 @testset "Scene preview" begin
     templates = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+    @test CB._builder_refinement(templates["refined_dam_break_2d"]).region.ratio == 2
+    sp = templates["dam_break_2d"]
+    empty!(sp["probes"])
+    sp["boundaryMode"] = "NoMDBC"
+    sp["shiftingMode"] = "NoShifting"
+    sp["timeStepping"] = "SymplecticTimeStepping"
+    sp["gpu"]["tensileInstabilityControl"] = false
+    sp["gpu"]["cellSubdivision"] = 1
+    sp["refinement"] = [Dict("lower"=>[0.15,0.05],"upper"=>[0.52,0.45],"ratio"=>2)]
+    built = CB._build_simulation_objects(sp)
+    @test built.sim_meta.VariableResolution.region.ratio == 2
+    script = CB.generate_case_script(sp)
+    @test occursin("VariableResolution = SPHExampleGPU",script)
+    @test !occursin("Expr(:error",string(Meta.parseall(script)))
+    if CUDA.functional()
+        mktempdir() do folder
+            sp["saveLocation"] = folder
+            sp["simulationTime"] = 0.002
+            sp["outputTimes"] = 0.001
+            @test !CB._run_one_case(nothing, CB._build_simulation_objects(sp))
+        end
+    end
+    push!(sp["probes"],Dict("name"=>"gauge"))
+    @test_throws ArgumentError CB._builder_refinement(sp)
     d = CB.discretize_builder_case(wave)
     @test length(d["particles"]["owner"]) == d["previewCount"]
     @test length(d["ghosts"]["owner"]) == length(d["ghosts"]["px"])
