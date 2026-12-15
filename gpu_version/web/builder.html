@@ -165,9 +165,9 @@
               <button id="btnQuickTank3D" class="btn-mini btn-accent-mini" title="Create 3D open tank (Floor + 4 Walls)">+ 3D Tank</button>
               <button id="btnQuickWater3D" class="btn-mini" title="Create 3D hydrostatic water box">+ Water Box</button>
               <button id="btnQuickCyl3D" class="btn-mini" title="Create 3D vertical cylinder">+ Cylinder</button>
-              <button id="btnImportStl" class="btn-mini btn-accent-mini" title="Load a *.STL 3D mesh file and discretize it">+ Import .STL</button>
             </div>
           </div>
+          <button id="btnImportStl" class="btn-mini btn-accent-mini" title="Import an STL mesh and switch to 3D">+ Import .STL</button>
           <input id="inpStlFile" type="file" accept=".stl,.STL" style="display:none;" />
 
           <div id="toolHint" class="tool-hint">
@@ -195,6 +195,14 @@
             <label class="check-row">
               <input id="chkAutoDiscretize" type="checkbox" checked />
               <span>Auto-discretize on edits (250ms)</span>
+            </label>
+            <label class="ctrl-row">
+              <span>STL mesh</span>
+              <select id="stlDisplay">
+                <option value="surface">Shaded surface</option>
+                <option value="wire">Wireframe</option>
+                <option value="off">Hidden</option>
+              </select>
             </label>
             <label class="ctrl-row">
               <span>Color particles</span>
@@ -913,6 +921,7 @@
   <script src="/builder_gizmo.js"></script>
   <script type="module" src="/render_gpu.js"></script>
   <script src="/builder_probes.js"></script>
+  <script src="/builder_stl.js"></script>
   <script src="/builder.js"></script>
 </body>
 </html>

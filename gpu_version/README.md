@@ -5578,6 +5578,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     builder keeps the tab open so you can open the viewer separately.
     A standalone Julia simulation or saved particle file does not supply
     an editable builder setup. Referenced STL files must remain available.
+  - Choose **+ Import .STL** or load **3D Dam Break with STL Boat Hull** to
+    inspect the mesh before discretization. Import switches a 2D case to 3D.
+    Under **STL mesh**, choose **Shaded surface**, **Wireframe** or **Hidden**.
+    The preview follows the mesh scale, rotation and translation in plan,
+    elevation and orbit views. Hiding it leaves simulation geometry unchanged.
   - Choose **Select (V)** and click a region or probe in plan, elevation or
     3D orbit view to open **Properties**. Drag in orbit view to rotate the
     camera. Use the region or probe list to select obscured objects.

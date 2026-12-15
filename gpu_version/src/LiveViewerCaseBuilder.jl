@@ -3675,8 +3675,13 @@ function _handle_upload_stl(payload::AbstractDict)
     end
     lo = mesh.nodes[1].lower
     hi = mesh.nodes[1].upper
+    # Send the loader's accepted triangles once, without embedding vertex data in the case spec.
+    vertices = Float32.(reinterpret(Float64, mesh.faces))
+    all(isfinite, vertices) || throw(ArgumentError("STL coordinates exceed the preview range"))
+    triangles = Base64.base64encode(reinterpret(UInt8, htol.(reinterpret(UInt32, vertices))))
     return Dict{String, Any}(
         "path" => stl_path,
+        "trianglesF32LE" => triangles,
         "filename" => isempty(filename) ? basename(stl_path) : basename(filename),
         "triangleCount" => length(mesh.faces),
         "bounds" => Dict{String, Any}(

@@ -807,6 +807,10 @@ endsolid unit_box
             @test occursin("200 OK", r_up.status)
             up_obj = CB.parse_json(r_up.body)
             @test up_obj["triangleCount"] == 12
+            preview = reinterpret(Float32, Base64.base64decode(up_obj["trianglesF32LE"]))
+            @test length(preview) == 12 * 9
+            @test extrema(preview) == (0f0, 0.2f0)
+            @test all(isfinite, preview)
             @test up_obj["closed"] === true
             @test isfile(up_obj["path"])
 
@@ -828,6 +832,7 @@ endsolid unit_box
             @test occursin("200 OK", r_up2.status)
             up_obj2 = CB.parse_json(r_up2.body)
             @test up_obj2["triangleCount"] == 12
+            @test length(Base64.base64decode(up_obj2["trianglesF32LE"])) == 12 * 36
             @test up_obj2["closed"] === false
             @test !isempty(up_obj2["warning"])
             @test isfile(up_obj2["path"])
@@ -853,6 +858,9 @@ endsolid unit_box
             @test occursin("200 OK", r_up3.status)
             up_obj3 = CB.parse_json(r_up3.body)
             @test up_obj3["triangleCount"] == 12
+            @test length(Base64.base64decode(up_obj3["trianglesF32LE"])) == 12 * 36
+            from_path = CB._handle_upload_stl(Dict("path" => up_obj3["path"]))
+            @test from_path["trianglesF32LE"] == up_obj3["trianglesF32LE"]
             @test up_obj3["closed"] === true
         finally
             isfile(stl_path) && rm(stl_path; force = true)

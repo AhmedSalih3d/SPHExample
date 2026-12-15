@@ -17,8 +17,21 @@ function control(id) {
 const context = {
   structuredClone, window: { addEventListener: listen },
   document: { getElementById: control, addEventListener() {}, querySelectorAll: () => [] },
-  BuilderSTL: { geometry: () => null },
+  atob,
 };
+vm.runInNewContext(read("builder_stl.js") + "\nglobalThis.BuilderSTL = BuilderSTL;", context);
+const preview = context.BuilderSTL;
+const triangle = Buffer.alloc(36);
+triangle.writeFloatLE(1, 12);
+triangle.writeFloatLE(1, 28);
+const shape = { kind: "stl", path: "triangle.stl", scale: 2, tx: 3 };
+preview.store({ path: shape.path, triangleCount: 1, trianglesF32LE: triangle.toString("base64") });
+assert.ok(preview.contains(shape, 3.5, 0.5));
+assert.ok(!preview.contains(shape, 4.5, 1.5)); // Inside bounds, outside the facet.
+shape.rx = 90;
+assert.ok(preview.contains(shape, 3.5, 0.5, 0, 2));
+assert.ok(!preview.contains(shape, 3.5, 0.5));
+assert.equal(preview.geometry(shape).max[2], 2);
 vm.runInNewContext(read("builder_gizmo.js"), context);
 vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMContentLoaded", initUI);', `
   renderCanvas = refreshAfterGeometryEdit = syncAllUIFromSpec = scheduleDiscretize = () => {};

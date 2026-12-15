@@ -513,6 +513,14 @@
     };
 
     for (const s of state.spec.shapes) {
+      if (s.kind === "stl") {
+        const bounds = shapeAxisBounds(s);
+        expand(bounds.minX, bounds.minY);
+        expand(bounds.maxX, bounds.maxY);
+        expandZ(bounds.zMin);
+        expandZ(bounds.zMax);
+        continue;
+      }
       const rings = shapePreviewRings(s);
       for (const ring of rings) {
         for (const pt of ring) expand(pt[0], pt[1]);
@@ -568,15 +576,40 @@
   // ---------------------------------------------------------------------------
   // 2D Geometry & Mitred Polyline Wall Preview Helpers
   // ---------------------------------------------------------------------------
+  const pendingMeshes = new Map();
+  async function loadMeshPreview(s) {
+    const path = s.path;
+    if (!path || BuilderSTL.has(path)) return;
+    if (!pendingMeshes.has(path)) {
+      pendingMeshes.set(path, fetch("/api/builder/upload_stl", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      }).then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw Error(data.error || "Could not read STL");
+        BuilderSTL.store(data, path);
+        return data;
+      }).finally(() => pendingMeshes.delete(path)));
+    }
+    try {
+      const data = await pendingMeshes.get(path);
+      if (!state.spec.shapes.includes(s) || s.path !== path) return;
+      s.stlBounds = data.bounds;
+      s.triangleCount = data.triangleCount;
+      renderInspector();
+      fitToGeometry();
+    } catch (err) {
+      if (s.path === path && state.spec.shapes.includes(s)) showToast(escapeHtml(err.message), "error");
+    }
+  }
+
+  function drawMeshes(project) {
+    BuilderSTL.draw(ctx, state.spec.shapes, project, $("stlDisplay").value, state.selection?.id);
+  }
+
   function shapePreviewRings(s) {
     if (s.kind === "stl") {
-      const b = s.stlBounds || { min: [0, 0, 0], max: [0.2, 0.2, 0.2] };
-      const sc = Number(s.scale) || 1.0;
-      const tx = Number(s.tx) || 0.0;
-      const ty = Number(s.ty) || 0.0;
-      const x0 = b.min[0] * sc + tx, x1 = b.max[0] * sc + tx;
-      const y0 = b.min[1] * sc + ty, y1 = b.max[1] * sc + ty;
-      return [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]];
+      return [];
     }
     if (s.kind === "rectangle") {
       const x = Number(s.x) || 0;
@@ -746,6 +779,7 @@
   }
 
   function pointInShape(wx, wy, s) {
+    if (s.kind === "stl") return $("stlDisplay").value !== "off" && BuilderSTL.contains(s, wx, wy);
     const rings = shapePreviewRings(s);
     if (!rings.length) return false;
     const inOuter = pointInRing(wx, wy, rings[0]);
@@ -1765,6 +1799,8 @@
       drawAllParticles();
     }
 
+    drawMeshes((x, y, z) => ({ ...worldToScreen(x, y), depth: -z }));
+
     // 4. mDBC Ghost Points & Normal Vectors
     if (state.showGhosts && state.discretization && state.discretization.ghosts) {
       drawGhostNormals(state.discretization.ghosts);
@@ -2396,6 +2432,11 @@
       }
     }
     if (s.kind === "stl") {
+      const mesh = BuilderSTL.geometry(s);
+      if (mesh) return {
+        minX: mesh.min[0], maxX: mesh.max[0], minY: mesh.min[1], maxY: mesh.max[1],
+        zMin: mesh.min[2], zMax: mesh.max[2],
+      };
       const b = s.stlBounds || { min: [0, 0, 0], max: [0.2, 0.2, 0.2] };
       const sc = Number(s.scale) || 1.0;
       const tx = Number(s.tx) || 0.0;
@@ -2425,7 +2466,7 @@
   function hitTestElevHandle(pane, axisH, sx, sy) {
     if (!state.selection || state.selection.kind !== "shape") return null;
     const s = state.spec.shapes.find((sh) => sh.id === state.selection.id);
-    if (!s) return null;
+    if (!s || s.kind === "stl") return null;
     const r = elevShapeRect(pane, axisH, s);
     const midX = r.x + r.w * 0.5;
     const handles = [
@@ -2453,6 +2494,11 @@
   function hitTestElevShape(pane, axisH, sx, sy) {
     for (let i = state.spec.shapes.length - 1; i >= 0; i--) {
       const s = state.spec.shapes[i];
+      if (s.kind === "stl") {
+        const pos = elevScreenToWorld(pane, axisH, sx, sy);
+        if ($("stlDisplay").value !== "off" && BuilderSTL.contains(s, pos.h, pos.z, axisH === "x" ? 0 : 1, 2)) return s;
+        continue;
+      }
       const r = elevShapeRect(pane, axisH, s);
       if (sx >= r.x - 4 && sx <= r.x + r.w + 4 && sy >= r.y - 4 && sy <= r.y + r.h + 4) {
         return s;
@@ -2560,6 +2606,7 @@
     // Shape Z-boxes
     if (state.showOutlines || state.highlightShapes) {
       for (const s of state.spec.shapes) {
+        if (s.kind === "stl") continue;
         const r = elevShapeRect(pane, axisH, s);
         const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
         const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
@@ -2592,6 +2639,11 @@
         }
       }
     }
+
+    drawMeshes((x, y, z) => ({
+      ...elevWorldToScreen(pane, axisH, axisH === "x" ? x : y, z),
+      depth: axisH === "x" ? y : -x,
+    }));
 
     // Probes
     if (state.showProbes) {
@@ -2946,6 +2998,8 @@
       draw3DShapes();
       draw3DParticles();
     }
+
+    drawMeshes((x, y, z) => project3D(pane, basis, x, y, z));
 
     // 5. 3D Probes
     if (state.showProbes) {
@@ -3462,8 +3516,12 @@
         Object.assign(ed.shape, deepClone(ed.origShape));
         if (ed.axisH === "x") translateShape(ed.shape, dh, 0);
         else translateShape(ed.shape, 0, dh);
-        ed.shape.zMin = roundCoord((Number(ed.origShape.zMin) || 0) + dz);
-        ed.shape.zMax = roundCoord((Number(ed.origShape.zMax) || 0.4) + dz);
+        if (ed.shape.kind === "stl") {
+          ed.shape.tz = roundCoord((Number(ed.origShape.tz) || 0) + dz);
+        } else {
+          ed.shape.zMin = roundCoord((Number(ed.origShape.zMin) || 0) + dz);
+          ed.shape.zMax = roundCoord((Number(ed.origShape.zMax) || 0.4) + dz);
+        }
         if (ed.shape.type === "Fluid" && ed.shape.hydrostatic && ed.shape.waterLevel != null) {
           ed.shape.waterLevel = ed.shape.zMax;
         }
@@ -4727,7 +4785,12 @@
     const parseOptNum = (v) => (v === "" || v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
     const ensureMot = () => { if (!s.motion) s.motion = { mode: "linear", velocity: 0.5, startTime: 0, duration: Number(state.spec.simulationTime) || 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true }; return s.motion; };
     const ensureMotArr = (key, def) => { const m = ensureMot(); if (!Array.isArray(m[key])) m[key] = def.slice(); return m[key]; };
-    bind("shStlPath", (e) => { s.path = e.value.trim(); });
+    bind("shStlPath", (e) => {
+      s.path = e.value.trim();
+      delete s.stlBounds;
+      delete s.triangleCount;
+      loadMeshPreview(s);
+    }, true);
     bind("shStlScale", (e) => { s.scale = Math.max(1e-6, Number(e.value) || 1.0); });
     bind("shStlClosed", (e) => { s.checkClosed = e.checked; });
     bind("shStlTx", (e) => { s.tx = Number(e.value) || 0; });
@@ -5026,6 +5089,7 @@
 
   function syncAllUIFromSpec() {
     const sp = state.spec;
+    for (const s of sp.shapes) if (s.kind === "stl") loadMeshPreview(s);
     $("inpSimName").value = sp.simulationName || "CustomCase";
     $("selDimensions").value = String(sp.dimensions || 2);
     $("selFloatType").value = sp.floatType || "Float32";
@@ -6333,6 +6397,7 @@
       renderCanvas();
     });
     $("chkShowOutlines").addEventListener("change", (e) => { state.showOutlines = e.target.checked; renderCanvas(); });
+    $("stlDisplay").addEventListener("change", renderCanvas);
     $("chkShowParticles").addEventListener("change", (e) => { state.showParticles = e.target.checked; renderCanvas(); });
     $("chkShowGhosts").addEventListener("change", (e) => { state.showGhosts = e.target.checked; renderCanvas(); });
     $("chkShowProbes").addEventListener("change", (e) => { state.showProbes = e.target.checked; renderCanvas(); });
@@ -6528,12 +6593,11 @@
           }
           if (!resp.ok) throw new Error(data.error || "STL upload failed");
 
+          BuilderSTL.store(data);
           pushUndo();
-          if (state.spec.dimensions !== 3) {
-            state.spec.dimensions = 3;
-            if ($("selDims")) $("selDims").value = "3";
-            updateDimensionUI();
-          }
+          state.spec.dimensions = 3;
+          if (state.viewMode === "xy") state.viewMode = "split";
+          if ($("stlDisplay").value === "off") $("stlDisplay").value = "surface";
 
           const targetId = state.stlReplaceTargetId;
           state.stlReplaceTargetId = null;
@@ -6565,6 +6629,7 @@
             else state.spec.shapes.push(s);
             state.selection = { kind: "shape", id: s.id };
           }
+          syncAllUIFromSpec();
           if (data.warning) {
             showToast(`STL loaded (${data.triangleCount} tris) with warning: ${data.warning}`, "warn", 5000);
           } else {
