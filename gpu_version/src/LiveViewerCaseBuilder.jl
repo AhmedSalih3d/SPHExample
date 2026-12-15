@@ -706,6 +706,23 @@ function _build_kernel(root, spec::AbstractDict, dims::Int, ::Type{T}, dx::Float
     end
 end
 
+function _resolve_viscosity_nu0(vd::AbstractDict)
+    mode = lowercase(_get_str(vd, "nu0Mode", "nu0"))
+    if mode == "reynolds"
+        re = _get_f64(vd, "reynolds", 100.0)
+        u_ref = _get_f64(vd, "characteristicVelocity", 1.0)
+        l_ref = _get_f64(vd, "characteristicLength", 1.0)
+        re > 0 || throw(ArgumentError("Reynolds number must be positive (got $re)"))
+        u_ref > 0 || throw(ArgumentError("Characteristic velocity U must be positive (got $u_ref)"))
+        l_ref > 0 || throw(ArgumentError("Characteristic length L must be positive (got $l_ref)"))
+        return (u_ref * l_ref) / re
+    elseif mode == "nu0"
+        return _get_f64(vd, "nu0", 1e-6)
+    else
+        throw(ArgumentError("Unsupported viscosity nu0Mode '$mode' (expected \"nu0\" or \"reynolds\")"))
+    end
+end
+
 function _build_viscosity(root, spec::AbstractDict)
     SV = root.SPHViscosityModels
     vd = get(spec, "viscosity", Dict{String, Any}())
@@ -716,10 +733,10 @@ function _build_viscosity(root, spec::AbstractDict)
         bf = _get_f64(vd, "boundaryFactor", 1.0)
         return SV.ArtificialViscosity(α = alpha, boundary_factor = bf)
     elseif vtype == "Laminar"
-        return SV.Laminar(ν₀ = _get_f64(vd, "nu0", 1e-6))
+        return SV.Laminar(ν₀ = _resolve_viscosity_nu0(vd))
     elseif vtype == "LaminarSPS"
         return SV.LaminarSPS(
-            ν₀ = _get_f64(vd, "nu0", 1e-6),
+            ν₀ = _resolve_viscosity_nu0(vd),
             SmagorinskyConstant = _get_f64(vd, "smagorinsky", 0.12),
             BlinConstant = _get_f64(vd, "blin", 0.0066),
         )
@@ -1963,14 +1980,23 @@ function generate_case_script(spec::AbstractDict)::String
     vd = get(spec, "viscosity", Dict{String, Any}())
     vd isa AbstractDict || (vd = Dict{String, Any}())
     vtype = _get_str(vd, "type", "ArtificialViscosity")
+    nu0_mode = lowercase(_get_str(vd, "nu0Mode", "nu0"))
+    nu0_expr = if nu0_mode == "reynolds"
+        re = _get_f64(vd, "reynolds", 100.0)
+        u_ref = _get_f64(vd, "characteristicVelocity", 1.0)
+        l_ref = _get_f64(vd, "characteristicLength", 1.0)
+        "($(_fmt_num(u_ref)) * $(_fmt_num(l_ref))) / $(_fmt_num(re))"
+    else
+        _fmt_num(_get_f64(vd, "nu0", 1e-6))
+    end
     visc_expr = if vtype == "ArtificialViscosity"
         bf = _get_f64(vd, "boundaryFactor", 1.0)
         bf_kw = abs(bf - 1.0) > 1e-12 ? "; boundary_factor = $(_fmt_num(bf))" : ""
         "ArtificialViscosity(α = $(_fmt_num(_get_f64(vd, "alpha", 0.02)))$bf_kw)"
     elseif vtype == "Laminar"
-        "Laminar(ν₀ = $(_fmt_num(_get_f64(vd, "nu0", 1e-6))))"
+        "Laminar(ν₀ = $nu0_expr)"
     elseif vtype == "LaminarSPS"
-        "LaminarSPS(ν₀ = $(_fmt_num(_get_f64(vd, "nu0", 1e-6))); SmagorinskyConstant = $(_fmt_num(_get_f64(vd, "smagorinsky", 0.12))), BlinConstant = $(_fmt_num(_get_f64(vd, "blin", 0.0066))))"
+        "LaminarSPS(ν₀ = $nu0_expr; SmagorinskyConstant = $(_fmt_num(_get_f64(vd, "smagorinsky", 0.12))), BlinConstant = $(_fmt_num(_get_f64(vd, "blin", 0.0066))))"
     else
         "ZeroViscosity()"
     end
@@ -2945,7 +2971,8 @@ function _check_sweep_values(key, path, current, values)
                      "pcg_check_every", "pcgCheckEvery", "cellSubdivision", "xCellSubdivision", "timestepDiagnosticsEvery")
             all(isinteger, values) || throw(ArgumentError("Enter whole numbers for $key"))
         end
-        if field in ("dx", "CFL", "c0", "rho0", "simulationTime", "outputTimes", "cellSubdivision", "xCellSubdivision", "h", "hFactor")
+        if field in ("dx", "CFL", "c0", "rho0", "simulationTime", "outputTimes", "cellSubdivision", "xCellSubdivision", "h", "hFactor",
+                     "reynolds", "characteristicVelocity", "characteristicLength")
             all(>(0), values) || throw(ArgumentError("Enter positive values for $key"))
         elseif field in ("alpha", "nu0", "g", "deltaPhi", "iterations", "timestepDiagnosticsEvery")
             all(>=(0), values) || throw(ArgumentError("Enter nonnegative values for $key"))
@@ -2963,14 +2990,19 @@ function _sweep_axis(spec, sweep)
     values isa AbstractVector && length(values) >= 2 || throw(ArgumentError("Enter at least two values"))
     key isa AbstractString && !isempty(key) || throw(ArgumentError("Select a sweep parameter"))
     # Keep accepting the short names from existing browser clients.
-    full_key = key in ("alpha", "nu0") ? "viscosity.$key" :
+    full_key = key in ("alpha", "nu0", "reynolds") ? "viscosity.$key" :
                key in ("CFL", "c0", "rho0", "g", "deltaPhi") ? "constants.$key" : key
     path = split(full_key, '.')
     node, index = _sweep_target(spec, path)
     _check_sweep_values(key, path, node[index], values)
-    model = get(get(spec, "viscosity", Dict()), "type", "ArtificialViscosity")
+    visc_dict = get(spec, "viscosity", Dict())
+    model = get(visc_dict, "type", "ArtificialViscosity")
+    nu0_mode = lowercase(string(get(visc_dict, "nu0Mode", "nu0")))
     full_key in ("viscosity.alpha", "viscosity.boundaryFactor") && model != "ArtificialViscosity" && throw(ArgumentError("Select ArtificialViscosity under Physics"))
     full_key == "viscosity.nu0" && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for ν₀"))
+    full_key == "viscosity.nu0" && nu0_mode == "reynolds" && throw(ArgumentError("Select Direct (ν₀) viscosity mode under Physics to sweep ν₀"))
+    full_key in ("viscosity.reynolds", "viscosity.characteristicVelocity", "viscosity.characteristicLength") && !(model in ("Laminar", "LaminarSPS")) && throw(ArgumentError("Select Laminar or LaminarSPS under Physics for Reynolds number"))
+    full_key in ("viscosity.reynolds", "viscosity.characteristicVelocity", "viscosity.characteristicLength") && nu0_mode != "reynolds" && throw(ArgumentError("Select Reynolds (Re) viscosity mode under Physics to sweep Reynolds parameters"))
     full_key in ("viscosity.smagorinsky", "viscosity.blin") && model != "LaminarSPS" && throw(ArgumentError("Select LaminarSPS under Physics"))
     return (; key, full_key, path, values)
 end

@@ -194,6 +194,26 @@ for (const [button, surface, detector, wall, strength] of [
 control("chkDualGPU").checked = true;
 control("chkDualGPU").change();
 assert.equal(context.spec.gpu.dualGPU, true);
+
+// Reynolds number viscosity mode controls
+change("selViscosity", "Laminar");
+assert.equal(control("viscLaminarFields").classList.hidden, false);
+assert.equal(control("viscNu0DirectFields").classList.hidden, false);
+assert.equal(control("viscReynoldsFields").classList.hidden, true);
+change("selViscNu0Mode", "reynolds");
+assert.equal(context.spec.viscosity.nu0Mode, "reynolds");
+assert.equal(control("viscNu0DirectFields").classList.hidden, true);
+assert.equal(control("viscReynoldsFields").classList.hidden, false);
+change("inpViscRe", "200");
+change("inpViscCharVel", "2");
+change("inpViscCharLen", "0.5");
+assert.equal(context.spec.viscosity.reynolds, 200);
+assert.equal(context.spec.viscosity.characteristicVelocity, 2);
+assert.equal(context.spec.viscosity.characteristicLength, 0.5);
+assert.ok(control("viscReNu0Hint").textContent.includes("0.005000"));
+change("selViscNu0Mode", "nu0");
+assert.equal(control("viscNu0DirectFields").classList.hidden, false);
+assert.equal(control("viscReynoldsFields").classList.hidden, true);
 control("selProbeDefaultType").value = "velocity";
 control("probePrefix").value = "Line";
 control("probeStart").value = "0.2 0.1";

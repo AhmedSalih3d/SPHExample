@@ -40,6 +40,41 @@ end
         viewer.builder_setup_json = CB._encode_json(spec)
         @test CB.parse_json(_http_call("GET", url; viewer, headers).body) == CB.parse_json(CB._encode_json(spec))
     end
+    @testset "Reynolds number viscosity option" begin
+        base_spec = deepcopy(first(CB.builder_templates())["spec"])
+        base_spec["viscosity"] = Dict{String, Any}(
+            "type" => "Laminar",
+            "nu0Mode" => "reynolds",
+            "reynolds" => 250.0,
+            "characteristicVelocity" => 2.0,
+            "characteristicLength" => 0.5,
+            "nu0" => 1e-6,
+        )
+        visc = CB._build_viscosity(SPHExampleGPU, base_spec)
+        @test visc isa SPHExampleGPU.SPHViscosityModels.Laminar
+        @test visc.ν₀ ≈ (2.0 * 0.5) / 250.0
+
+        sps_spec = deepcopy(base_spec)
+        sps_spec["viscosity"]["type"] = "LaminarSPS"
+        visc_sps = CB._build_viscosity(SPHExampleGPU, sps_spec)
+        @test visc_sps isa SPHExampleGPU.SPHViscosityModels.LaminarSPS
+        @test visc_sps.ν₀ ≈ (2.0 * 0.5) / 250.0
+
+        code = CB.generate_case_script(base_spec)
+        @test occursin("Laminar(ν₀ = (2.0 * 0.5) / 250.0)", code)
+
+        bad_spec = deepcopy(base_spec)
+        bad_spec["viscosity"]["reynolds"] = 0.0
+        @test_throws ArgumentError CB._build_viscosity(SPHExampleGPU, bad_spec)
+
+        plan = CB._sweep_plan(base_spec, Dict("parameter" => "reynolds", "values" => [100.0, 200.0]))
+        @test plan.count == 2
+        @test_throws ArgumentError CB._sweep_plan(base_spec, Dict("parameter" => "nu0", "values" => [1e-4, 1e-3]))
+
+        direct_spec = deepcopy(base_spec)
+        direct_spec["viscosity"]["nu0Mode"] = "nu0"
+        @test_throws ArgumentError CB._sweep_plan(direct_spec, Dict("parameter" => "reynolds", "values" => [100.0, 200.0]))
+    end
     @testset "Zero-dependency JSON parser (parse_json)" begin
         @test CB.parse_json("null") === nothing
         @test CB.parse_json("true") === true

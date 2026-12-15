@@ -220,7 +220,11 @@
         type: "ArtificialViscosity",
         alpha: 0.02,
         boundaryFactor: 1.0,
+        nu0Mode: "nu0",
         nu0: 1e-6,
+        reynolds: 100.0,
+        characteristicVelocity: 1.0,
+        characteristicLength: 1.0,
         smagorinsky: 0.12,
         blin: 0.0066,
       },
@@ -5364,7 +5368,11 @@
     $("selViscosity").value = v.type || "ArtificialViscosity";
     $("inpViscAlpha").value = v.alpha ?? 0.02;
     $("inpViscBF").value = v.boundaryFactor ?? 1.0;
+    $("selViscNu0Mode").value = v.nu0Mode || "nu0";
     $("inpViscNu0").value = v.nu0 ?? 1e-6;
+    $("inpViscRe").value = v.reynolds ?? 100;
+    $("inpViscCharVel").value = v.characteristicVelocity ?? 1.0;
+    $("inpViscCharLen").value = v.characteristicLength ?? 1.0;
     $("inpViscSmag").value = v.smagorinsky ?? 0.12;
     updateViscosityFieldsVisibility();
 
@@ -5485,11 +5493,31 @@
     $("rowHExplicit").classList.toggle("hidden", mode !== "explicit");
   }
 
+  function updateViscosityReynoldsHint() {
+    const v = state.spec.viscosity || {};
+    const re = Number(v.reynolds);
+    const u = Number(v.characteristicVelocity);
+    const l = Number(v.characteristicLength);
+    const el = $("viscReNu0Hint");
+    if (!el) return;
+    if (Number.isFinite(re) && re > 0 && Number.isFinite(u) && u > 0 && Number.isFinite(l) && l > 0) {
+      const nu0 = (u * l) / re;
+      el.textContent = "ν₀ = U·L / Re = " + nu0.toPrecision(4) + " m²/s";
+    } else {
+      el.textContent = "Enter positive Re, U, and L";
+    }
+  }
+
   function updateViscosityFieldsVisibility() {
     const vtype = $("selViscosity").value;
+    const isLaminar = vtype === "Laminar" || vtype === "LaminarSPS";
+    const nu0Mode = $("selViscNu0Mode").value || "nu0";
     $("viscArtificialFields").classList.toggle("hidden", vtype !== "ArtificialViscosity");
-    $("viscLaminarFields").classList.toggle("hidden", vtype !== "Laminar" && vtype !== "LaminarSPS");
+    $("viscLaminarFields").classList.toggle("hidden", !isLaminar);
+    $("viscNu0DirectFields").classList.toggle("hidden", !isLaminar || nu0Mode !== "nu0");
+    $("viscReynoldsFields").classList.toggle("hidden", !isLaminar || nu0Mode !== "reynolds");
     $("viscSpsExtra").classList.toggle("hidden", vtype !== "LaminarSPS");
+    updateViscosityReynoldsHint();
   }
 
   function updateTimeSteppingFieldsVisibility() {
@@ -5671,7 +5699,29 @@
     wire("selViscosity", (e) => { state.spec.viscosity.type = e.value; updateViscosityFieldsVisibility(); }, false);
     wire("inpViscAlpha", (e) => { state.spec.viscosity.alpha = Math.max(0, Number(e.value) || 0); }, false);
     wire("inpViscBF", (e) => { state.spec.viscosity.boundaryFactor = Math.max(0, Number(e.value) || 0); }, false);
+    wire("selViscNu0Mode", (e) => {
+      state.spec.viscosity.nu0Mode = e.value;
+      if (state.spec.viscosity.reynolds == null) state.spec.viscosity.reynolds = 100.0;
+      if (state.spec.viscosity.characteristicVelocity == null) state.spec.viscosity.characteristicVelocity = 1.0;
+      if (state.spec.viscosity.characteristicLength == null) state.spec.viscosity.characteristicLength = 1.0;
+      updateViscosityFieldsVisibility();
+    }, false);
     wire("inpViscNu0", (e) => { state.spec.viscosity.nu0 = Math.max(0, Number(e.value) || 0); }, false);
+    wire("inpViscRe", (e) => {
+      const val = Number(e.value);
+      if (Number.isFinite(val) && val > 0) state.spec.viscosity.reynolds = val;
+      updateViscosityReynoldsHint();
+    }, false);
+    wire("inpViscCharVel", (e) => {
+      const val = Number(e.value);
+      if (Number.isFinite(val) && val > 0) state.spec.viscosity.characteristicVelocity = val;
+      updateViscosityReynoldsHint();
+    }, false);
+    wire("inpViscCharLen", (e) => {
+      const val = Number(e.value);
+      if (Number.isFinite(val) && val > 0) state.spec.viscosity.characteristicLength = val;
+      updateViscosityReynoldsHint();
+    }, false);
     wire("inpViscSmag", (e) => { state.spec.viscosity.smagorinsky = Math.max(0, Number(e.value) || 0); }, false);
 
     wire("selDensityDiff", (e) => { state.spec.densityDiffusion = { type: e.value }; }, false);
@@ -6328,6 +6378,7 @@
     if (reset || selected.path !== previousPath) input.value = "";
     const controls = {
       "kernel.type": "selKernel", "kernel.hMode": "selHMode", "viscosity.type": "selViscosity",
+      "viscosity.nu0Mode": "selViscNu0Mode",
       "densityDiffusion.type": "selDensityDiff", boundaryMode: "selBoundaryMode",
       shiftingMode: "selShifting", floatType: "selFloatType", timeStepping: "selTimeStepping",
     };
@@ -6337,10 +6388,16 @@
     const hint = typeof selected.value === "boolean" ? "true, false" :
       choices.length ? choices.join(", ") : typeof selected.value === "string" ? "Text values" : "Numbers";
     input.placeholder = hint;
+    const viscType = state.spec.viscosity?.type || "ArtificialViscosity";
+    const isLaminar = viscType === "Laminar" || viscType === "LaminarSPS";
+    const nu0Mode = state.spec.viscosity?.nu0Mode || "nu0";
     const inactive = (selected.path.startsWith("isph.") &&
         (state.spec.timeStepping?.type || state.spec.timeStepping) !== "ISPHTimeStepping") ||
       (selected.path === "kernel.h" && state.spec.kernel.hMode !== "explicit") ||
-      (selected.path === "kernel.hFactor" && (state.spec.kernel.hMode || "factor") !== "factor");
+      (selected.path === "kernel.hFactor" && (state.spec.kernel.hMode || "factor") !== "factor") ||
+      (selected.path === "viscosity.nu0" && (!isLaminar || nu0Mode === "reynolds")) ||
+      (["viscosity.reynolds", "viscosity.characteristicVelocity", "viscosity.characteristicLength"].includes(selected.path) &&
+        (!isLaminar || nu0Mode !== "reynolds"));
     row.querySelector("small").textContent = inactive ? "Activate this setting under Physics before sweeping." :
       "Current value " + (selected.value ?? "automatic") + " · " + hint;
     row.selection = { ...selected, inactive };

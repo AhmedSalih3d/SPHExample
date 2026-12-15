@@ -706,9 +706,28 @@
                 <label class="mini-field"><span>α</span><input id="inpViscAlpha" type="number" step="0.005" min="0" value="0.02" /></label>
                 <label class="mini-field"><span>boundary_factor</span><input id="inpViscBF" type="number" step="0.1" min="0" value="1.0" /></label>
               </div>
-              <div id="viscLaminarFields" class="grid-2 hidden">
-                <label class="mini-field"><span>ν₀ (m²/s)</span><input id="inpViscNu0" type="number" step="any" min="0" value="0.000001" /></label>
-                <div id="viscSpsExtra" class="hidden">
+              <div id="viscLaminarFields" class="hidden">
+                <label class="ctrl-row">
+                  <span>ν₀ mode</span>
+                  <select id="selViscNu0Mode">
+                    <option value="nu0" selected>Direct (ν₀)</option>
+                    <option value="reynolds">Reynolds (Re)</option>
+                  </select>
+                </label>
+                <div id="viscNu0DirectFields" class="grid-2">
+                  <label class="mini-field"><span>ν₀ (m²/s)</span><input id="inpViscNu0" type="number" step="any" min="0" value="0.000001" /></label>
+                </div>
+                <div id="viscReynoldsFields" class="hidden">
+                  <div class="grid-2">
+                    <label class="mini-field"><span>Reynolds Re</span><input id="inpViscRe" type="number" step="any" min="0.000001" value="100" /></label>
+                    <label class="mini-field"><span>U (m/s)</span><input id="inpViscCharVel" type="number" step="any" min="0.000001" value="1" /></label>
+                  </div>
+                  <div class="grid-2">
+                    <label class="mini-field"><span>L (m)</span><input id="inpViscCharLen" type="number" step="any" min="0.000001" value="1" /></label>
+                  </div>
+                  <small id="viscReNu0Hint" class="muted"></small>
+                </div>
+                <div id="viscSpsExtra" class="grid-2 hidden">
                   <label class="mini-field"><span>Smagorinsky</span><input id="inpViscSmag" type="number" step="0.01" min="0" value="0.12" /></label>
                 </div>
               </div>
