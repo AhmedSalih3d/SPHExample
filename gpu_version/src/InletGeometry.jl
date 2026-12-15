@@ -1,4 +1,35 @@
 using StaticArrays: SVector
+using .OpenBoundaries: channel_distance, in_port_buffer
+
+function port_geometry(geometry::Vector{SPHGeometry{D,T}}, flow, constants) where {D,T}
+    inlet, outlet = flow.ports
+    length(inlet.center) == D || throw(ArgumentError("Port and case dimensions differ."))
+    events = ceil(Int, flow.duration * flow.velocity / flow.spacing) + 1
+    count_rows(p) = (Int128(p.rows)+1)*(Int128(p.cols)+1)
+    count_rows(inlet)*(events+flow.inlet_layers) + count_rows(outlet)*flow.outlet_layers <= typemax(Int32) ||
+        throw(ArgumentError("Port buffers and reserve exceed the particle index range."))
+    function overlaps(x, incoming)
+        depth = channel_distance(flow,x,incoming) * (incoming ? -1 : 1)
+        return depth >= -flow.spacing*1e-5 && in_port_buffer(flow,x,incoming,depth)
+    end
+    for g in geometry
+        g.Type == Fluid || continue
+        g.GroupMarker == flow.fluid_marker || throw(ArgumentError("Use one shared fluid marker."))
+        any(x -> overlaps(x,true) || overlaps(x,false), g.Particles.Position) &&
+            throw(ArgumentError("Initial fluid overlaps an opening or its buffer. Move it at least one spacing inside."))
+    end
+    function seed(p, marker, incoming)
+        points = [p.center + flow.spacing*((i-p.rows/2)*p.u + (j-p.cols/2)*p.v)
+                  for j in 0:p.cols for i in 0:p.rows]
+        layers = incoming ? flow.inlet_layers : flow.outlet_layers
+        step = (incoming ? -flow.spacing : flow.spacing)*p.n
+        any(overlaps(x+k*step,!incoming) for x in points for k in 0:layers-1) &&
+            throw(ArgumentError("The inlet and outlet buffers overlap. Check their positions and directions."))
+        density = flow.hydrostatic_correction ? hydrostatic_density(points, constants; water_level = flow.water_level) : constants.ρ₀
+        return SPHGeometry{D,T}(points; Density = density, Type = Fluid, GroupMarker = Int(marker))
+    end
+    return open_channel_geometry([geometry; seed(inlet,flow.inlet_marker,true); seed(outlet,flow.outlet_marker,false)],flow)
+end
 
 """
     inlet_geometry(geometry, flow, constants; first_height, lateral = nothing)
@@ -10,7 +41,9 @@ first and last Y coordinates. For a 2D jet, draw the initial fluid with marker
 1 and use wall markers above 5. Keep the drawn fluid inside the open planes.
 """
 function inlet_geometry(geometry::Vector{SPHGeometry{D,T}}, flow::OpenChannel{T}, constants;
-                        first_height, lateral = nothing) where {D,T}
+                        first_height = nothing, lateral = nothing) where {D,T}
+    flow.ports === nothing || return port_geometry(geometry,flow,constants)
+    first_height === nothing && throw(ArgumentError("Supply first_height for a straight channel."))
     dx = flow.spacing
     isfinite(first_height) && first_height <= flow.water_level ||
         throw(ArgumentError("First inlet height must be at or below WaterLevel."))

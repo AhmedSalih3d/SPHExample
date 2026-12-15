@@ -512,6 +512,16 @@
       if (z > maxZ) maxZ = z;
     };
 
+    if (state.spec.inlet?.mode === "ports") {
+      for (const side of ["in","out"]) {
+        const { front, back } = portGeometry(state.spec.inlet,side);
+        for (const [x,y,z] of [...front,...back]) {
+          expand(x,y);
+          expandZ(z);
+        }
+      }
+    }
+
     for (const s of state.spec.shapes) {
       if (s.kind === "stl") {
         const bounds = shapeAxisBounds(s);
@@ -1588,8 +1598,72 @@
     return clean.toFixed(dec);
   }
 
+  function portGeometry(f, side) {
+    const three = Number(state.spec.dimensions) === 3;
+    const dx = state.spec.dx;
+    const angle = f[side+"Angle"] * Math.PI / 180;
+    const tilt = three ? f[side+"Tilt"] * Math.PI / 180 : 0;
+    const a = Math.cos(angle), s = Math.sin(angle), b = Math.cos(tilt), t = Math.sin(tilt);
+    const center = [f[side+"X"], f[side+"Y"], three ? f[side+"Z"] : 0];
+    const normal = [a*b, s*b, t], lateral = [-s,a,0];
+    const up = three ? [-a*t,-s*t,b] : lateral;
+    const half = key => (portIntervals(f[side+key],dx) + 1)*dx/2;
+    const h = half("Span"), w = three ? half("Width") : 0;
+    const depth = side === "in" ? -(f.inletLayers-1)*dx : (f.outletLayers-1)*dx;
+    const point = (i,j,k) => center.map((v,d) => v + i*h*up[d] + j*w*lateral[d] + k*normal[d]);
+    const corners = three ? [[-1,-1],[1,-1],[1,1],[-1,1]] : [[-1,0],[1,0]];
+    const face = k => corners.map(([i,j]) => point(i,j,k));
+    return { center, normal, front: face(0), back: face(depth) };
+  }
+
+  function drawPorts(pane, f) {
+    const basis = pane.kind === "3d" ? makeOrbitBasis() : null;
+    function project([x,y,z]) {
+      if (basis) return project3D(pane,basis,x,y,z);
+      if (pane.kind === "xy") return worldToScreen(x,y);
+      return elevWorldToScreen(pane,pane.kind[0],pane.kind === "xz" ? x : y,z);
+    }
+    for (const side of ["in","out"]) {
+      const {center,normal,front,back} = portGeometry(f,side);
+      const c = project(center), tip = project(center.map((v,i) => v + state.spec.dx*normal[i]));
+      const face = front.map(project), end = back.map(project);
+      if (![c,tip,...face,...end].every(p => p && Number.isFinite(p.x+p.y))) continue;
+      ctx.save();
+      ctx.strokeStyle = ctx.fillStyle = side === "in" ? "#38bdf8" : "#fb923c";
+      function line(points) {
+        ctx.beginPath();
+        ctx.moveTo(points[0].x,points[0].y);
+        for (const p of points.slice(1)) ctx.lineTo(p.x,p.y);
+        if (points.length > 2) ctx.closePath();
+        ctx.stroke();
+      }
+      ctx.setLineDash([4,3]);
+      ctx.lineWidth = 1.5;
+      line(end);
+      face.forEach((p,i) => line([p,end[i]]));
+      ctx.setLineDash([]);
+      ctx.lineWidth = 3;
+      line(face);
+      ctx.font = "bold 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.shadowColor = "#080f1c";
+      ctx.shadowBlur = 4;
+      ctx.fillText(side.toUpperCase(),c.x,c.y-12);
+      ctx.translate(c.x,c.y);
+      if (Math.hypot(tip.x-c.x,tip.y-c.y) > 1e-6) {
+        ctx.rotate(Math.atan2(tip.y-c.y,tip.x-c.x));
+        ctx.beginPath();
+        ctx.moveTo(0,0); ctx.lineTo(32,0); ctx.moveTo(24,-6);
+        ctx.lineTo(32,0); ctx.lineTo(24,6); ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(0,0,4,0,2*Math.PI); ctx.fill();
+      ctx.restore();
+    }
+  }
+
   function drawInletBounds(pane) {
     const f = state.spec.inlet;
+    if (f?.mode === "ports") return drawPorts(pane,f);
     if (!f || f.mode === "off" || !["xy", "xz"].includes(pane.kind)) return;
     const project = pane.kind === "xy" ? worldToScreen : (x, z) => elevWorldToScreen(pane, "x", x, z);
     function segment(x0, y0, x1, y1, incoming) {
@@ -3151,6 +3225,11 @@
   canvas.addEventListener("mousedown", (ev) => {
     const pos = getCanvasPos(ev);
     const pane = paneAt(pos.x, pos.y);
+    if (portAction && ev.button === 0 && !state.spaceDown) {
+      placePort(pane,pos);
+      ev.preventDefault();
+      return;
+    }
     if (gizmo.active) {
       if (ev.button === 2) gizmo.finish(false);
       return;
@@ -3885,6 +3964,10 @@
   }
 
   window.addEventListener("keydown", (ev) => {
+    if (portAction && ev.key === "Escape") {
+      setPortAction(null);
+      return;
+    }
     if (gizmo?.active) {
       if (ev.key === "Escape") gizmo.finish(false);
       ev.preventDefault();
@@ -5010,6 +5093,8 @@
   const periodicAxes = ["x", "y", "z"];
 
   const inletDefaults = {
+    inX: 0, inY: 0.11, inZ: 0.11, inAngle: 0, inTilt: 0, inSpan: 0.18, inWidth: 0.16,
+    outX: 1, outY: 0.11, outZ: 0.11, outAngle: 0, outTilt: 0, outSpan: 0.18, outWidth: 0.16, outSpeed: 0.5,
     hubX: 0.8, hubY: 0.3, hubZ: 0.32, armRadius: 0.12, rpm: 60,
     diameter: 0.08, nozzles: 2, elevation: 45, phase: 0,
     left: 0, right: 1, velocity: 0.5, inletLayers: 6, outletLayers: 8,
@@ -5038,6 +5123,86 @@
     return `${points} points per nozzle per layer. About ${total.toLocaleString()} extra particles including reserve. No outlet.`;
   }
 
+  let portAction = null;
+  function portIntervals(span,dx) {
+    // Match Julia's round-to-nearest, ties-to-even lattice sizing.
+    const n = span/dx, lower = Math.floor(n);
+    return n-lower === 0.5 && lower%2 === 0 ? lower : Math.round(n);
+  }
+
+  function portSummary(sp, isIsph) {
+    const f = sp.inlet, dx = sp.dx;
+    const dims = Number(sp.dimensions);
+    const counts = [];
+    const lines = ["in","out"].map(side => {
+      const {normal} = portGeometry(f,side);
+      const count = (1+portIntervals(f[side+"Span"],dx)) * (dims === 3 ? 1+portIntervals(f[side+"Width"],dx) : 1);
+      counts.push(count);
+      const speed = side === "in" ? f.velocity : f.outSpeed;
+      const v = normal.slice(0,dims).map(v => Number((v*speed).toFixed(4))).join(", ");
+      const label = side === "out" && isIsph ? "pressure outlet" : "(" + v + ") m/s";
+      return side.toUpperCase()+" · "+count+" per layer · "+label;
+    });
+    if (!isIsph && Math.abs(counts[0]*f.velocity - counts[1]*f.outSpeed) > 1e-6)
+      lines.push("Unequal nominal flow rates. The fluid level may change.");
+    return lines.join("\n");
+  }
+
+  function setPortAction(action) {
+    portAction = action;
+    $("portHint").textContent = action
+      ? (action.aim ? "Click toward the flow in X-Y." : "Click the center in X-Y, X-Z or Y-Z.") + " Esc cancels."
+      : "Blue IN points into the fluid. Orange OUT points away. Dashed lines mark buffer layers.";
+  }
+  function initPortFields() {
+    $("reversePorts").onclick = () => {
+      const f = state.spec.inlet;
+      pushUndo();
+      for (const key of ["X","Y","Z","Span","Width","Angle","Tilt"]) {
+        [f["in"+key],f["out"+key]] = [f["out"+key],f["in"+key]];
+      }
+      for (const side of ["in","out"]) {
+        const angle = f[side+"Angle"] % 360;
+        f[side+"Angle"] = angle > 0 ? angle-180 : angle+180;
+        f[side+"Tilt"] = -f[side+"Tilt"];
+      }
+      if ($("selSolver").value !== "ISPHTimeStepping") [f.velocity,f.outSpeed] = [f.outSpeed,f.velocity];
+      syncAllUIFromSpec();
+      renderCanvas();
+    };
+    for (const side of ["in","out"]) {
+      $("place_"+side).onclick = () => {
+        if (state.viewMode === "3d") setViewMode("split");
+        setPortAction({side, aim: false});
+      };
+      $("aim_"+side).onclick = () => {
+        if (!["xy","split"].includes(state.viewMode)) setViewMode("xy");
+        setPortAction({side, aim: true});
+      };
+    }
+  }
+
+  function placePort(pane,pos) {
+    const {side,aim} = portAction;
+    if (pane.kind === "3d" || (aim && pane.kind !== "xy")) return;
+    const f = state.spec.inlet;
+    const xy = pane.kind === "xy";
+    const p = xy ? screenToWorld(pos.x,pos.y) : elevScreenToWorld(pane,pane.kind[0],pos.x,pos.y);
+    if (aim) {
+      const dx = p.x-f[side+"X"], dy = p.y-f[side+"Y"];
+      if (Math.hypot(dx,dy) < 1e-10) return;
+      pushUndo();
+      f[side+"Angle"] = roundCoord(Math.atan2(dy,dx)*180/Math.PI);
+    } else {
+      const q = xy ? snapWorld(p.x,p.y) : snapWorld(p.h,p.z);
+      pushUndo();
+      f[side+pane.kind[0].toUpperCase()] = q.x;
+      f[side+pane.kind[1].toUpperCase()] = q.y;
+    }
+    syncAllUIFromSpec();
+    renderCanvas();
+  }
+
   function syncInlet(sp, isIsph) {
     const cfg = sp.inlet || { mode: "off" };
     const jet = cfg.mode === "jet";
@@ -5045,20 +5210,36 @@
     $("selInlet").value = cfg.mode;
     $("inletJetOption").disabled = is3D;
     const spinning = cfg.mode === "spinning";
+    const ports = cfg.mode === "ports";
+    setPortAction(null);
+    $("portFields").classList.toggle("hidden", !ports);
+    if (ports) {
+      $("portSummary").style.whiteSpace = "pre-line";
+      $("portSummary").textContent = portSummary(sp,isIsph);
+    }
+    for (const side of ["in","out"]) for (const field of ["Z","Tilt","Width"])
+      $("inlet_"+side+field).closest("label").classList.toggle("hidden", !is3D);
+    $("inlet_outSpeed").closest("label").classList.toggle("hidden", isIsph);
+    $("inlet_firstHeight").closest("label").classList.toggle("hidden", ports);
+    $("inletLabel_velocity").textContent = ports ? "Inlet speed (m/s)" : "Speed (m/s)";
     $("inletSpinOption").disabled = !is3D || isIsph;
     $("inletSpin").classList.toggle("hidden", !spinning);
-    for (const id of ["inletLeftRow", "inletRightRow", "inletLayersRow"]) $(id).classList.toggle("hidden", spinning);
+    for (const id of ["inletLeftRow", "inletRightRow"]) $(id).classList.toggle("hidden", spinning || ports);
+    $("inletLayersRow").classList.toggle("hidden", spinning);
     $("inletFields").classList.toggle("hidden", cfg.mode === "off");
     $("inletChannel").classList.toggle("hidden", jet || spinning);
     $("inletJet").classList.toggle("hidden", !jet);
-    $("inletWidth").classList.toggle("hidden", !is3D);
+    $("inletWidth").classList.toggle("hidden", !is3D || ports);
     $("inletPressureRow").classList.toggle("hidden", !isIsph || spinning);
     $("inletLabel_left").textContent = jet ? "Left outlet X (m)" : "Inlet X (m)";
     $("inletLabel_right").textContent = jet ? "Right outlet X (m)" : "Outlet X (m)";
     $("inletLabel_inletLayers").textContent = jet ? "Buffer layers" : "Inlet layers";
     for (const key of Object.keys(inletDefaults)) $("inlet_" + key).value = cfg[key] ?? "";
     $("inletHydrostatic").checked = !!cfg.hydrostatic;
-    $("inletHelp").textContent = spinning
+    $("inletHelp").textContent = ports
+      ? "Angles turn from +X toward +Y. Elevation points toward +Z. Span and width measure outer particle centers, rounded to dx. Keep buffers clear. Use NoShifting. " +
+        (isIsph ? "ISPH extrapolates outlet velocity and sets outlet pressure." : "WCSPH requires NoMDBC and positive speeds.")
+      : spinning
       ? "3D WCSPH, NoMDBC, NoShifting. Start dry or use one fluid marker. RPM spins about +Z, negative reverses. Phase starts from +X. Elevation is above horizontal. " + spraySummary(sp)
       : jet
       ? "Use fluid marker 1 and wall markers above 5. Nozzle width must be a multiple of dx. WCSPH requires SimpleMDBC or UpdatedMDBC."
@@ -5385,7 +5566,21 @@
     wire("inpHExplicit", (e) => { state.spec.kernel.h = Math.max(0.001, Number(e.value) || 0.036); }, true);
     wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; updateOutputVariablesUI(); }, true);
     wire("selInlet", e => {
-      state.spec.inlet = { ...inletDefaults, ...state.spec.inlet, mode: e.value };
+      const old = state.spec.inlet;
+      const f = state.spec.inlet = { ...inletDefaults, ...old, mode: e.value };
+      if (e.value === "ports" && old?.mode === "channel") {
+        f.inAngle = f.outAngle = f.inTilt = f.outTilt = 0;
+        f.inX = f.left;
+        f.outX = f.right;
+        f.inSpan = f.outSpan = f.level - f.firstHeight;
+        f.outSpeed = f.velocity;
+        f.inY = f.outY = (f.level + f.firstHeight)/2;
+        if (Number(state.spec.dimensions) === 3) {
+          f.inZ = f.outZ = f.inY;
+          f.inY = f.outY = (f.yMin+f.yMax)/2;
+          f.inWidth = f.outWidth = f.yMax-f.yMin;
+        }
+      }
     });
     for (const key of Object.keys(inletDefaults)) {
       wire("inlet_" + key, e => {
@@ -5617,7 +5812,7 @@
 
   function updateDiscretizationUI(d) {
     $("densitySummary").textContent = d.maxInitialDensity == null
-      ? (d.previewSkipped ? "Preview unavailable" : state.spec.inlet?.mode === "spinning" ? "Water supplied by spinning inlet" : "No fluid particles")
+      ? (d.previewSkipped ? "Preview unavailable" : ["ports","spinning"].includes(state.spec.inlet?.mode) ? "Water supplied by inlet" : "No fluid particles")
       : `Highest ${d.dimensions === 3 ? "Z" : "Y"} = ${d.highestFluidElevation.toFixed(5)} m · Max ρ = ${d.maxInitialDensity.toFixed(4)} kg/m³`;
     const tc = d.typeCounts || {};
     if (d.previewSkipped) {
@@ -6286,6 +6481,7 @@
   }
 
   function initUI() {
+    initPortFields();
     document.addEventListener("click", saveViewerDraft);
     initGizmo();
     // Tool buttons

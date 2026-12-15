@@ -5,6 +5,45 @@ using CUDA
 @testset "Case Builder inlet boundaries" begin
     builder = SPHExampleGPU.LiveViewerModule.CaseBuilder
     cases = Dict(t["id"] => t["spec"] for t in builder.builder_templates())
+    @testset "Placed openings" begin
+        spec = deepcopy(cases["inlet_channel_2d"])
+        spec["simulationTime"] = spec["outputTimes"] = 0.045
+        f = spec["inlet"]
+        merge!(f, Dict("mode"=>"ports", "inX"=>1., "inY"=>0.11, "inAngle"=>180., "inSpan"=>0.18,
+            "outX"=>0., "outY"=>0.11, "outAngle"=>180., "outSpan"=>0.18, "outSpeed"=>0.4))
+        built = builder._build_simulation_objects(spec)
+        flow = built.sim_open
+        ob = SPHExampleGPU.OpenBoundaries
+        @test collect(ob.channel_velocity(flow,Val(2),true)) ≈ [-0.5,0]
+        @test collect(ob.channel_velocity(flow,Val(2),false)) ≈ [-0.4,0]
+        @test all(p -> p[1] > 1, last(built.sim_geometries).Particles.Position)
+        @test !ob.in_port_buffer(flow,flow.ports.outlet.center + 0.3flow.ports.outlet.u,false,0.)
+        @test ob.in_port_buffer(flow,flow.ports.outlet.center,false,0.)
+        @test ob.shift_ports(flow.ports,flow.ports.inlet.center).inlet.center == zero(flow.ports.inlet.center)
+        if CUDA.functional()
+            mktempdir() do dir
+                spec["saveLocation"] = dir
+                script = replace(builder.generate_case_script(spec), "open_live_viewer = true" => "open_live_viewer = false")
+                particles = Base.include_string(Module(:PortTest), script, "PortTest.jl")
+                @test all(isfinite, particles.Density)
+                for (marker, speed) in ((flow.inlet_marker, -0.5), (flow.outlet_marker, -0.4))
+                    active = findall(i -> particles.Type[i] == Fluid && particles.GroupMarker[i] == marker, eachindex(particles.Type))
+                    @test !isempty(active)
+                    @test all(i -> particles.Velocity[i][1] ≈ Float32(speed), active)
+                end
+                @test count(==(flow.reserve_marker),particles.GroupMarker) < length(last(built.sim_geometries).Particles.Position)
+            end
+        end
+        f["inX"] = 0.5
+        @test_throws ArgumentError builder._build_simulation_objects(spec)
+        pop!(spec["shapes"])
+        f["inAngle"] = -90.
+        f["outSpan"] = 0.1
+        dry = builder._build_simulation_objects(spec)
+        @test collect(ob.channel_velocity(dry.sim_open,Val(2),true)) ≈ [0,-0.5]
+        f["outSpeed"] = 0
+        @test_throws ArgumentError builder.generate_case_script(spec)
+    end
     @testset "Spinning spray" begin
         spec = deepcopy(cases["spinning_spray_3d"])
         spec["simulationTime"] = 0.07
@@ -97,6 +136,25 @@ using CUDA
     spec["timeStepping"] = "ISPHTimeStepping"
     spec["inlet"]["outletPressure"] = 15.0
     @test builder._build_simulation_objects(spec).sim_open.outlet_pressure == 15
+    angled = deepcopy(spec)
+    merge!(angled["inlet"], Dict("mode"=>"ports", "inX"=>0.5, "inY"=>0.1, "inZ"=>0.5,
+        "inAngle"=>45., "inTilt"=>-90., "inSpan"=>0.08, "inWidth"=>0.08,
+        "outX"=>1., "outY"=>0.1, "outZ"=>0.11, "outAngle"=>0., "outTilt"=>0.,
+        "outSpan"=>0.18, "outWidth"=>0.16))
+    inclined = builder._build_simulation_objects(angled)
+    @test collect(inclined.sim_open.ports.inlet.n) ≈ [0,0,-1]
+    @test all(p -> p[3] > 0.5, last(inclined.sim_geometries).Particles.Position)
+    if CUDA.functional()
+        mktempdir() do dir
+            angled["saveLocation"] = dir
+            script = replace(builder.generate_case_script(angled), "open_live_viewer = true" => "open_live_viewer = false")
+            particles = Base.include_string(Module(:Port3DTest), script, "Port3D.jl")
+            @test all(isfinite, particles.Density)
+            injected = findall(==(inclined.sim_open.inlet_marker), particles.GroupMarker)
+            @test !isempty(injected)
+            @test all(i -> particles.Velocity[i][3] ≈ -0.5f0, injected)
+        end
+    end
     if CUDA.functional()
         mktempdir() do dir
             spec["saveLocation"] = dir

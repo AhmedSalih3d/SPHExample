@@ -8,7 +8,7 @@ using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ, kernel_value_and_gra
 using ..SPHViscosityModels: SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS
 using ..SimulationGeometry: ParticleType, Fluid, Fixed, Moving, Floating, Frozen
 using ..SimulationMetaDataConfiguration: MDBCMode, NoMDBC, FreeSlipMDBC, mirror_wall_viscosity, free_slip_wall_viscosity
-using ..OpenBoundaries: OpenChannel, ImpingingJet
+using ..OpenBoundaries: OpenChannel, ImpingingJet, channel_velocity, channel_ghost
 using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, wrap_periodic_position
 using ..GPUStepState: HostStep
 using ..GPUReductions: ReductionWorkspace, reduce_svector
@@ -665,8 +665,7 @@ end
 @inline _is_interior_fluid(::ImpingingJet, pti::Int32, grp::Int32) = (pti == Int32(Fluid)) & (grp == Int32(1))
 
 @inline _inlet_velocity(::Nothing, ::Val{D}, ::Type{T}) where {D, T} = zero(SVector{D, T})
-@inline _inlet_velocity(flow::OpenChannel, ::Val{2}, ::Type{T}) where {T} = SVector{2, T}(T(flow.velocity), zero(T))
-@inline _inlet_velocity(flow::OpenChannel, ::Val{3}, ::Type{T}) where {T} = SVector{3, T}(T(flow.velocity), zero(T), zero(T))
+@inline _inlet_velocity(flow::OpenChannel, dim::Val{D}, ::Type{T}) where {D,T} = SVector{D,T}(channel_velocity(flow,dim,true))
 @inline _inlet_velocity(flow::ImpingingJet, ::Val{2}, ::Type{T}) where {T} = SVector{2, T}(zero(T), -T(flow.velocity))
 
 @inline _outlet_pressure(::Nothing, x::SVector{D, TP}, rho0::T, g::T) where {D, T, TP} = zero(T)
@@ -3964,7 +3963,7 @@ function isph_open_inlet_pressure_kernel!(
     # Sample right on the inlet plane for true zero-normal-gradient (∂p/∂n = 0)
     # extension across all buffer layers without a mirrored tent kink.
     ghost = flow isa OpenChannel ?
-        setindex(xi, TP(flow.inlet), 1) :
+        channel_ghost(flow, xi, true, 1) :
         SVector{2, TP}(xi[1], TP(flow.inlet[3]))
     cg = cell_coords(ghost, bin_scale(grid, TP(SimKernel.H⁻¹)))
     lx = cg[1] - grid.origin[1]
@@ -4048,8 +4047,8 @@ function isph_open_boundary_values_kernel!(
     grid = load_grid(gridarg)
     R = reach(grid)
     Rx = x_reach(grid)
-    plane = flow isa OpenChannel ? flow.outlet : (grpi == Int32(3) ? flow.outlets[1] : flow.outlets[2])
-    ghost = setindex(xi, TP(plane), 1)
+    ghost = flow isa OpenChannel ? channel_ghost(flow, xi, false, 1) :
+        setindex(xi, TP(grpi == Int32(3) ? flow.outlets[1] : flow.outlets[2]), 1)
     cg = cell_coords(ghost, bin_scale(grid, TP(SimKernel.H⁻¹)))
     lx = cg[1] - grid.origin[1]
     ly = cg[2] - grid.origin[2]

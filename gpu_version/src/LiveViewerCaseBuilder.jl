@@ -1455,7 +1455,7 @@ function discretize_builder_case(spec::AbstractDict)
     else
         20.0
     end
-    if type_counts["Fluid"] == 0 && total_n > 0 && !_has_spinning_inlet(spec)
+    if type_counts["Fluid"] == 0 && total_n > 0 && !_allows_dry_inlet(spec)
         push!(warnings, "No Fluid particles generated — add a Fluid region before running.")
     end
     if sim_constants.g > 0.0 && water_depth > 0.0 && c0 < 10.0 * sqrt(sim_constants.g * water_depth)
@@ -1613,9 +1613,9 @@ function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
     return expr2d
 end
 
-function _has_spinning_inlet(spec)
+function _allows_dry_inlet(spec)
     cfg = get(spec, "inlet", nothing)
-    return cfg isa AbstractDict && get(cfg, "mode", "") == "spinning"
+    return cfg isa AbstractDict && get(cfg, "mode", "") in ("spinning", "ports")
 end
 
 function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
@@ -1626,7 +1626,7 @@ function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
     mode == "off" && return nothing
     jet = mode == "jet"
     spinning = mode == "spinning"
-    jet || spinning || mode == "channel" || throw(ArgumentError("Unknown inlet mode."))
+    jet || spinning || mode in ("channel", "ports") || throw(ArgumentError("Unknown inlet mode."))
     spinning && dims != 3 && throw(ArgumentError("Spinning inlets require a 3D case."))
     jet && dims != 2 && throw(ArgumentError("The downward jet requires a 2D case."))
     _builder_dual_gpu(spec) === nothing || throw(ArgumentError("Disable Dual-GPU for inlet boundaries."))
@@ -1655,7 +1655,7 @@ function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
         kind == "moving" && motion isa AbstractDict && get(motion, "mode", "") == "prescribed" &&
             throw(ArgumentError("Inlets cannot be combined with prescribed SimMotion."))
     end
-    spinning && isempty(fluid) && push!(fluid, maximum(markers; init=0) + 1)
+    _allows_dry_inlet(spec) && isempty(fluid) && push!(fluid, maximum(markers; init=0) + 1)
     length(unique(fluid)) == 1 || throw(ArgumentError("Draw initial fluid with one shared fluid group marker."))
     root = _sph_root()
     kernel === nothing && (kernel = _build_kernel(root, spec, dims, T, dx))
@@ -1688,12 +1688,21 @@ function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
         flow = root.ImpingingJet{T}(; Spacing = dx, Duration = duration, options...)
         return (; flow, name = "ImpingingJet", options, seeds = (;))
     end
-    m = maximum(markers)
-    options = (; common..., Inlet = number("left"), Outlet = number("right"), WaterLevel = number("level"),
+    m = maximum(markers; init=first(fluid))
+    function opening(prefix)
+        center = ntuple(i -> number(prefix * ("X","Y","Z")[i]), dims)
+        return (; center, angle = number(prefix*"Angle"), span = number(prefix*"Span"),
+            tilt = dims == 3 ? number(prefix*"Tilt") : 0.0, width = dims == 3 ? number(prefix*"Width") : 0.0)
+    end
+    planes = mode == "ports" ?
+        (; Ports = (; inlet = opening("in"), outlet = opening("out"), outletSpeed = isph ? common.Velocity : number("outSpeed"))) :
+        (; Inlet = number("left"), Outlet = number("right"))
+    options = (; common..., planes..., WaterLevel = number("level"),
         InletLayers = layers("inletLayers"), OutletLayers = layers("outletLayers"),
         HydrostaticCorrection = _get_bool(cfg, "hydrostatic", false),
         FluidMarker = first(fluid), InletMarker = m+1, OutletMarker = m+2, ReserveMarker = m+3)
     flow = root.OpenChannel{T}(; Spacing = dx, Duration = duration, options...)
+    mode == "ports" && return (; flow, name = "OpenChannel", options, seeds = (;))
     seeds = (; first_height = number("firstHeight"), lateral = dims == 3 ? (number("yMin"), number("yMax")) : nothing)
     seeds.first_height <= flow.water_level || throw(ArgumentError("First inlet height exceeds the water level."))
     dims == 3 && seeds.lateral[1] > seeds.lateral[2] && throw(ArgumentError("Inlet Y limits are reversed."))
@@ -2561,7 +2570,7 @@ function _build_simulation_objects(spec::AbstractDict)
         end
     end
     total_n > 0 || throw(ArgumentError("Discretization produced 0 particles."))
-    fluid_n > 0 || _has_spinning_inlet(spec) || throw(ArgumentError("Simulation requires at least one Fluid particle."))
+    fluid_n > 0 || _allows_dry_inlet(spec) || throw(ArgumentError("Simulation requires at least one Fluid particle."))
 
     use_mdbc = BMode !== SM.NoMDBC
     sim_geometries = SG.SPHGeometry{dims, T}[]

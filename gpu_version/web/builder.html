@@ -526,11 +526,46 @@
                 <select id="selInlet">
                   <option value="off">Off</option>
                   <option value="channel">Open channel (+X)</option>
+                  <option value="ports">Place inlet &amp; outlet</option>
                   <option id="inletJetOption" value="jet">Downward jet (2D)</option>
                   <option id="inletSpinOption" value="spinning">Spinning spray (3D)</option>
                 </select>
               </label>
               <div id="inletFields" class="field-grid hidden">
+                <div id="portFields" class="field-grid hidden">
+                  <small id="portHint" class="muted" role="status"></small>
+                  <small id="portSummary" class="mono"></small>
+                  <button type="button" class="btn" id="reversePorts">Reverse flow</button>
+                  <strong style="color:#38bdf8">Inlet</strong>
+                  <div class="grid-2">
+                    <button id="place_in" type="button" class="btn">Place center</button>
+                    <button id="aim_in" type="button" class="btn">Aim flow</button>
+                  </div>
+                  <div class="grid-2">
+                    <label class="mini-field"><span>Center X (m)</span><input type="number" step="any" id="inlet_inX"></label>
+                    <label class="mini-field"><span>Center Y (m)</span><input type="number" step="any" id="inlet_inY"></label>
+                    <label class="mini-field"><span>Center Z (m)</span><input type="number" step="any" id="inlet_inZ"></label>
+                    <label class="mini-field"><span>Angle from +X (°)</span><input type="number" step="any" id="inlet_inAngle"></label>
+                    <label class="mini-field"><span>Elevation (°)</span><input type="number" step="any" id="inlet_inTilt"></label>
+                    <label class="mini-field"><span>Span (m)</span><input type="number" step="any" id="inlet_inSpan"></label>
+                    <label class="mini-field"><span>Width (m)</span><input type="number" step="any" id="inlet_inWidth"></label>
+                  </div>
+                  <strong style="color:#fb923c">Outlet</strong>
+                  <div class="grid-2">
+                    <button id="place_out" type="button" class="btn">Place center</button>
+                    <button id="aim_out" type="button" class="btn">Aim flow</button>
+                  </div>
+                  <div class="grid-2">
+                    <label class="mini-field"><span>Center X (m)</span><input type="number" step="any" id="inlet_outX"></label>
+                    <label class="mini-field"><span>Center Y (m)</span><input type="number" step="any" id="inlet_outY"></label>
+                    <label class="mini-field"><span>Center Z (m)</span><input type="number" step="any" id="inlet_outZ"></label>
+                    <label class="mini-field"><span>Angle from +X (°)</span><input type="number" step="any" id="inlet_outAngle"></label>
+                    <label class="mini-field"><span>Elevation (°)</span><input type="number" step="any" id="inlet_outTilt"></label>
+                    <label class="mini-field"><span>Span (m)</span><input type="number" step="any" id="inlet_outSpan"></label>
+                    <label class="mini-field"><span>Width (m)</span><input type="number" step="any" id="inlet_outWidth"></label>
+                    <label class="mini-field"><span>Outlet speed (m/s)</span><input type="number" step="any" id="inlet_outSpeed"></label>
+                  </div>
+                </div>
                 <div class="grid-2">
                 <label id="inletLeftRow" class="mini-field"><span id="inletLabel_left">Inlet X (m)</span><input id="inlet_left" type="number" step="any" /></label>
                 <label id="inletRightRow" class="mini-field"><span id="inletLabel_right">Outlet X (m)</span><input id="inlet_right" type="number" step="any" /></label>

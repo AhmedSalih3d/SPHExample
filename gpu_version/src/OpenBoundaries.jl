@@ -32,8 +32,15 @@ Inactive reserves use `Frozen`; distinguish them from lost physical particles.
 background, then restores that background at the ghost point. This preserves
 an exact hydrostatic density profile near inlet/floor/sidewall intersections.
 The default retains direct zeroth-order density extrapolation.
+
+For finite openings replace `Inlet` and `Outlet` with
+`Ports = (; inlet, outlet, outletSpeed)`. Each opening is a named tuple with
+`center` (world coordinates), `angle` (degrees from +X toward +Y), and
+`span` (distance between outer particle centers). In 3D add `tilt`
+(degrees above XY) and transverse `width`. Use `inlet_geometry` to seed
+the openings. WCSPH prescribes both speeds. ISPH extrapolates outlet velocity.
 """
-struct OpenChannel{T}
+struct OpenChannel{T,P}
     inlet::Float64
     outlet::Float64
     water_level::Float64
@@ -48,11 +55,20 @@ struct OpenChannel{T}
     reserve_marker::Int32
     hydrostatic_correction::Bool
     outlet_pressure::T
+    ports::P
 end
 
-function OpenChannel{T}(;Inlet,Outlet,WaterLevel,Velocity,Spacing,Duration,InletLayers = 5,OutletLayers = 8,
+include("ChannelPorts.jl")
+
+function OpenChannel{T}(;Inlet = nothing,Outlet = nothing,WaterLevel,Velocity,Spacing,Duration,InletLayers = 5,OutletLayers = 8,
         FluidMarker = 1,InletMarker = 2,OutletMarker = 3,ReserveMarker = 4,HydrostaticCorrection = false,
-        OutletPressure = zero(T)) where {T<:AbstractFloat}
+        OutletPressure = zero(T), Ports = nothing) where {T<:AbstractFloat}
+    if Ports !== nothing
+        Inlet === Outlet === nothing || throw(ArgumentError("Specify either Ports or Inlet and Outlet."))
+        Inlet, Outlet = 0.0, 1.0 # Scalar planes are unused for finite ports.
+    elseif Inlet === nothing || Outlet === nothing
+        throw(ArgumentError("Specify both Inlet and Outlet."))
+    end
     left,right,level,duration = Float64.((Inlet,Outlet,WaterLevel,Duration))
     speed,spacing,p_out = T(Velocity),Float64(Spacing),T(OutletPressure)
     all(isfinite,(left,right,level,duration,speed,spacing,p_out)) && right > left && speed > 0 && spacing > 0 && duration > 0 ||
@@ -60,7 +76,8 @@ function OpenChannel{T}(;Inlet,Outlet,WaterLevel,Velocity,Spacing,Duration,Inlet
     markers = Int32.((FluidMarker,InletMarker,OutletMarker,ReserveMarker))
     all(>(0),markers) && length(unique(markers)) == 4 || throw(ArgumentError("open-channel markers must be positive and distinct"))
     InletLayers >= 2 && OutletLayers >= 2 || throw(ArgumentError("open boundaries need at least two buffer layers"))
-    return OpenChannel(left,right,level,speed,spacing,duration,Int32(InletLayers),Int32(OutletLayers),markers...,Bool(HydrostaticCorrection),p_out)
+    ports = Ports === nothing ? nothing : channel_ports(Ports, spacing, speed)
+    return OpenChannel(left,right,level,speed,spacing,duration,Int32(InletLayers),Int32(OutletLayers),markers...,Bool(HydrostaticCorrection),p_out,ports)
 end
 
 @inline channel_vector(::Val{D},x::T) where {D,T} = SVector{D,T}(ntuple(k -> k == 1 ? x : zero(T),Val(D)))
@@ -69,14 +86,14 @@ function open_channel_geometry(geometry::Vector{SPHGeometry{D,T}},flow::OpenChan
     any(g -> g.GroupMarker == flow.reserve_marker,geometry) && throw(ArgumentError("ReserveMarker already belongs to input geometry"))
     incoming = only(filter(g -> g.GroupMarker == flow.inlet_marker && g.Type == Fluid,geometry))
     outgoing = only(filter(g -> g.GroupMarker == flow.outlet_marker && g.Type == Fluid,geometry))
-    select(g) = findall(p -> p[D] <= flow.water_level+1e-6*flow.spacing,g.Particles.Position)
+    select(g) = flow.ports === nothing ? findall(p -> p[D] <= flow.water_level+1e-6*flow.spacing,g.Particles.Position) : eachindex(g.Particles.Position)
     inlet_rows,outlet_rows = select(incoming),select(outgoing)
     isempty(inlet_rows) && throw(ArgumentError("inlet seed line has no points below WaterLevel"))
-    length(inlet_rows) == length(outlet_rows) || throw(ArgumentError("this one-way channel requires matching inlet/outlet row counts"))
-    all(p -> abs(p[1]-flow.inlet) < 1e-5*flow.spacing,incoming.Particles.Position) &&
-        all(p -> abs(p[1]-flow.outlet) < 1e-5*flow.spacing,outgoing.Particles.Position) || throw(ArgumentError("seed-line positions differ from the configured inlet/outlet"))
-    vector = channel_vector(Val(D),flow.velocity)
+    flow.ports !== nothing || length(inlet_rows) == length(outlet_rows) || throw(ArgumentError("this one-way channel requires matching inlet/outlet row counts"))
+    all(p -> abs(channel_distance(flow,p,true)) < 1e-5*flow.spacing,incoming.Particles.Position) &&
+        all(p -> abs(channel_distance(flow,p,false)) < 1e-5*flow.spacing,outgoing.Particles.Position) || throw(ArgumentError("seed-line positions differ from the configured inlet/outlet"))
     function region(points,density,marker,kind)
+        vector = channel_velocity(flow,Val(D),marker != flow.outlet_marker)
         velocity = fill(kind == Fluid ? vector : zero(vector),length(points))
         return SPHGeometry{D,T}(Particles = particle_struct_array(SVector{D,Float64}.(points),T(1000);
             Density = T.(density),Velocity = velocity),GroupMarker = Int(marker),Type = kind)
@@ -88,20 +105,20 @@ function open_channel_geometry(geometry::Vector{SPHGeometry{D,T}},flow::OpenChan
             inactive = setdiff(eachindex(g.Particles.Position),active)
             push!(result,region(g.Particles.Position[active],g.Particles.Density[active],g.GroupMarker,Fluid))
             isempty(inactive) || push!(result,region(g.Particles.Position[inactive],g.Particles.Density[inactive],g.GroupMarker,Frozen))
-        elseif g.Type == Fluid
+        elseif g.Type == Fluid && flow.ports === nothing
             push!(result,region(g.Particles.Position,g.Particles.Density,g.GroupMarker,Fluid))
         else
             push!(result,g)
         end
     end
     for (g,indices,layers,sign) in ((incoming,inlet_rows,flow.inlet_layers,-1),(outgoing,outlet_rows,flow.outlet_layers,1))
-        points = [SVector{D,Float64}(g.Particles.Position[i])+channel_vector(Val(D),sign*Float64(flow.spacing)*layer) for layer in 1:layers-1 for i in indices]
+        points = [SVector{D,Float64}(g.Particles.Position[i])+channel_offset(flow,Val(D),sign*Float64(flow.spacing)*layer,sign < 0) for layer in 1:layers-1 for i in indices]
         densities = [g.Particles.Density[i] for _ in 1:layers-1 for i in indices]
         push!(result,region(points,densities,g.GroupMarker,Fluid))
     end
     events = ceil(Int,flow.duration*flow.velocity/flow.spacing)+1
     events*length(inlet_rows) <= typemax(Int32) || throw(ArgumentError("inlet reserve does not fit Int32 indexing"))
-    points = [SVector{D,Float64}(incoming.Particles.Position[i])-channel_vector(Val(D),Float64(flow.spacing)*(flow.inlet_layers-1)) for _ in 1:events for i in inlet_rows]
+    points = [SVector{D,Float64}(incoming.Particles.Position[i])-channel_offset(flow,Val(D),Float64(flow.spacing)*(flow.inlet_layers-1),true) for _ in 1:events for i in inlet_rows]
     push!(result,region(points,fill(T(1000),length(points)),flow.reserve_marker,Frozen))
     return result
 end
@@ -123,7 +140,7 @@ function prepare_open_boundary(flow::OpenChannel{T},particles,constants,kernel,m
         flow.inlet - pos_origin[1], flow.outlet - pos_origin[1], flow.water_level - pos_origin[D],
         flow.velocity, flow.spacing, flow.duration, flow.inlet_layers, flow.outlet_layers,
         flow.fluid_marker, flow.inlet_marker, flow.outlet_marker, flow.reserve_marker,
-        flow.hydrostatic_correction, flow.outlet_pressure)
+        flow.hydrostatic_correction, flow.outlet_pressure, shift_ports(flow.ports, pos_origin))
     times = fill(Inf,length(particles))
     pos_type = iszero(pos_origin) ? eltype(particles.Position) : SVector{D,Float64}
     positions = zeros(pos_type,length(particles))
@@ -144,9 +161,8 @@ end
 
 @inline function open_ghost_density(point,side,flow,positions,density,types,groups,starts,grid,kernel,constants)
     T = eltype(density)
-    plane = side == flow.inlet_marker ? flow.inlet : flow.outlet
     D = length(point)
-    ghost = setindex(point,2plane-point[1],1)
+    ghost = channel_ghost(flow, point, side == flow.inlet_marker, 2)
     cg = cell_coords(ghost,bin_scale(grid,kernel.H⁻¹))
     local_cell = ntuple(k -> cg[k]-grid.origin[k],Val(D))
     Rx = x_reach(grid)
@@ -185,18 +201,16 @@ function open_values_kernel!(positions,velocity,density,types,groups,starts,grid
     i = thread_index()
     i > n && return nothing
     TP = eltype(eltype(positions))
-    inlet_p = TP(flow.inlet)
-    outlet_p = TP(flow.outlet)
     @inbounds begin
         buffer = types[i] == Fluid && (groups[i] == flow.inlet_marker || groups[i] == flow.outlet_marker)
         # Outside the open planes the DBC floor has a truncated fluid
         # neighbourhood. Extend ghost density there instead of accumulating
         # an artificial end-wall pressure through its continuity equation.
-        wall = types[i] == Fixed && (positions[i][1] <= inlet_p || positions[i][1] >= outlet_p)
+        wall = types[i] == Fixed && flow.ports === nothing && (positions[i][1] <= TP(flow.inlet) || positions[i][1] >= TP(flow.outlet))
         if buffer || wall
-            side = wall ? (positions[i][1] <= inlet_p ? flow.inlet_marker : flow.outlet_marker) : groups[i]
+            side = wall ? (positions[i][1] <= TP(flow.inlet) ? flow.inlet_marker : flow.outlet_marker) : groups[i]
             density[i] = open_ghost_density(positions[i],side,flow,positions,density,types,groups,starts,load_grid(gridarg),kernel,constants)
-            buffer && (velocity[i] = channel_vector(Val(length(positions[i])),flow.velocity))
+            buffer && (velocity[i] = channel_velocity(flow,Val(length(positions[i])),side == flow.inlet_marker))
         end
     end
     return nothing
@@ -226,9 +240,9 @@ function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,p
     @inbounds begin
         id = ids[i]
         if types[i] == Frozen && groups[i] == flow.reserve_marker && state.emission_time[id] <= time+max(64eps(max(1.,time)),8eps(eltype(density))*flow.spacing)
-            positions[i] = state.emission_position[id]+channel_vector(Val(length(positions[i])),(time-state.emission_time[id])*flow.velocity)
-            velocity[i] = channel_vector(Val(length(positions[i])),flow.velocity)
-            depth = max(0.,flow.water_level-positions[i][end])
+            positions[i] = state.emission_position[id]+channel_offset(flow,Val(length(positions[i])),(time-state.emission_time[id])*flow.velocity,true)
+            velocity[i] = channel_velocity(flow,Val(length(positions[i])),true)
+            depth = flow.ports !== nothing && !flow.hydrostatic_correction ? 0.0 : max(0.,flow.water_level-positions[i][end])
             density[i] = eltype(density)(constants.ρ₀*(1+7constants.g*depth/constants.c₀^2)^(1/7))
             groups[i],types[i] = flow.inlet_marker,Fluid
             store_pos_cell!(pos_cells,i,positions[i],cells,grid,kernel.H)
@@ -236,22 +250,24 @@ function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,p
             changed = true
         elseif types[i] == Fluid
             TP = eltype(eltype(positions))
-            inlet_p = TP(flow.inlet)
-            outlet_p = TP(flow.outlet)
-            retire_p = TP(flow.outlet + flow.outlet_layers * flow.spacing)
-            x = positions[i][1]
-            if (groups[i] == flow.fluid_marker && x < inlet_p) || x > retire_p
+            p = positions[i]
+            di = channel_distance(flow,p,true)
+            dout = channel_distance(flow,p,false)
+            backflow = groups[i] == flow.fluid_marker && di < 0 && in_port_buffer(flow,p,true,-di)
+            retired = flow.ports === nothing ? p[1] > TP(flow.outlet + flow.outlet_layers * flow.spacing) :
+                groups[i] == flow.outlet_marker && dout > TP(flow.outlet_layers * flow.spacing)
+            if backflow || retired
                 types[i] = Frozen
                 velocity[i] = zero(eltype(velocity))
                 CUDA.@atomic state.counters[2] += Int32(1)
                 # Retirement only removes a source. Existing sorted ranges
                 # remain conservative and every reader skips Frozen entries.
                 # Activation below needs a rebuild; removal does not.
-            elseif groups[i] == flow.inlet_marker && x > inlet_p
+            elseif groups[i] == flow.inlet_marker && di > 0
                 groups[i] = flow.fluid_marker
-            elseif groups[i] == flow.fluid_marker && x >= outlet_p
+            elseif groups[i] == flow.fluid_marker && dout >= 0 && in_port_buffer(flow,p,false,dout)
                 groups[i] = flow.outlet_marker
-            elseif groups[i] == flow.outlet_marker && x < outlet_p
+            elseif groups[i] == flow.outlet_marker && dout < 0
                 groups[i] = flow.fluid_marker
             end
         end

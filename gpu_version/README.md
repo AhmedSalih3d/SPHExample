@@ -5644,6 +5644,29 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       Released water moves freely. Reserve size grows with duration, speed,
       nozzle count and points per layer. The preview excludes these particles.
       Live launches and exported scripts use `SpinningInlet` and `inlet_geometry`.
+  - Under **Physics → Inlet & outlet**, choose **Place inlet & outlet**
+    for one independently positioned pair in 2D or 3D. To try it, load
+    **2D Inlet · Open channel**, switch to this mode and click **Reverse flow**.
+    The openings swap ends and both arrows point toward negative X.
+    - Click **Place center** for either opening, then click in XY, XZ or YZ.
+      Only the two displayed coordinates change. Use **Aim flow** in XY or
+      enter an angle in degrees from +X toward +Y. In 3D set elevation
+      from −90° (down) to +90° (up). Blue points into the domain and
+      orange points out. **Fit** includes the dashed buffer outlines.
+    - Span measures the distance between outer particle centers along the
+      opening (vertical for horizontal 3D flow). Width is transverse in 3D.
+      Both round to multiples of dx. Zero gives one row. The panel shows
+      particles per layer and the prescribed velocity components.
+    - Leave the buffer regions clear of initial fluid and walls. Openings
+      do not cut holes in walls. Place fluid one spacing inside, using a
+      single fluid marker, or start with walls only. Existing fluid keeps
+      its initial velocity. The openings act locally, so provide walls or
+      other containment elsewhere as needed.
+    - WCSPH uses **NoMDBC** and separate positive inlet and outlet speeds.
+      For steady volume, match each speed times its particles per layer.
+      ISPH prescribes inlet speed and outlet pressure plus hydrostatic head,
+      extrapolating outlet velocity from the fluid. Use **NoShifting**,
+      nonperiodic boundaries and one GPU. Each buffer must cover kernel support.
   - Under **Physics → Inlet & outlet**, choose **Open channel (+X)** in
     2D or 3D, or **Downward jet** in 2D. Start with either **2D Inlet**
     template to see the required geometry. Blue lines show inlet positions

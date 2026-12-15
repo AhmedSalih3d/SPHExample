@@ -10,6 +10,7 @@ function control(id) {
     if (!controls.has(id)) {
         controls.set(id, {
             getContext() {},
+            closest() { return this; },
             addEventListener(event, callback) { this[event] = callback; },
             querySelectorAll: () => [],
             classList: { toggle(name, active) { this[name] = active; } },
@@ -36,6 +37,7 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.sweepFields = sweepFields;
     globalThis.sweepValues = sweepValues;
     globalThis.sweepParameters = sweepParameters;
+    initPortFields();
     bindRightSidebarEvents();
     syncAllUIFromSpec();
 `), context);
@@ -79,6 +81,25 @@ change("inlet_velocity", "0.75");
 change("inlet_firstHeight", "-0.2");
 assert.equal(context.spec.inlet.velocity, 0.75);
 assert.equal(context.spec.inlet.firstHeight, -0.2);
+change("selInlet", "ports");
+assert.equal(context.spec.inlet.inY, 0);
+assert.equal(context.spec.inlet.outSpeed, 0.75);
+change("inlet_inAngle", "-90");
+change("inlet_outX", "0.35");
+assert.equal(context.spec.inlet.inAngle, -90);
+assert.equal(context.spec.inlet.outX, 0.35);
+assert.equal(control("portFields").classList.hidden, false);
+assert.match(control("portSummary").textContent, /\(0, -0.75\) m\/s/);
+change("inlet_outSpeed", "1.25");
+assert.match(control("portSummary").textContent, /Unequal nominal flow/);
+control("reversePorts").onclick();
+assert.equal(context.spec.inlet.inX, 0.35);
+assert.equal(context.spec.inlet.inAngle, 180);
+assert.equal(context.spec.inlet.outAngle, 90);
+assert.equal(context.spec.inlet.velocity, 1.25);
+control("reversePorts").onclick();
+assert.equal(context.spec.inlet.inAngle, -90);
+change("selInlet", "channel");
 assert.equal(control("inletPressureRow").classList.hidden, true);
 assert.equal(control("inletWidth").classList.hidden, true);
 change("selDimensions", "3");
