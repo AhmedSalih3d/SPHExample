@@ -39,6 +39,85 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+.case-note-section {
+  padding-bottom: 6px;
+}
+
+.case-note-card {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.08), rgba(22, 31, 48, 0.92));
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.case-note-card.is-validation {
+  background: linear-gradient(135deg, rgba(34, 197, 94, 0.10), rgba(22, 31, 48, 0.92));
+  border-left-color: var(--green);
+}
+
+.case-note-card.is-custom {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.09), rgba(22, 31, 48, 0.92));
+  border-left-color: var(--amber);
+}
+
+.case-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.case-note-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.case-note-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.case-note-card.is-validation .case-note-badge {
+  background: var(--green-dim);
+  color: var(--green);
+}
+
+.case-note-card.is-custom .case-note-badge {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+
+.case-note-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  background: rgba(11, 16, 25, 0.55);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.case-note-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

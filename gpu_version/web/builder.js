@@ -5272,6 +5272,15 @@
     const sp = state.spec;
     for (const s of sp.shapes) if (s.kind === "stl") loadMeshPreview(s);
     $("inpSimName").value = sp.simulationName || "CustomCase";
+    if ($("inpCaseNotes")) {
+      $("inpCaseNotes").value = sp.notes || "";
+      const card = $("caseNoteCard");
+      const badge = $("caseNoteBadge");
+      const cat = sp.noteCategory || "custom";
+      card.classList.toggle("is-validation", cat === "validation");
+      card.classList.toggle("is-custom", cat !== "validation" && cat !== "starter");
+      badge.textContent = cat === "validation" ? "SPHERIC Validation" : (cat === "starter" ? "Starter Preset" : "Custom Case");
+    }
     $("selDimensions").value = String(sp.dimensions || 2);
     $("selFloatType").value = sp.floatType || "Float32";
     $("inpDx").value = sp.dx;
@@ -5517,6 +5526,7 @@
     };
 
     wire("inpSimName", (e) => { state.spec.simulationName = e.value.trim() || "CustomSPHCase"; }, false);
+    wire("inpCaseNotes", (e) => { state.spec.notes = e.value; }, false);
     wire("selDimensions", (e) => {
       const nextDim = Number(e.value);
       state.spec.dimensions = nextDim;
@@ -6029,6 +6039,8 @@
     if (!tpl || !tpl.spec) return;
     if (recordUndo) pushUndo();
     state.spec = deepClone(tpl.spec);
+    if (!state.spec.notes && tpl.description) state.spec.notes = tpl.description;
+    if (!state.spec.noteCategory && tpl.category) state.spec.noteCategory = tpl.category;
     state.viewMode = Number(state.spec.dimensions) === 3 ? "split" : "xy";
     state.selection = null;
     state.draft = null;
