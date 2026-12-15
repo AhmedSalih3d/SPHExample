@@ -26,6 +26,15 @@ To compare directly against a DualSPHysics run, point `DUALSPHYSICS_CSV` to Dual
 DUALSPHYSICS_CSV=path/to/GaugesSWL_Swl_z003.csv julia --project=gpu_version gpu_version/benchmark/dualsphysics_dambreak_2d/Dambreak2D.jl
 ```
 
+### ParaView Comparison State (`*.pvsm`)
+
+When `pvpython` is on `PATH`, each run automatically generates:
+
+- `runs/dambreak2d_dp0.01_<MDBC>/Dambreak2DComparison.pvsm` — configurable ParaView state with the animated 2D particle view + `z = 0.03 m` SWL gauge line on top, and an `XYChartView` comparing `SPHExampleGPU`, Koshizuka & Oka (1996) experimental front positions, and DualSPHysics (when `DUALSPHYSICS_CSV` is provided) on the bottom.
+- `runs/dambreak2d_dp0.01_<MDBC>/Dambreak2DComparison.png` — offscreen screenshot of the comparison layout.
+
+Set `SPH_OPEN_PARAVIEW=true` to launch ParaView directly with `Dambreak2DComparison.pvsm`.
+
 ## Baseline Results (`SimpleMDBC`, `Float32`, `Dp = 0.01 m`)
 
 - **Runtime**: 21.96 s for 1.50 s physical time (50,223 steps, 54.97 M particle-steps/s, 4.31 MiB live GPU buffers).

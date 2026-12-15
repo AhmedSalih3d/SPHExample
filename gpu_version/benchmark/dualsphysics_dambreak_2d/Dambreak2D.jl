@@ -270,7 +270,7 @@ function run_dualsphysics_dambreak_2d(;
         SaveLocation = save_dir,
         SimulationTime = duration,
         OutputTimes = output_times,
-        VisualizeInParaview = open_paraview,
+        VisualizeInParaview = false,
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
@@ -346,10 +346,25 @@ function run_dualsphysics_dambreak_2d(;
     end
     @printf("  Wrote SWL gauge to %s\n", swl_csv_path)
 
+    # Write clean CSVs for ParaView XYChartView comparison
+    open(joinpath(save_dir, "front_sph.csv"), "w") do io
+        println(io, "time_s,x_front_m")
+        for i in eachindex(times)
+            isnan(swlx[i]) && continue
+            @printf(io, "%.6f,%.6f\n", times[i], swlx[i] - x_left_hdp)
+        end
+    end
+
     # Compare with Koshizuka & Oka (1996) experimental data (before right wall at x = 3.99 m)
     exp_path = joinpath(@__DIR__, "reference", "EXP_DamTipPosition.txt")
     if isfile(exp_path)
         exp_t, exp_x = _load_exp_data(exp_path)
+        open(joinpath(save_dir, "front_exp.csv"), "w") do io
+            println(io, "time_s,x_front_m")
+            for i in eachindex(exp_t)
+                @printf(io, "%.6f,%.6f\n", exp_t[i], exp_x[i])
+            end
+        end
         front_from_wall = swlx .- x_left_hdp
         errs = Float64[]
         println("\nComparison with Koshizuka & Oka (1996) experiment (front position from left wall):")
@@ -374,6 +389,12 @@ function run_dualsphysics_dambreak_2d(;
     if isfile(dualsphysics_csv)
         ds_t, ds_swlx = _load_dualsphysics_swl_csv(dualsphysics_csv)
         if !isempty(ds_t)
+            open(joinpath(save_dir, "front_dualsphysics.csv"), "w") do io
+                println(io, "time_s,x_front_m")
+                for i in eachindex(ds_t)
+                    @printf(io, "%.6f,%.6f\n", ds_t[i], ds_swlx[i] - x_left_hdp)
+                end
+            end
             diffs = Float64[]
             for i in eachindex(times)
                 times[i] <= 0.75 || continue
@@ -392,7 +413,57 @@ function run_dualsphysics_dambreak_2d(;
         @printf("\nDualSPHysics CSV not found at %s (set DUALSPHYSICS_CSV to compare directly).\n", dualsphysics_csv)
     end
 
-    return (; save_dir, swl_csv_path, times, swlx, elapsed)
+    # Generate ParaView single-VTKHDF state + configurable comparison *.pvsm and *.png
+    AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
+    AutoOpenParaview(
+        SimMetaData,
+        SimConstants,
+        SimMetaData.OutputVariables;
+        color_variable = "Velocity",
+        velocity_range = (0.0, 6.0),
+        run_annotation = "DualSPHysics 2D Dam Break | $(mdbc_mode) | dp = $(dp) m",
+    )
+
+    py_path(p) = repr(replace(abspath(p), '\\' => '/'))
+    sim_state_py = joinpath(save_dir, "Dambreak2D_SingleVTKHDFStateFile.py")
+    state_file = joinpath(save_dir, "Dambreak2DComparison.py")
+    write(state_file, """
+from pathlib import Path
+from types import SimpleNamespace
+import runpy
+
+args = SimpleNamespace(
+    results=Path($(py_path(save_dir))),
+    output=Path($(py_path(save_dir))),
+    simulation_state=Path($(py_path(sim_state_py))),
+    z_gauge=$z_gauge,
+    tank_length=$tank_length,
+    tank_height=$tank_height,
+    chart_t_max=0.80,
+    animation_time=0.50,
+)
+runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_dambreak_2d.py"))))["make_dambreak_2d_comparison"](args)
+""")
+
+    pvpython = Sys.which("pvpython")
+    pvsm_file = joinpath(save_dir, "Dambreak2DComparison.pvsm")
+    if pvpython !== nothing
+        run(`$pvpython --force-offscreen-rendering $state_file`)
+        isfile(pvsm_file) && (state_file = pvsm_file)
+    else
+        @warn "pvpython not found on PATH; run $state_file in ParaView Python shell to generate $pvsm_file."
+    end
+
+    if open_paraview
+        paraview = Sys.which("paraview")
+        if paraview === nothing
+            @warn "paraview not found on PATH; load $state_file in ParaView."
+        else
+            run(`$paraview --state=$state_file`; wait = false)
+        end
+    end
+
+    return (; save_dir, swl_csv_path, pvsm_file, times, swlx, elapsed)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
