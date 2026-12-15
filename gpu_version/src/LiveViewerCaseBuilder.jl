@@ -2953,9 +2953,12 @@ function _builder_refinement(spec)
     if dims == 3
         length(boxes) == 1 && boundary == "UpdatedMDBC" && scheme == "SymplecticTimeStepping" ||
             throw(ArgumentError("3D refinement requires one box, UpdatedMDBC and Symplectic time stepping."))
+    elseif scheme == "ISPHTimeStepping"
+        length(boxes) == 1 && boundary in ("NoMDBC","SimpleMDBC") ||
+            throw(ArgumentError("2D ISPH refinement requires one box and NoMDBC or SimpleMDBC."))
     else
         boundary in ("NoMDBC","SimpleMDBC") && scheme in ("SymplecticTimeStepping","SingleNeighborTimeStepping") ||
-            throw(ArgumentError("2D refinement requires NoMDBC or SimpleMDBC and Symplectic or Single Neighbor stepping."))
+            throw(ArgumentError("2D refinement requires NoMDBC or SimpleMDBC and Symplectic, Single Neighbor or ISPH stepping."))
     end
     get(spec,"shiftingMode","NoShifting") == "NoShifting" && get(get(spec,"kernel",Dict()),"type","WendlandC2") == "WendlandC2" ||
         throw(ArgumentError("Select No Shifting and Wendland C2 for stationary refinement."))

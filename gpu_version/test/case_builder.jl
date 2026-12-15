@@ -1269,6 +1269,19 @@ end
     only(s for s in linear["shapes"] if s["type"] == "Moving")["motion"]["moveParticles"] = false
     @test isempty(CB._motion_preview(linear))
     @test CB._builder_refinement(templates["refined_dam_break_2d"]).region.ratio == 2
+    sp_isph = deepcopy(templates["refined_dam_break_2d"])
+    sp_isph["timeStepping"] = "ISPHTimeStepping"
+    sp_isph["isph"] = Dict{String, Any}(
+        "free_surface" => true,
+        "free_surface_detection" => "geometric",
+        "density_invariant" => true,
+        "boundary_pressure_bc" => "adami",
+        "shifting_strength" => 0.2,
+    )
+    @test CB._builder_refinement(sp_isph).region.ratio == 2
+    sp_isph_multi = deepcopy(sp_isph)
+    push!(sp_isph_multi["refinement"], Dict("lower" => [0.20, 0.10], "upper" => [0.45, 0.35], "ratio" => 2))
+    @test_throws ArgumentError CB._builder_refinement(sp_isph_multi)
     sp = templates["dam_break_2d"]
     empty!(sp["probes"])
     sp["boundaryMode"] = "NoMDBC"
