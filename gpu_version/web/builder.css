@@ -1348,3 +1348,10 @@ input[type="range"] {
 #drawDimensions input.linked-field:valid, #inspectorBody input.linked-field { color: #67e8f9; border-color: #0e7490; }
 .formula-result { display: block; font-size: 10px; }
 #geometryPanel button:disabled { opacity: .5; cursor: default; }
+
+#supportInfo { font-size: 11px; line-height: 1.5; padding: 6px 0; }
+#supportStatus, #supportHover { color: #63e3cc; margin-top: 4px; }
+#supportLegend { pointer-events: none; font-size: 11px; min-width: 260px; }
+.support-heading, .support-scale { display: flex; justify-content: space-between; }
+#supportRamp { height: 10px; border-radius: 3px; margin: 6px 0 3px; }
+#supportStats { margin-top: 6px; }

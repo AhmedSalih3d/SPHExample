@@ -1332,12 +1332,77 @@ function _apply_initial_field(pts::AbstractVector, densities::AbstractVector, co
     return (vels, rho_out)
 end
 
+@inline _support_cell(x::SVector{D}, H) where {D} = CartesianIndex(ntuple(d -> floor(Int, x[d] / H), Val(D)))
+
+function _support_sum(x::SVector{D}, positions, volumes, heads, links, kernel, weight) where {D}
+    cell = _support_cell(x, kernel.H)
+    total = 0.0
+    for offset in CartesianIndices(ntuple(_ -> -1:1, Val(D)))
+        j = get(heads, cell + offset, 0)
+        while j != 0
+            r = positions[j] - x
+            r² = dot(r, r)
+            if r² < kernel.H^2
+                total += volumes[j] * weight(kernel, sqrt(r²) * kernel.h⁻¹)
+            end
+            j = links[j]
+        end
+    end
+    return total
+end
+
+# Stride only the queries. Every real particle (including the query itself)
+# contributes its initial volume, even when it is absent from the preview.
+function _kernel_completeness(positions::Vector{SVector{D, Float64}}, volumes, kernel, stride,
+                              periodicity, weight, wrap_position) where {D}
+    heads = Dict{CartesianIndex{D}, Int}()
+    links = Vector{Int}(undef, length(positions))
+    for i in eachindex(positions)
+        if periodicity !== nothing
+            positions[i] = wrap_position(positions[i], periodicity)
+        end
+        cell = _support_cell(positions[i], kernel.H)
+        links[i] = get(heads, cell, 0)
+        heads[cell] = i
+    end
+    values = Vector{Float64}(undef, cld(length(positions), stride))
+    for (k, i) in enumerate(1:stride:length(positions))
+        x = positions[i]
+        total = _support_sum(x, positions, volumes, heads, links, kernel, weight)
+        # _builder_periodicity requires spans > 2H, so each neighbour can
+        # contribute through at most one image, including at box corners.
+        if periodicity !== nothing
+            p = periodicity
+            if hasproperty(p, :axis)
+                a = x[p.axis]
+                if a - p.lower < kernel.H || p.upper - a < kernel.H
+                    image = a - p.lower < kernel.H ? x - p.translation : x + p.translation
+                    total += _support_sum(image, positions, volumes, heads, links, kernel, weight)
+                end
+            else
+                ranges = ntuple(Val(D)) do d
+                    x[d] - p.lower[d] < kernel.H ? (0:1) : p.upper[d] - x[d] < kernel.H ? (-1:0) : (0:0)
+                end
+                for shift in CartesianIndices(ranges)
+                    iszero(shift) && continue
+                    image = x + p.lengths .* SVector(Tuple(shift))
+                    total += _support_sum(image, positions, volumes, heads, links, kernel, weight)
+                end
+            end
+        end
+        values[k] = total
+    end
+    return values
+end
+
 """
     discretize_builder_case(spec::Dict)
 
 Discretize a GUI case specification using `PolygonDrawing` + `ParticleGenerator`,
 compute hydrostatic densities/pressures and optional mDBC ghost nodes, and
-return a JSON-serializable summary and strided preview arrays.
+return a JSON-serializable summary and strided preview arrays. Set
+`previewCompleteness = true` to include the dimensionless initial kernel sum
+Σⱼ (ρ₀ Δxᴰ / ρⱼ) Wᵢⱼ for each preview particle, excluding mDBC ghost markers.
 """
 function discretize_builder_case(spec::AbstractDict)
     root = _sph_root()
@@ -1493,6 +1558,9 @@ function discretize_builder_case(spec::AbstractDict)
     stride = total_n > MAX_PREVIEW_PARTICLES ? cld(total_n, MAX_PREVIEW_PARTICLES) : 1
     ghost_stride = bound_n > MAX_PREVIEW_GHOSTS ? cld(bound_n, MAX_PREVIEW_GHOSTS) : 1
     est_preview = total_n > 0 ? cld(total_n, stride) : 0
+    completeness = _get_bool(spec, "previewCompleteness", false)
+    positions = completeness ? Vector{SVector{dims, Float64}}(undef, total_n) : nothing
+    volumes = completeness ? Vector{Float64}(undef, total_n) : nothing
     est_ghosts = (bmode_str != "NoMDBC" && bound_n > 0) ? cld(bound_n, ghost_stride) : 0
 
     px_out = Float64[]; sizehint!(px_out, est_preview)
@@ -1545,6 +1613,12 @@ function discretize_builder_case(spec::AbstractDict)
             max_fluid_density = max(max_fluid_density, maximum(densities))
         end
 
+        if completeness
+            indices = (global_idx + 1):(global_idx + cnt)
+            copyto!(positions, global_idx + 1, pts, 1, cnt)
+            all(ρ -> isfinite(ρ) && ρ > 0, densities) || throw(ArgumentError("Kernel completeness requires positive finite densities."))
+            volumes[indices] .= (rho0 * dx^dims) ./ densities
+        end
         tcode = Int(UInt8(reg.type))
         for k in 1:cnt
             global_idx += 1
@@ -1614,6 +1688,14 @@ function discretize_builder_case(spec::AbstractDict)
     est_vram = _estimate_vram_bytes(total_n, bound_n, dims, T, double_pos, bmode_str,
                                     shift_str, ts_str, Float64(sim_kernel.H), r_sub, dom_lo, dom_hi)
 
+    particles = Dict{String, Any}(
+        "x" => px_out, "y" => py_out, "z" => pz_out,
+        "type" => ty_out, "group" => gr_out, "rho" => rho_out, "pressure" => pr_out,
+    )
+    if completeness
+        particles["completeness"] = _kernel_completeness(positions, volumes, sim_kernel, stride,
+            _builder_periodicity(spec, dims, sim_kernel), root.SPHKernels.Wᵢⱼ, root.PeriodicBoundaries.wrap_periodic_position)
+    end
     return Dict{String, Any}(
         "dimensions" => dims,
         "dx" => dx,
@@ -1631,10 +1713,7 @@ function discretize_builder_case(spec::AbstractDict)
         "estimatedVramBytes" => est_vram,
         "recommendedC0" => recommended_c0,
         "warnings" => warnings,
-        "particles" => Dict(
-            "x" => px_out, "y" => py_out, "z" => pz_out,
-            "type" => ty_out, "group" => gr_out, "rho" => rho_out, "pressure" => pr_out,
-        ),
+        "particles" => particles,
         "ghosts" => Dict(
             "px" => g_px, "py" => g_py, "pz" => g_pz,
             "gx" => g_gx, "gy" => g_gy, "gz" => g_gz,

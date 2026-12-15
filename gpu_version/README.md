@@ -5617,6 +5617,17 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     and the probe position to 1.875 m. The existing spacing control supplies
     both `Δx` and `dx`. Changing it to 0.025 m sets the wall thickness to 0.1 m.
     The particle preview follows the Auto-Discretize setting.
+  - Choose **Color Particles → Kernel Completeness** to inspect the initial
+    particle layout. Hover in X-Y for a particle's value. The legend reports
+    the minimum, mean and maximum for previewed fluid particles.
+    The fixed scale marks values near 1 in teal. Lower values are expected
+    at free surfaces. Check unexpected low values inside the fluid for gaps
+    and high values for overlapping regions.
+    Each sample uses Cᵢ = ∑ⱼ (ρ₀ Δxᴰ / ρⱼ) Wᵢⱼ with the selected kernel,
+    initial densities and periodicity. The sum includes self and all real
+    neighbours, including walls, even when the preview skips particles for
+    display. It excludes mDBC ghost markers. This optional calculation uses
+    the existing preview limits and does not change the simulation.
 
     Rectangle, circle and regular polygon drawing fields also accept formulas.
     Properties supports coordinates, polygon and wall vertices, dimensions,

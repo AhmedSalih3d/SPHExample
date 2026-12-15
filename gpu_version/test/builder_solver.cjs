@@ -31,6 +31,8 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     globalThis.runStatus = updateRunStatusPill;
     globalThis.cancel = cancelSimulation;
     globalThis.builderState = state;
+    globalThis.supportColor = supportColor;
+    globalThis.updateSupportLegend = updateSupportLegend;
     globalThis.saveViewerDraft = saveViewerDraft;
     globalThis.readViewerSetup = readViewerSetup;
     globalThis.loadTemplates = loadTemplates;
@@ -43,6 +45,19 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
     bindRightSidebarEvents();
     syncAllUIFromSpec();
 `), context);
+assert.equal(context.supportColor(0), context.supportColor(0.4));
+assert.equal(context.supportColor(2), context.supportColor(1.2));
+assert.notEqual(context.supportColor(1), context.supportColor(1.2));
+context.builderState.colorMode = "completeness";
+control("supportRamp").style = {};
+context.updateSupportLegend({ totalParticles: 3, particles: {
+    x: [0, 1, 2], type: [1, 1, 2], completeness: [0.5, 1, 1.4],
+} });
+assert.equal(control("supportStats").textContent, "Fluid · Min 0.500 · Mean 0.750 · Max 1.000");
+assert.equal(control("supportLegend").classList.hidden, false);
+context.builderState.colorMode = "type";
+context.updateSupportLegend(null);
+assert.equal(control("supportLegend").classList.hidden, true);
 function change(id, value) {
     assert.ok(html.includes('id="' + id + '"'));
     control(id).value = value;

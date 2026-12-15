@@ -216,14 +216,20 @@
                 <option value="off">Hidden</option>
               </select>
             </label>
-            <label class="ctrl-row">
+            <label class="mini-field">
               <span>Color Particles</span>
               <select id="selColorMode">
                 <option value="type" selected>Particle Type</option>
                 <option value="group">Group Marker</option>
                 <option value="pressure">Hydrostatic Pressure</option>
+                <option value="completeness">Kernel Completeness Cᵢ</option>
               </select>
             </label>
+            <div id="supportInfo" class="hidden">
+              <strong>Cᵢ = ∑ⱼ (m₀ / ρⱼ) Wᵢⱼ</strong>
+              <div>Includes self and real boundaries. A free surface can naturally give Cᵢ below 1.</div>
+              <output id="supportStatus" aria-live="polite"></output>
+            </div>
             <div class="grid-2">
               <label class="check-row"><input id="chkShowOutlines" type="checkbox" checked /><span>Outlines</span></label>
               <label class="check-row"><input id="chkShowParticles" type="checkbox" checked /><span>Particles</span></label>
@@ -295,6 +301,16 @@
                 <span id="pLegMin">0</span>
               </div>
             </div>
+          </div>
+
+          <div id="supportLegend" class="pressure-legend hidden">
+            <div class="support-heading"><strong>Kernel Completeness</strong><span>Cᵢ</span></div>
+            <div id="supportRamp"></div>
+            <div class="support-scale mono">
+              <span>≤0.4</span><span>0.6</span><span>0.8</span><span>1.0</span><span>≥1.2</span>
+            </div>
+            <div id="supportStats"></div>
+            <div id="supportHover" class="mono">Hover over a particle in X-Y</div>
           </div>
 
           <!-- Toast Notifications -->

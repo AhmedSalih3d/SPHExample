@@ -98,7 +98,7 @@
     snapEnabled: true,
     snapMode: "dx",
     autoDiscretize: true,
-    colorMode: "type", // type | group | pressure
+    colorMode: "type", // type | group | pressure | completeness
     showOutlines: true,
     showParticles: true,
     showGhosts: true,
@@ -1915,7 +1915,7 @@
     // 4. mDBC Ghost Points & Normal Vectors
     if (state.showGhosts && state.discretization && state.discretization.ghosts) {
       ctx.save();
-      if (state.draft || state.dragOp || state.transformOp || gizmo?.active ||
+      if (state.colorMode === "completeness" || state.draft || state.dragOp || state.transformOp || gizmo?.active ||
           (state.tool !== "select" && state.tool !== "measure")) ctx.globalAlpha = 0.18;
       drawGhostNormals(state.discretization.ghosts);
       ctx.restore();
@@ -2073,6 +2073,62 @@
     ctx.restore();
   }
 
+  // Fixed scale shared by the plan, elevations, orbit and legend. Only the
+  // colors saturate. Statistics and readouts retain the actual kernel sums.
+  const supportStops = [
+    [255, 75, 110], [255, 139, 72], [255, 222, 98], [39, 222, 187], [149, 124, 255],
+  ];
+  const supportColors = Array.from({ length: 81 }, (_, bin) => {
+    const i = Math.min(3, Math.floor(bin / 20)), fraction = bin / 20 - i;
+    const rgb = supportStops[i].map((v, j) => Math.round(v + fraction * (supportStops[i + 1][j] - v)));
+    return `rgb(${rgb.join(",")})`;
+  });
+
+  function supportColor(value) {
+    return supportColors[Math.max(0, Math.min(80, Math.round(value * 100) - 40))];
+  }
+
+  function updateSupportLegend(d, status = "") {
+    const active = state.colorMode === "completeness";
+    const pts = d?.particles, values = pts?.completeness;
+    const ready = active && state.showParticles && values?.length && values.length === pts.x.length;
+    $("supportInfo").classList.toggle("hidden", !active);
+    $("supportLegend").classList.toggle("hidden", !ready);
+    if (!active) return;
+    $("supportStatus").textContent = !state.showParticles ? "Enable Particles to see the heatmap." :
+      status || (d?.previewSkipped ? "Preview limit exceeded." : !d?.totalParticles ? "No particles." :
+      !ready ? "Discretize to calculate Cᵢ." : `${formatNumber(values.length)} samples · All neighbours`);
+    if (!ready) return;
+    $("supportRamp").style.background = `linear-gradient(90deg, ${supportStops.map(rgb => "rgb(" + rgb.join(",") + ")").join(",")})`;
+    let min = Infinity, max = -Infinity, sum = 0, count = 0;
+    for (let i = 0; i < values.length; i++) {
+      if (pts.type[i] !== TYPE_COLORS.Fluid.code) continue;
+      min = Math.min(min, values[i]);
+      max = Math.max(max, values[i]);
+      sum += values[i];
+      count++;
+    }
+    $("supportStats").textContent = count
+      ? `Fluid · Min ${min.toFixed(3)} · Mean ${(sum/count).toFixed(3)} · Max ${max.toFixed(3)}`
+      : "No fluid in preview";
+    $("supportHover").textContent = "Hover over a particle in X-Y";
+  }
+
+  function inspectSupport(pos, world) {
+    const pts = state.discretization?.particles;
+    if (!pts?.completeness || !state.showParticles) return;
+    let nearest = -1, best = (Math.max(6, state.dotSize / 2) / state.cam.scale) ** 2;
+    if (state.cursorInCanvas && paneAt(pos.x, pos.y).kind === "xy") {
+      for (let i = 0; i < pts.x.length; i++) {
+        const d2 = (pts.x[i] - world.x) ** 2 + (pts.y[i] - world.y) ** 2;
+        if (d2 <= best) { best = d2; nearest = i; }
+      }
+    }
+    const label = nearest < 0 ? "Hover over a particle in X-Y" :
+      `Cᵢ = ${pts.completeness[nearest].toFixed(5)} · Group ${pts.group[nearest]}`;
+    if ($("supportHover").textContent !== label) $("supportHover").textContent = label;
+  }
+
   function drawDiscretizedParticles(pts) {
     const xs = pts.x || [];
     const ys = pts.y || [];
@@ -2087,10 +2143,12 @@
     const { ox, oy } = plotCenter();
     const cx = state.cam.cx, cy = state.cam.cy, sc = state.cam.scale;
 
-    if (state.colorMode === "type") {
+    if (state.colorMode === "type" || state.colorMode === "completeness") {
+      if (state.colorMode === "completeness" && !pts.completeness) return;
       const buckets = new Map();
       for (let i = 0; i < n; i++) {
-        const col = TYPE_CODE_TO_COLOR[types[i]] || "#cbd5e1";
+        const col = state.colorMode === "completeness" ? supportColor(pts.completeness[i]) :
+          TYPE_CODE_TO_COLOR[types[i]] || "#cbd5e1";
         let arr = buckets.get(col);
         if (!arr) { arr = []; buckets.set(col, arr); }
         arr.push(i);
@@ -2738,6 +2796,10 @@
           let col = "#38bdf8";
           if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
           else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
+          else if (state.colorMode === "completeness") {
+            if (!pts.completeness) continue;
+            col = supportColor(pts.completeness[i]);
+          }
           else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
           ctx.fillStyle = col;
           ctx.fillRect(sp.x - r * 0.5, sp.y - r * 0.5, r, r);
@@ -3126,6 +3188,10 @@
           let col = "#38bdf8";
           if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
           else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
+          else if (state.colorMode === "completeness") {
+            if (!pts.completeness) continue;
+            col = supportColor(pts.completeness[i]);
+          }
           else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
           ctx.fillStyle = col;
           ctx.fillRect(sp.x - baseR * 0.5, sp.y - baseR * 0.5, baseR, baseR);
@@ -3612,6 +3678,7 @@
     const inside = pos.x >= 0 && pos.x <= viewWidth && pos.y >= 0 && pos.y <= viewHeight;
     state.cursorInCanvas = inside;
     const w = screenToWorld(pos.x, pos.y);
+    if (state.colorMode === "completeness") inspectSupport(pos, w);
     const sw = drawingPoint(w, ev.altKey);
     state.cursorWorld = w;
     state.cursorSnapped = sw;
@@ -6298,6 +6365,12 @@
   // Backend API Integration (/api/builder/*)
   // ---------------------------------------------------------------------------
   function scheduleDiscretize(immediate = false) {
+    if (state.colorMode === "completeness") {
+      state.discretizeAbort?.abort();
+      if (state.discretization?.particles) delete state.discretization.particles.completeness;
+      updateSupportLegend(null, immediate || state.autoDiscretize ? "Calculating Cᵢ…" : "Discretize to update Cᵢ.");
+      renderCanvas();
+    }
     if (state.discretizeTimer) {
       clearTimeout(state.discretizeTimer);
       state.discretizeTimer = null;
@@ -6325,13 +6398,14 @@
       const resp = await fetch("/api/builder/discretize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state.spec),
+        body: JSON.stringify(state.colorMode === "completeness" ? { ...state.spec, previewCompleteness: true } : state.spec),
         signal: ctrl.signal,
       });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
+      if (ctrl.signal.aborted) return;
       state.discretizeMs = Math.round(performance.now() - t0);
       state.discretization = data;
       updateDiscretizationUI(data);
@@ -6339,6 +6413,7 @@
       renderCanvas();
     } catch (err) {
       if (err.name === "AbortError") return;
+      updateSupportLegend(null, "Calculation failed. Check the preview error.");
       $("hudDiscretizeInfo").textContent = `Error: ${err.message}`;
       $("hudDiscretizeInfo").className = "pill pill-error";
       showToast(`<strong>Discretization error:</strong> ${escapeHtml(err.message)}`, "error", 5500);
@@ -6350,6 +6425,7 @@
   }
 
   function updateDiscretizationUI(d) {
+    updateSupportLegend(d);
     $("densitySummary").textContent = d.maxInitialDensity == null
       ? (d.previewSkipped ? "Preview unavailable" : ["ports","spinning"].includes(state.spec.inlet?.mode) ? "Water supplied by inlet" : "No fluid particles")
       : `Highest ${d.dimensions === 3 ? "Z" : "Y"} = ${d.highestFluidElevation.toFixed(5)} m · Max ρ = ${d.maxInitialDensity.toFixed(4)} kg/m³`;
@@ -7286,12 +7362,14 @@
     $("chkAutoDiscretize").addEventListener("change", (e) => { state.autoDiscretize = e.target.checked; });
     $("selColorMode").addEventListener("change", (e) => {
       state.colorMode = e.target.value;
+      if (state.colorMode === "completeness") scheduleDiscretize(true);
+      else updateSupportLegend(null);
       $("pressureLegend").classList.toggle("hidden", state.colorMode !== "pressure" || !state.discretization || !state.discretization.totalParticles);
       renderCanvas();
     });
     $("chkShowOutlines").addEventListener("change", (e) => { state.showOutlines = e.target.checked; renderCanvas(); });
     $("stlDisplay").addEventListener("change", renderCanvas);
-    $("chkShowParticles").addEventListener("change", (e) => { state.showParticles = e.target.checked; renderCanvas(); });
+    $("chkShowParticles").addEventListener("change", (e) => { state.showParticles = e.target.checked; updateSupportLegend(state.discretization); renderCanvas(); });
     $("chkShowGhosts").addEventListener("change", (e) => { state.showGhosts = e.target.checked; renderCanvas(); });
     $("chkShowProbes").addEventListener("change", (e) => { state.showProbes = e.target.checked; renderCanvas(); });
     $("chkHighlightShapes").addEventListener("change", (e) => { state.highlightShapes = e.target.checked; renderCanvas(); });

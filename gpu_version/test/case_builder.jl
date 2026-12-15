@@ -1124,3 +1124,41 @@ endsolid unit_box
         @test handler === Base.invokelatest(getfield, mock_mod, :handle_builder_request!)
     end
 end
+
+using StaticArrays: SVector
+
+@testset "Builder kernel completeness" begin
+    weight = SPHExampleGPU.SPHKernels.Wᵢⱼ
+    wrap = SPHExampleGPU.PeriodicBoundaries.wrap_periodic_position
+    for dims in (2, 3), kind in ("CubicSpline", "WendlandC2")
+        spec = Dict("kernel" => Dict("type" => kind, "hMode" => "explicit", "h" => 0.08))
+        kernel = CB._build_kernel(SPHExampleGPU, spec, dims, Float64, 0.05)
+        points = vec([SVector(Tuple(i)) * 0.05 for i in CartesianIndices(ntuple(_ -> -3:3, dims))])
+        volumes = [0.05^dims * (1 + i/1000) for i in eachindex(points)]
+        values = CB._kernel_completeness(points, volumes, kernel, 2, nothing, weight, wrap)
+        for (k, i) in enumerate(1:2:length(points))
+            expected = 0.0
+            for j in eachindex(points)
+                r = sqrt(sum(abs2, points[i] - points[j]))
+                r < kernel.H && (expected += volumes[j] * weight(kernel, r * kernel.h⁻¹))
+            end
+            @test values[k] ≈ expected
+        end
+        if dims == 2
+            box = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0))
+            axis = PeriodicBoundary{2}(1; min = 0.0, max = 1.0, shift = (0.0, 0.2))
+            for (p, pair, r) in ((box, [SVector(0.98, 0.98), SVector(0.02, 0.02)], hypot(0.04, 0.04)),
+                                 (axis, [SVector(0.98, 0.3), SVector(0.02, 0.5)], 0.04))
+                result = CB._kernel_completeness(pair, ones(2), kernel, 1, p, weight, wrap)
+                @test result ≈ fill(weight(kernel, 0.0) + weight(kernel, r * kernel.h⁻¹), 2)
+            end
+        end
+    end
+    spec = only(t["spec"] for t in CB.builder_templates() if t["id"] == "dam_break_2d")
+    pts = CB.discretize_builder_case(spec)["particles"]
+    @test !haskey(pts, "completeness")
+    spec["previewCompleteness"] = true
+    result = CB.discretize_builder_case(spec)["particles"]
+    @test pop!(result, "completeness") |> length == length(pts["x"])
+    @test result == pts
+end
