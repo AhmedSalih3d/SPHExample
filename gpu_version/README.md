@@ -5781,6 +5781,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     fixed during axis resizing. Use the Q menu to set a custom pivot. A point probe rotates
     around an external pivot or as part of a group. In 3D, extrusions stay
     upright and rotate about Z. Use XZ or YZ to tilt an STL mesh.
+    Set **Move Axes → Local** to translate a single rectangle, regular
+    polygon or STL mesh along its own axes. Grid snapping measures distance
+    along the arrow. The white center still moves in the view plane.
+    Groups and regions without a stored orientation use world axes.
+    Choose **World** to show the axis resize handles.
     Hold Shift after starting a drag for 15° rotation steps, 5% scale steps or unsnapped movement.
     Escape cancels a drag. Undo reverses one drag. Choose **Off** to reach
     vertices beneath the handles.

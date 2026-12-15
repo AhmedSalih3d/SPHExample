@@ -2,7 +2,7 @@
 
 // Keep handles a constant size in CSS pixels, independent of the camera zoom.
 function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, scale,
-                              snapStep, redraw, refresh, pushUndo }) {
+                              snapStep, redraw, refresh, pushUndo, editable = () => true }) {
   let drag = null;
   const colors = ["#ff7878", "#68e5a5", "#66b8ff"];
   const ring = 47;
@@ -12,8 +12,24 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
   function targets() {
     const { shapes, probes } = state.spec;
     const all = state.gizmoScope === "all";
-    return [...shapes.filter(s => all || state.selection?.ids?.includes(s.id) || (state.selection?.kind === "shape" && state.selection.id === s.id)),
+    return [...shapes.filter(s => editable(s) && (all || state.selection?.ids?.includes(s.id) || (state.selection?.kind === "shape" && state.selection.id === s.id))),
       ...probes.filter(p => all || (state.selection?.kind === "probe" && state.selection.id === p.id))];
+  }
+
+  function localBasis(shape) {
+    const radians = Math.PI / 180;
+    const [rx, ry, rz] = shape.kind === "stl"
+      ? [shape.rx, shape.ry, shape.rz].map(value => (Number(value) || 0) * radians)
+      : [0, 0, Number(shape.angle) || 0];
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    // Columns of Rz * Ry * Rx, matching the STL preview.
+    return [
+      [cz*cy, sz*cy, -sy],
+      [cz*sy*sx - sz*cx, sz*sy*sx + cz*cx, cy*sx],
+      [cz*sy*cx + sz*sx, sz*sy*cx - cz*sx, cy*cx],
+    ];
   }
 
   function center(items) {
@@ -37,19 +53,28 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     const origin = project(pane, pivot);
     if (!origin) return;
     const plane = pane.kind === "xz" ? [0, 2] : pane.kind === "yz" ? [1, 2] : [0, 1];
+    const local = state.gizmoCoordinates === "local" && items.length === 1 &&
+      ["rectangle", "regular_polygon", "stl"].includes(items[0].kind);
+    const basis = local ? localBasis(items[0]) : [[1,0,0], [0,1,0], [0,0,1]];
     const axes = [];
-    for (const i of pane.kind === "3d" ? [0, 1, 2] : plane) {
+    for (const i of pane.kind === "3d" || (local && items[0].kind === "stl") ? [0, 1, 2] : plane) {
       const step = (origin.depth || 1) * 0.0001;
-      const q = project(pane, pivot.map((v, j) => i === j ? v + step : v));
+      const direction = basis[i];
+      const q = project(pane, pivot.map((v, j) => v + step*direction[j]));
       if (!q) continue;
       const dx = q.x - origin.x, dy = q.y - origin.y;
       const len = Math.hypot(dx, dy);
-      if (len > 1e-8) axes.push({ i, x: dx / len, y: dy / len, pixels: len / step });
+      if (len > 1e-8) axes.push({ i, direction, x: dx / len, y: dy / len, pixels: len / step });
     }
     // Extruded profiles must remain vertical. Only meshes and points can tilt.
     const canRotate = plane[1] === 1 || items.every(s => !s.kind || s.kind === "stl");
-    const canStretch = items.some(s => s.kind) && !items.some(s => s.kind === "stl");
-    return { items, pivot, origin, axes, plane, canRotate, canStretch };
+    const canStretch = !local && items.some(s => s.kind) && !items.some(s => s.kind === "stl");
+    const planeAxes = plane.map(i => {
+      const q = project(pane, pivot.map((v,j) => v + (i === j ? 0.0001 : 0)));
+      const x = (q?.x - origin.x) / 0.0001, y = (q?.y - origin.y) / 0.0001;
+      return { x, y };
+    });
+    return { items, pivot, origin, axes, plane, planeAxes, local, canRotate, canStretch };
   }
 
   function draw(pane) {
@@ -85,7 +110,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       ctx.lineTo(57*x - 6*y, 57*y + 6*x);
       ctx.lineTo(57*x + 6*y, 57*y - 6*x);
       ctx.fill();
-      ctx.fillText("XYZ"[i], 81*x, 81*y);
+      ctx.fillText((g.local ? "Local " : "") + "XYZ"[i], 81*x, 81*y);
       if (g.canStretch) ctx.fillRect(scaleReach*x - 6, scaleReach*y - 6, 12, 12);
     }
     ctx.strokeStyle = "#c4b5fd";
@@ -179,19 +204,26 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
       d.label = "× " + factor.toFixed(2);
       if (d.mode === "stretch") d.label = "XYZ"[d.axis.i] + " " + d.label;
     } else {
+      const step = shift ? 0 : snapStep();
+      const snap = value => step ? Math.round(value / step) * step : value;
       if (d.mode === "axis") {
         const u = d.axis;
-        delta[u.i] = (dx*u.x + dy*u.y) / u.pixels;
+        const distance = snap((dx*u.x + dy*u.y) / u.pixels);
+        u.direction.forEach((value,i) => { delta[i] = value * distance; });
+      } else if (d.local) {
+        const [u,v] = d.planeAxes;
+        const det = u.x*v.y - u.y*v.x;
+        if (!Number.isFinite(det) || Math.abs(det) < 0.01) return;
+        delta[a] = snap((dx*v.y - dy*v.x) / det);
+        delta[b] = snap((dy*u.x - dx*u.y) / det);
       } else {
         const u = d.axes.find(t => t.i === a), v = d.axes.find(t => t.i === b);
         if (!u || !v) return;
         const det = u.x*v.y - u.y*v.x;
         if (Math.abs(det) < 0.01) return;
-        delta[a] = (dx*v.y - dy*v.x) / (det*u.pixels);
-        delta[b] = (dy*u.x - dx*u.y) / (det*v.pixels);
+        delta[a] = snap((dx*v.y - dy*v.x) / (det*u.pixels));
+        delta[b] = snap((dy*u.x - dx*u.y) / (det*v.pixels));
       }
-      const step = shift ? 0 : snapStep();
-      if (step) delta.forEach((v, i) => { delta[i] = Math.round(v / step) * step; });
       d.label = Math.hypot(...delta).toFixed(4) + " m";
     }
     restore();

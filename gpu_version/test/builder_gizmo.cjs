@@ -403,3 +403,23 @@ context.deleteSelected();
 assert.equal(state.spec.shapes.length, 0);
 context.performUndo();
 assert.equal(state.spec.shapes.length, 2);
+
+{
+  const rect = { ...makeRect("local-rectangle", 0, 0, 1, 1), angle: Math.PI / 4 };
+  state.spec.shapes = [rect];
+  state.spec.probes = [];
+  state.selection = { kind:"shape", id:rect.id };
+  state.transformPivot = { x:0, y:0 };
+  state.gizmoCoordinates = "local";
+  const origin = worldToScreen(0,0);
+  const component = 50 / Math.SQRT2;
+  const start = { x:origin.x+component, y:origin.y-component };
+  assert.ok(gizmo.start({kind:"xy"},start));
+  gizmo.move({x:start.x+component,y:start.y-component},true);
+  gizmo.finish(true);
+  close(rect.x, 0.5 / Math.SQRT2);
+  close(rect.y, 0.5 / Math.SQRT2);
+  context.performUndo();
+  close(state.spec.shapes[0].x, 0);
+  close(state.spec.shapes[0].y, 0);
+}

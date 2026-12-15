@@ -8017,7 +8017,7 @@
   // ---------------------------------------------------------------------------
   function initGizmo() {
     gizmo = createBuilderGizmo({
-      state, ctx, bounds: shapeAxisBounds, translate: translateShape,
+      state, ctx, editable, bounds: shapeAxisBounds, translate: translateShape,
       rotate: applyRotateShapeAround, scale: applyScaleShapeAround,
       snapStep: currentSnapStep, redraw: renderCanvas, refresh: refreshAfterGeometryEdit, pushUndo,
       project(pane, [x, y, z]) {
@@ -8028,6 +8028,10 @@
     });
     $("gizmoScope").addEventListener("change", (ev) => {
       state.gizmoScope = ev.target.value;
+      setTool("select");
+    });
+    $("gizmoCoordinates").addEventListener("change", ev => {
+      state.gizmoCoordinates = ev.target.value;
       setTool("select");
     });
   }
