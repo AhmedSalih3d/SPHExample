@@ -1,0 +1,64 @@
+dialog.sweep-delete {
+  color-scheme: dark;
+  margin: auto;
+  padding: 0;
+  width: min(440px, 92vw);
+  background: var(--bg-panel, #111826);
+  color: var(--text, #e6edf7);
+  border: 1px solid var(--border, #233047);
+  border-radius: 10px;
+  box-shadow: 0 24px 60px #000a;
+  font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+}
+.sweep-delete::backdrop {
+  background: rgba(6, 10, 18, 0.78);
+  backdrop-filter: blur(4px);
+}
+.sweep-delete h2, .sweep-delete footer {
+  margin: 0;
+  padding: 12px 16px;
+  background: #0f1623;
+}
+.sweep-delete h2 {
+  font-size: 15px;
+  border-bottom: 1px solid #233047;
+}
+.sweep-delete > div {
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.sweep-delete code {
+  display: block;
+  padding: 8px 10px;
+  background: #0b1019;
+  border-radius: 6px;
+  color: #b7cce6;
+  font-size: 12px;
+}
+.sweep-delete p { margin: 12px 0 0; }
+.sweep-delete [role="alert"] { color: #fda4a4; }
+.sweep-delete [role="alert"]:empty { display: none; }
+.sweep-delete footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  border-top: 1px solid #233047;
+}
+.sweep-delete button {
+  padding: 7px 13px;
+  color: inherit;
+  background: #19263b;
+  border: 1px solid #334661;
+  border-radius: 6px;
+  font: 600 13px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+.sweep-delete button.delete {
+  background: #a52b38;
+  border-color: #d54d59;
+  color: white;
+}
+.sweep-delete button:hover:enabled { filter: brightness(1.2); }
+.sweep-delete button:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+.sweep-delete button:disabled { opacity: 0.65; cursor: wait; }

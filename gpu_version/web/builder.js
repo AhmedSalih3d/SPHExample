@@ -6152,7 +6152,7 @@
         remove.setAttribute("aria-label", "Delete comparison " + folder);
         remove.onclick = async () => {
           const { deleteSweep } = await import("./sweep_delete.js");
-          if (await deleteSweep(folder, remove)) await refreshSweeps();
+          if (await deleteSweep(folder)) await refreshSweeps();
         };
         row.append(link, remove);
         list.append(row);

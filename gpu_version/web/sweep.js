@@ -99,7 +99,7 @@ async function start() {
     remove.hidden = false;
     remove.onclick = async () => {
       pause();
-      if (await deleteSweep(query.get("folder"), remove)) {
+      if (await deleteSweep(query.get("folder"))) {
         location.replace("/builder.html#sweeps");
       }
     };
