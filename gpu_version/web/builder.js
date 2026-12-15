@@ -3503,6 +3503,12 @@
       return;
     }
     if (timeline.active) stopTimeline();
+    if (jointPreview && ev.button === 0 && !state.spaceDown && pane.kind === "xy") {
+      ev.preventDefault();
+      jointPreview.start = jointPreview.end = screenToWorld(pos.x,pos.y);
+      jointPreview.dragging = true;
+      return;
+    }
     if (jointPick && ev.button === 0 && !state.spaceDown) {
       ev.preventDefault();
       if (pane.kind !== "xy") return showToast("Pick an anchor in X-Y.", "info");
@@ -3814,6 +3820,11 @@
 
   window.addEventListener("mousemove", (ev) => {
     const pos = getCanvasPos(ev);
+    if (jointPreview?.dragging) {
+      jointPreview.end = screenToWorld(pos.x,pos.y);
+      renderCanvas();
+      return;
+    }
     if (zoneTool?.start) {
       zoneTool.end = zonePoint(ev);
       renderCanvas();
@@ -4019,6 +4030,10 @@
     renderCanvas();
   });
   window.addEventListener("mouseup", (ev) => {
+    if (jointPreview?.dragging && ev.button === 0) {
+      jointPreview.dragging = false;
+      return;
+    }
     if (zoneTool?.start && ev.button === 0) return finishZone(ev);
     if (gizmo?.active) {
       if (ev.button === 0) gizmo.finish(true);
@@ -4284,6 +4299,12 @@
   }
 
   window.addEventListener("keydown", (ev) => {
+    if (jointPreview && ev.key === "Escape") {
+      jointPreview = null;
+      $("jointPreviewStatus").textContent = "";
+      renderCanvas();
+      return;
+    }
     if (zoneTool && ev.key === "Escape") { renderZones(); renderCanvas(); return; }
     if (portAction && ev.key === "Escape") {
       setPortAction(null);
@@ -5188,9 +5209,43 @@
   }
 
   let jointPick = false;
+  let jointPreview = null;
+
+  function drawJointPreview() {
+    if (!jointPreview?.end) return;
+    const { shapes, anchor, direction, start, end } = jointPreview;
+    let angle = 0, dx = 0, dy = 0;
+    if (direction) {
+      const distance = (end.x-start.x)*direction[0] + (end.y-start.y)*direction[1];
+      [dx,dy] = direction.map(value => value*distance);
+    } else {
+      angle = Math.atan2(end.y-anchor[1], end.x-anchor[0]) -
+        Math.atan2(start.y-anchor[1], start.x-anchor[0]);
+    }
+    const c = Math.cos(angle), s = Math.sin(angle);
+    ctx.save();
+    ctx.strokeStyle = "#5eead4";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6,4]);
+    for (const shape of shapes) {
+      for (const ring of shapePreviewRings(shape)) {
+        ctx.beginPath();
+        ring.forEach(([x,y], i) => {
+          const a = x-anchor[0], b = y-anchor[1];
+          const p = worldToScreen(anchor[0]+c*a-s*b+dx, anchor[1]+s*a+c*b+dy);
+          if (i === 0) ctx.moveTo(p.x,p.y);
+          else ctx.lineTo(p.x,p.y);
+        });
+        if (shape.kind !== "polyline" || shape.closed) ctx.closePath();
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
 
   function drawJointAnchors() {
     if (settingsTab !== "joints") return;
+    drawJointPreview();
     ctx.save();
     ctx.strokeStyle = ctx.fillStyle = "#fbbf24";
     ctx.lineWidth = 2;
@@ -5215,6 +5270,7 @@
 
   function renderJoints(index = -1) {
     jointPick = false;
+    jointPreview = null;
     const sp = state.spec, rows = sp.joints || [], dims = Number(sp.dimensions);
     const planar = dims === 2, selected = rows[index], j = selected || {};
     const bodies = sp.shapes.filter(s => s.type === "Floating");
@@ -5274,12 +5330,16 @@
     const point = vector("jointAnchor", "Anchor", j.anchor);
     const axis = vector("jointAxis", "Axis", j.axis || (planar ? [1,0] : [0,0,1]));
     const attachment = vector("jointAttachment", "Attach", j.attachment || j.anchor);
+    const preview = $("previewJoint"), previewStatus = $("jointPreviewStatus");
     function show(id, visible) {
       $(id).disabled = !visible;
       $(id).classList.toggle("hidden", !visible);
     }
     function fields() {
       jointPick = false;
+      jointPreview = null;
+      preview.disabled = !planar || !bodies.length || kind.value === "pulley";
+      previewStatus.textContent = preview.disabled ? "Preview is available for 2D hinges, ball joints and sliding guides." : "";
       $("pickJoint").textContent = "Pick Anchor in X-Y";
       $("jointError").textContent = "";
       const line = kind.value === "line", pulley = kind.value === "pulley";
@@ -5294,7 +5354,24 @@
     }
     kind.onchange = $("jointSeparate").onchange = fields;
     fields();
+    preview.onclick = () => {
+      const anchor = point.map(input => input.valueAsNumber);
+      const shapes = bodies.filter(body => Number(body.groupMarker ?? sp.shapes.indexOf(body)+1) === Number(a.value));
+      const axisValues = axis.map(input => input.valueAsNumber);
+      const sliding = kind.value === "line";
+      const length = Math.hypot(...axisValues);
+      if (!shapes.length || !anchor.every(Number.isFinite) || (sliding && !(length > 0 && Number.isFinite(length)))) {
+        previewStatus.textContent = "Choose Body A and enter a valid anchor and direction.";
+        return;
+      }
+      jointPick = false;
+      jointPreview = { shapes, anchor, direction: sliding ? axisValues.map(value => value/length) : null };
+      previewStatus.textContent = "Drag in X-Y to guide Body A. Body B stays fixed. Esc exits.";
+      renderCanvas();
+    };
     $("pickJoint").onclick = () => {
+      jointPreview = null;
+      previewStatus.textContent = "";
       jointPick = !jointPick;
       $("pickJoint").textContent = jointPick ? "Click X-Y · Click Here to Cancel" : "Pick Anchor in X-Y";
     };
@@ -5365,6 +5442,7 @@
   function showSettingsTab(name) {
     if (name !== "properties") previousSettingsTab = name;
     const leavingJoints = settingsTab === "joints";
+    if (leavingJoints) jointPreview = null;
     if (settingsTab === "scene") { stopTimeline(); zoneTool = null; }
     if (name === "scene") renderWorkspace();
     settingsTab = name;

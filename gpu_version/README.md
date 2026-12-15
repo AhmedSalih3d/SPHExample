@@ -5737,6 +5737,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     **Pick Anchor in X-Y** uses drawing snaps. Copying a construction line
     sets the anchor and any editable direction once. Set Z separately in 3D.
     The X-Y preview labels saved anchors while the Joints tab is open.
+    Use **Preview 2D Joint**, then drag in X-Y to swing Body A around the
+    anchor or slide it along the guide. The outline shows one allowed
+    motion with Body B held fixed. Press Escape to return to editing.
     - **Hinge** allows rotation about the anchor and optional torsional
       stiffness and damping. Enter the rest angle in radians.
     - **Ball** keeps the two attachment points together and allows free rotation.
