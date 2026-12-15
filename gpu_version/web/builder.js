@@ -452,9 +452,37 @@
 
   // Use one target resolver for hover, press, drag and release. A pixel
   // tolerance keeps geometry easy to acquire at different zoom levels.
+  function visibleGuides() {
+    const lines = state.spec.constructionLines;
+    if (!Array.isArray(lines) || !$("showGuides").checked) return [];
+    return lines.filter(g => g && [g.x0,g.y0,g.x1,g.y1].every(Number.isFinite) &&
+      Math.hypot(g.x1-g.x0, g.y1-g.y0) > 1e-10);
+  }
+
+  function drawGuide(g, draft = false) {
+    const a = worldToScreen(g.x0, g.y0), b = worldToScreen(g.x1, g.y1);
+    const length = Math.hypot(b.x-a.x, b.y-a.y);
+    if (!length) return;
+    const dx = (b.x-a.x)/length, dy = (b.y-a.y)/length;
+    const t = (viewWidth/2-a.x)*dx + (viewHeight/2-a.y)*dy;
+    const span = Math.hypot(viewWidth, viewHeight);
+    ctx.save();
+    ctx.strokeStyle = draft ? "#facc15" : "#67e8f9";
+    ctx.setLineDash([9, 5, 2, 5]);
+    ctx.beginPath();
+    ctx.moveTo(a.x+(t-span)*dx, a.y+(t-span)*dy);
+    ctx.lineTo(a.x+(t+span)*dx, a.y+(t+span)*dy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeRect(a.x-3, a.y-3, 6, 6);
+    ctx.restore();
+  }
+
   function measurePoint(x, y, bypass = false, mode = state.measureSnap) {
     if (bypass || mode === "free") return { x, y };
-    if (mode === "geometry" || mode === "both") {
+    const geometry = mode === "geometry" || mode === "both";
+    const guides = state.tool === "measure" && !geometry ? [] : visibleGuides();
+    if (geometry || guides.length) {
       const tolerance = 9 / state.cam.scale;
       let point = null, edge = null;
       const nearby = [];
@@ -466,30 +494,39 @@
           point = { x: px, y: py, target, distance };
         }
       }
-      function segment(a, b) {
-        consider(a[0], a[1], "Vertex");
-        consider((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, "Midpoint");
-        const hit = distToSegment(x, y, a[0], a[1], b[0], b[1]);
+      function segment(a, b, guide = false) {
+        if (!guide) consider(a[0], a[1], "Vertex");
+        if (!guide) consider((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, "Midpoint");
+        const hit = guide ? { qx: a[0], qy: a[1], dist: Math.hypot(x - a[0], y - a[1]) }
+                          : distToSegment(x, y, a[0], a[1], b[0], b[1]);
         if (hit.dist > tolerance) return;
         // Only nearby segments can intersect within the pixel tolerance.
         const ux = b[0] - a[0], uy = b[1] - a[1];
-        for (const [q, vx, vy] of nearby) {
+        for (const [q, vx, vy, infinite] of nearby) {
           const det = ux * vy - uy * vx;
           if (Math.abs(det) < 1e-14) continue;
           const dx = q[0] - a[0], dy = q[1] - a[1];
           const t = (dx * vy - dy * vx) / det, u = (dx * uy - dy * ux) / det;
-          if (t > 0 && t < 1 && u > 0 && u < 1) consider(a[0] + t * ux, a[1] + t * uy, "Intersection");
+          if ((guide || (t > 0 && t < 1)) && (infinite || (u > 0 && u < 1))) consider(a[0] + t * ux, a[1] + t * uy, "Intersection");
         }
-        nearby.push([a, ux, uy]);
+        nearby.push([a, ux, uy, guide]);
         if (origin) {
           const t = ((origin[0] - a[0]) * ux + (origin[1] - a[1]) * uy) / (ux * ux + uy * uy);
-          if (t > 0 && t < 1) consider(a[0] + t * ux, a[1] + t * uy, "Perpendicular");
+          if (guide || (t > 0 && t < 1)) consider(a[0] + t * ux, a[1] + t * uy, "Perpendicular");
         }
         if (!edge || hit.dist < edge.distance) {
-          edge = { x: hit.qx, y: hit.qy, target: "Edge", distance: hit.dist };
+          edge = { x: hit.qx, y: hit.qy, target: guide ? "Guide" : "Edge", distance: hit.dist };
         }
       }
-      for (const s of state.spec.shapes) {
+      for (const {x0, y0, x1, y1} of guides) {
+        const length = Math.hypot(x1-x0, y1-y0);
+        const ux = (x1-x0)/length, uy = (y1-y0)/length;
+        const t = (x-x0)*ux + (y-y0)*uy;
+        const px = x0+t*ux, py = y0+t*uy;
+        segment([px, py], [px+ux, py+uy], true);
+        consider(x0, y0, "Anchor");
+      }
+      if (geometry) for (const s of state.spec.shapes) {
         if (s.kind === "polyline" && s.points?.length) {
           for (const [i, pt] of s.points.entries()) {
             consider(...pt, "Vertex");
@@ -510,7 +547,7 @@
           for (let i = 0; i < ring.length; i++) segment(ring[i], ring[(i + 1) % ring.length]);
         }
       }
-      if (state.showProbes) {
+      if (geometry && state.showProbes) {
         for (const p of state.spec.probes) consider(p.x, p.y, "Probe");
       }
       if (point || edge) return point || edge;
@@ -1943,6 +1980,8 @@
       }
     }
 
+    for (const g of visibleGuides()) drawGuide(g);
+    if (state.draft?.kind === "guide") drawGuide(state.draft, true);
     // Keep the last measurement visible after releasing the mouse.
     if (state.draft || state.measureLine || state.tool === "fillet" || state.tool === "chamfer") {
       drawDraftOverlay();
@@ -2459,7 +2498,7 @@
       }
       const c = worldToScreen(d.cx, d.cy);
       drawCallout(c.x, c.y - 16, `Arc r=${r.toFixed(3)}m, ${state.arcSweepDeg}°`);
-    } else if (d.kind === "measure") {
+    } else if (d.kind === "guide" || d.kind === "measure") {
       const a = worldToScreen(d.x0, d.y0);
       const b = worldToScreen(d.x1, d.y1);
       const dx = d.x1 - d.x0, dy = d.y1 - d.y0;
@@ -3620,9 +3659,9 @@
         state.draft = { kind: "cutout", cutoutKind: "rect", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
       }
       renderCanvas();
-    } else if (state.tool === "measure") {
+    } else if (state.tool === "measure" || state.tool === "guide") {
       state.cursorSnapped = sw;
-      state.draft = { kind: "measure", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
+      state.draft = { kind: state.tool, x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
       renderCanvas();
     }
   });
@@ -3849,7 +3888,7 @@
         state.draft.kind === "regular_polygon" ||
         state.draft.kind === "arc" ||
         state.draft.kind === "cutout" ||
-        state.draft.kind === "measure"
+        state.draft.kind === "guide" || state.draft.kind === "measure"
       ) {
         state.draft.x1 = sw.x;
         state.draft.y1 = sw.y;
@@ -3941,7 +3980,7 @@
         state.draft.kind === "regular_polygon" ||
         state.draft.kind === "arc" ||
         state.draft.kind === "cutout" ||
-        state.draft.kind === "measure")
+        state.draft.kind === "guide" || state.draft.kind === "measure")
     ) {
       const d = state.draft;
       if (d.kind !== "measure") {
@@ -4066,6 +4105,15 @@
         } else {
           renderCanvas();
         }
+      } else if (d.kind === "guide") {
+        if (Math.hypot(d.x1-d.x0, d.y1-d.y0) > 1e-10) {
+          pushUndo();
+          if (!Array.isArray(state.spec.constructionLines)) state.spec.constructionLines = [];
+          state.spec.constructionLines.push({ x0:d.x0, y0:d.y0, x1:d.x1, y1:d.y1 });
+          $("showGuides").checked = true;
+          refreshGuideList();
+        }
+        renderCanvas();
       } else if (d.kind === "measure") {
         const pos = getCanvasPos(ev);
         const w = screenToWorld(pos.x, pos.y);
@@ -4238,6 +4286,7 @@
     else if (k === "l") setTool("fillet");
     else if (k === "k") setTool("chamfer");
     else if (k === "x") setTool("cutout");
+    else if (k === "b") setTool("guide");
     else if (k === "d") setTool("measure");
     else if (k === "f") fitToGeometry();
     else if (Number(state.spec.dimensions) === 3) {
@@ -4271,12 +4320,40 @@
     fillet:          { label: "Fillet (L)",  hint: "Click any highlighted corner vertex to round it with Fillet Radius, or click inside a rectangle/polygon to fillet all corners." },
     chamfer:         { label: "Chamfer (K)", hint: "Click any highlighted corner vertex to bevel it by Chamfer Distance, or click inside a rectangle/polygon to chamfer all corners." },
     cutout:          { label: "Cut-Out (X)", hint: "Click and drag inside an existing Rectangle, Circle, or Polygon to punch a hole/cut-out." },
+    guide:           { label: "Construction Line (B)", hint: "Drag in X-Y to add a guide. Set θ for an exact direction. Hold Alt to bypass snapping." },
     measure:         { label: "Measure (D)", hint: "Drag in the plan view to measure. Choose Grid or Geometry snapping above. Hold Alt for a free endpoint." },
   };
+
+  function refreshGuideList() {
+    const list = $("guideList");
+    if (!list) return;
+    list.replaceChildren();
+    const lines = state.spec.constructionLines;
+    if (Array.isArray(lines)) lines.forEach((g, i) => {
+      const angle = Math.atan2(g?.y1-g?.y0, g?.x1-g?.x0)*180/Math.PI;
+      list.add(new Option("Line " + (i+1) + " · " + angle.toFixed(1) + "°", i));
+    });
+    list.selectedIndex = list.length - 1;
+    $("deleteGuide").disabled = !list.length;
+  }
 
   function renderToolOptions() {
     const bar = $("toolOptionsBar");
     if (!bar) return;
+    if (state.tool === "guide") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = '<select id="guideList" aria-label="Construction Line"></select><button class="btn" id="deleteGuide">Delete Line</button>';
+      refreshGuideList();
+      $("deleteGuide").onclick = () => {
+        const i = $("guideList").selectedIndex;
+        if (i < 0) return;
+        pushUndo();
+        state.spec.constructionLines.splice(i, 1);
+        refreshGuideList();
+        renderCanvas();
+      };
+      return;
+    }
     if (state.tool === "measure") {
       bar.classList.remove("hidden");
       bar.innerHTML = `
@@ -4419,6 +4496,10 @@
         (rect ? input("drawHeight", "Height (m)", 'min="0"') : "") +
         (segment || ["rectangle", "arc", "regular_polygon"].includes(state.tool) ? input("drawAngle", "Angle θ (°)") : "")
       : "";
+    if (state.tool === "guide") {
+      panel.classList.remove("hidden");
+      panel.innerHTML = input("drawAngle", "Angle θ (°)");
+    }
     if (["rectangle", "regular_polygon", "circle"].includes(state.tool)) {
       for (const el of panel.querySelectorAll("input")) {
         el.type = "text";
@@ -5781,6 +5862,7 @@
   }
 
   function syncAllUIFromSpec() {
+    if (state.tool === "guide") refreshGuideList();
     const sp = state.spec;
     for (const s of sp.shapes) if (s.kind === "stl") loadMeshPreview(s);
     $("inpSimName").value = sp.simulationName || "CustomCase";
@@ -7359,6 +7441,7 @@
     // Grid & Preview options
     $("chkSnap").addEventListener("change", (e) => { state.snapEnabled = e.target.checked; updateSnapStatus(); });
     $("selSnapStep").addEventListener("change", (e) => { state.snapMode = e.target.value; updateSnapStatus(); });
+    $("showGuides").addEventListener("change", renderCanvas);
     $("chkAutoDiscretize").addEventListener("change", (e) => { state.autoDiscretize = e.target.checked; });
     $("selColorMode").addEventListener("change", (e) => {
       state.colorMode = e.target.value;

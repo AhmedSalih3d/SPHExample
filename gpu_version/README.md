@@ -5653,6 +5653,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     change the length or angle before placing each successive vertex, then
     press Enter to finish. The canvas shows segment length and angle while
     drawing. Ghost normals dim during edits and return at full opacity in Select.
+  - Choose **Construction Line (B)** and drag in X-Y to create an infinite
+    guide. Leave **Angle θ** blank for free direction or enter degrees from
+    +X (0 horizontal, 90 vertical). Drawing snaps to visible lines, their
+    anchors and intersections. Hold Alt to bypass snapping or uncheck
+    **Show & Snap to Construction Lines** to hide all guides. Select a line
+    in the tool's list and click **Delete Line** to remove it. Guides support
+    undo and redo, stay in the saved case and generate no particles.
   - Enable **Snap Drawing to Geometry** for vertices, midpoints, straight-edge
     intersections, perpendicular projections from the current drawing anchor,
     circle centers and edges, and visible probes. Hold Alt to bypass snapping.

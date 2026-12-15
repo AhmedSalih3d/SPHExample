@@ -124,8 +124,13 @@
               <svg viewBox="0 0 24 24"><line x1="4" y1="19" x2="20" y2="5"/><line x1="4" y1="15" x2="4" y2="19"/><line x1="4" y1="19" x2="8" y2="19"/><line x1="16" y1="5" x2="20" y2="5"/><line x1="20" y1="5" x2="20" y2="9"/></svg>
               <span>Measure</span>
             </button>
+            <button class="tool-btn" data-tool="guide" style="grid-column:1/-1;flex-direction:row" title="Drag an infinite construction line in X-Y (B)">
+              <span class="tool-kbd">B</span>
+              <svg viewBox="0 0 24 24"><path d="M2 20L22 4" stroke-dasharray="4 2"/><circle cx="12" cy="12" r="2"/></svg>
+              <span>Construction Line</span>
+            </button>
           </div>
-
+          <label class="check-row"><input id="showGuides" type="checkbox" checked><span>Show &amp; Snap to Construction Lines</span></label>
           <label class="check-row" title="Snap drawing tools to geometry before the grid. Hold Alt to bypass snapping. Measure has its own snap setting.">
             <input id="geometrySnap" type="checkbox"><span>Snap Drawing to Geometry</span>
           </label>

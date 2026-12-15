@@ -162,6 +162,22 @@ context.renderToolOptions();
 assert.equal(control("measureSnap").value, "grid");
 events.change({ target: { value: "both" } });
 const snap = context.measurePoint;
+state.spec.constructionLines = [
+  { x0: 3, y0: 2, x1: 4, y1: 2 },
+  { x0: 5, y0: 4, x1: 5, y1: 5 },
+  { x0: 0, y0: 0, x1: 0, y1: 0 },
+];
+control("showGuides").checked = true;
+assert.equal(snap(5.01, 2.01).target, "Intersection");
+close(snap(5.01, 2.01).x, 5);
+close(snap(5.01, 2.01).y, 2);
+assert.equal(snap(3.01, 2.01).target, "Anchor");
+assert.equal(snap(6, 2.01).target, "Guide");
+assert.equal(snap(6, 2.01, true).target, undefined);
+assert.equal(snap(6, 2.01, false, "grid").target, "Grid");
+control("showGuides").checked = false;
+assert.equal(snap(6, 2.01).target, "Grid");
+delete state.spec.constructionLines;
 assert.equal(snap(0.04, 0.05).target, "Vertex");
 assert.equal(snap(0.04, 0.55).target, "Midpoint");
 close(snap(0.04, 0.3).x, 0.03);
