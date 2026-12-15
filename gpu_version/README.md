@@ -5676,6 +5676,25 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       polygon holes and the side of polyline walls. STL reflection is unavailable.
     - Move **Along** or **Perpendicular** to the line. Positive distances
       follow the drawing direction or move to its left, respectively.
+  - Open **Joints** to connect floating groups. Choose **Body A**, select
+    another floating group or **Fixed World** for **Body B**, then click
+    **Add Joint**. Select an existing joint to update or delete it.
+    **Pick Anchor in X-Y** uses drawing snaps. Copying a construction line
+    sets the anchor and any editable direction once. Set Z separately in 3D.
+    The X-Y preview labels saved anchors while the Joints tab is open.
+    - **Hinge** allows rotation about the anchor and optional torsional
+      stiffness and damping. Enter the rest angle in radians.
+    - **Ball** keeps the two attachment points together and allows free rotation.
+    - **Sliding Guide** constrains a body to a fixed line. In 2D, enable
+      **Lock Rotation** for a prismatic guide. An optional separate attachment
+      uses initial world coordinates.
+    - **Pulley** couples two 2D shaft angles by a signed ratio. Add each
+      shaft's world hinge separately.
+    - Use nonperiodic, single-GPU Symplectic or Single Neighbor cases.
+      For individual locks or prescribed velocities, open **Body Constraints**.
+      Set all bodies to **Free** before using native joints. The editor uses
+      X-Y for 2D and maps positions to the native solver's (x, 0, y) coordinates.
+      Joint settings apply to live runs, tuning and exported Julia scripts.
   - Enable **Snap Drawing to Geometry** for vertices, midpoints, straight-edge
     intersections, perpendicular projections from the current drawing anchor,
     circle centers and edges, and visible probes. Hold Alt to bypass snapping.

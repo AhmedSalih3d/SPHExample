@@ -350,9 +350,56 @@
           <button class="tab-btn" data-tab="physics">Physics</button>
           <button class="tab-btn" data-tab="gpu">GPU</button>
           <button class="tab-btn" data-tab="probes">Probes</button>
+          <button class="tab-btn" data-tab="joints">Joints</button>
           <button class="tab-btn" data-tab="properties">Properties</button>
         </div>
 
+        <div id="tab-joints" class="tab-pane">
+          <section class="panel-section">
+            <h3>Joint &amp; Constraint Editor</h3>
+            <div id="jointEditor">
+              <small>Connect floating groups to each other or to the fixed world. Enter coordinates in metres.</small>
+              <div id="jointList" class="joint-list"></div>
+              <button id="newJoint" class="btn-mini">+ New Joint</button>
+              <div id="jointWarning" role="alert"></div>
+              <form class="sub-card" id="jointForm">
+                <label class="mini-field">Joint Type<select id="jointKind">
+                  <option value="hinge">Hinge</option><option value="ball">Ball</option>
+                  <option value="line">Sliding Guide</option><option value="pulley">Pulley</option>
+                </select></label>
+                <label class="mini-field">Body A<select id="jointA" required></select></label>
+                <label class="mini-field">Body B<select id="jointB" required></select></label>
+                <fieldset class="sub-card" id="jointPoint">
+                  <div id="jointAnchor"></div>
+                  <button type="button" class="btn-mini" id="pickJoint">Pick Anchor in X-Y</button>
+                  <select id="jointGuide" aria-label="Copy Construction Line"></select>
+                </fieldset>
+                <fieldset class="sub-card" id="jointAxis"></fieldset>
+                <fieldset class="sub-card" id="jointSlide">
+                  <label class="check-row"><input id="jointLock" type="checkbox">Lock Rotation (2D)</label>
+                  <label class="check-row"><input id="jointSeparate" type="checkbox">Separate Attachment</label>
+                  <fieldset id="jointAttachment"></fieldset>
+                </fieldset>
+                <fieldset class="sub-card" id="jointSpring">
+                  <label class="mini-field">Stiffness k (N·m/rad)<input id="jointK" type="number" step="any" min="0" required></label>
+                  <label class="mini-field">Damping c (N·m·s/rad)<input id="jointC" type="number" step="any" min="0" required></label>
+                  <label class="mini-field">Rest Angle θ₀ (rad)<input id="jointRest" type="number" step="any" required></label>
+                </fieldset>
+                <fieldset class="sub-card" id="jointBelt">
+                  <label class="mini-field">Ratio θᵦ / θₐ<input id="jointRatio" type="number" step="any" required></label>
+                  <small>Add a world hinge for each shaft. Negative ratios reverse rotation.</small>
+                </fieldset>
+                <label class="mini-field">Solver Iterations (All Joints)<input id="jointIterations" type="number" min="1" max="2147483647" required></label>
+                <div role="alert" id="jointError"></div>
+                <button class="btn btn-accent" id="saveJoint">Add Joint</button>
+              </form>
+              <button class="btn-danger-mini" id="deleteJoint">Delete Joint</button>
+              <div class="sub-card-title">Body Constraints</div>
+              <small>Open a floating body to edit locks, prescribed velocities or a fixed pivot. Native joints require free bodies.</small>
+              <div id="jointBodies" class="joint-list"></div>
+            </div>
+          </section>
+        </div>
         <div id="tab-properties" class="tab-pane">
           <section class="panel-section">
             <div class="section-header">

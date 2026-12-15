@@ -2476,6 +2476,8 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "            SimTimeStepping = SimTimeStepping,")
     dual_gpu === nothing || println(io, "            SimDualGPU = DualGPUConfig(),")
     inlet === nothing || println(io, "            SimOpenBoundaries = SimOpenBoundaries,")
+    joints = _builder_joints(spec, dims)
+    joints === nothing || println(io, "            SimRigidBodyDynamics = $(joints.code),")
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
     end
@@ -2558,6 +2560,72 @@ function _parse_floating_spec(fd::AbstractDict, dims::Int)
         constraints_spec = (; mode = :hinge, hpt, hax, hvel)
     end
     return (; rw, pt, imass, init_vel, center, inertia, constraints_spec)
+end
+
+# Use the same validated arguments for native construction and Julia export.
+function _builder_joints(spec, dims)
+    rows = get(spec, "joints", Any[])
+    rows isa AbstractVector || throw(ArgumentError("Joints must be a list."))
+    isempty(rows) && return nothing
+    root = _sph_root()
+    _builder_periodicity(spec, dims) === nothing || throw(ArgumentError("Joints require a nonperiodic case."))
+    _resolve_time_stepping_name(spec) in ("SingleNeighborTimeStepping", "SymplecticTimeStepping") ||
+        throw(ArgumentError("Use Single Neighbor or Symplectic time stepping for joints."))
+    markers = Set{Int}()
+    for (i, shape) in enumerate(spec["shapes"])
+        lowercase(_get_str(shape, "type", "")) == "floating" || continue
+        fd = get(shape, "floating", nothing)
+        if fd isa AbstractDict && _parse_floating_spec(fd, dims).constraints_spec !== nothing
+            throw(ArgumentError("Set all floating bodies to Free before adding native joints."))
+        end
+        push!(markers, _get_int(shape, "groupMarker", i))
+    end
+    joints = Any[]
+    expressions = String[]
+    for (i, row) in enumerate(rows)
+        row isa AbstractDict || throw(ArgumentError("Invalid joint $i."))
+        kind = get(row, "kind", "")
+        a, b = get(row, "a", nothing), get(row, "b", 0)
+        a isa Integer && b isa Integer && a in markers && (b == 0 || b in markers) ||
+            throw(ArgumentError("Joint $i refers to a missing floating group."))
+        function vector(key)
+            v = get(row, key, nothing)
+            v isa AbstractVector && length(v) >= dims && all(x -> x isa Real && isfinite(x), v[1:dims]) ||
+                throw(ArgumentError("Joint $i needs a finite $key."))
+            # The planar native solver embeds builder X-Y in world X-Z.
+            return dims == 2 ? (Float64(v[1]), 0.0, Float64(v[2])) : Tuple(Float64.(v[1:3]))
+        end
+        args = (a, b)
+        if kind == "ball"
+            name, kwargs = :BallJoint, (; Anchor = vector("anchor"))
+        elseif kind == "hinge"
+            axis = dims == 2 ? (0.0, 1.0, 0.0) : vector("axis")
+            name = :HingeJoint
+            kwargs = (; Anchor = vector("anchor"), Axis = axis, Stiffness = Float64(get(row, "stiffness", 0)),
+                Damping = Float64(get(row, "damping", 0)), RestAngle = Float64(get(row, "restAngle", 0)))
+        elseif kind == "line"
+            b == 0 || throw(ArgumentError("A sliding guide must attach to the world."))
+            lock = _get_bool(row, "lockRotation", false)
+            lock && dims != 2 && throw(ArgumentError("Rotation locking on a sliding guide requires 2D."))
+            args = (a,)
+            name = :PointLineJoint
+            kwargs = (; Point = vector("anchor"), Direction = vector("axis"),
+                Attachment = haskey(row, "attachment") ? vector("attachment") : vector("anchor"), LockRotation = lock)
+        elseif kind == "pulley"
+            dims == 2 && b > 0 || throw(ArgumentError("A pulley requires two planar floating bodies."))
+            name, kwargs = :PulleyJoint, (; Ratio = Float64(get(row, "ratio", 1)))
+        else
+            throw(ArgumentError("Unknown joint type at row $i."))
+        end
+        push!(joints, getproperty(root, name)(args...; kwargs...))
+        keywords = join(("$k = $(repr(v))" for (k,v) in pairs(kwargs)), ", ")
+        push!(expressions, "$name($(join(args, ", ")); $keywords)")
+    end
+    iterations = get(spec, "jointIterations", 32)
+    iterations isa Integer || throw(ArgumentError("Joint iterations must be an integer."))
+    dynamics = root.RigidBodyDynamics(; Joints = joints, Iterations = iterations)
+    code = "RigidBodyDynamics(Joints = ($(join(expressions, ", ")),), Iterations = $iterations)"
+    return (; dynamics, code)
 end
 
 function _build_floating_details(root, fd::AbstractDict, dims::Int, ::Type{T}) where {T}
@@ -3003,12 +3071,14 @@ function _build_simulation_objects(spec::AbstractDict)
         OpenLogFile = false,
     )
 
+    joints = _builder_joints(spec, dims)
+    sim_rigid = joints === nothing ? nothing : joints.dynamics
     sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
 
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_dual_gpu, sim_open,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_dual_gpu, sim_open,
     )
 end
 
@@ -3280,6 +3350,7 @@ function _run_one_case(viewer, built)
         if built.sim_motion !== nothing
             kwargs[:SimMotion] = built.sim_motion
         end
+        built.sim_rigid === nothing || (kwargs[:SimRigidBodyDynamics] = built.sim_rigid)
         result = CL.RunSimulation(; kwargs...)
         return result.termination_reason === :cancelled
     finally
@@ -4292,8 +4363,8 @@ function _spheric_validation_templates()
                     "sampling" => "conforming", "layers" => 3, "includeSurface" => true, "hydrostatic" => false, "normalMode" => "outward",
                     "floating" => Dict{String, Any}(
                         "relativeWeight" => 0.5, "pauseTime" => 0.0,
-                        "constraintMode" => "dof",
-                        "linearFree" => Any[false, true], "angularFree" => Any[false],
+                        "constraintMode" => "components",
+                        "translationLocks" => Any[true, false], "rotationLocks" => Any[true],
                     ),
                 ),
                 Dict{String, Any}(
@@ -4782,6 +4853,7 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
                 enforce_time_budget = enforce_budget,
                 max_seconds = max_sec,
                 SimMotion = objs.sim_motion,
+                SimRigidBodyDynamics = objs.sim_rigid,
             )
             _send_json(sock, "200 OK", root.TunerModule.tune_result_to_dict(tune_res))
         else

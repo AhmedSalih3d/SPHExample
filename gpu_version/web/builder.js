@@ -1980,6 +1980,7 @@
       }
     }
 
+    drawJointAnchors();
     visibleGuides().forEach((g, i) => drawGuide(g,
       state.tool === "select" && state.selection && $("guideReference").selectedIndex === i));
     if (state.draft?.kind === "guide") drawGuide(state.draft, true);
@@ -3402,6 +3403,17 @@
   canvas.addEventListener("mousedown", (ev) => {
     const pos = getCanvasPos(ev);
     const pane = paneAt(pos.x, pos.y);
+    if (jointPick && ev.button === 0 && !state.spaceDown) {
+      ev.preventDefault();
+      if (pane.kind !== "xy") return showToast("Pick an anchor in X-Y.", "info");
+      const w = screenToWorld(pos.x,pos.y);
+      const pt = measurePoint(w.x,w.y,ev.altKey,"both");
+      const inputs = $("jointAnchor").querySelectorAll("input");
+      inputs[0].value = pt.x;
+      inputs[1].value = pt.y;
+      $("pickJoint").click();
+      return;
+    }
     if (portAction && ev.button === 0 && !state.spaceDown) {
       placePort(pane,pos);
       ev.preventDefault();
@@ -4737,9 +4749,187 @@
   let settingsTab = "general";
   let previousSettingsTab = "general";
 
+  let jointPick = false;
+
+  function drawJointAnchors() {
+    if (settingsTab !== "joints") return;
+    ctx.save();
+    ctx.strokeStyle = ctx.fillStyle = "#fbbf24";
+    ctx.lineWidth = 2;
+    (state.spec.joints || []).forEach((j, i) => {
+      if (!j.anchor) return;
+      const p = worldToScreen(...j.anchor);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 7, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.fillText("J" + (i+1), p.x+10, p.y-8);
+      if (j.axis) {
+        const [x,y] = j.axis, length = Math.hypot(x,y);
+        if (!length) return;
+        ctx.beginPath();
+        ctx.moveTo(p.x-32*x/length, p.y+32*y/length);
+        ctx.lineTo(p.x+32*x/length, p.y-32*y/length);
+        ctx.stroke();
+      }
+    });
+    ctx.restore();
+  }
+
+  function renderJoints(index = -1) {
+    jointPick = false;
+    const sp = state.spec, rows = sp.joints || [], dims = Number(sp.dimensions);
+    const planar = dims === 2, selected = rows[index], j = selected || {};
+    const bodies = sp.shapes.filter(s => s.type === "Floating");
+    const groups = new Map(bodies.map(s => [Number(s.groupMarker ?? sp.shapes.indexOf(s)+1), s]));
+    const lines = visibleGuides();
+    const constrained = bodies.filter(s => ["hinge","components"].includes(s.floating?.constraintMode));
+    const a = $("jointA"), b = $("jointB"), kind = $("jointKind"), guide = $("jointGuide");
+    const list = $("jointList"), links = $("jointBodies");
+    list.replaceChildren();
+    links.replaceChildren();
+    a.replaceChildren();
+    b.replaceChildren(new Option("Fixed World", "0"));
+    guide.replaceChildren(new Option("Copy Construction Line…", ""));
+    lines.forEach((g,i) => guide.add(new Option("Line "+(i+1), i)));
+    guide.classList.toggle("hidden", !lines.length);
+    for (const [marker, body] of groups) {
+      for (const el of [a,b]) el.add(new Option(marker+" · "+body.name, marker));
+    }
+    function button(container, label, action) {
+      const btn = document.createElement("button");
+      btn.className = "btn-mini";
+      btn.textContent = label;
+      btn.onclick = action;
+      container.append(btn);
+      return btn;
+    }
+    bodies.forEach(body => button(links, body.name+" · "+(body.floating?.constraintMode || "free"), () => {
+      selectRegions([body.id]);
+      renderInspector();
+      $("shFCMode")?.scrollIntoView({block:"center"});
+      renderCanvas();
+    }));
+    const labels = { hinge:"Hinge", ball:"Ball", line:"Sliding Guide", pulley:"Pulley" };
+    rows.forEach((r,i) => {
+      const label = "J"+(i+1)+" · "+labels[r.kind]+" · "+r.a+" ↔ "+(r.b || "World");
+      button(list, label, () => renderJoints(i)).classList.toggle("active", i === index);
+    });
+    if (selected) a.value = j.a;
+    b.value = j.b ?? 0;
+    kind.querySelector('[value="pulley"]').disabled = !planar;
+    kind.value = j.kind || "hinge";
+    $("jointIterations").value = sp.jointIterations ?? 32;
+    $("jointK").value = j.stiffness ?? 0;
+    $("jointC").value = j.damping ?? 0;
+    $("jointRest").value = j.restAngle ?? 0;
+    $("jointRatio").value = j.ratio ?? 1;
+    $("jointSeparate").checked = !!j.attachment;
+    $("jointLock").checked = planar && !!j.lockRotation;
+    $("jointLock").disabled = !planar;
+    function vector(id, label, values) {
+      const el = $(id);
+      el.innerHTML = '<div class="grid-'+dims+'">'+["X","Y","Z"].slice(0,dims).map((ax,i) =>
+        '<label class="mini-field">'+label+' '+ax+'<input type="number" step="any" required value="'+Number(values?.[i] ?? 0)+'"></label>').join("")+'</div>';
+      return [...el.querySelectorAll("input")];
+    }
+    const point = vector("jointAnchor", "Anchor", j.anchor);
+    const axis = vector("jointAxis", "Axis", j.axis || (planar ? [1,0] : [0,0,1]));
+    const attachment = vector("jointAttachment", "Attach", j.attachment || j.anchor);
+    function show(id, visible) {
+      $(id).disabled = !visible;
+      $(id).classList.toggle("hidden", !visible);
+    }
+    function fields() {
+      jointPick = false;
+      $("pickJoint").textContent = "Pick Anchor in X-Y";
+      $("jointError").textContent = "";
+      const line = kind.value === "line", pulley = kind.value === "pulley";
+      b.disabled = line;
+      if (line) b.value = 0;
+      show("jointPoint", !pulley);
+      show("jointAxis", line || (!planar && kind.value === "hinge"));
+      show("jointSlide", line);
+      show("jointAttachment", line && $("jointSeparate").checked);
+      show("jointSpring", kind.value === "hinge");
+      show("jointBelt", pulley);
+    }
+    kind.onchange = $("jointSeparate").onchange = fields;
+    fields();
+    $("pickJoint").onclick = () => {
+      jointPick = !jointPick;
+      $("pickJoint").textContent = jointPick ? "Click X-Y · Click Here to Cancel" : "Pick Anchor in X-Y";
+    };
+    guide.onchange = () => {
+      const g = lines[guide.value];
+      if (!g) return;
+      point[0].value = g.x0;
+      point[1].value = g.y0;
+      axis[0].value = g.x1-g.x0;
+      axis[1].value = g.y1-g.y0;
+      if (!planar) axis[2].value = 0;
+      guide.value = "";
+      fields();
+    };
+    const scheme = sp.timeStepping?.type ?? sp.timeStepping ?? "SymplecticTimeStepping";
+    const conflict = !bodies.length ? "Set a region’s Type to Floating to create a joint." :
+      constrained.length ? "Set Body Constraints to Free for "+constrained.map(s=>s.name).join(", ")+"." :
+      sp.gpu?.dualGPU ? "Disable Dual GPU for floating bodies." :
+      (sp.periodicity?.mode ?? "off") !== "off" ? "Disable periodic boundaries for joints." :
+      !["SymplecticTimeStepping","SingleNeighborTimeStepping"].includes(scheme) ? "Choose Symplectic or Single Neighbor time stepping." : "";
+    const missing = rows.some(r => !groups.has(r.a) || (r.b && !groups.has(r.b)));
+    $("jointWarning").textContent = conflict || (missing ? "Missing floating group. Edit or delete the affected joint." : "");
+    $("saveJoint").disabled = !!conflict;
+    $("saveJoint").textContent = selected ? "Update Joint" : "Add Joint";
+    $("newJoint").onclick = () => renderJoints();
+    $("deleteJoint").classList.toggle("hidden", !selected);
+    $("deleteJoint").onclick = () => {
+      pushUndo();
+      rows.splice(index,1);
+      renderJoints();
+      renderCanvas();
+    };
+    $("jointForm").onsubmit = e => {
+      e.preventDefault();
+      const row = {kind:kind.value, a:Number(a.value), b:Number(b.value)};
+      const error = msg => $("jointError").textContent = msg;
+      if (row.a === row.b) return error("Choose two distinct groups or the fixed world.");
+      if (!planar && row.kind === "pulley") return error("Pulleys require a 2D case.");
+      const read = inputs => inputs.map(el => el.valueAsNumber);
+      if (row.kind === "pulley") {
+        row.ratio = $("jointRatio").valueAsNumber;
+        if (!row.b || !row.ratio) return error("Choose a second body and a nonzero ratio.");
+      } else {
+        row.anchor = read(point);
+        if (!$("jointAxis").disabled) {
+          row.axis = read(axis);
+          if (!Math.hypot(...row.axis)) return error("The axis must be nonzero.");
+        }
+        if (row.kind === "hinge") {
+          row.stiffness = $("jointK").valueAsNumber;
+          row.damping = $("jointC").valueAsNumber;
+          row.restAngle = $("jointRest").valueAsNumber;
+        }
+        if (row.kind === "line") {
+          if ($("jointSeparate").checked) row.attachment = read(attachment);
+          row.lockRotation = $("jointLock").checked;
+        }
+      }
+      pushUndo();
+      sp.joints ??= [];
+      sp.joints[selected ? index : rows.length] = row;
+      sp.jointIterations = $("jointIterations").valueAsNumber;
+      renderJoints(sp.joints.indexOf(row));
+      renderCanvas();
+    };
+  }
+
   function showSettingsTab(name) {
     if (name !== "properties") previousSettingsTab = name;
+    const leavingJoints = settingsTab === "joints";
     settingsTab = name;
+    jointPick = false;
+    if (name === "joints") renderJoints();
+    if (leavingJoints || name === "joints") renderCanvas();
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === `tab-${name}`));
     $("settingsSidebar").scrollTop = 0;
@@ -5975,6 +6165,7 @@
   }
 
   function syncAllUIFromSpec() {
+    if (settingsTab === "joints") renderJoints();
     if (state.tool === "guide") refreshGuideList();
     const sp = state.spec;
     for (const s of sp.shapes) if (s.kind === "stl") loadMeshPreview(s);

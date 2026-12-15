@@ -1162,3 +1162,63 @@ using StaticArrays: SVector
     @test pop!(result, "completeness") |> length == length(pts["x"])
     @test result == pts
 end
+
+@testset "Builder native joints" begin
+    heave = only(t["spec"] for t in CB.builder_templates() if t["id"] == "spheric_test_14")
+    cylinder = only(s for s in heave["shapes"] if s["type"] == "Floating")
+    constraints = CB._parse_floating_spec(cylinder["floating"], 2).constraints_spec
+    @test constraints.tlocks == (true, false)
+    @test constraints.rlocks == (true,)
+    spec = only(t["spec"] for t in CB.builder_templates() if t["id"] == "floating_cylinder_2d")
+    body = only(s for s in spec["shapes"] if s["type"] == "Floating")
+    a = body["groupMarker"]
+    @test CB._builder_joints(spec, 2) === nothing
+    row = Dict{String,Any}("kind"=>"hinge", "a"=>a, "b"=>0, "anchor"=>[0.2,0.6],
+        "axis"=>[1,2], "stiffness"=>2.5, "damping"=>0.1, "restAngle"=>0.2)
+    spec["joints"] = [row]
+    spec["jointIterations"] = 17
+    obj = CB._build_simulation_objects(spec).sim_rigid
+    @test obj.iterations == 17
+    @test Tuple(only(obj.joints).anchor) == (0.2,0.0,0.6)
+    @test Tuple(only(obj.joints).axis) == (0.0,1.0,0.0)
+    script = CB.generate_case_script(spec)
+    @test occursin("SimRigidBodyDynamics = RigidBodyDynamics", script)
+    @test occursin("Stiffness = 2.5", script)
+    @test Meta.parseall(script) isa Expr
+    row["kind"] = "line"
+    row["lockRotation"] = true
+    row["attachment"] = [0.1,0.3]
+    line = only(CB._builder_joints(spec, 2).dynamics.joints)
+    @test line.kind == 3
+    @test Tuple(line.attachment) == (0.1,0.0,0.3)
+    if CUDA.functional()
+        mktempdir() do folder
+            smoke = deepcopy(spec)
+            smoke["saveLocation"] = folder
+            smoke["simulationTime"] = 0.003
+            smoke["outputTimes"] = 0.001
+            smoke["joints"] = [Dict("kind"=>"line", "a"=>a, "anchor"=>[1.35,0.95],
+                "axis"=>[0,1], "lockRotation"=>true)]
+            @test !CB._run_one_case(nothing, CB._build_simulation_objects(smoke))
+        end
+    end
+    row["axis"] = [0,0]
+    @test_throws ArgumentError CB.generate_case_script(spec)
+    row["kind"] = "ball"
+    row["b"] = a
+    @test_throws ArgumentError CB._builder_joints(spec, 2)
+    row["b"] = 99
+    @test_throws ArgumentError CB._builder_joints(spec, 2)
+    push!(spec["shapes"], merge(body, Dict("groupMarker"=>99)))
+    @test only(CB._builder_joints(spec, 2).dynamics.joints).body_b == 99
+    row["kind"] = "pulley"
+    row["ratio"] = -2.0
+    @test only(CB._builder_joints(spec, 2).dynamics.joints).ratio == -2
+    @test_throws ArgumentError CB._builder_joints(spec, 3)
+    row["kind"] = "hinge"
+    row["axis"] = [0,0,2]
+    row["anchor"] = [1,2,3]
+    @test Tuple(only(CB._builder_joints(spec, 3).dynamics.joints).axis) == (0,0,1)
+    body["floating"] = Dict("constraintMode"=>"hinge")
+    @test_throws ArgumentError CB._builder_joints(spec, 3)
+end

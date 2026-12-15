@@ -1048,7 +1048,7 @@ input[type="range"] {
 /* ---------------- Right Tabbed Parameter Sidebar ---------------- */
 .tabs-bar {
   display: grid;
-  grid-template-columns: repeat(5, auto);
+  grid-template-columns: repeat(6, auto);
   position: sticky;
   top: 0;
   z-index: 3;
@@ -1056,6 +1056,16 @@ input[type="range"] {
   background: #0d1421;
   flex-shrink: 0;
 }
+#jointEditor { display: grid; gap: 9px; font-size: 12px; }
+#jointEditor .sub-card { display: grid; gap: 7px; margin: 0; }
+#jointEditor fieldset { min-width: 0; border: 0; padding: 0; }
+#jointEditor [role="alert"]:empty { display: none; }
+#jointEditor select { width: 100%; min-width: 0; }
+#jointEditor small { line-height: 1.5; color: var(--text-muted); }
+#jointEditor [role="alert"] { color: #fbbf24; }
+#jointEditor .joint-list { display: grid; gap: 4px; }
+#jointEditor .joint-list button { text-align: left; }
+#jointEditor .joint-list button.active { border-color: #67e8f9; color: #67e8f9; }
 
 .tab-btn {
   background: transparent;
