@@ -5676,6 +5676,25 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       polygon holes and the side of polyline walls. STL reflection is unavailable.
     - Move **Along** or **Perpendicular** to the line. Positive distances
       follow the drawing direction or move to its left, respectively.
+  - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
+    and three wave gauges. For existing geometry select a **Moving** region
+    and choose **Moving Body Control → Wave Paddle Generator**. The original
+    wave-tank starter retains its constant-speed piston.
+    - Enter crest-to-trough wave height H, period T, still-water depth h and
+      the initial piston direction (±X in 2D, ±X or ±Y in 3D). The generator
+      solves ω² = g k tanh(kh) with the case gravity. First order uses the
+      fundamental. Second order adds the second harmonic from
+      [Pelamis2d.jl](example/Pelamis2d.jl).
+    - Start, duration and ramp are in seconds. A half-cosine ramp of the
+      specified length applies at both ends. Use a positive ramp to return
+      smoothly to rest. With zero ramp the final displacement is held.
+    - The preview plots signed paddle displacement along the chosen direction
+      for up to five periods and reports wavelength and harmonic amplitudes.
+      Check clearance on both sides of the piston. Measure the resulting
+      surface elevation with gauges to verify the target wave height.
+    - Live runs and Julia exports use `piston_wave_trajectory`, a cubic
+      displacement table with analytic velocity samples at least 200 times
+      per period. A single motion supports up to 5,000 periods.
   - Open **Joints** to connect floating groups. Choose **Body A**, select
     another floating group or **Fixed World** for **Body B**, then click
     **Add Joint**. Select an existing joint to update or delete it.

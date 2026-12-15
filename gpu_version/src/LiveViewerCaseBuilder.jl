@@ -2249,7 +2249,7 @@ function generate_case_script(spec::AbstractDict)::String
             md isa AbstractDict || (md = Dict{String, Any}())
             mmode = lowercase(_get_str(md, "mode", "linear"))
             if mmode == "prescribed"
-                push!(prescribed_motion_lines, _format_prescribed_motion_code(md, gm, dims, sim_time))
+                push!(prescribed_motion_lines, _format_prescribed_motion_code(md, gm, dims, sim_time, g))
             else
                 vel = _get_f64(md, "velocity", 1.0)
                 st  = _get_f64(md, "startTime", 0.0)
@@ -2720,9 +2720,37 @@ function _format_floating_details_code(fd::AbstractDict, dims::Int)::String
     return "FloatingDetails{FloatType}($(join(args, ", ")))"
 end
 
-function _build_prescribed_motion(root, md::AbstractDict, gm::Int, dims::Int, sim_time::Float64)
+function _paddle_settings(md, dims, sim_time, gravity)
+    start = _get_f64(md, "startTime", 0.0)
+    start < sim_time || throw(ArgumentError("Start the paddle before the simulation ends."))
+    dir = _get_str(md, "waveDirection", "+X")
+    dir in ("+X", "-X") || (dims == 3 && dir in ("+Y", "-Y")) ||
+        throw(ArgumentError("Choose a horizontal paddle direction."))
+    axis = endswith(dir, "X") ? 1 : 2
+    direction = ntuple(i -> i == axis ? (startswith(dir, "-") ? -1.0 : 1.0) : 0.0, dims)
+    return (; height = _get_f64(md, "waveHeight", 0.06), period = _get_f64(md, "wavePeriod", 1.2),
+        depth = _get_f64(md, "waveDepth", 0.4), duration = _get_f64(md, "duration", sim_time-start),
+        gravity, start, ramp = _get_f64(md, "waveRamp", 0.0), order = _get_f64(md, "waveOrder", 1.0), direction)
+end
+
+function _paddle_preview(payload)
+    MT = _sph_root().MotionTrajectories
+    args = _paddle_settings(payload["motion"], _get_int(payload, "dimensions", 2),
+        _get_f64(payload, "simulationTime", 4.0), _get_f64(payload, "gravity", 9.81))
+    p = MT.piston_parameters(; args...)
+    span = min(p.duration, 5p.period)
+    curve = [first(MT.piston_state(p, t)) for t in range(0.0, span; length = 401)]
+    return Dict("wavelength" => p.wavelength, "amplitude" => p.a1, "harmonic" => p.a2,
+        "span" => span, "curve" => curve)
+end
+
+function _build_prescribed_motion(root, md::AbstractDict, gm::Int, dims::Int, sim_time::Float64, gravity = 9.81)
     MT = root.MotionTrajectories
     PM = root.PrescribedMotions
+    if _get_bool(md, "wavePaddle", false)
+        params = _paddle_settings(md, dims, sim_time, gravity)
+        return PM.PrescribedMotion(gm; translation = MT.piston_wave_trajectory(; params...), center = ntuple(_ -> 0.0, dims))
+    end
     st = max(0.0, _get_f64(md, "startTime", 0.0))
     dur = max(1e-6, _get_f64(md, "duration", sim_time))
     center = something(_opt_tuple_f64(get(md, "center", nothing), dims), ntuple(_ -> 0.0, dims))
@@ -2763,7 +2791,13 @@ function _build_prescribed_motion(root, md::AbstractDict, gm::Int, dims::Int, si
     return PM.PrescribedMotion(gm; group_marker = gm, translation = trans, rotation = rot, center = center, axis = axis)
 end
 
-function _format_prescribed_motion_code(md::AbstractDict, gm::Int, dims::Int, sim_time::Float64)::String
+function _format_prescribed_motion_code(md::AbstractDict, gm::Int, dims::Int, sim_time::Float64, gravity = 9.81)::String
+    if _get_bool(md, "wavePaddle", false)
+        params = _paddle_settings(md, dims, sim_time, gravity)
+        _sph_root().MotionTrajectories.piston_parameters(; params...)
+        keywords = join(("$k = $(repr(v))" for (k,v) in pairs(params)), ", ")
+        return "PrescribedMotion($gm; translation = piston_wave_trajectory(; $keywords), center = $(ntuple(_ -> 0.0, dims)))"
+    end
     st = max(0.0, _get_f64(md, "startTime", 0.0))
     dur = max(1e-6, _get_f64(md, "duration", sim_time))
     center = something(_opt_tuple_f64(get(md, "center", nothing), dims), ntuple(_ -> 0.0, dims))
@@ -2964,7 +2998,7 @@ function _build_simulation_objects(spec::AbstractDict)
             md isa AbstractDict || (md = Dict{String, Any}())
             mmode = lowercase(_get_str(md, "mode", "linear"))
             if mmode == "prescribed"
-                push!(prescribed_motions, _build_prescribed_motion(root, md, gm, dims, sim_time))
+                push!(prescribed_motions, _build_prescribed_motion(root, md, gm, dims, sim_time, sim_constants_f64.g))
             else
                 dir = dims == 2 ?
                     SVector{2, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0))) :
@@ -4004,6 +4038,15 @@ function builder_templates()
         "velocity" => 1.5, "nozzles" => 2, "elevation" => 45.0, "phase" => 0.0)
     push!(templates, Dict("id" => "spinning_spray_3d", "title" => "3D Inlet · Spinning spray",
         "description" => "Two rotating nozzles above a shallow pool.", "spec" => spray))
+    tank = deepcopy(only(t["spec"] for t in templates if t["id"] == "wave_tank_2d"))
+    tank["simulationName"] = "RegularWavePaddle2D"
+    tank["simulationTime"] = 8.0
+    paddle = only(s for s in tank["shapes"] if s["id"] == "piston")
+    paddle["motion"] = Dict{String,Any}("mode"=>"prescribed", "wavePaddle"=>true, "waveHeight"=>0.06,
+        "wavePeriod"=>1.2, "waveDepth"=>0.4, "waveRamp"=>1.2, "waveOrder"=>2,
+        "waveDirection"=>"+X", "startTime"=>0.0, "duration"=>8.0)
+    push!(templates, Dict("id"=>"wave_paddle_2d", "title"=>"2D Wave Paddle · Regular Waves",
+        "description"=>"Second-order piston with a sloping beach and three wave gauges.", "spec"=>tank))
     for t in templates
         haskey(t, "category") || (t["category"] = "starter")
     end
@@ -4803,6 +4846,8 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
         elseif path_only == "/api/builder/cancel" && method == "POST"
             payload = _parse_body_dict(body)
             _send_json(sock, "200 OK", cancel_builder_case!(v, get(payload, "runId", nothing)))
+        elseif path_only == "/api/builder/paddle" && method == "POST"
+            _send_json(sock, "200 OK", _paddle_preview(_parse_body_dict(body)))
         elseif path_only == "/api/builder/discretize" && method == "POST"
             spec = _parse_body_dict(body)
             result = discretize_builder_case(spec)

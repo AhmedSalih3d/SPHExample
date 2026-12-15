@@ -111,7 +111,7 @@ module SPHExampleGPU
     export RotationMotion, rotation_state, rotation_position
 
     using .MotionTrajectories
-    export SampledTrajectory, KinematicSegment, SinusoidalSegment, MotionSequence, TrajectoryWindow,
+    export piston_wave_trajectory, SampledTrajectory, KinematicSegment, SinusoidalSegment, MotionSequence, TrajectoryWindow,
            CircularTrajectory, trajectory_state
 
     using .PrescribedMotions

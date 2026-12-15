@@ -5191,6 +5191,39 @@
     };
   }
 
+  let paddleRequest;
+  async function previewPaddle(motion) {
+    const box = $("wavePreview");
+    if (!box) return;
+    paddleRequest?.abort();
+    const request = paddleRequest = new AbortController();
+    const { dimensions, simulationTime, constants } = state.spec;
+    try {
+      const response = await fetch("/api/builder/paddle", {
+        signal: request.signal,
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ motion, dimensions, simulationTime, gravity: constants.g }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || "Cannot calculate piston motion.");
+      if (!box.isConnected || request.signal.aborted) return;
+      const peak = Math.max(...data.curve.map(Math.abs)) || 1;
+      const points = data.curve.map((d,i) => (300*i/(data.curve.length-1))+","+(43-38*d/peak)).join(" ");
+      const mm = x => (1000*x).toFixed(2);
+      box.innerHTML = `<div>λ = ${data.wavelength.toFixed(3)} m · A₁ = ${mm(data.amplitude)} mm · A₂ = ${mm(data.harmonic)} mm</div>
+        <svg viewBox="0 0 300 86" role="img" aria-label="Piston displacement over time" style="width:100%;background:#0b1525">
+          <path d="M0 43H300" stroke="#64748b" stroke-dasharray="4 4"/>
+          <polyline fill="none" stroke="#5eead4" stroke-width="2" points="${points}"/>
+        </svg>
+        <small>Displacement ±${mm(peak)} mm · First ${data.span.toFixed(2)} s of Motion</small>`;
+      if (motion.startTime + motion.duration > simulationTime) {
+        box.append(document.createElement("br"), "Simulation ends before the paddle stops.");
+      }
+    } catch (error) {
+      if (!request.signal.aborted) box.textContent = error.message;
+    }
+  }
+
   function renderInspector() {
     renderGuideTransform();
     // A pick creates a new selection. Keep the scroll position during edits and drags.
@@ -5459,7 +5492,9 @@
 
     const optVal = (v) => (v === null || v === undefined || v === "" ? "" : v);
     const mot = s.motion || { mode: "linear", velocity: 0.5, startTime: 0, duration: 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true };
-    const mMode = (mot.mode || "linear").toLowerCase();
+    const mMode = mot.mode === "prescribed" && mot.wavePaddle ? "paddle" : (mot.mode || "linear").toLowerCase();
+    const paddleField = (id, label, value, min = 0) =>
+      `<label class="mini-field"><span>${label}</span><input id="${id}" type="number" step="any" min="${min}" required value="${Number(value)}"></label>`;
     const mTransMode = (mot.translationMode || "none").toLowerCase();
     const mRotMode = (mot.rotationMode || "none").toLowerCase();
     const mCenter = Array.isArray(mot.center) ? mot.center : [0, 0, 0];
@@ -5472,11 +5507,30 @@
         <div class="sub-card-title">Moving Body Control</div>
         <label class="ctrl-row"><span>Mode</span>
           <select id="shMMode">
-            <option value="linear" ${mMode !== "prescribed" ? "selected" : ""}>Linear (MotionDetails)</option>
+            <option value="linear" ${mMode === "linear" ? "selected" : ""}>Linear (MotionDetails)</option>
             <option value="prescribed" ${mMode === "prescribed" ? "selected" : ""}>Prescribed (Trans + Rot)</option>
+            <option value="paddle" ${mMode === "paddle" ? "selected" : ""}>Wave Paddle Generator</option>
           </select>
         </label>
-        ${mMode !== "prescribed" ? `
+        ${mMode === "paddle" ? `
+          <div class="sub-card-title">Regular Piston Waves</div>
+          <div class="grid-2">
+            <label class="mini-field"><span>Wave Theory</span><select id="waveOrder">
+              <option value="1">First Order</option><option value="2" ${mot.waveOrder === 2 ? "selected" : ""}>Second Order</option>
+            </select></label>
+            <label class="mini-field"><span>Piston Direction</span><select id="waveDirection">
+              ${(is3D ? ["+X","-X","+Y","-Y"] : ["+X","-X"]).map(dir => `<option ${mot.waveDirection === dir ? "selected" : ""}>${dir}</option>`).join("")}
+            </select></label>
+            ${paddleField("waveHeight","Wave Height H (m)",mot.waveHeight ?? 0.06)}
+            ${paddleField("wavePeriod","Period T (s)",mot.wavePeriod ?? 1.2)}
+            ${paddleField("waveDepth","Water Depth h (m)",mot.waveDepth ?? 0.4)}
+            ${paddleField("waveRamp","Ramp Each End (s)",mot.waveRamp ?? 0)}
+            ${paddleField("waveStart","Start (s)",mot.startTime ?? 0)}
+            ${paddleField("waveDuration","Duration (s)",mot.duration ?? state.spec.simulationTime)}
+          </div>
+          <div id="wavePreview" class="sub-card">Calculating Piston Motion…</div>
+          <small>H is crest-to-trough. Check paddle clearance and verify the resulting waves with gauges.</small>
+        ` : mMode !== "prescribed" ? `
           <div class="grid-3">
             <label class="mini-field"><span>Velocity v (m/s)</span><input id="shMVel" type="number" step="0.05" value="${mot.velocity ?? 0.5}" /></label>
             <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" value="${mot.startTime ?? 0}" /></label>
@@ -5795,7 +5849,30 @@
       });
     }
 
-    bind("shMMode", (e) => { ensureMot().mode = e.value; }, true);
+    bind("shMMode", (e) => {
+      const m = ensureMot();
+      m.wavePaddle = e.value === "paddle";
+      m.mode = m.wavePaddle ? "prescribed" : e.value;
+      if (m.wavePaddle && m.waveHeight == null) {
+        const duration = Number(state.spec.simulationTime);
+        Object.assign(m, { waveHeight:0.06, wavePeriod:1.2, waveDepth:0.4, waveOrder:1,
+          waveDirection:"+X", startTime:0, duration, waveRamp:Math.min(1.2, duration/4) });
+      }
+    }, true);
+    if (mMode === "paddle" && s.type === "Moving") {
+      previewPaddle(mot);
+      for (const id of ["waveOrder","waveDirection","waveHeight","wavePeriod","waveDepth","waveRamp","waveStart","waveDuration"]) {
+        $(id).onchange = e => {
+          const el = e.target;
+          if (!el.reportValidity()) { el.value = el.defaultValue; return; }
+          pushUndo();
+          const key = id === "waveStart" ? "startTime" : id === "waveDuration" ? "duration" : id;
+          mot[key] = id === "waveDirection" ? el.value : Number(el.value);
+          if (el.tagName === "INPUT") el.defaultValue = el.value;
+          previewPaddle(mot);
+        };
+      }
+    }
     bind("shMVel", (e) => { ensureMot().velocity = Number(e.value) || 0; });
     bind("shMStart", (e) => { ensureMot().startTime = Math.max(0, Number(e.value) || 0); });
     bind("shMDur", (e) => { ensureMot().duration = Math.max(0, Number(e.value) || 0); });
@@ -7001,8 +7078,10 @@
     if (!state.spec.noteCategory && tpl.category) state.spec.noteCategory = tpl.category;
     state.viewMode = Number(state.spec.dimensions) === 3 ? "split" : "xy";
     state.selection = null;
+    if (tpl.id === "wave_paddle_2d") state.selection = { kind:"shape", id:"piston" };
     state.draft = null;
     syncAllUIFromSpec();
+    if (tpl.id === "wave_paddle_2d") $("shMMode")?.scrollIntoView({block:"start"});
     fitToGeometry();
     scheduleDiscretize(true);
   }

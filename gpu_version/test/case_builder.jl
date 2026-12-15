@@ -1222,3 +1222,42 @@ end
     body["floating"] = Dict("constraintMode"=>"hinge")
     @test_throws ArgumentError CB._builder_joints(spec, 3)
 end
+
+@testset "Wave paddle generator" begin
+    MT = SPHExampleGPU.MotionTrajectories
+    spec = only(t["spec"] for t in CB.builder_templates() if t["id"] == "wave_paddle_2d")
+    md = only(s["motion"] for s in spec["shapes"] if s["type"] == "Moving")
+    p = MT.piston_parameters(; CB._paddle_settings(md, 2, 8.0, 9.81)...)
+    k = 2pi / p.wavelength
+    q = 0.4k
+    @test 9.81k*tanh(q) ≈ (2pi/1.2)^2
+    transfer = 2sinh(q)^2 / (sinh(q)*cosh(q)+q)
+    @test p.a1 ≈ 0.06/(2transfer)
+    @test p.a2 ≈ 0.06^2/(32*0.4)*(3cosh(q)/sinh(q)^3 - 2/transfer)
+    tr = only(CB._build_simulation_objects(spec).sim_motion.motions).translation
+    @test tr isa SampledTrajectory
+    @test first(tr.values) == last(tr.values) == zero(first(tr.values))
+    @test iszero(first(tr.velocities)) && iszero(last(tr.velocities))
+    @test first(MT.trajectory_state(tr, 1.5))[1] ≈ p.a1 atol=1e-8
+    for t in (0.32, 1.65, 7.61)
+        d, v = MT.piston_state(p,t)
+        @test v ≈ (first(MT.piston_state(p,t+1e-6))-first(MT.piston_state(p,t-1e-6)))/2e-6 atol=1e-8
+    end
+    @test occursin("piston_wave_trajectory", CB.generate_case_script(spec))
+    args = (; height=0.06, period=1.2, depth=0.4, duration=2.4, direction=(0,-1,0), start=0.5)
+    first_order = piston_wave_trajectory(; args...)
+    @test iszero(first(MT.trajectory_state(first_order,0.2)))
+    @test first(MT.trajectory_state(first_order,0.8)) ≈ SVector(0,-p.a1,0)
+    @test_throws ArgumentError piston_wave_trajectory(; args..., depth=0)
+    @test_throws ArgumentError piston_wave_trajectory(; args..., ramp=1.3)
+    @test_throws ArgumentError piston_wave_trajectory(; args..., direction=(0,0,1))
+    @test_throws ArgumentError piston_wave_trajectory(; args..., order=3)
+    if CUDA.functional()
+        mktempdir() do folder
+            spec["saveLocation"] = folder
+            spec["simulationTime"] = 0.003
+            spec["outputTimes"] = 0.001
+            @test !CB._run_one_case(nothing, CB._build_simulation_objects(spec))
+        end
+    end
+end

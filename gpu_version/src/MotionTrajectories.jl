@@ -4,9 +4,75 @@ using Adapt
 using StaticArrays
 
 export SampledTrajectory, KinematicSegment, SinusoidalSegment, MotionSequence, TrajectoryWindow,
-       CircularTrajectory, trajectory_state
+       CircularTrajectory, trajectory_state, piston_wave_trajectory
 
 abstract type AbstractTrajectory end
+
+function piston_parameters(; height, period, depth, duration, gravity = 9.81, start = 0.0,
+                           ramp = 0.0, order = 1, direction = (1.0, 0.0))
+    all(x -> isfinite(x) && x > 0, (height, period, depth, duration, gravity)) ||
+        throw(ArgumentError("Wave height, period, depth, duration and gravity must be positive and finite."))
+    isfinite(start) && start >= 0 && isfinite(start + duration) && 0 <= 2ramp <= duration ||
+        throw(ArgumentError("Start and ramp must be nonnegative. Each ramp may span at most half the duration."))
+    order in (1, 2) || throw(ArgumentError("Choose first- or second-order piston motion."))
+    length(direction) in (2,3) && all(isfinite, direction) && iszero(last(direction)) &&
+        isapprox(sum(abs2, direction), 1.0) || throw(ArgumentError("Use a horizontal unit direction."))
+    duration / period <= 5000 || throw(ArgumentError("Piston motion exceeds 5000 periods."))
+    # Solve q tanh(q) = ω²h/g for q = kh. As in Pelamis2d, H is crest-to-trough.
+    omega = 2pi / period
+    target = omega^2 * depth / gravity
+    q = max(target, sqrt(target))
+    for _ in 1:20
+        t = tanh(q)
+        delta = (q*t - target) / (t + q*sech(q)^2)
+        q -= delta
+        abs(delta) <= 8eps(q) && break
+    end
+    t, s = tanh(q), sech(q)^2
+    transfer = 2t^2 / (t + q*s)
+    a1 = height / (2transfer)
+    a2 = order == 2 ? height^2 / (32depth) * (3s/t^3 - 2/transfer) : 0.0
+    wavelength = 2pi * depth / q
+    all(isfinite, (a1, a2, wavelength, omega)) || throw(ArgumentError("Wave parameters exceed numerical range."))
+    return (; a1, a2, wavelength, omega, start, duration, period, ramp, direction)
+end
+
+function piston_state(p, time)
+    x = p.omega * time
+    d = p.a1*sin(x) + p.a2*sin(2x)
+    v = p.omega * (p.a1*cos(x) + 2p.a2*cos(2x))
+    edge = min(time, p.duration-time)
+    if edge < p.ramp
+        phase = pi * edge / p.ramp
+        scale = (1 - cos(phase))/2
+        rate = (time < p.ramp ? 1 : -1) * pi*sin(phase)/(2p.ramp)
+        return scale*d, scale*v + rate*d
+    end
+    return d, v
+end
+
+"""
+    piston_wave_trajectory(; height, period, depth, duration, gravity=9.81, start=0.0,
+                           ramp=0.0, order=1, direction=(1.0, 0.0))
+
+Generate a regular piston wavemaker displacement as a cubic `SampledTrajectory`.
+Use SI units, crest-to-trough wave height, a horizontal unit direction, and
+order 1 or 2. A positive ramp applies a half-cosine at each end (seconds).
+Without ramps the paddle holds its last displacement after the motion ends.
+"""
+function piston_wave_trajectory(; kwargs...)
+    p = piston_parameters(; kwargs...)
+    times = Float64[0]
+    for stop in (p.ramp, p.duration - p.ramp, p.duration)
+        first = last(times)
+        stop <= first && continue
+        n = max(32, ceil(Int, 200 * ((stop-first) / p.period)))
+        append!(times, range(first, Float64(stop); length = n+1)[2:end])
+    end
+    axis = motion_value(p.direction)
+    states = [piston_state(p, t) for t in times]
+    return SampledTrajectory(times .+ p.start, [d*axis for (d,v) in states]; velocities = [v*axis for (d,v) in states])
+end
 
 motion_value(x::Real) = Float64(x)
 motion_value(x) = SVector{length(x),Float64}(x)
