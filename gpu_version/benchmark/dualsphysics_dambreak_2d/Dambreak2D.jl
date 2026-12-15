@@ -13,6 +13,22 @@ using SPHExampleGPU
 using Printf
 using Statistics: mean
 
+# ==============================================================================
+# Physics / Experimental-Match Toggle
+#   :dualsphysics_xml -> Matches DualSPHysics v6.0 Dambreak2D_Def.xml
+#                        (ArtVisco alpha = 1e-6*8/(h*c0) ~ 4.92e-6, SimpleMDBC).
+#                        Agrees with DualSPHysics v6.0 to ~1 Dp (RMSE = 0.0106 m);
+#                        EXP RMSE = 0.2558 m.
+#   :laminar_sps      -> Physical water viscosity + SPS eddy viscosity
+#                        (LaminarSPS(ν₀ = 1e-6), SimpleMDBC).
+#                        EXP RMSE = 0.2480 m.
+#   :standard_visco   -> Standard WCSPH violent-flow viscosity + no-slip mDBC
+#                        (ArtificialViscosity(α = 0.01), UpdatedMDBCNoPenetration).
+#                        Adds realistic floor shear drag; EXP RMSE = 0.2117 m.
+# Override via environment variable SPH_PHYSICS_PRESET.
+# ==============================================================================
+const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "dualsphysics_xml"))
+
 function _wendland_c2_2d(r::Float64, h::Float64)
     q = r / h
     q >= 2.0 && return 0.0
@@ -130,7 +146,12 @@ end
 function run_dualsphysics_dambreak_2d(;
     dp::Float64 = parse(Float64, get(ENV, "SPH_DP", "0.01")),
     duration::Float64 = parse(Float64, get(ENV, "SPH_DURATION", "1.5")),
-    mdbc_mode::AbstractString = get(ENV, "SPH_MDBC", "SimpleMDBC"),
+    physics_preset::Symbol = PHYSICS_PRESET,
+    mdbc_mode::AbstractString = get(
+        ENV,
+        "SPH_MDBC",
+        physics_preset == :standard_visco ? "UpdatedMDBCNoPenetration" : "SimpleMDBC",
+    ),
     open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true",
     dualsphysics_csv::AbstractString = get(
         ENV,
@@ -276,7 +297,15 @@ function run_dualsphysics_dambreak_2d(;
         OpenLogFile = false,
     )
 
-    SimViscosity = ArtificialViscosity(α = α_visco; boundary_factor = 1)
+    SimViscosity = if physics_preset == :dualsphysics_xml
+        ArtificialViscosity(α = α_visco; boundary_factor = 1)
+    elseif physics_preset == :laminar_sps
+        LaminarSPS(ν₀ = 1e-6)
+    elseif physics_preset == :standard_visco
+        ArtificialViscosity(α = 0.01; boundary_factor = 1)
+    else
+        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, or :standard_visco)"))
+    end
     SimDensityDiffusion = FourtakasDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
