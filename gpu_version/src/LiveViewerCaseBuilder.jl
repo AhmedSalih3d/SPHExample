@@ -4215,8 +4215,8 @@ function _spheric_validation_templates()
             "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 2.0, "h" => nothing),
             "boundaryMode" => "NoMDBC",
             "viscosity" => Dict{String, Any}("type" => "Laminar", "nu0" => 0.01),
-            "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
-            "shiftingMode" => "ConsistentShifting",
+            "densityDiffusion" => Dict{String, Any}("type" => "ZeroDensityDiffusion"),
+            "shiftingMode" => "NoShifting",
             "timeStepping" => "ISPHTimeStepping",
             "isph" => Dict{String, Any}("pressure_gradient" => "difference"),
             "initialField" => Dict{String, Any}(
@@ -4228,19 +4228,22 @@ function _spheric_validation_templates()
                 "weaklyCompressible" => false,
             ),
             "periodicity" => Dict{String, Any}(
-                "enabled" => true,
-                "x" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
-                "y" => Dict{String, Any}("enabled" => true, "min" => 0.0, "max" => 1.0),
+                "mode" => "box",
+                "x" => Dict{String, Any}("min" => 0.0, "max" => 1.0, "shift" => 0.0),
+                "y" => Dict{String, Any}("min" => 0.0, "max" => 1.0, "shift" => 0.0),
             ),
-            "gpu" => _base_gpu_cfg(; tic = true),
+            "gpu" => _base_gpu_cfg(; tic = false),
             "shapes" => Any[
                 Dict{String, Any}(
                     "id" => "fluid", "name" => "Periodic Fluid", "type" => "Fluid", "groupMarker" => 1,
-                    "kind" => "rectangle", "x" => 0.01, "y" => 0.01, "width" => 0.98, "height" => 0.98,
+                    "kind" => "rectangle", "x" => 0.005, "y" => 0.005, "width" => 0.99, "height" => 0.99,
                     "sampling" => "lattice", "includeSurface" => false, "hydrostatic" => false,
                 ),
             ],
-            "probes" => Any[],
+            "probes" => Any[
+                Dict{String, Any}("id" => "p_center", "name" => "P_Center", "probeType" => "pressure", "x" => 0.5, "y" => 0.5, "z" => 0.0, "method" => "shepard", "radius" => nothing),
+                Dict{String, Any}("id" => "u_peak", "name" => "U_Peak", "probeType" => "velocity", "x" => 0.25, "y" => 0.0, "z" => 0.0, "method" => "shepard", "radius" => nothing),
+            ],
         ),
     ))
 
@@ -4382,6 +4385,10 @@ function _validation_ref_specs()
            file = joinpath("spheric_test_14", "reference", "Fl1+0p76.txt"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Heave (m)"),
         (; id = "spheric_14_fl2_down", group = "SPHERIC 14 · Free Heave", label = "Exp · Float 2 (-88 mm Release)",
            file = joinpath("spheric_test_14", "reference", "Fl2-0p088.txt"), xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Heave (m)"),
+        (; id = "spheric_22_tgv_pcenter_re100", group = "SPHERIC 22 · Taylor-Green Vortex", label = "Analytical · Center Pressure p(0.5, 0.5) (Re=100)",
+           file = "", xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "Pressure (Pa)"),
+        (; id = "spheric_22_tgv_ke_re100", group = "SPHERIC 22 · Taylor-Green Vortex", label = "Analytical · Mean Kinetic Energy E_k (Re=100)",
+           file = "", xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "E_k (J/kg)"),
         (; id = "spheric_22_tgv_re100", group = "SPHERIC 22 · Taylor-Green Vortex", label = "Analytical · Peak Velocity Decay (Re=100)",
            file = "", xcol = 1, ycol = 2, xLabel = "Time (s)", yLabel = "U_max (m/s)"),
     ]
@@ -4417,6 +4424,20 @@ function _load_validation_ref(ref_id::AbstractString; root = VALIDATION_CASES_RO
             t = 0.01 * k
             push!(xs, t)
             push!(ys, exp(-8.0 * π^2 * 0.01 * t))
+        end
+    elseif sp.id == "spheric_22_tgv_pcenter_re100"
+        # p(0.5, 0.5, t) = 0.5 * ρ0 * U0^2 * exp(-16 π² t / Re), ρ0 = 1000, U0 = 1, Re = 100
+        for k in 0:150
+            t = 0.01 * k
+            push!(xs, t)
+            push!(ys, 500.0 * exp(-16.0 * π^2 * 0.01 * t))
+        end
+    elseif sp.id == "spheric_22_tgv_ke_re100"
+        # Mean kinetic energy E_k(t) = 0.25 * U0^2 * exp(-16 π² t / Re), U0 = 1, Re = 100
+        for k in 0:150
+            t = 0.01 * k
+            push!(xs, t)
+            push!(ys, 0.25 * exp(-16.0 * π^2 * 0.01 * t))
         end
     else
         path = joinpath(root, sp.file)

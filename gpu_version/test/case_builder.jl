@@ -1022,6 +1022,8 @@ endsolid unit_box
         tg_script = CB.generate_case_script(tg_spec)
         @test occursin("Velocity =", tg_script)
         @test occursin("Taylor-Green", tg_script)
+        @test occursin("Periodicity = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0))", tg_script)
+        @test occursin("P_Center", tg_script)
 
         # Verify SPHERIC validation reference catalog & loader for Live Viewer comparison
         refs = CB._validation_ref_catalog()
@@ -1030,6 +1032,10 @@ endsolid unit_box
         @test length(tg_ref["x"]) == 151
         @test tg_ref["y"][1] ≈ 1.0
         @test tg_ref["y"][end] < tg_ref["y"][1]
+        tg_pc = CB._load_validation_ref("spheric_22_tgv_pcenter_re100")
+        tg_ke = CB._load_validation_ref("spheric_22_tgv_ke_re100")
+        @test tg_pc["y"][1] ≈ 500.0 && tg_pc["y"][end] < tg_pc["y"][1]
+        @test tg_ke["y"][1] ≈ 0.25 && tg_ke["y"][end] < tg_ke["y"][1]
 
         # Verify configurable probe math & radius in _build_measurements + script generation
         pm_spec = deepcopy(tg_spec)
