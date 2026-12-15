@@ -5799,7 +5799,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     world axis. During rotation, hold Alt to snap to right angles.
     Press **B** and drag to box-select, or hold Shift while dragging to
     add to the selection. **E** draws rectangles and **N** draws regular
-    polygons.
+    polygons. **Shift+D** duplicates the selected region.
     Set **Move Axes → Local** to translate a single rectangle, regular
     polygon or STL mesh along its own axes. Grid snapping measures distance
     along the arrow. The white center still moves in the view plane.

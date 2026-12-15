@@ -4386,12 +4386,12 @@
       performRedo();
       return;
     }
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "d") {
+    if ((ev.shiftKey || ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "d") {
       if (state.selection && state.selection.kind === "shape") {
         const s = state.spec.shapes.find((sh) => sh.id === state.selection.id);
-        if (s) {
+        if (s && editable(s)) {
           ev.preventDefault();
-          duplicateShape(s);
+          if (!ev.repeat) duplicateShape(s);
         }
       }
       return;
@@ -4860,7 +4860,7 @@
         <div class="region-actions">
           <button class="act-btn" data-act="up" title="Move higher priority" ${idx === 0 ? "disabled" : ""}>▲</button>
           <button class="act-btn" data-act="down" title="Move lower priority" ${idx === state.spec.shapes.length - 1 ? "disabled" : ""}>▼</button>
-          <button class="act-btn" data-act="dup" title="Duplicate region">⧉</button>
+          <button class="act-btn" data-act="dup" title="Duplicate region (Shift+D)">⧉</button>
           <button class="act-btn del" data-act="del" title="Delete region">✕</button>
         </div>
       `;
