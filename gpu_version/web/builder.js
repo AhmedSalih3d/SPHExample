@@ -1524,15 +1524,16 @@
       pivot: [px, py],
       startAngle: Math.atan2(dy, dx),
       startDist,
+      startPointer: [wx, wy],
       startDx: Math.abs(dx) > 1e-3 ? dx : 0.1,
       startDy: Math.abs(dy) > 1e-3 ? dy : 0.1,
-      currentLabel: kind === "rotate" ? "↻ 0.0°" : "⤢ ×1.00",
+      currentLabel: kind === "grab" ? "0.000 m" : kind === "rotate" ? "↻ 0.0°" : "⤢ ×1.00",
     };
     canvas.style.cursor = "crosshair";
     renderCanvas();
   }
 
-  function updateInteractiveTransform(wx, wy, shiftKey) {
+  function updateInteractiveTransform(wx, wy, shiftKey, altKey) {
     const op = state.transformOp;
     if (!op) return;
     if (op.kind === "pick_pivot") {
@@ -1541,9 +1542,23 @@
     }
     const [px, py] = op.pivot;
     const dx = wx - px, dy = wy - py;
-    if (op.kind === "rotate") {
+    if (op.kind === "grab") {
+      let x = wx - op.startPointer[0], y = wy - op.startPointer[1];
+      if (altKey) {
+        if (Math.abs(x) >= Math.abs(y)) y = 0;
+        else x = 0;
+      }
+      const step = currentSnapStep();
+      if (step) [x, y] = [x, y].map(value => Math.round(value / step) * step);
+      Object.assign(op.shape, deepClone(op.origShape));
+      translateShape(op.shape, x, y);
+      op.currentLabel = Math.hypot(x, y).toFixed(3) + " m";
+    } else if (op.kind === "rotate") {
       let rad = Math.atan2(dy, dx) - op.startAngle;
-      if (shiftKey) {
+      if (altKey) {
+        const heading = Number(op.origShape.angle) || 0;
+        rad = Math.round((heading + rad) / (Math.PI / 2)) * (Math.PI / 2) - heading;
+      } else if (shiftKey) {
         const step = (15 * Math.PI) / 180;
         rad = Math.round(rad / step) * step;
       }
@@ -3665,6 +3680,10 @@
       $("drawDimensions").querySelector("input:invalid")?.reportValidity();
       return;
     }
+    if (state.tool === "box_select") {
+      state.box = { start: pos, end: pos, add: ev.shiftKey };
+      return;
+    }
     if (state.tool === "select") {
       if (ev.shiftKey) {
         state.box = { start: pos, end: pos, add: true };
@@ -3849,7 +3868,7 @@
     state.cursorSnapped = sw;
 
     if (state.transformOp) {
-      updateInteractiveTransform(w.x, w.y, ev.shiftKey);
+      updateInteractiveTransform(w.x, w.y, ev.shiftKey, ev.altKey);
       return;
     }
 
@@ -4348,6 +4367,13 @@
     }
 
     if (isTypingInInput(ev.target)) return;
+    if (state.transformOp) {
+      if (ev.key === "Enter" && state.transformOp.kind !== "pick_pivot") {
+        ev.preventDefault();
+        commitInteractiveTransform();
+      }
+      return;
+    }
 
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
       ev.preventDefault();
@@ -4414,18 +4440,30 @@
       }
       return;
     }
+    if (["r", "g", "s"].includes(k)) {
+      if (ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey || state.draft) return;
+      const shape = getSelectedShape();
+      if (!shape || !editable(shape) || (shape.kind === "stl" && k !== "g") || !state.cursorInCanvas) return;
+      const cursor = worldToScreen(state.cursorWorld.x, state.cursorWorld.y);
+      if (paneAt(cursor.x, cursor.y).kind !== "xy") return;
+      ev.preventDefault();
+      setTool("select");
+      startInteractiveTransform({ r:"rotate", g:"grab", s:"scale" }[k], shape);
+      return;
+    }
     if (k === "v") setTool("select");
-    else if (k === "r") setTool("rectangle");
+    else if (k === "e") setTool("rectangle");
     else if (k === "p") setTool("polygon");
     else if (k === "w") setTool("polyline");
     else if (k === "c") setTool("circle");
     else if (k === "m") setTool("probe");
-    else if (k === "g") setTool("regular_polygon");
+    else if (k === "n") setTool("regular_polygon");
     else if (k === "a") setTool("arc");
     else if (k === "l") setTool("fillet");
     else if (k === "k") setTool("chamfer");
     else if (k === "x") setTool("cutout");
-    else if (k === "b") setTool("guide");
+    else if (k === "b") setTool("box_select");
+    else if (k === "j") setTool("guide");
     else if (k === "d") setTool("measure");
     else if (k === "f") fitToGeometry();
     else if (Number(state.spec.dimensions) === 3) {
@@ -4449,17 +4487,18 @@
   // ---------------------------------------------------------------------------
   const TOOL_META = {
     select:          { label: "Select (V)",  hint: "Drag empty space to box-select regions. Shift-click to toggle, Shift-drag to add. Drag handles to resize. Double-click an edge to add a vertex. Q opens operators." },
-    rectangle:       { label: "Rect (R)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
+    box_select:      { label: "Box Select (B)", hint: "Drag in X-Y to select enclosed regions. Hold Shift to add to the selection." },
+    rectangle:       { label: "Rect (E)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
     polygon:         { label: "Polygon (P)", hint: "Click vertices on the grid. Click first green vertex, double-click, or press Enter to close. Backspace removes last vertex, Esc cancels." },
     polyline:        { label: "Wall (W)",    hint: "Click at least three wall corners, then click the first corner to close the loop. Press Enter or double-click to finish an open wall." },
     circle:          { label: "Circle (C)",  hint: "Click center point on the grid and drag outward to set radius." },
     probe:           { label: "Probe (M)",   hint: "Click anywhere on the grid to place a Pressure, Velocity, or Water Column measurement probe." },
-    regular_polygon: { label: "RegPoly (G)", hint: "Click center and drag outward to draw a regular N-sided polygon (adjust Sides above)." },
+    regular_polygon: { label: "RegPoly (N)", hint: "Click center and drag outward to draw a regular N-sided polygon (adjust Sides above)." },
     arc:             { label: "Arc Wall (A)",hint: "Click center and drag to set radius & start angle for a curved polyline wall (adjust Sweep° & Segments above)." },
     fillet:          { label: "Fillet (L)",  hint: "Click any highlighted corner vertex to round it with Fillet Radius, or click inside a rectangle/polygon to fillet all corners." },
     chamfer:         { label: "Chamfer (K)", hint: "Click any highlighted corner vertex to bevel it by Chamfer Distance, or click inside a rectangle/polygon to chamfer all corners." },
     cutout:          { label: "Cut-Out (X)", hint: "Click and drag inside an existing Rectangle, Circle, or Polygon to punch a hole/cut-out." },
-    guide:           { label: "Construction Line (B)", hint: "Drag in X-Y to add a guide. Set θ for an exact direction. Hold Alt to bypass snapping." },
+    guide:           { label: "Construction Line (J)", hint: "Drag in X-Y to add a guide. Set θ for an exact direction. Hold Alt to bypass snapping." },
     measure:         { label: "Measure (D)", hint: "Drag in the plan view to measure. Choose Grid or Geometry snapping above. Hold Alt for a free endpoint." },
   };
 
@@ -4800,7 +4839,7 @@
     const list = $("regionList");
     list.innerHTML = "";
     if (!state.spec.shapes.length) {
-      list.innerHTML = `<div class="inspector-empty">No regions yet. Draw with Rect (R), Polygon (P), Wall (W), or Circle (C).</div>`;
+      list.innerHTML = `<div class="inspector-empty">No regions yet. Draw with Rect (E), Polygon (P), Wall (W), or Circle (C).</div>`;
       return;
     }
 

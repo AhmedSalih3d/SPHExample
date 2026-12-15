@@ -5656,7 +5656,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     change the length or angle before placing each successive vertex, then
     press Enter to finish. The canvas shows segment length and angle while
     drawing. Ghost normals dim during edits and return at full opacity in Select.
-  - Choose **Construction Line (B)** and drag in X-Y to create an infinite
+  - Choose **Construction Line (J)** and drag in X-Y to create an infinite
     guide. Leave **Angle θ** blank for free direction or enter degrees from
     +X (0 horizontal, 90 vertical). Drawing snaps to visible lines, their
     anchors and intersections. Hold Alt to bypass snapping or uncheck
@@ -5793,6 +5793,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     fixed during axis resizing. Use the Q menu to set a custom pivot. A point probe rotates
     around an external pivot or as part of a group. In 3D, extrusions stay
     upright and rotate about Z. Use XZ or YZ to tilt an STL mesh.
+    In X-Y, select one region and press **G** to grab, **R** to rotate or
+    **S** to scale where supported. Click or press Enter to apply. Press
+    Escape to cancel. During a grab, hold Alt to move along the dominant
+    world axis. During rotation, hold Alt to snap to right angles.
+    Press **B** and drag to box-select, or hold Shift while dragging to
+    add to the selection. **E** draws rectangles and **N** draws regular
+    polygons.
     Set **Move Axes → Local** to translate a single rectangle, regular
     polygon or STL mesh along its own axes. Grid snapping measures distance
     along the arrow. The white center still moves in the view plane.
