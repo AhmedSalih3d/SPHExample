@@ -37,7 +37,8 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
   renderCanvas = refreshAfterGeometryEdit = syncAllUIFromSpec = scheduleDiscretize = () => {};
   state.spec = makeDefaultSpec();
   renderRegionsList = renderProbeList = () => {};
-  Object.assign(globalThis, { makeDefaultSpec, showSettingsTab, shapePreviewRings });
+  Object.assign(globalThis, { makeDefaultSpec, showSettingsTab, shapePreviewRings, getShapeHandles,
+    resizeRectangle, drawingPoint, finishBox, toggleRegion, combineRegions, deleteSelected });
   state.snapEnabled = false;
   state.cam = { cx: 0, cy: 0, scale: 100 };
   viewWidth = 800; viewHeight = 600;
@@ -240,3 +241,81 @@ state.spec.probes = [{ id: "sensor", name: "P", x: 0, y: 0, z: 0, probeType: "pr
 click(event(400, 300));
 edit("prZ", "0.25");
 assert.equal(state.spec.probes[0].z, 0.25);
+
+// All four grips follow the drawn corners and preserve the opposite corner.
+for (const centered of [false, true]) {
+  const original = { ...block, centered, angle: Math.PI / 6 };
+  const corners = context.shapePreviewRings(original)[0];
+  context.getShapeHandles(original).forEach(({ wx, wy }, i) => {
+    close(wx, corners[i][0]);
+    close(wy, corners[i][1]);
+    const j = (i + 2) % 4;
+    const updated = { ...original };
+    const x = 1.5 * wx - 0.5 * corners[j][0], y = 1.5 * wy - 0.5 * corners[j][1];
+    context.resizeRectangle(updated, original, i, { x, y }, 0.01);
+    const resized = context.shapePreviewRings(updated)[0];
+    close(resized[j][0], corners[j][0]);
+    close(resized[j][1], corners[j][1]);
+    close(resized[i][0], x);
+    close(resized[i][1], y);
+  });
+}
+
+state.spec = context.makeDefaultSpec();
+state.spec.probes = [];
+state.cam = { cx: 0, cy: 0, scale: 100 };
+state.viewMode = "xy";
+state.gizmoScope = "selected";
+const makeRect = (id, x, y, width, height) => ({ id, name: id, type: "Fixed", kind: "rectangle", x, y, width, height });
+state.spec.shapes = [makeRect("A", -1, -1, 2, 2), makeRect("B", 0.5, 0.4, 1, 1)];
+state.selection = { kind: "shape", id: "A" };
+const origin = worldToScreen(0, 0);
+assert.equal(gizmo.start(pane, { x: origin.x - 39, y: origin.y - 26 }), false);
+state.tool = "polygon";
+state.draft = { kind: "polygon", points: [[0.35, 0]] };
+control("geometrySnap").checked = true;
+assert.equal(context.drawingPoint({ x: 0.51, y: 1.01 }, false).target, "Intersection");
+assert.equal(context.drawingPoint({ x: 0.36, y: 1.01 }, false).target, "Perpendicular");
+close(context.drawingPoint({ x: 0.36, y: 1.01 }, true).x, 0.36);
+control("drawLength").valueAsNumber = 0.5;
+control("drawAngle").valueAsNumber = 90;
+const end = context.drawingPoint({ x: 0, y: 0 }, false);
+close(end.x, 0.35);
+close(end.y, 0.5);
+state.tool = "select";
+state.draft = null;
+context.polygonClipping = require("../web/vendor/polygon-clipping-0.15.7.min.js");
+const boxSelect = () => context.finishBox({ start: worldToScreen(-2, -2) }, worldToScreen(2, 2));
+boxSelect();
+assert.deepEqual([...state.selection.ids], ["A", "B"]);
+context.toggleRegion("A");
+assert.equal(state.selection.id, "B");
+context.toggleRegion("A");
+assert.deepEqual([...state.selection.ids], ["B", "A"]);
+for (const [operation, area] of [["union", 4.7], ["intersection", 0.3], ["difference", 3.7]]) {
+  boxSelect();
+  context.combineRegions(operation);
+  assert.equal(state.spec.shapes.length, 1);
+  const pts = state.spec.shapes[0].vertices;
+  const signed = pts.reduce((sum, [x, y], i) => {
+    const [u, v] = pts[(i + 1) % pts.length];
+    return sum + x*v - y*u;
+  }, 0);
+  close(Math.abs(signed) / 2, area);
+  context.performUndo();
+  assert.equal(state.spec.shapes.length, 2);
+}
+state.spec.shapes[1] = makeRect("B", 0, 0, 0.25, 0.25);
+boxSelect();
+context.combineRegions("difference");
+assert.equal(state.spec.shapes[0].holes[0].length, 4);
+context.performUndo();
+state.spec.shapes[1].x = 1.5;
+boxSelect();
+context.combineRegions("union");
+assert.equal(state.spec.shapes.length, 2);
+assert.notEqual(state.spec.shapes[0].id, state.spec.shapes[1].id);
+context.deleteSelected();
+assert.equal(state.spec.shapes.length, 0);
+context.performUndo();
+assert.equal(state.spec.shapes.length, 2);

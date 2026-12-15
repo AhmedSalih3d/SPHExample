@@ -12,7 +12,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
   function targets() {
     const { shapes, probes } = state.spec;
     const all = state.gizmoScope === "all";
-    return [...shapes.filter(s => all || (state.selection?.kind === "shape" && state.selection.id === s.id)),
+    return [...shapes.filter(s => all || state.selection?.ids?.includes(s.id) || (state.selection?.kind === "shape" && state.selection.id === s.id)),
       ...probes.filter(p => all || (state.selection?.kind === "probe" && state.selection.id === p.id))];
   }
 
@@ -63,7 +63,12 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     if (g.canRotate) {
       ctx.strokeStyle = drag?.mode === "rotate" ? "#fff" : "#fbbf24";
       ctx.beginPath();
-      ctx.arc(0, 0, ring, 0, Math.PI * 2);
+      ctx.arc(0, 0, ring, Math.PI - 0.45, Math.PI + 0.45);
+      ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.beginPath();
+      ctx.arc(-ring, 0, 6, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
     }
     ctx.font = "bold 11px sans-serif";
@@ -115,7 +120,7 @@ function createBuilderGizmo({ state, ctx, bounds, project, translate, rotate, sc
     else if (Math.hypot(x - box[0], y - box[1]) <= 11) mode = "scale";
     else if (handle) mode = "stretch";
     else if (axis) mode = "axis";
-    else if (g.canRotate && Math.abs(r - ring) <= 6) mode = "rotate";
+    else if (g.canRotate && Math.hypot(x + ring, y) <= 9) mode = "rotate";
     else return false;
     drag = { ...g, mode, axis, pos, r, angle: Math.atan2(-y, x), delta: [0, 0, 0],
       originals: structuredClone(g.items) };

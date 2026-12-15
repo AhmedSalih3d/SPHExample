@@ -67,7 +67,8 @@
     lastScriptText: "",
 
     tool: "select", // select | rectangle | polygon | polyline | circle | probe
-    selection: null, // { kind: "shape"|"probe", id: string } | null
+    selection: null, // Single shape/probe by id, or a group in selection order.
+    box: null,
     hover: null,
 
     // Camera (world meters -> screen pixels; +Y goes UP)
@@ -451,12 +452,14 @@
 
   // Use one target resolver for hover, press, drag and release. A pixel
   // tolerance keeps geometry easy to acquire at different zoom levels.
-  function measurePoint(x, y, bypass = false) {
-    const mode = state.measureSnap;
+  function measurePoint(x, y, bypass = false, mode = state.measureSnap) {
     if (bypass || mode === "free") return { x, y };
     if (mode === "geometry" || mode === "both") {
       const tolerance = 9 / state.cam.scale;
       let point = null, edge = null;
+      const nearby = [];
+      const draft = state.draft;
+      const origin = draft?.points?.at(-1) ?? (draft && [draft.x0 ?? draft.cx, draft.y0 ?? draft.cy]);
       function consider(px, py, target) {
         const distance = Math.hypot(x - px, y - py);
         if (distance <= tolerance && (!point || distance < point.distance)) {
@@ -467,11 +470,32 @@
         consider(a[0], a[1], "Vertex");
         consider((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, "Midpoint");
         const hit = distToSegment(x, y, a[0], a[1], b[0], b[1]);
-        if (hit.dist <= tolerance && (!edge || hit.dist < edge.distance)) {
+        if (hit.dist > tolerance) return;
+        // Only nearby segments can intersect within the pixel tolerance.
+        const ux = b[0] - a[0], uy = b[1] - a[1];
+        for (const [q, vx, vy] of nearby) {
+          const det = ux * vy - uy * vx;
+          if (Math.abs(det) < 1e-14) continue;
+          const dx = q[0] - a[0], dy = q[1] - a[1];
+          const t = (dx * vy - dy * vx) / det, u = (dx * uy - dy * ux) / det;
+          if (t > 0 && t < 1 && u > 0 && u < 1) consider(a[0] + t * ux, a[1] + t * uy, "Intersection");
+        }
+        nearby.push([a, ux, uy]);
+        if (origin) {
+          const t = ((origin[0] - a[0]) * ux + (origin[1] - a[1]) * uy) / (ux * ux + uy * uy);
+          if (t > 0 && t < 1) consider(a[0] + t * ux, a[1] + t * uy, "Perpendicular");
+        }
+        if (!edge || hit.dist < edge.distance) {
           edge = { x: hit.qx, y: hit.qy, target: "Edge", distance: hit.dist };
         }
       }
       for (const s of state.spec.shapes) {
+        if (s.kind === "polyline" && s.points?.length) {
+          for (const [i, pt] of s.points.entries()) {
+            consider(...pt, "Vertex");
+            if (i) segment(s.points[i - 1], pt);
+          }
+        }
         if (s.kind === "circle" || s.kind === "regular_polygon") consider(s.cx, s.cy, "Center");
         if (s.kind === "circle") {
           // Project onto the real circle, independent of preview tessellation.
@@ -812,16 +836,25 @@
     return { dist: Math.hypot(px - qx, py - qy), qx, qy, t };
   }
 
+  function resizeRectangle(s, original, index, cursor, minimum) {
+    // Project the pointer into the local frame about the stationary corner.
+    const [x, y] = shapePreviewRings(original)[0][(index + 2) % 4];
+    const c = Math.cos(original.angle || 0), sn = Math.sin(original.angle || 0);
+    const u = c * (cursor.x - x) + sn * (cursor.y - y);
+    const v = c * (cursor.y - y) - sn * (cursor.x - x);
+    s.width = roundCoord(Math.max(minimum, Math.abs(u)));
+    s.height = roundCoord(Math.max(minimum, Math.abs(v)));
+    const du = (u < 0 ? -1 : 0) * s.width + (s.centered ? s.width / 2 : 0);
+    const dv = (v < 0 ? -1 : 0) * s.height + (s.centered ? s.height / 2 : 0);
+    s.x = roundCoord(x + c * du - sn * dv);
+    s.y = roundCoord(y + sn * du + c * dv);
+  }
+
   function getShapeHandles(s) {
     if (s.kind === "rectangle") {
-      const x = Number(s.x) || 0, y = Number(s.y) || 0;
-      const w = Number(s.width) || 0.1, h = Number(s.height) || 0.1;
-      return [
-        { key: "bl", wx: x,     wy: y },
-        { key: "br", wx: x + w, wy: y },
-        { key: "tr", wx: x + w, wy: y + h },
-        { key: "tl", wx: x,     wy: y + h },
-      ];
+      return shapePreviewRings(s)[0].map(([wx, wy], i) => ({
+        key: ["bl", "br", "tr", "tl"][i], wx, wy, idx: i,
+      }));
     }
     if (s.kind === "circle" || s.kind === "regular_polygon") {
       const cx = Number(s.cx) || 0, cy = Number(s.cy) || 0, r = Number(s.radius) || 0.1;
@@ -1852,7 +1885,7 @@
     const drawAllShapes = () => {
       if (state.showOutlines || state.highlightShapes) {
         for (const s of state.spec.shapes) {
-          const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+          const isSel = regionSelected(s.id);
           drawShape(s, isSel);
         }
       }
@@ -1881,7 +1914,11 @@
 
     // 4. mDBC Ghost Points & Normal Vectors
     if (state.showGhosts && state.discretization && state.discretization.ghosts) {
+      ctx.save();
+      if (state.draft || state.dragOp || state.transformOp || gizmo?.active ||
+          (state.tool !== "select" && state.tool !== "measure")) ctx.globalAlpha = 0.18;
       drawGhostNormals(state.discretization.ghosts);
+      ctx.restore();
     }
 
     // 5. Measurement Probes
@@ -1895,12 +1932,28 @@
     // 6. Selected Shape Edit Handles
     if (state.selection && state.selection.kind === "shape") {
       const s = state.spec.shapes.find((sh) => sh.id === state.selection.id);
-      if (s) drawShapeHandles(s);
+      if (s) {
+        drawShapeHandles(s);
+        if (state.dragOp?.kind === "handle") {
+          const pt = worldToScreen(state.cursorSnapped.x, state.cursorSnapped.y);
+          const size = s.kind === "rectangle" ? `${s.width.toFixed(3)} × ${s.height.toFixed(3)} m`
+            : s.radius ? `r = ${s.radius.toFixed(3)} m` : `(${state.cursorSnapped.x.toFixed(3)}, ${state.cursorSnapped.y.toFixed(3)}) m`;
+          drawCallout(pt.x, pt.y - 24, size);
+        }
+      }
     }
 
     // Keep the last measurement visible after releasing the mouse.
-    if (state.draft || state.measureLine) {
+    if (state.draft || state.measureLine || state.tool === "fillet" || state.tool === "chamfer") {
       drawDraftOverlay();
+    }
+
+    if (state.box) {
+      const { start, end } = state.box;
+      ctx.fillStyle = "rgba(56,189,248,.12)";
+      ctx.strokeStyle = "#38bdf8";
+      ctx.fillRect(start.x, start.y, end.x - start.x, end.y - start.y);
+      ctx.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y);
     }
 
     // 7b. Transform Pivot & Interactive Transform Overlay
@@ -1917,13 +1970,16 @@
       ctx.moveTo(sc.x - 7, sc.y); ctx.lineTo(sc.x + 7, sc.y);
       ctx.moveTo(sc.x, sc.y - 7); ctx.lineTo(sc.x, sc.y + 7);
       ctx.stroke();
-      if (state.tool === "measure" && state.cursorSnapped.target) {
+      if (state.cursorSnapped.target && (state.tool === "measure" || state.cursorSnapped.target !== "Grid")) {
         ctx.strokeStyle = state.cursorSnapped.target === "Grid" ? "#38bdf8" : "#4ade80";
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.arc(sc.x, sc.y, 6, 0, Math.PI * 2);
         ctx.stroke();
-        drawCallout(sc.x + 42, sc.y + 20, state.cursorSnapped.target);
+        // Keep the snap badge on the opposite side of the cursor from the ruler label.
+        const line = state.tool === "measure" && (state.draft || state.measureLine);
+        const below = !line || worldToScreen(0, (line.y0 + line.y1) / 2).y - 18 <= sc.y;
+        drawCallout(sc.x + 42, sc.y + (below ? 24 : -24), state.cursorSnapped.target);
       }
     }
 
@@ -2178,6 +2234,9 @@
     ctx.save();
     ctx.font = "600 11px 'Cascadia Code', monospace";
     const tw = ctx.measureText(text).width;
+    const pane = getXYPaneRect();
+    sx = Math.max(tw / 2 + 50, Math.min(pane.w - tw / 2 - 9, sx));
+    sy = Math.max(12, Math.min(pane.h - 36, sy));
     ctx.fillStyle = "rgba(15, 22, 35, 0.92)";
     ctx.strokeStyle = "#38bdf8";
     ctx.lineWidth = 1;
@@ -2258,10 +2317,17 @@
       ctx.strokeStyle = isCut ? "#f43f5e" : "#38bdf8";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
-      ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
-      ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+      ctx.save();
+      ctx.translate(a.x, b.y);
+      ctx.rotate(-rectangleAngle());
+      ctx.fillRect(0, 0, b.x - a.x, a.y - b.y);
+      ctx.strokeRect(0, 0, b.x - a.x, a.y - b.y);
+      ctx.restore();
       ctx.setLineDash([]);
-      drawCallout((a.x + b.x) * 0.5, a.y - 16, `${isCut ? "Cut-Out " : ""}${w.toFixed(3)} × ${h.toFixed(3)} m`);
+      const angle = rectangleAngle();
+      const label = worldToScreen(x0 + Math.cos(angle) * w / 2 - Math.sin(angle) * h,
+        y0 + Math.sin(angle) * w / 2 + Math.cos(angle) * h);
+      drawCallout(label.x, label.y - 16, `${isCut ? "Cut-Out " : ""}${w.toFixed(3)} × ${h.toFixed(3)} m`);
     } else if (d.kind === "circle" || (d.kind === "cutout" && d.cutoutKind === "circle")) {
       const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
       const c = worldToScreen(d.cx, d.cy);
@@ -2402,7 +2468,8 @@
         const curr = pts[pts.length - 1];
         const segLen = Math.hypot(curr[0] - prev[0], curr[1] - prev[1]);
         const mid = worldToScreen(0.5 * (prev[0] + curr[0]), 0.5 * (prev[1] + curr[1]));
-        if (segLen > 1e-6) drawCallout(mid.x, mid.y - 16, `${segLen.toFixed(3)} m`);
+        const angle = Math.atan2(curr[1] - prev[1], curr[0] - prev[0]) * 180 / Math.PI;
+        if (segLen > 1e-6) drawCallout(mid.x, mid.y - 16, `L = ${segLen.toFixed(3)} m · ${angle.toFixed(1)}°`);
       }
     }
     ctx.restore();
@@ -2687,7 +2754,7 @@
         if (s.kind === "stl") continue;
         const r = elevShapeRect(pane, axisH, s);
         const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
-        const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+        const isSel = regionSelected(s.id);
         ctx.fillStyle = state.highlightShapes ? pal.highlightFill : pal.fill;
         ctx.fillRect(r.x, r.y, r.w, r.h);
         ctx.strokeStyle = isSel ? "#ffffff" : pal.stroke;
@@ -2983,7 +3050,7 @@
         const z0 = Number(s.zMin ?? 0);
         const z1 = Number(s.zMax ?? 0.4);
         const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
-        const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+        const isSel = regionSelected(s.id);
         const faceFill = state.highlightShapes ? pal.highlightFill : pal.fill;
         const capLw = state.highlightShapes ? (isSel ? 2.6 : 1.6) : (isSel ? 2.0 : 1.1);
         const sideLw = state.highlightShapes ? (isSel ? 2.3 : 1.3) : (isSel ? 1.8 : 0.9);
@@ -3238,7 +3305,8 @@
       if (ev.button === 2) gizmo.finish(false);
       return;
     }
-    if (ev.button === 0 && !state.spaceDown && !state.pieMenu.open && gizmo.start(pane, pos)) {
+    const planEdit = pane.kind === "xy" && (ev.shiftKey || hitTestHandle(pos.x, pos.y)?.shape.kind === "rectangle");
+    if (ev.button === 0 && !state.spaceDown && !state.pieMenu.open && !planEdit && gizmo.start(pane, pos)) {
       if (state.selection) showSettingsTab("properties");
       ev.preventDefault();
       return;
@@ -3326,7 +3394,7 @@
     }
 
     const w = screenToWorld(pos.x, pos.y);
-    const sw = state.tool === "measure" ? measurePoint(w.x, w.y, ev.altKey) : snapWorld(w.x, w.y);
+    const sw = drawingPoint(w, ev.altKey);
 
     if (state.pieMenu.open) {
       closePieMenu();
@@ -3369,6 +3437,10 @@
     if (ev.button !== 0) return;
 
     if (state.tool === "select") {
+      if (ev.shiftKey) {
+        state.box = { start: pos, end: pos, add: true };
+        return;
+      }
       // 1. Check handles of currently selected shape
       const hitH = hitTestHandle(pos.x, pos.y);
       if (hitH) {
@@ -3403,13 +3475,13 @@
       // 3. Check shapes
       const hitS = hitTestShape(w.x, w.y);
       if (hitS) {
-        state.selection = { kind: "shape", id: hitS.id };
-        pushUndo();
+        if (!regionSelected(hitS.id)) state.selection = { kind: "shape", id: hitS.id };
+        const items = selectedRegions();
         state.dragOp = {
           kind: "move_shape",
-          shape: hitS,
+          items,
           startW: w,
-          origShape: deepClone(hitS),
+          originals: deepClone(items),
           moved: false,
         };
         renderRegionsList();
@@ -3418,12 +3490,7 @@
         renderCanvas();
         return;
       }
-      // Clicked empty space -> clear selection
-      state.selection = null;
-      renderRegionsList();
-      renderProbeList();
-      renderInspector();
-      renderCanvas();
+      state.box = { start: pos, end: pos, add: false };
     } else if (state.tool === "rectangle") {
       state.draft = { kind: "rectangle", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
       renderCanvas();
@@ -3532,10 +3599,15 @@
       gizmo.move(pos, ev.shiftKey);
       return;
     }
+    if (state.box) {
+      state.box.end = pos;
+      renderCanvas();
+      return;
+    }
     const inside = pos.x >= 0 && pos.x <= viewWidth && pos.y >= 0 && pos.y <= viewHeight;
     state.cursorInCanvas = inside;
     const w = screenToWorld(pos.x, pos.y);
-    const sw = state.tool === "measure" ? measurePoint(w.x, w.y, ev.altKey) : snapWorld(w.x, w.y);
+    const sw = drawingPoint(w, ev.altKey);
     state.cursorWorld = w;
     state.cursorSnapped = sw;
 
@@ -3660,9 +3732,13 @@
         const step = currentSnapStep();
         const dx = step ? Math.round(dxRaw / step) * step : dxRaw;
         const dy = step ? Math.round(dyRaw / step) * step : dyRaw;
-        Object.assign(op.shape, deepClone(op.origShape));
-        translateShape(op.shape, dx, dy);
+        if (!op.moved && !dx && !dy) return;
+        if (!op.moved) pushUndo();
         op.moved = true;
+        op.items.forEach((s, i) => {
+          Object.assign(s, op.originals[i]);
+          translateShape(s, dx, dy);
+        });
         renderInspector();
         renderCanvas();
       } else if (op.kind === "move_probe") {
@@ -3676,17 +3752,7 @@
         const key = op.handle.key;
         const minSize = Math.max(Number(state.spec.dx) || 0.02, 0.005);
         if (s.kind === "rectangle") {
-          const ox0 = op.origShape.x, oy0 = op.origShape.y;
-          const ox1 = ox0 + op.origShape.width, oy1 = oy0 + op.origShape.height;
-          let x0 = ox0, y0 = oy0, x1 = ox1, y1 = oy1;
-          if (key === "bl") { x0 = sw.x; y0 = sw.y; }
-          else if (key === "br") { x1 = sw.x; y0 = sw.y; }
-          else if (key === "tr") { x1 = sw.x; y1 = sw.y; }
-          else if (key === "tl") { x0 = sw.x; y1 = sw.y; }
-          s.x = roundCoord(Math.min(x0, x1));
-          s.y = roundCoord(Math.min(y0, y1));
-          s.width = roundCoord(Math.max(minSize, Math.abs(x1 - x0)));
-          s.height = roundCoord(Math.max(minSize, Math.abs(y1 - y0)));
+          resizeRectangle(s, op.origShape, op.handle.idx, sw, minSize);
         } else if (s.kind === "circle" || s.kind === "regular_polygon") {
           if (key === "center") {
             s.cx = sw.x; s.cy = sw.y;
@@ -3722,10 +3788,20 @@
     }
   });
 
-  window.addEventListener("blur", () => gizmo?.finish(false));
+  window.addEventListener("blur", () => {
+    state.box = null;
+    gizmo?.finish(false);
+    renderCanvas();
+  });
   window.addEventListener("mouseup", (ev) => {
     if (gizmo?.active) {
       if (ev.button === 0) gizmo.finish(true);
+      return;
+    }
+    if (state.box && ev.button === 0) {
+      const box = state.box;
+      state.box = null;
+      finishBox(box, getCanvasPos(ev));
       return;
     }
     if (state.orbitDrag) {
@@ -3781,13 +3857,8 @@
     if (state.dragOp) {
       const op = state.dragOp;
       state.dragOp = null;
-      if (op.kind === "move_shape" && !op.moved) {
-        // Click without dragging: drop redundant undo snapshot
-        state.undoStack.pop();
-        updateUndoButtons();
-      } else {
-        refreshAfterGeometryEdit();
-      }
+      if (op.kind !== "move_shape" || op.moved) refreshAfterGeometryEdit();
+      else renderCanvas();
       return;
     }
 
@@ -3801,6 +3872,12 @@
         state.draft.kind === "measure")
     ) {
       const d = state.draft;
+      if (d.kind !== "measure") {
+        const pos = getCanvasPos(ev);
+        const pt = drawingPoint(screenToWorld(pos.x, pos.y), ev.altKey);
+        d.x1 = pt.x;
+        d.y1 = pt.y;
+      }
       state.draft = null;
       const minSize = Math.max((Number(state.spec.dx) || 0.02) * 0.5, 0.005);
       if (d.kind === "rectangle") {
@@ -3812,7 +3889,7 @@
           s.y = roundCoord(Math.min(d.y0, d.y1));
           s.width = roundCoord(w);
           s.height = roundCoord(h);
-          s.angle = 0.0;
+          s.angle = rectangleAngle();
           s.centered = false;
           state.spec.shapes.push(s);
           state.selection = { kind: "shape", id: s.id };
@@ -3978,6 +4055,11 @@
       return;
     }
     if (ev.key === "Escape") {
+      if (state.box) {
+        state.box = null;
+        renderCanvas();
+        return;
+      }
       if (state.pieMenu.open) {
         closePieMenu();
         return;
@@ -4103,7 +4185,7 @@
   // Tool Management
   // ---------------------------------------------------------------------------
   const TOOL_META = {
-    select:          { label: "Select (V)",  hint: "Click shape/probe to select, drag body to move, drag handles to resize, double-click polygon/wall edge to insert vertex, Ctrl+D to duplicate, Del to delete." },
+    select:          { label: "Select (V)",  hint: "Drag empty space to box-select regions. Shift-click to toggle, Shift-drag to add. Drag handles to resize. Double-click an edge to add a vertex. Q opens operators." },
     rectangle:       { label: "Rect (R)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
     polygon:         { label: "Polygon (P)", hint: "Click vertices on the grid. Click first green vertex, double-click, or press Enter to close. Backspace removes last vertex, Esc cancels." },
     polyline:        { label: "Wall (W)",    hint: "Click wall path vertices (live thick wall preview). Double-click or press Enter to finish. Choose Wall Side above (Right / Left / Center)." },
@@ -4114,7 +4196,7 @@
     fillet:          { label: "Fillet (L)",  hint: "Click any highlighted corner vertex to round it with Fillet Radius, or click inside a rectangle/polygon to fillet all corners." },
     chamfer:         { label: "Chamfer (K)", hint: "Click any highlighted corner vertex to bevel it by Chamfer Distance, or click inside a rectangle/polygon to chamfer all corners." },
     cutout:          { label: "Cut-Out (X)", hint: "Click and drag inside an existing Rectangle, Circle, or Polygon to punch a hole/cut-out." },
-    measure:         { label: "Measure (D)", hint: "Drag in the plan view to measure. Geometry takes priority over grid snapping. Hold Alt for a free endpoint." },
+    measure:         { label: "Measure (D)", hint: "Drag in the plan view to measure. Choose Grid or Geometry snapping above. Hold Alt for a free endpoint." },
   };
 
   function renderToolOptions() {
@@ -4126,8 +4208,8 @@
         <label class="mini-field" style="grid-column: 1 / -1"><span>Measure Snap</span>
           <select id="measureSnap">
             <option value="grid">Grid</option>
-            <option value="both">Geometry + grid</option>
-            <option value="geometry">Geometry only</option>
+            <option value="both">Geometry + Grid</option>
+            <option value="geometry">Geometry Only</option>
             <option value="free">Free</option>
           </select>
         </label>`;
@@ -4161,7 +4243,7 @@
           </select>
         </label>
       `;
-      $("optCutoutKind").addEventListener("change", () => { state.cutoutKind = $("optCutoutKind").value; });
+      $("optCutoutKind").addEventListener("change", () => { state.cutoutKind = $("optCutoutKind").value; renderDimensions(); });
     } else if (state.tool === "regular_polygon") {
       bar.classList.remove("hidden");
       bar.innerHTML = `
@@ -4182,7 +4264,49 @@
     }
   }
 
+  function rectangleAngle() {
+    return state.tool === "rectangle" ? ($("drawAngle")?.valueAsNumber || 0) * Math.PI / 180 : 0;
+  }
+
+  function drawingPoint(w, alt) {
+    if (state.tool === "measure") return measurePoint(w.x, w.y, alt);
+    if (state.tool === "select") return snapWorld(w.x, w.y);
+    const pt = measurePoint(w.x, w.y, alt, $("geometrySnap").checked ? "both" : "grid");
+    const d = state.draft;
+    if (!d) return pt;
+    const value = id => $(id)?.valueAsNumber;
+    const length = value("drawLength"), degrees = value("drawAngle");
+    const [x, y] = d.points?.at(-1) ?? [d.x0 ?? d.cx, d.y0 ?? d.cy];
+    if (d.kind === "rectangle" || d.cutoutKind === "rect") {
+      const height = value("drawHeight");
+      if (!(length > 0 || height > 0)) return pt;
+      return { x: length > 0 ? x + (pt.x < x ? -length : length) : pt.x,
+               y: height > 0 ? y + (pt.y < y ? -height : height) : pt.y };
+    }
+    if (!(length > 0) && !Number.isFinite(degrees)) return pt;
+    const angle = Number.isFinite(degrees) ? degrees * Math.PI / 180 : Math.atan2(pt.y - y, pt.x - x);
+    const r = length > 0 ? length : Math.hypot(pt.x - x, pt.y - y);
+    return { x: x + r * Math.cos(angle), y: y + r * Math.sin(angle) };
+  }
+
+  function renderDimensions() {
+    const panel = $("drawDimensions");
+    if (!panel) return;
+    const rect = state.tool === "rectangle" || (state.tool === "cutout" && state.cutoutKind === "rect");
+    const segment = ["polygon", "polyline"].includes(state.tool);
+    const radial = ["arc", "regular_polygon", "circle", "cutout"].includes(state.tool);
+    panel.classList.toggle("hidden", !(rect || segment || radial));
+    const input = (id, label, min = "") => `<label class="mini-field"><span>${label}</span>
+      <input id="${id}" type="number" step="any" ${min} placeholder="Auto"></label>`;
+    panel.innerHTML = rect || segment || radial
+      ? input("drawLength", rect ? "Width (m)" : segment ? "Length (m)" : "Radius (m)", 'min="0"') +
+        (rect ? input("drawHeight", "Height (m)", 'min="0"') : "") +
+        (segment || ["rectangle", "arc", "regular_polygon"].includes(state.tool) ? input("drawAngle", "Angle θ (°)") : "")
+      : "";
+  }
+
   function setTool(tool) {
+    state.box = null;
     state.tool = tool;
     state.draft = null;
     if (tool !== "measure") state.measureLine = null;
@@ -4194,14 +4318,98 @@
     $("activeToolBadge").textContent = meta.label;
     $("toolHint").textContent = meta.hint;
     renderToolOptions();
+    renderDimensions();
     renderCanvas();
+  }
+
+  function selectedRegions() {
+    const sel = state.selection;
+    const ids = sel?.kind === "group" ? sel.ids : sel?.kind === "shape" ? [sel.id] : [];
+    const byId = new Map(state.spec.shapes.map(s => [s.id, s]));
+    return ids.map(id => byId.get(id)).filter(Boolean);
+  }
+
+  function regionSelected(id) {
+    const sel = state.selection;
+    return sel?.kind === "group" ? sel.ids.includes(id) : sel?.kind === "shape" && sel.id === id;
+  }
+
+  function selectRegions(ids) {
+    state.selection = ids.length > 1 ? { kind: "group", ids } : ids.length ? { kind: "shape", id: ids[0] } : null;
+  }
+
+  function toggleRegion(id) {
+    const ids = selectedRegions().map(s => s.id);
+    selectRegions(ids.includes(id) ? ids.filter(other => other !== id) : [...ids, id]);
+  }
+
+  function finishBox(box, pos) {
+    const { start } = box;
+    if (Math.hypot(pos.x - start.x, pos.y - start.y) < 4) {
+      const w = screenToWorld(start.x, start.y);
+      const hit = hitTestShape(w.x, w.y);
+      if (hit && box.add) toggleRegion(hit.id);
+      else if (!box.add) state.selection = null;
+    } else {
+      const a = screenToWorld(start.x, start.y), b = screenToWorld(pos.x, pos.y);
+      const ids = new Set(box.add ? selectedRegions().map(s => s.id) : []);
+      for (const shape of state.spec.shapes) {
+        const bounds = shapeAxisBounds(shape);
+        if (bounds.minX >= Math.min(a.x, b.x) && bounds.maxX <= Math.max(a.x, b.x) &&
+            bounds.minY >= Math.min(a.y, b.y) && bounds.maxY <= Math.max(a.y, b.y)) ids.add(shape.id);
+      }
+      selectRegions([...ids]);
+    }
+    renderRegionsList();
+    renderProbeList();
+    renderInspector();
+    renderCanvas();
+  }
+
+  function combineRegions(operation) {
+    const shapes = selectedRegions();
+    const first = shapes[0];
+    if (shapes.length < 2) return;
+    if (shapes.some(s => !["rectangle", "circle", "regular_polygon", "polygon"].includes(s.kind))) {
+      showToast("Choose closed regions. Wall paths and STL meshes cannot be combined.", "warn", 3500);
+      return;
+    }
+    if (state.spec.dimensions === 3 && shapes.some(s => s.zMin !== first.zMin || s.zMax !== first.zMax)) {
+      showToast("Match the Z ranges before combining regions.", "warn", 3500);
+      return;
+    }
+    try {
+      const result = polygonClipping[operation](...shapes.map(shapePreviewRings));
+      if (!result.length) {
+        showToast("The result is empty. The selected regions are unchanged.", "warn", 3500);
+        return;
+      }
+      const parts = result.map((rings, i) => {
+        const part = convertShapeToPolygon(deepClone(first));
+        // The clipping library repeats the starting point. The builder closes rings itself.
+        const [vertices, ...holes] = rings.map(ring => ring.slice(0, -1));
+        Object.assign(part, { vertices, holes });
+        if (i) {
+          part.id = makeId("polygon");
+          part.name = `${first.name}_${i + 1}`;
+        }
+        return part;
+      });
+      const selected = new Set(shapes);
+      pushUndo();
+      state.spec.shapes = state.spec.shapes.flatMap(s => s === first ? parts : selected.has(s) ? [] : [s]);
+      selectRegions(parts.map(s => s.id));
+      refreshAfterGeometryEdit();
+    } catch (error) {
+      showToast("Cannot combine these regions: " + escapeHtml(error.message), "warn", 4000);
+    }
   }
 
   function deleteSelected() {
     if (!state.selection) return;
     pushUndo();
-    if (state.selection.kind === "shape") {
-      state.spec.shapes = state.spec.shapes.filter((s) => s.id !== state.selection.id);
+    if (state.selection.kind === "shape" || state.selection.kind === "group") {
+      state.spec.shapes = state.spec.shapes.filter(s => !regionSelected(s.id));
     } else if (state.selection.kind === "probe") {
       state.spec.probes = state.spec.probes.filter((p) => p.id !== state.selection.id);
     }
@@ -4235,7 +4443,7 @@
     }
 
     state.spec.shapes.forEach((s, idx) => {
-      const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+      const isSel = regionSelected(s.id);
       const cnt = getRegionCount(s.id);
       const item = document.createElement("div");
       item.className = `region-item${isSel ? " selected" : ""}`;
@@ -4285,7 +4493,8 @@
           }
           return;
         }
-        state.selection = { kind: "shape", id: s.id };
+        if (ev.shiftKey) toggleRegion(s.id);
+        else state.selection = { kind: "shape", id: s.id };
         renderRegionsList();
         renderProbeList();
         renderInspector();
@@ -4332,6 +4541,28 @@
     }
 
     delBtn.classList.remove("hidden");
+
+    if (state.selection.kind === "group") {
+      const shapes = selectedRegions();
+      if (shapes.length !== state.selection.ids.length) {
+        selectRegions(shapes.map(s => s.id));
+        return renderInspector();
+      }
+      $("inspectorTitle").textContent = `${shapes.length} Regions`;
+      body.innerHTML = `<div class="sub-card">
+        <div class="sub-card-title">Combine Regions</div>
+        <ol>${shapes.map(s => `<li>${escapeHtml(s.name)} · ${escapeHtml(s.type)}</li>`).join("")}</ol>
+        <p>Replaces all selected regions with polygons using the first region’s properties. Difference subtracts the others from the first.</p>
+        <div class="grid-2">
+          <button class="btn-mini" data-combine="union">Union</button>
+          <button class="btn-mini" data-combine="difference">Difference</button>
+          <button class="btn-mini" data-combine="intersection">Intersection</button>
+        </div></div>`;
+      body.querySelectorAll("[data-combine]").forEach(btn => {
+        btn.onclick = () => combineRegions(btn.dataset.combine);
+      });
+      return;
+    }
 
     if (state.selection.kind === "probe") {
       const pr = state.spec.probes.find((p) => p.id === state.selection.id);
@@ -4400,14 +4631,14 @@
       geomHtml = `
         <div class="sub-card">
           <div class="sub-card-title">Rectangle Geometry</div>
-          <label class="check-row"><input id="shCentered" type="checkbox" ${s.centered ? "checked" : ""} /><span>Use center for X, Y and rotation</span></label>
+          <label class="check-row"><input id="shCentered" type="checkbox" ${s.centered ? "checked" : ""} /><span>Use Center for X, Y and Rotation</span></label>
           <div class="grid-2">
             <label class="mini-field"><span>X (m)</span><input id="shX" type="number" step="0.01" value="${s.x}" /></label>
             <label class="mini-field"><span>Y (m)</span><input id="shY" type="number" step="0.01" value="${s.y}" /></label>
             <label class="mini-field"><span>Width (m)</span><input id="shW" type="number" step="0.01" min="0.001" value="${s.width}" /></label>
             <label class="mini-field"><span>Height (m)</span><input id="shH" type="number" step="0.01" min="0.001" value="${s.height}" /></label>
           </div>
-          <label class="ctrl-row"><span>Angle (deg)</span><input id="shAng" type="number" step="1" value="${((Number(s.angle) || 0) * 180 / Math.PI).toFixed(1)}" /></label>
+          <label class="ctrl-row"><span>Angle θ (°)</span><input id="shAng" type="number" step="1" value="${((Number(s.angle) || 0) * 180 / Math.PI).toFixed(1)}" /></label>
         </div>
       `;
     } else if (s.kind === "circle") {
@@ -4417,7 +4648,7 @@
           <div class="grid-2">
             <label class="mini-field"><span>Center X</span><input id="shCx" type="number" step="0.01" value="${s.cx}" /></label>
             <label class="mini-field"><span>Center Y</span><input id="shCy" type="number" step="0.01" value="${s.cy}" /></label>
-            <label class="mini-field"><span>Radius (m)</span><input id="shRad" type="number" step="0.01" min="0.001" value="${s.radius}" /></label>
+            <label class="mini-field"><span>Radius r (m)</span><input id="shRad" type="number" step="0.01" min="0.001" value="${s.radius}" /></label>
             <label class="mini-field"><span>Segments</span><input id="shSegs" type="number" step="4" min="8" max="512" value="${s.segments || s.n || 64}" /></label>
           </div>
         </div>
@@ -4429,9 +4660,9 @@
           <div class="grid-2">
             <label class="mini-field"><span>Center X</span><input id="shCx" type="number" step="0.01" value="${s.cx}" /></label>
             <label class="mini-field"><span>Center Y</span><input id="shCy" type="number" step="0.01" value="${s.cy}" /></label>
-            <label class="mini-field"><span>Radius (m)</span><input id="shRad" type="number" step="0.01" min="0.001" value="${s.radius}" /></label>
+            <label class="mini-field"><span>Radius r (m)</span><input id="shRad" type="number" step="0.01" min="0.001" value="${s.radius}" /></label>
             <label class="mini-field"><span>Sides</span><input id="shSides" type="number" step="1" min="3" max="64" value="${s.sides || 6}" /></label>
-            <label class="mini-field"><span>Angle (deg)</span><input id="shAng" type="number" step="1" value="${(Number(s.angle) || 0) * 180 / Math.PI}" /></label>
+            <label class="mini-field"><span>Angle θ (°)</span><input id="shAng" type="number" step="1" value="${(Number(s.angle) || 0) * 180 / Math.PI}" /></label>
           </div>
         </div>
       `;
@@ -4449,7 +4680,7 @@
         <div class="sub-card">
           <div class="sub-card-title">Polyline Wall</div>
           <div class="grid-2">
-            <label class="mini-field"><span>Thickness (m)</span><input id="shThick" type="number" step="0.005" min="0.001" value="${s.thickness}" /></label>
+            <label class="mini-field"><span>Thickness t (m)</span><input id="shThick" type="number" step="0.005" min="0.001" value="${s.thickness}" /></label>
             <label class="mini-field"><span>Side</span>
               <select id="shSide">
                 <option value="right" ${s.side === "right" ? "selected" : ""}>right</option>
@@ -4459,7 +4690,7 @@
               </select>
             </label>
           </div>
-          <label class="check-row"><input id="shClosed" type="checkbox" ${s.closed ? "checked" : ""} /><span>Closed ring (outline wall)</span></label>
+          <label class="check-row"><input id="shClosed" type="checkbox" ${s.closed ? "checked" : ""} /><span>Closed Ring (Outline Wall)</span></label>
           <div class="section-header" style="margin:2px 0 0;">
             <h3>Path Vertices (${pts.length})</h3>
             <button id="btnAddVert" class="btn-mini">+ Vertex</button>
@@ -4498,24 +4729,24 @@
           <label class="ctrl-row"><span>File Path</span><input id="shStlPath" type="text" value="${escapeHtml(s.path || "")}" placeholder="path/to/mesh.stl" /></label>
           <div class="grid-2" style="margin-top:4px;">
             <label class="mini-field"><span>Scale</span><input id="shStlScale" type="number" step="0.01" min="1e-6" value="${s.scale ?? 1.0}" /></label>
-            <label class="check-row" style="align-self:end; padding-bottom:4px;"><input id="shStlClosed" type="checkbox" ${s.checkClosed !== false ? "checked" : ""} /><span>Check closed</span></label>
+            <label class="check-row" style="align-self:end; padding-bottom:4px;"><input id="shStlClosed" type="checkbox" ${s.checkClosed !== false ? "checked" : ""} /><span>Check Closed</span></label>
           </div>
           <div class="sub-card-title" style="margin-top:6px;">Translation (m)</div>
           <div class="grid-3">
-            <label class="mini-field"><span>tx</span><input id="shStlTx" type="number" step="0.02" value="${s.tx ?? 0}" /></label>
-            <label class="mini-field"><span>ty</span><input id="shStlTy" type="number" step="0.02" value="${s.ty ?? 0}" /></label>
-            <label class="mini-field"><span>tz</span><input id="shStlTz" type="number" step="0.02" value="${s.tz ?? 0}" /></label>
+            <label class="mini-field"><span>t<sub>x</sub></span><input id="shStlTx" type="number" step="0.02" value="${s.tx ?? 0}" /></label>
+            <label class="mini-field"><span>t<sub>y</sub></span><input id="shStlTy" type="number" step="0.02" value="${s.ty ?? 0}" /></label>
+            <label class="mini-field"><span>t<sub>z</sub></span><input id="shStlTz" type="number" step="0.02" value="${s.tz ?? 0}" /></label>
           </div>
           <div class="sub-card-title" style="margin-top:6px;">Rotation (deg)</div>
           <div class="grid-3">
-            <label class="mini-field"><span>rx</span><input id="shStlRx" type="number" step="5" value="${s.rx ?? 0}" /></label>
-            <label class="mini-field"><span>ry</span><input id="shStlRy" type="number" step="5" value="${s.ry ?? 0}" /></label>
-            <label class="mini-field"><span>rz</span><input id="shStlRz" type="number" step="5" value="${s.rz ?? 0}" /></label>
+            <label class="mini-field"><span>r<sub>x</sub></span><input id="shStlRx" type="number" step="5" value="${s.rx ?? 0}" /></label>
+            <label class="mini-field"><span>r<sub>y</sub></span><input id="shStlRy" type="number" step="5" value="${s.ry ?? 0}" /></label>
+            <label class="mini-field"><span>r<sub>z</sub></span><input id="shStlRz" type="number" step="5" value="${s.rz ?? 0}" /></label>
           </div>
           ${isPacked ? `
           <div class="grid-2" style="margin-top:6px;">
             <label class="mini-field"><span>Layers (opt)</span><input id="shStlLayers" type="number" min="1" step="1" placeholder="solid" value="${s.layers ?? ""}" /></label>
-            <label class="mini-field"><span>Relax iters</span><input id="shStlIters" type="number" min="0" step="5" value="${s.iterations ?? 30}" /></label>
+            <label class="mini-field"><span>Relaxation Steps</span><input id="shStlIters" type="number" min="0" step="5" value="${s.iterations ?? 30}" /></label>
           </div>` : ""}
         </div>
       `;
@@ -4525,8 +4756,8 @@
       <div class="sub-card">
         <div class="sub-card-title">3D Prism Extrusion (Z Vertical)</div>
         <div class="grid-2">
-          <label class="mini-field"><span>zMin (m)</span><input id="shZMin" type="number" step="0.02" value="${s.zMin ?? 0}" /></label>
-          <label class="mini-field"><span>zMax (m)</span><input id="shZMax" type="number" step="0.02" value="${s.zMax ?? 0.4}" /></label>
+          <label class="mini-field"><span>z<sub>min</sub> (m)</span><input id="shZMin" type="number" step="0.02" value="${s.zMin ?? 0}" /></label>
+          <label class="mini-field"><span>z<sub>max</sub> (m)</span><input id="shZMax" type="number" step="0.02" value="${s.zMax ?? 0.4}" /></label>
         </div>
         ${s.kind === "polyline" && s.closed ? `<button id="btnAddMatchingFloor" class="btn-mini" style="margin-top:6px; width:100%;" title="Create a matching Fixed floor slab below this wall">+ Add Matching Floor Slab</button>` : ""}
       </div>
@@ -4535,8 +4766,8 @@
     const hydroHtml = s.type === "Fluid" ? `
       <div class="sub-card">
         <div class="sub-card-title">Fluid Initial Pressure</div>
-        <label class="check-row"><input id="shHydro" type="checkbox" ${s.hydrostatic ? "checked" : ""} /><span>Hydrostatic density profile</span></label>
-        <label class="ctrl-row"><span>Water level (m)</span><input id="shWL" type="number" step="any" placeholder="Auto (Physics)" value="${s.waterLevel ?? ""}" /></label>
+        <label class="check-row"><input id="shHydro" type="checkbox" ${s.hydrostatic ? "checked" : ""} /><span>Hydrostatic Density Profile</span></label>
+        <label class="ctrl-row"><span>Water Level (m)</span><input id="shWL" type="number" step="any" placeholder="Auto (Physics)" value="${s.waterLevel ?? ""}" /></label>
       </div>
     ` : "";
 
@@ -4582,16 +4813,16 @@
         </label>
         ${mMode !== "prescribed" ? `
           <div class="grid-3">
-            <label class="mini-field"><span>Vel (m/s)</span><input id="shMVel" type="number" step="0.05" value="${mot.velocity ?? 0.5}" /></label>
+            <label class="mini-field"><span>Velocity v (m/s)</span><input id="shMVel" type="number" step="0.05" value="${mot.velocity ?? 0.5}" /></label>
             <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" value="${mot.startTime ?? 0}" /></label>
-            <label class="mini-field"><span>Dur (s)</span><input id="shMDur" type="number" step="0.1" value="${mot.duration ?? 2}" /></label>
+            <label class="mini-field"><span>Duration (s)</span><input id="shMDur" type="number" step="0.1" value="${mot.duration ?? 2}" /></label>
           </div>
           <div class="${is3D ? "grid-3" : "grid-2"}">
             <label class="mini-field"><span>Dir X</span><input id="shMDx" type="number" step="0.1" value="${mot.dirX ?? 1}" /></label>
             <label class="mini-field"><span>Dir Y</span><input id="shMDy" type="number" step="0.1" value="${mot.dirY ?? 0}" /></label>
             ${is3D ? `<label class="mini-field"><span>Dir Z</span><input id="shMDz" type="number" step="0.1" value="${mot.dirZ ?? 0}" /></label>` : ""}
           </div>
-          <label class="check-row"><input id="shMMove" type="checkbox" ${mot.moveParticles !== false ? "checked" : ""} /><span>MoveParticles (uncheck for velocity-only lid)</span></label>
+          <label class="check-row"><input id="shMMove" type="checkbox" ${mot.moveParticles !== false ? "checked" : ""} /><span>Move Particles (Uncheck for Velocity-Only Lid)</span></label>
         ` : `
           <div class="grid-2">
             <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" min="0" value="${mot.startTime ?? 0}" /></label>
@@ -4617,14 +4848,14 @@
           </label>
           ${mTransMode === "linear" ? `
             <div class="${is3D ? "grid-3" : "grid-2"}">
-              <label class="mini-field"><span>Vx (m/s)</span><input id="shMTVx" type="number" step="0.05" value="${mTVel[0] ?? 0.5}" /></label>
-              <label class="mini-field"><span>Vy (m/s)</span><input id="shMTVy" type="number" step="0.05" value="${mTVel[1] ?? 0}" /></label>
-              ${is3D ? `<label class="mini-field"><span>Vz (m/s)</span><input id="shMTVz" type="number" step="0.05" value="${mTVel[2] ?? 0}" /></label>` : ""}
+              <label class="mini-field"><span>v<sub>x</sub> (m/s)</span><input id="shMTVx" type="number" step="0.05" value="${mTVel[0] ?? 0.5}" /></label>
+              <label class="mini-field"><span>v<sub>y</sub> (m/s)</span><input id="shMTVy" type="number" step="0.05" value="${mTVel[1] ?? 0}" /></label>
+              ${is3D ? `<label class="mini-field"><span>v<sub>z</sub> (m/s)</span><input id="shMTVz" type="number" step="0.05" value="${mTVel[2] ?? 0}" /></label>` : ""}
             </div>
             <div class="${is3D ? "grid-3" : "grid-2"}">
-              <label class="mini-field"><span>Ax (m/s²)</span><input id="shMTAx" type="number" step="0.05" value="${mTAcc[0] ?? 0}" /></label>
-              <label class="mini-field"><span>Ay (m/s²)</span><input id="shMTAy" type="number" step="0.05" value="${mTAcc[1] ?? 0}" /></label>
-              ${is3D ? `<label class="mini-field"><span>Az (m/s²)</span><input id="shMTAz" type="number" step="0.05" value="${mTAcc[2] ?? 0}" /></label>` : ""}
+              <label class="mini-field"><span>a<sub>x</sub> (m/s²)</span><input id="shMTAx" type="number" step="0.05" value="${mTAcc[0] ?? 0}" /></label>
+              <label class="mini-field"><span>a<sub>y</sub> (m/s²)</span><input id="shMTAy" type="number" step="0.05" value="${mTAcc[1] ?? 0}" /></label>
+              ${is3D ? `<label class="mini-field"><span>a<sub>z</sub> (m/s²)</span><input id="shMTAz" type="number" step="0.05" value="${mTAcc[2] ?? 0}" /></label>` : ""}
             </div>
           ` : mTransMode === "sinusoidal" ? `
             <div class="${is3D ? "grid-3" : "grid-2"}">
@@ -4633,8 +4864,8 @@
               ${is3D ? `<label class="mini-field"><span>Amp Z (m)</span><input id="shMTSAz" type="number" step="0.01" value="${mTAmp[2] ?? 0}" /></label>` : ""}
             </div>
             <div class="grid-2">
-              <label class="mini-field"><span>Freq (Hz)</span><input id="shMTFreq" type="number" step="0.05" min="0" value="${mot.transFrequency ?? 0.5}" /></label>
-              <label class="mini-field"><span>Phase (rad)</span><input id="shMTPhase" type="number" step="0.1" value="${mot.transPhase ?? 0}" /></label>
+              <label class="mini-field"><span>Frequency f (Hz)</span><input id="shMTFreq" type="number" step="0.05" min="0" value="${mot.transFrequency ?? 0.5}" /></label>
+              <label class="mini-field"><span>Phase φ (rad)</span><input id="shMTPhase" type="number" step="0.1" value="${mot.transPhase ?? 0}" /></label>
             </div>
           ` : ""}
           <label class="ctrl-row"><span>Rotation</span>
@@ -4652,8 +4883,8 @@
           ` : mRotMode === "sinusoidal" ? `
             <div class="grid-3">
               <label class="mini-field"><span>Amp (rad)</span><input id="shMRAmp" type="number" step="0.05" value="${mot.rotAmplitude ?? 0.3}" /></label>
-              <label class="mini-field"><span>Freq (Hz)</span><input id="shMRFreq" type="number" step="0.05" min="0" value="${mot.rotFrequency ?? 0.5}" /></label>
-              <label class="mini-field"><span>Phase (rad)</span><input id="shMRPhase" type="number" step="0.1" value="${mot.rotPhase ?? 0}" /></label>
+              <label class="mini-field"><span>Frequency f (Hz)</span><input id="shMRFreq" type="number" step="0.05" min="0" value="${mot.rotFrequency ?? 0.5}" /></label>
+              <label class="mini-field"><span>Phase φ (rad)</span><input id="shMRPhase" type="number" step="0.1" value="${mot.rotPhase ?? 0}" /></label>
             </div>
           ` : ""}
         `}
@@ -4677,28 +4908,28 @@
       <div class="sub-card">
         <div class="sub-card-title">FloatingDetails (Rigid Body)</div>
         <div class="grid-3">
-          <label class="mini-field"><span>RelWeight (ρ/ρ₀)</span><input id="shFRw" type="number" step="0.05" min="0.01" value="${flt.relativeWeight ?? 0.7}" /></label>
+          <label class="mini-field"><span>Density Ratio ρ/ρ₀</span><input id="shFRw" type="number" step="0.05" min="0.01" value="${flt.relativeWeight ?? 0.7}" /></label>
           <label class="mini-field"><span>Pause (s)</span><input id="shFPause" type="number" step="0.1" min="0" value="${flt.pauseTime ?? 0}" /></label>
-          <label class="mini-field"><span>Int. Mass</span><input id="shFIMass" type="number" step="any" min="0" placeholder="auto" value="${optVal(flt.interactionMass)}" /></label>
+          <label class="mini-field"><span>Interaction Mass</span><input id="shFIMass" type="number" step="any" min="0" placeholder="auto" value="${optVal(flt.interactionMass)}" /></label>
         </div>
         <div class="sub-card-title" style="margin-top:6px;">Initial Velocity (m/s, blank = 0)</div>
         <div class="${is3D ? "grid-3" : "grid-2"}">
-          <label class="mini-field"><span>Vx</span><input id="shFVx" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[0])}" /></label>
-          <label class="mini-field"><span>Vy</span><input id="shFVy" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[1])}" /></label>
-          ${is3D ? `<label class="mini-field"><span>Vz</span><input id="shFVz" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[2])}" /></label>` : ""}
+          <label class="mini-field"><span>v<sub>x</sub></span><input id="shFVx" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[0])}" /></label>
+          <label class="mini-field"><span>v<sub>y</sub></span><input id="shFVy" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[1])}" /></label>
+          ${is3D ? `<label class="mini-field"><span>v<sub>z</sub></span><input id="shFVz" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[2])}" /></label>` : ""}
         </div>
         <div class="sub-card-title" style="margin-top:6px;">Center of Mass Override (m, blank = auto)</div>
         <div class="${is3D ? "grid-3" : "grid-2"}">
-          <label class="mini-field"><span>Cx</span><input id="shFCx" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[0])}" /></label>
-          <label class="mini-field"><span>Cy</span><input id="shFCy" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[1])}" /></label>
-          ${is3D ? `<label class="mini-field"><span>Cz</span><input id="shFCz" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[2])}" /></label>` : ""}
+          <label class="mini-field"><span>c<sub>x</sub></span><input id="shFCx" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[0])}" /></label>
+          <label class="mini-field"><span>c<sub>y</sub></span><input id="shFCy" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[1])}" /></label>
+          ${is3D ? `<label class="mini-field"><span>c<sub>z</sub></span><input id="shFCz" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[2])}" /></label>` : ""}
         </div>
         <div class="sub-card-title" style="margin-top:6px;">Inertia Override (blank = auto)</div>
         ${is3D ? `
         <div class="grid-3">
-          <label class="mini-field"><span>Ixx</span><input id="shFIx" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[0])}" /></label>
-          <label class="mini-field"><span>Iyy</span><input id="shFIy" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[1])}" /></label>
-          <label class="mini-field"><span>Izz</span><input id="shFIz" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[2])}" /></label>
+          <label class="mini-field"><span>I<sub>xx</sub></span><input id="shFIx" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[0])}" /></label>
+          <label class="mini-field"><span>I<sub>yy</sub></span><input id="shFIy" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[1])}" /></label>
+          <label class="mini-field"><span>I<sub>zz</sub></span><input id="shFIz" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[2])}" /></label>
         </div>` : `
         <label class="ctrl-row"><span>Inertia I</span><input id="shFI2d" type="number" step="any" min="0" placeholder="auto" value="${optVal(Array.isArray(flt.inertia) ? flt.inertia[0] : flt.inertia)}" /></label>`}
         <div class="sub-card-title" style="margin-top:6px;">DOF Constraints</div>
@@ -4714,14 +4945,14 @@
           ${transAxes.map((ax, i) => `
             <div class="grid-2" style="align-items:center; margin-bottom:2px;">
               <label class="check-row"><input id="shFTLock${i}" type="checkbox" ${fTLocks[i] ? "checked" : ""} /><span>Lock ${ax}</span></label>
-              <label class="mini-field"><span>Prescr. V${ax}</span><input id="shFTVel${i}" type="number" step="0.05" placeholder="free" ${fTLocks[i] ? "disabled" : ""} value="${fTLocks[i] ? "" : optVal(fPVel[i])}" /></label>
+              <label class="mini-field"><span>Prescribed v<sub>${ax.toLowerCase()}</sub></span><input id="shFTVel${i}" type="number" step="0.05" placeholder="free" ${fTLocks[i] ? "disabled" : ""} value="${fTLocks[i] ? "" : optVal(fPVel[i])}" /></label>
             </div>
           `).join("")}
           <div class="sub-card-title" style="margin-top:4px;">Rotation DOFs</div>
           ${rotAxes.map((ax, i) => `
             <div class="grid-2" style="align-items:center; margin-bottom:2px;">
               <label class="check-row"><input id="shFRLock${i}" type="checkbox" ${fRLocks[i] ? "checked" : ""} /><span>Lock ${ax}</span></label>
-              <label class="mini-field"><span>Prescr. ω (${ax})</span><input id="shFROm${i}" type="number" step="0.05" placeholder="free" ${fRLocks[i] ? "disabled" : ""} value="${fRLocks[i] ? "" : optVal(fPOmega[i])}" /></label>
+              <label class="mini-field"><span>Prescribed ω<sub>${ax.toLowerCase()}</sub></span><input id="shFROm${i}" type="number" step="0.05" placeholder="free" ${fRLocks[i] ? "disabled" : ""} value="${fRLocks[i] ? "" : optVal(fPOmega[i])}" /></label>
             </div>
           `).join("")}
         ` : fCMode === "hinge" ? `
@@ -4753,7 +4984,7 @@
               <option value="Floating" ${s.type === "Floating" ? "selected" : ""}>Floating</option>
             </select>
           </label>
-          <label class="mini-field"><span>GroupMarker</span><input id="shGM" type="number" min="1" step="1" value="${s.groupMarker}" /></label>
+          <label class="mini-field"><span>Group Marker</span><input id="shGM" type="number" min="1" step="1" value="${s.groupMarker}" /></label>
         </div>
         <div class="grid-2">
           <label class="mini-field"><span>Sampling</span>
@@ -4766,7 +4997,7 @@
           </label>
           <label class="mini-field"><span>Offset (m)</span><input id="shOff" type="number" step="0.005" value="${s.offset ?? 0}" /></label>
         </div>
-        <label class="check-row"><input id="shIncSurf" type="checkbox" ${s.includeSurface ? "checked" : ""} /><span>includeSurface (own outline nodes)</span></label>
+        <label class="check-row"><input id="shIncSurf" type="checkbox" ${s.includeSurface ? "checked" : ""} /><span>Include Surface Nodes</span></label>
         ${geomHtml}
         ${zHtml}
         ${mdbcHtml}

@@ -5600,16 +5600,40 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     applicable boundary, hydrostatic, motion or floating settings. Probes
     expose their measurement type and coordinates. Click empty space to
     return to the previous settings tab.
-  - Choose **Measure (D) → Measure snap → Geometry + grid** in plan view.
+  - In plan view, enter optional dimensions under the drawing tools before
+    placing a shape. Blank fields follow the pointer. Positive lengths in
+    metres override snapping. Angles are in degrees counterclockwise from +X.
+    Rectangles rotate about their lower-left anchor. For polygons and walls,
+    change the length or angle before placing each successive vertex, then
+    press Enter to finish. The canvas shows segment length and angle while
+    drawing. Ghost normals dim during edits and return at full opacity in Select.
+  - Enable **Snap Drawing to Geometry** for vertices, midpoints, straight-edge
+    intersections, perpendicular projections from the current drawing anchor,
+    circle centers and edges, and visible probes. Hold Alt to bypass snapping.
+    Grid snapping remains the fallback when enabled.
+  - In **Select (V)**, drag from empty plan space to select fully enclosed
+    regions. Shift-drag adds regions. Shift-click toggles a region in the plan
+    or list. Drag a selected region to move the group. Delete removes it.
+  - Choose **Union**, **Difference** or **Intersection** in **Properties**
+    for selected rectangles, circles and polygons. The first listed region
+    supplies the result's properties and is the starting shape for Difference.
+    Select it first, then Shift-click the cutters. Box selection uses region
+    priority order. Operations replace the inputs with editable polygons,
+    preserving holes and splitting disconnected pieces into separate regions.
+    Circles use their preview segments. Extrusions must share the same Z range.
+    Empty results leave the inputs unchanged. Ctrl+Z reverses an operation.
+    The browser uses the bundled polygon-clipping 0.15.7 library offline
+    (licenses in `web/vendor/`).
+  - Choose **Measure (D) → Measure Snap → Geometry + Grid** in plan view.
     Drag between endpoints. Within 9 screen pixels, vertices, midpoints,
     centers and visible probes take priority over edges and circles. Elsewhere
-    the tool follows **Snap to grid** and its spacing. Choose **Geometry only**
+    the tool follows **Snap to Grid** and its spacing. Choose **Geometry Only**
     or **Free** to ignore the grid. Hold Alt to bypass snapping for an endpoint.
     The ruler stays visible until you measure again or leave the tool.
-  - In **Select** mode, set **Transform gizmo** to **Selected item** or
-    **All items** to edit shapes, STL meshes and probes together. Drag an
+  - In **Select** mode, set **Transform Gizmo** to **Selected Item** or
+    **All Items** to edit shapes, STL meshes and probes together. Drag an
     axis arrow to translate, the white center to move in the view plane
-    (XY in orbit), the gold ring to rotate, or the purple square to scale
+    (XY in orbit), the gold dot to rotate, or the purple square to scale
     uniformly. Drag the colored square beyond X, Y or Z to resize along
     that axis about the pivot. Stretching circles, regular polygons or rotated
     rectangles in XY converts them to polygons. Axis squares are hidden for
@@ -5617,7 +5641,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     fixed during axis resizing. Use the Q menu to set a custom pivot. A point probe rotates
     around an external pivot or as part of a group. In 3D, extrusions stay
     upright and rotate about Z. Use XZ or YZ to tilt an STL mesh.
-    Hold Shift for 15° rotation steps, 5% scale steps or unsnapped movement.
+    Hold Shift after starting a drag for 15° rotation steps, 5% scale steps or unsnapped movement.
     Escape cancels a drag. Undo reverses one drag. Choose **Off** to reach
     vertices beneath the handles.
   - Under **Physics → SPH solver**, choose WCSPH or ISPH. Switching back

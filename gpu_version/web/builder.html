@@ -126,6 +126,11 @@
             </button>
           </div>
 
+          <label class="check-row" title="Snap drawing tools to geometry before the grid. Hold Alt to bypass snapping. Measure has its own snap setting.">
+            <input id="geometrySnap" type="checkbox"><span>Snap Drawing to Geometry</span>
+          </label>
+          <div id="drawDimensions" class="tool-options hidden" title="Leave blank to draw freely. Lengths override snapping. Angles start at +X."></div>
+
           <!-- Contextual Tool Options -->
           <div id="toolOptionsBar" class="tool-options hidden"></div>
           <label class="ctrl-row" style="margin-top:8px">
@@ -136,7 +141,7 @@
               <option value="off">Off</option>
             </select>
           </label>
-          <small class="muted">Drag a colored square to resize along one axis, purple square to scale uniformly, arrows to move, gold ring to rotate. Esc cancels.</small>
+          <small class="muted">Drag a colored square to resize along one axis, purple square to scale uniformly, arrows to move, gold dot to rotate. Esc cancels.</small>
 
           <!-- New Shape Defaults -->
           <div class="draw-defaults">
@@ -1048,6 +1053,7 @@
   <script type="module" src="/render_gpu.js"></script>
   <script src="/builder_probes.js"></script>
   <script src="/builder_stl.js"></script>
+  <script src="/vendor/polygon-clipping-0.15.7.min.js"></script>
   <script src="/builder.js"></script>
 </body>
 </html>
