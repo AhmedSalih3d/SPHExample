@@ -88,10 +88,15 @@ const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 const event = (x, y) => ({ clientX: x, clientY: y, button: 0, preventDefault() {} });
 const water = state.spec.shapes[1];
 {
-  const layer = {id:"water"};
+  const layer = {id:"water", locked:true};
   state.spec.layers = [layer];
   water.layer = layer.id;
+  assert.equal(context.editable(water), false);
   assert.equal(context.visibleRegion(water), true);
+  assert.notEqual(context.hitTestShape(0.25, 0.1), water);
+  state.selection = {kind:"shape", id:water.id};
+  context.deleteSelected();
+  assert.ok(state.spec.shapes.includes(water));
   layer.hidden = true;
   assert.equal(context.visibleRegion(water), false);
   delete water.layer;

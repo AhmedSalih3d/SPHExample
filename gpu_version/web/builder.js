@@ -1829,7 +1829,7 @@
   }
 
   function editable(s) {
-    return visibleRegion(s);
+    return visibleRegion(s) && !s.locked && !layerOf(s)?.locked;
   }
 
   // Owners refer to the region order at discretization, not mutable group markers.
@@ -4760,7 +4760,7 @@
       if (!editable(s)) {
         item.style.opacity = "0.55";
         item.title = "Manage visibility and locks in Scene";
-        item.querySelector(".region-title").prepend( "Hidden · ");
+        item.querySelector(".region-title").prepend(visibleRegion(s) ? "Locked · " : "Hidden · ");
         item.querySelectorAll("button").forEach(btn => btn.disabled = true);
       }
       item.addEventListener("click", (ev) => {
@@ -4862,6 +4862,7 @@
     };
     function switches(row, obj) {
       sceneButton(row, obj.hidden ? "Show" : "Hide", () => sceneChange(() => obj.hidden = !obj.hidden));
+      sceneButton(row, obj.locked ? "Unlock" : "Lock", () => sceneChange(() => obj.locked = !obj.locked));
     }
     for (const layer of layers) {
       const row = sceneRow(panel, layer.name);
@@ -4869,6 +4870,7 @@
       name.value = layer.name;
       name.maxLength = 48;
       name.title = "Rename Layer";
+      name.disabled = !!layer.locked;
       name.onchange = () => {
         const next = name.value.trim();
         if (!next || layers.some(l => l.name === next)) { name.value = layer.name; return; }
@@ -4879,7 +4881,7 @@
       sceneButton(row, "Remove", () => sceneChange(() => {
         for (const s of sp.shapes) if (s.layer === layer.id) delete s.layer;
         sp.layers = layers.filter(l => l !== layer);
-      })).disabled = false;
+      })).disabled = !!layer.locked;
     }
     for (const s of sp.shapes) {
       const row = sceneRow(regions, s.name);
@@ -4887,6 +4889,7 @@
       select.add(new Option("Default", ""));
       for (const l of layers) select.add(new Option(l.name, l.id));
       select.value = s.layer || "";
+      select.disabled = !!(s.locked || layerOf(s)?.locked);
       select.onchange = () => sceneChange(() => s.layer = select.value);
       row.append(select);
       switches(row, s);

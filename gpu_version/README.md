@@ -5677,7 +5677,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     - Move **Along** or **Perpendicular** to the line. Positive distances
       follow the drawing direction or move to its left, respectively.
   - Open **Scene** to manage regions in the builder.
-    - Assign regions to named layers and hide individual regions or layers without changing simulation inputs.
+    - **Layers & Geometry Locks** lets you name layers and assign regions
+      with each region's dropdown. Hide or lock individual regions or an
+      entire layer. Hidden regions still contribute to particle generation,
+      neighbour support and simulation. Locked regions remain visible and
+      can serve as snap references. Removing a layer returns its regions to
+      Default. Layer order does not change particle sampling priority.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original
