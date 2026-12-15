@@ -1262,8 +1262,12 @@ end
     end
 end
 
-@testset "Scene preview" begin
+@testset "Scene zones and prescribed motion preview" begin
     templates = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+    linear = templates["wave_tank_2d"]
+    @test last(CB._motion_preview(linear)["piston"])[1] ≈ 0.54
+    only(s for s in linear["shapes"] if s["type"] == "Moving")["motion"]["moveParticles"] = false
+    @test isempty(CB._motion_preview(linear))
     @test CB._builder_refinement(templates["refined_dam_break_2d"]).region.ratio == 2
     sp = templates["dam_break_2d"]
     empty!(sp["probes"])
@@ -1291,6 +1295,11 @@ end
     end
     push!(sp["probes"],Dict("name"=>"gauge"))
     @test_throws ArgumentError CB._builder_refinement(sp)
+    wave = templates["wave_paddle_2d"]
+    tracks = CB._motion_preview(wave)
+    @test length(tracks["piston"]) == 601
+    @test tracks["piston"][1] == [0,0,1,0,0,1]
+    @test maximum(abs(t[1]) for t in tracks["piston"]) > 0.02
     d = CB.discretize_builder_case(wave)
     @test length(d["particles"]["owner"]) == d["previewCount"]
     @test length(d["ghosts"]["owner"]) == length(d["ghosts"]["px"])

@@ -1833,13 +1833,13 @@
   }
 
   // Owners refer to the region order at discretization, not mutable group markers.
-  function displayPoints(data, summaries, visible) {
+  function displayPoints(data, summaries, visible, tracks, frame, ghosts = false) {
     if (!data?.owner?.length) return data;
     const ids = summaries.map(s => s.id);
-    const keep = [];
+    const keep = [], poses = ids.map(id => tracks?.[id]?.[frame]);
     const include = ids.map(id => visible.has(id));
     const allVisible = include.every(Boolean);
-    if (allVisible) return data;
+    if (allVisible && !tracks) return data;
     if (!allVisible) {
       for (let i = 0; i < data.owner.length; i++) {
         if (include[data.owner[i]-1]) keep.push(i);
@@ -1848,21 +1848,42 @@
     const result = {};
     for (const [k,v] of Object.entries(data)) {
       if (!Array.isArray(v)) result[k] = v;
-      else result[k] = keep.map(i => v[i]);
+      else if (!allVisible) result[k] = keep.map(i => v[i]);
+      else result[k] = /^[pg]?[xyz]$/.test(k) ? v.slice() : v;
+    }
+    if (!tracks) return result;
+    for (const prefix of ghosts ? ["p","g"] : [""]) {
+      const xs = result[prefix+"x"], ys = result[prefix+"y"], zs = result[prefix+"z"];
+      for (let i = 0; i < result.owner.length; i++) {
+        const pose = poses[result.owner[i]-1];
+        if (!pose) continue;
+        const x = xs[i], y = ys[i], z = zs[i];
+        if (pose.length === 6) {
+          xs[i] = pose[0]+pose[2]*x+pose[4]*y;
+          ys[i] = pose[1]+pose[3]*x+pose[5]*y;
+        } else {
+          xs[i] = pose[0]+pose[3]*x+pose[6]*y+pose[9]*z;
+          ys[i] = pose[1]+pose[4]*x+pose[7]*y+pose[10]*z;
+          zs[i] = pose[2]+pose[5]*x+pose[8]*y+pose[11]*z;
+        }
+      }
     }
     return result;
   }
 
   function renderCanvas() {
     const { spec, discretization:d } = state;
-    if (spec.shapes.every(visibleRegion)) return renderScene();
+    const tracks = timeline.active ? timeline.tracks : null;
+    if (!tracks && spec.shapes.every(visibleRegion)) return renderScene();
     const shapes = spec.shapes.filter(visibleRegion);
     const visible = new Set(shapes.map(s => s.id));
+    const frame = Math.round(600*timeline.time/spec.simulationTime);
     try {
-      state.spec = { ...spec, shapes };
+      // During playback the moving particle cloud replaces its initial outline.
+      state.spec = { ...spec, shapes:shapes.filter(s => !tracks?.[s.id]) };
       if (d) state.discretization = { ...d,
-        particles:displayPoints(d.particles, d.regionSummaries, visible),
-        ghosts:displayPoints(d.ghosts, d.regionSummaries, visible) };
+        particles:displayPoints(d.particles, d.regionSummaries, visible, tracks, frame),
+        ghosts:displayPoints(d.ghosts, d.regionSummaries, visible, tracks, frame, true) };
       renderScene();
     } finally {
       state.spec = spec;
@@ -2212,6 +2233,7 @@
   function inspectSupport(pos, world) {
     const pts = state.discretization?.particles;
     if (!pts?.completeness || !state.showParticles) return;
+    if (timeline.active) { $("supportHover").textContent = "Reset Motion to Inspect Initial Support"; return; }
     const visible = new Set(state.spec.shapes.filter(visibleRegion).map(s => s.id));
     const include = state.discretization.regionSummaries.map(s => visible.has(s.id));
     let nearest = -1, best = (Math.max(6, state.dotSize / 2) / state.cam.scale) ** 2;
@@ -3468,6 +3490,7 @@
       zoneTool.start = zonePoint(ev);
       return;
     }
+    if (timeline.active) stopTimeline();
     if (jointPick && ev.button === 0 && !state.spaceDown) {
       ev.preventDefault();
       if (pane.kind !== "xy") return showToast("Pick an anchor in X-Y.", "info");
@@ -4911,11 +4934,80 @@
     }
   }
 
+  const timeline = { time:0, playing:false, active:false, request:0 };
+  function stopTimeline() {
+    cancelAnimationFrame(timeline.frame);
+    timeline.controller?.abort();
+    timeline.pending = null;
+    timeline.request++;
+    timeline.playing = timeline.active = false;
+    timeline.time = 0;
+    timeline.tracks = null;
+    $("motionTime").value = 0;
+    $("motionPlay").textContent = "Play";
+    $("motionClock").textContent = "0.00 s";
+    renderCanvas();
+  }
+
+  function showFrame(t) {
+    timeline.time = Math.min(t, Number(state.spec.simulationTime));
+    timeline.active = true;
+    $("motionTime").value = timeline.time;
+    $("motionClock").textContent = timeline.time.toFixed(2)+" s";
+    renderCanvas();
+  }
+
+  function playFrame(now) {
+    if (!timeline.playing) return;
+    showFrame(timeline.time + (now-timeline.last)/1000 * Number($("motionSpeed").value));
+    timeline.last = now;
+    if (timeline.time >= state.spec.simulationTime) {
+      timeline.playing = false;
+      $("motionPlay").textContent = "Replay";
+    } else timeline.frame = requestAnimationFrame(playFrame);
+  }
+
+  function loadTimeline() {
+    if (timeline.tracks) return true;
+    if (!state.showParticles || !state.discretization?.particles?.owner?.length) {
+      $("motionStatus").textContent = "Enable Particles and discretize the case first.";
+      return false;
+    }
+    if (!timeline.pending) timeline.pending = fetchTimeline();
+    return timeline.pending;
+  }
+
+  async function fetchTimeline() {
+    const token = ++timeline.request;
+    timeline.controller = new AbortController();
+    try {
+      const r = await fetch("/api/builder/motion_preview", {
+        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(state.spec),
+        signal:timeline.controller.signal
+      });
+      const data = await r.json();
+      if (token !== timeline.request) return false;
+      if (!r.ok) throw Error(data.error);
+      timeline.tracks = data;
+      $("motionStatus").textContent = "601 sampled poses · Fluid and floating bodies remain stationary.";
+      return true;
+    } catch (e) {
+      if (token === timeline.request) $("motionStatus").textContent = e.message;
+      return false;
+    } finally {
+      if (token === timeline.request) timeline.pending = null;
+    }
+  }
+
   function renderTimeline() {
+    stopTimeline();
     const tracks = $("motionTracks"), duration = Number(state.spec.simulationTime);
     tracks.replaceChildren();
+    $("motionTime").max = duration;
     const moving = state.spec.shapes.filter(s => s.type === "Moving" && s.motion &&
       (s.motion.mode === "prescribed" || s.motion.moveParticles !== false));
+    $("motionTime").disabled = $("motionPlay").disabled = !moving.length;
+    $("motionStatus").textContent = moving.length ? "Preview moving particles before running." : "Add a Moving region with physical motion.";
     for (const s of moving) {
       const m = s.motion, start = m.startTime ?? 0, length = m.duration ?? duration;
       const title = document.createElement("strong");
@@ -4949,6 +5041,24 @@
       bar.append(span);
       tracks.append(fields,bar);
     }
+    $("motionStop").onclick = stopTimeline;
+    $("motionTime").oninput = async () => {
+      const requested = $("motionTime").value;
+      if (await loadTimeline() && requested === $("motionTime").value) showFrame(Number(requested));
+    };
+    $("motionPlay").onclick = async () => {
+      if (timeline.playing) {
+        timeline.playing = false;
+        cancelAnimationFrame(timeline.frame);
+        $("motionPlay").textContent = "Play";
+      } else if (await loadTimeline()) {
+        if (timeline.time >= duration) timeline.time = 0;
+        timeline.playing = true;
+        $("motionPlay").textContent = "Pause";
+        timeline.last = performance.now();
+        timeline.frame = requestAnimationFrame(playFrame);
+      }
+    };
   }
 
   let zoneTool = null;
@@ -5035,6 +5145,7 @@
     $("paintZone").disabled = !!problem;
     for (const [id,kind] of [["paintZone","refinement"],["drawDamping","dampingZones"]]) {
       $(id).onclick = () => {
+        stopTimeline();
         setTool("select");
         zoneTool = {kind};
         status.textContent = "Drag in X-Y to draw. Press Esc to cancel.";
@@ -5246,7 +5357,7 @@
   function showSettingsTab(name) {
     if (name !== "properties") previousSettingsTab = name;
     const leavingJoints = settingsTab === "joints";
-    if (settingsTab === "scene") {  zoneTool = null; }
+    if (settingsTab === "scene") { stopTimeline(); zoneTool = null; }
     if (name === "scene") renderWorkspace();
     settingsTab = name;
     jointPick = false;

@@ -103,7 +103,19 @@ const water = state.spec.shapes[1];
   delete state.spec.layers;
   const data = {x:[1,2], y:[3,4], z:[0,0], owner:[1,2], group:[1,1]};
   const regions = [{id:"a"},{id:"b"}];
-  assert.deepEqual(Array.from(context.displayPoints(data,regions,new Set(["b"])).x),[2]);
+  const tracks = {b:[[1,2,0,1,-1,0]]};
+  const shown = context.displayPoints(data,regions,new Set(["b"]),tracks,0);
+  assert.deepEqual(Array.from(shown.x),[-3]);
+  assert.deepEqual(Array.from(shown.y),[4]);
+  assert.deepEqual(Array.from(shown.owner),[2]);
+  const all = context.displayPoints(data,regions,new Set(["a","b"]),tracks,0);
+  assert.deepEqual(Array.from(all.x),[1,-3]);
+  assert.deepEqual(data.x,[1,2]);
+  const ghost = {owner:[1], px:[1], py:[2], pz:[3], gx:[4], gy:[5], gz:[6]};
+  const moved = context.displayPoints(ghost,[regions[0]],new Set(["a"]),
+    {a:[[1,2,3,1,0,0,0,0,1,0,-1,0]]},0,true);
+  assert.deepEqual([moved.px[0],moved.py[0],moved.pz[0]],[2,-1,5]);
+  assert.deepEqual([moved.gx[0],moved.gy[0],moved.gz[0]],[5,-4,8]);
 }
 assert.equal(water.waterLevel, null);
 water.waterLevel = 0.3; // Explicit overrides still transform with the region.

@@ -389,6 +389,14 @@
           <section class="panel-section">
             <h3>Motion Timeline</h3>
             <div id="motionTracks"></div>
+            <input id="motionTime" type="range" min="0" step="any" value="0" aria-label="Preview Time">
+            <div class="scene-row">
+              <button class="btn-mini" id="motionPlay">Play</button>
+              <button class="btn-mini" id="motionStop">Reset</button>
+              <select id="motionSpeed" aria-label="Playback Speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+              <output id="motionClock"></output>
+            </div>
+            <small id="motionStatus">Kinematic preview only. Fluid and floating bodies stay at their initial positions.</small>
           </section>
         </div>
         <div id="tab-joints" class="tab-pane">

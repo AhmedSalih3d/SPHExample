@@ -2979,6 +2979,44 @@ function _builder_refinement(spec)
     return child
 end
 
+function _linear_motion(root, md, dims, T, duration)
+    direction = SVector{dims,T}(ntuple(i -> T(_get_f64(md, ("dirX","dirY","dirZ")[i], i == 1 ? 1.0 : 0.0)), dims))
+    return root.SimulationGeometry.MotionDetails{dims,T}(
+        Velocity = T(_get_f64(md, "velocity", 1.0)),
+        StartTime = T(_get_f64(md, "startTime", 0.0)),
+        Duration = T(_get_f64(md, "duration", duration)),
+        Direction = direction, MoveParticles = _get_bool(md, "moveParticles", true))
+end
+
+function _motion_preview(spec)
+    root = _sph_root()
+    dims = _get_int(spec,"dimensions",2)
+    duration = _get_f64(spec,"simulationTime",2.0)
+    gravity = _get_f64(spec["constants"],"g",9.81)
+    tracks = Dict{String,Any}()
+    for (i,s) in enumerate(spec["shapes"])
+        s["type"] == "Moving" || continue
+        md = get(s,"motion",nothing)
+        md isa AbstractDict || continue
+        if lowercase(get(md,"mode","linear")) != "prescribed"
+            linear = _linear_motion(root, md, dims, Float64, duration)
+            linear.MoveParticles || continue
+            identity_matrix = ntuple(i -> Float64((i-1) % (dims+1) == 0), dims*dims)
+            tracks[s["id"]] = map(range(0.0,duration; length = 601)) do t
+                offset = root.ProduceHDFVTK.preview_displacement(linear, t)
+                [Tuple(offset)..., identity_matrix...]
+            end
+            continue
+        end
+        motion = _build_prescribed_motion(root, md, _get_int(s,"groupMarker",i), dims, duration, gravity)
+        tracks[s["id"]] = map(range(0.0,duration; length = 601)) do t
+            pose = root.PrescribedMotions.motion_state(motion,t)
+            [Tuple(pose.offset)..., Tuple(pose.rotation)...]
+        end
+    end
+    return tracks
+end
+
 function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     root = _sph_root()
     sim_dual_gpu = _builder_dual_gpu(spec)
@@ -3075,16 +3113,7 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
             if mmode == "prescribed"
                 push!(prescribed_motions, _build_prescribed_motion(root, md, gm, dims, sim_time, sim_constants_f64.g))
             else
-                dir = dims == 2 ?
-                    SVector{2, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0))) :
-                    SVector{3, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0)), T(_get_f64(md, "dirZ", 0.0)))
-                motion_obj = SG.MotionDetails{dims, T}(
-                    Velocity = T(_get_f64(md, "velocity", 1.0)),
-                    StartTime = T(_get_f64(md, "startTime", 0.0)),
-                    Duration = T(_get_f64(md, "duration", sim_time)),
-                    Direction = dir,
-                    MoveParticles = _get_bool(md, "moveParticles", true),
-                )
+                motion_obj = _linear_motion(root, md, dims, T, sim_time)
             end
         end
 
@@ -4931,6 +4960,8 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
         elseif path_only == "/api/builder/cancel" && method == "POST"
             payload = _parse_body_dict(body)
             _send_json(sock, "200 OK", cancel_builder_case!(v, get(payload, "runId", nothing)))
+        elseif path_only == "/api/builder/motion_preview" && method == "POST"
+            _send_json(sock, "200 OK", _motion_preview(_parse_body_dict(body)))
         elseif path_only == "/api/builder/paddle" && method == "POST"
             _send_json(sock, "200 OK", _paddle_preview(_parse_body_dict(body)))
         elseif path_only == "/api/builder/discretize" && method == "POST"

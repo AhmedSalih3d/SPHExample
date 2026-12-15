@@ -5676,7 +5676,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       polygon holes and the side of polyline walls. STL reflection is unavailable.
     - Move **Along** or **Perpendicular** to the line. Positive distances
       follow the drawing direction or move to its left, respectively.
-  - Open **Scene** to manage regions in the builder.
+  - Open **Scene** for layers, geometry locks, local refinement, damping
+    and motion playback. These settings are saved with the builder case.
     - **Layers & Geometry Locks** lets you name layers and assign regions
       with each region's dropdown. Hide or lock individual regions or an
       entire layer. Hidden regions still contribute to particle generation,
@@ -5702,7 +5703,12 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       the distance beyond the second plane in metres. Use **Set Rate &
       Limit** to update an existing ramp. Press Escape to cancel drawing.
     - **Motion Timeline** edits start times and durations for physical
-      linear and prescribed motion, including wave paddles.
+      linear and prescribed motion, including wave paddles. Enable particles
+      and discretize first. Drag the time slider or play at ¼× to 2×.
+      The preview samples 601 poses over the simulation duration and moves
+      displayed particles and ghost markers. Fluid and floating bodies stay
+      at their initial positions. Reset returns to the drawing view. Use
+      shorter case durations to inspect very fast motions.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original
