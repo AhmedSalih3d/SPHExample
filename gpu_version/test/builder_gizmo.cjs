@@ -39,7 +39,8 @@ vm.runInNewContext(read("builder.js").replace('document.addEventListener("DOMCon
   state.spec = makeDefaultSpec();
   renderRegionsList = renderProbeList = () => {};
   Object.assign(globalThis, { makeDefaultSpec, showSettingsTab, shapePreviewRings, getShapeHandles,
-    resizeRectangle, drawingPoint, finishBox, toggleRegion, combineRegions, deleteSelected, transformByGuide });
+    resizeRectangle, drawingPoint, finishBox, toggleRegion, combineRegions, deleteSelected, transformByGuide,
+    displayPoints, editable, hitTestShape, visibleRegion });
   state.snapEnabled = false;
   state.cam = { cx: 0, cy: 0, scale: 100 };
   viewWidth = 800; viewHeight = 600;
@@ -86,6 +87,19 @@ const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 }
 const event = (x, y) => ({ clientX: x, clientY: y, button: 0, preventDefault() {} });
 const water = state.spec.shapes[1];
+{
+  const layer = {id:"water"};
+  state.spec.layers = [layer];
+  water.layer = layer.id;
+  assert.equal(context.visibleRegion(water), true);
+  layer.hidden = true;
+  assert.equal(context.visibleRegion(water), false);
+  delete water.layer;
+  delete state.spec.layers;
+  const data = {x:[1,2], y:[3,4], z:[0,0], owner:[1,2], group:[1,1]};
+  const regions = [{id:"a"},{id:"b"}];
+  assert.deepEqual(Array.from(context.displayPoints(data,regions,new Set(["b"])).x),[2]);
+}
 assert.equal(water.waterLevel, null);
 water.waterLevel = 0.3; // Explicit overrides still transform with the region.
 state.selection = { kind: "shape", id: water.id };

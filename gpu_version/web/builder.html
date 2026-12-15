@@ -351,9 +351,22 @@
           <button class="tab-btn" data-tab="gpu">GPU</button>
           <button class="tab-btn" data-tab="probes">Probes</button>
           <button class="tab-btn" data-tab="joints">Joints</button>
+          <button class="tab-btn" data-tab="scene">Scene</button>
           <button class="tab-btn" data-tab="properties">Properties</button>
         </div>
 
+        <div id="tab-scene" class="tab-pane">
+          <section class="panel-section">
+            <h3>Layers &amp; Visibility</h3>
+            <small>Hidden regions remain in the simulation.</small>
+            <form class="scene-row" id="layerForm">
+              <input id="layerName" placeholder="Layer Name" maxlength="48" required>
+              <button class="btn-mini">Add Layer</button>
+            </form>
+            <div id="layerRows"></div>
+            <div id="regionLayers"></div>
+          </section>
+        </div>
         <div id="tab-joints" class="tab-pane">
           <section class="panel-section">
             <h3>Joint &amp; Constraint Editor</h3>

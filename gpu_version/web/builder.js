@@ -527,6 +527,7 @@
         consider(x0, y0, "Anchor");
       }
       if (geometry) for (const s of state.spec.shapes) {
+        if (!visibleRegion(s)) continue;
         if (s.kind === "polyline" && s.points?.length) {
           for (const [i, pt] of s.points.entries()) {
             consider(...pt, "Vertex");
@@ -937,6 +938,7 @@
     // Check in reverse render order so topmost visual region is picked
     for (let i = state.spec.shapes.length - 1; i >= 0; i--) {
       const s = state.spec.shapes[i];
+      if (!editable(s)) continue;
       if (pointInShape(wx, wy, s)) return s;
     }
     return null;
@@ -1092,6 +1094,7 @@
     let best = null;
     for (let si = state.spec.shapes.length - 1; si >= 0; si--) {
       const s = state.spec.shapes[si];
+      if (!editable(s)) continue;
       let pts = null;
       let closed = true;
       if (s.kind === "polygon") pts = s.vertices;
@@ -1133,7 +1136,7 @@
   }
 
   function addHoleToShape(targetShape, holeRing) {
-    if (!targetShape || !Array.isArray(holeRing) || holeRing.length < 3) return false;
+    if (!targetShape || !editable(targetShape) || !Array.isArray(holeRing) || holeRing.length < 3) return false;
     if (targetShape.kind === "polyline") {
       showToast("Cut-outs cannot be punched into a Polyline Wall (use a Rectangle, Circle, or Polygon).", "warn", 3200);
       return false;
@@ -1817,7 +1820,57 @@
     ctx.restore();
   }
 
+  function layerOf(s) {
+    return state.spec.layers?.find(l => l.id === s.layer);
+  }
+
+  function visibleRegion(s) {
+    return !s.hidden && !layerOf(s)?.hidden;
+  }
+
+  function editable(s) {
+    return visibleRegion(s);
+  }
+
+  // Owners refer to the region order at discretization, not mutable group markers.
+  function displayPoints(data, summaries, visible) {
+    if (!data?.owner?.length) return data;
+    const ids = summaries.map(s => s.id);
+    const keep = [];
+    const include = ids.map(id => visible.has(id));
+    const allVisible = include.every(Boolean);
+    if (allVisible) return data;
+    if (!allVisible) {
+      for (let i = 0; i < data.owner.length; i++) {
+        if (include[data.owner[i]-1]) keep.push(i);
+      }
+    }
+    const result = {};
+    for (const [k,v] of Object.entries(data)) {
+      if (!Array.isArray(v)) result[k] = v;
+      else result[k] = keep.map(i => v[i]);
+    }
+    return result;
+  }
+
   function renderCanvas() {
+    const { spec, discretization:d } = state;
+    if (spec.shapes.every(visibleRegion)) return renderScene();
+    const shapes = spec.shapes.filter(visibleRegion);
+    const visible = new Set(shapes.map(s => s.id));
+    try {
+      state.spec = { ...spec, shapes };
+      if (d) state.discretization = { ...d,
+        particles:displayPoints(d.particles, d.regionSummaries, visible),
+        ghosts:displayPoints(d.ghosts, d.regionSummaries, visible) };
+      renderScene();
+    } finally {
+      state.spec = spec;
+      state.discretization = d;
+    }
+  }
+
+  function renderScene() {
     ctx.clearRect(0, 0, viewWidth, viewHeight);
     ctx.fillStyle = "#090e17";
     ctx.fillRect(0, 0, viewWidth, viewHeight);
@@ -2158,9 +2211,12 @@
   function inspectSupport(pos, world) {
     const pts = state.discretization?.particles;
     if (!pts?.completeness || !state.showParticles) return;
+    const visible = new Set(state.spec.shapes.filter(visibleRegion).map(s => s.id));
+    const include = state.discretization.regionSummaries.map(s => visible.has(s.id));
     let nearest = -1, best = (Math.max(6, state.dotSize / 2) / state.cam.scale) ** 2;
     if (state.cursorInCanvas && paneAt(pos.x, pos.y).kind === "xy") {
       for (let i = 0; i < pts.x.length; i++) {
+        if (pts.owner && !include[pts.owner[i]-1]) continue;
         const d2 = (pts.x[i] - world.x) ** 2 + (pts.y[i] - world.y) ** 2;
         if (d2 <= best) { best = d2; nearest = i; }
       }
@@ -2738,6 +2794,7 @@
   function hitTestElevShape(pane, axisH, sx, sy) {
     for (let i = state.spec.shapes.length - 1; i >= 0; i--) {
       const s = state.spec.shapes[i];
+      if (!editable(s)) continue;
       if (s.kind === "stl") {
         const pos = elevScreenToWorld(pane, axisH, sx, sy);
         if ($("stlDisplay").value !== "off" && BuilderSTL.contains(s, pos.h, pos.z, axisH === "x" ? 0 : 1, 2)) return s;
@@ -3038,6 +3095,7 @@
     const [dx, dy, dz] = F.map((v, i) => v + rx * R[i] + ry * U[i]);
     let nearest = Infinity;
     for (const s of state.spec.shapes) {
+      if (!editable(s)) continue;
       const accept = t => {
         if (t > 0.02 && t <= nearest) {
           nearest = t;
@@ -4579,6 +4637,7 @@
       const a = screenToWorld(start.x, start.y), b = screenToWorld(pos.x, pos.y);
       const ids = new Set(box.add ? selectedRegions().map(s => s.id) : []);
       for (const shape of state.spec.shapes) {
+        if (!editable(shape)) continue;
         const bounds = shapeAxisBounds(shape);
         if (bounds.minX >= Math.min(a.x, b.x) && bounds.maxX <= Math.max(a.x, b.x) &&
             bounds.minY >= Math.min(a.y, b.y) && bounds.maxY <= Math.max(a.y, b.y)) ids.add(shape.id);
@@ -4632,6 +4691,7 @@
 
   function deleteSelected() {
     if (!state.selection) return;
+    if (selectedRegions().some(s => !editable(s))) return;
     pushUndo();
     if (state.selection.kind === "shape" || state.selection.kind === "group") {
       state.spec.shapes = state.spec.shapes.filter(s => !regionSelected(s.id));
@@ -4668,6 +4728,7 @@
   }
 
   function renderRegionsList() {
+    if (settingsTab === "scene") renderLayers();
     const list = $("regionList");
     list.innerHTML = "";
     if (!state.spec.shapes.length) {
@@ -4696,11 +4757,20 @@
           <button class="act-btn del" data-act="del" title="Delete region">✕</button>
         </div>
       `;
+      if (!editable(s)) {
+        item.style.opacity = "0.55";
+        item.title = "Manage visibility and locks in Scene";
+        item.querySelector(".region-title").prepend( "Hidden · ");
+        item.querySelectorAll("button").forEach(btn => btn.disabled = true);
+      }
       item.addEventListener("click", (ev) => {
+        if (!editable(s)) { showSettingsTab("scene"); return; }
         const btn = ev.target.closest("button");
         if (btn) {
           ev.stopPropagation();
           const act = btn.dataset.act;
+          const neighbour = state.spec.shapes[idx + (act === "up" ? -1 : 1)];
+          if (["up","down"].includes(act) && neighbour && !editable(neighbour)) return;
           if (act === "up" && idx > 0) {
             pushUndo();
             [state.spec.shapes[idx - 1], state.spec.shapes[idx]] = [state.spec.shapes[idx], state.spec.shapes[idx - 1]];
@@ -4748,6 +4818,84 @@
   let inspectedSelection = null;
   let settingsTab = "general";
   let previousSettingsTab = "general";
+
+  function sceneButton(row, label, action) {
+    const button = document.createElement("button");
+    button.className = "btn-mini";
+    button.textContent = label;
+    button.onclick = action;
+    row.append(button);
+    return button;
+  }
+
+  function sceneRow(parent, name) {
+    const row = document.createElement("div");
+    row.className = "scene-row";
+    const title = document.createElement("span");
+    title.textContent = title.title = name;
+    row.append(title);
+    parent.append(row);
+    return row;
+  }
+
+  function sceneChange(change) {
+    pushUndo();
+    change();
+    state.selection = null;
+    renderInspector();
+    renderRegionsList();
+    renderWorkspace();
+    renderCanvas();
+  }
+
+  function renderLayers() {
+    const sp = state.spec, layers = sp.layers || [];
+    const panel = $("layerRows"), regions = $("regionLayers");
+    panel.replaceChildren();
+    regions.replaceChildren();
+    $("layerForm").onsubmit = ev => {
+      ev.preventDefault();
+      const name = $("layerName").value.trim();
+      if (!name || layers.some(l => l.name === name)) return showToast("Choose a unique layer name.", "info");
+      sceneChange(() => (sp.layers ??= []).push({id:makeId("layer"), name}));
+      $("layerName").value = "";
+    };
+    function switches(row, obj) {
+      sceneButton(row, obj.hidden ? "Show" : "Hide", () => sceneChange(() => obj.hidden = !obj.hidden));
+    }
+    for (const layer of layers) {
+      const row = sceneRow(panel, layer.name);
+      const name = document.createElement("input");
+      name.value = layer.name;
+      name.maxLength = 48;
+      name.title = "Rename Layer";
+      name.onchange = () => {
+        const next = name.value.trim();
+        if (!next || layers.some(l => l.name === next)) { name.value = layer.name; return; }
+        sceneChange(() => layer.name = next);
+      };
+      row.firstChild.replaceWith(name);
+      switches(row, layer);
+      sceneButton(row, "Remove", () => sceneChange(() => {
+        for (const s of sp.shapes) if (s.layer === layer.id) delete s.layer;
+        sp.layers = layers.filter(l => l !== layer);
+      })).disabled = false;
+    }
+    for (const s of sp.shapes) {
+      const row = sceneRow(regions, s.name);
+      const select = document.createElement("select");
+      select.add(new Option("Default", ""));
+      for (const l of layers) select.add(new Option(l.name, l.id));
+      select.value = s.layer || "";
+      select.onchange = () => sceneChange(() => s.layer = select.value);
+      row.append(select);
+      switches(row, s);
+    }
+  }
+
+  function renderWorkspace() {
+    renderLayers();
+  }
 
   let jointPick = false;
 
@@ -4804,6 +4952,7 @@
       return btn;
     }
     bodies.forEach(body => button(links, body.name+" · "+(body.floating?.constraintMode || "free"), () => {
+      if (!editable(body)) return showToast("Unlock and show this body in Scene.", "info");
       selectRegions([body.id]);
       renderInspector();
       $("shFCMode")?.scrollIntoView({block:"center"});
@@ -4926,10 +5075,12 @@
   function showSettingsTab(name) {
     if (name !== "properties") previousSettingsTab = name;
     const leavingJoints = settingsTab === "joints";
+    if (settingsTab === "scene") {   }
+    if (name === "scene") renderWorkspace();
     settingsTab = name;
     jointPick = false;
     if (name === "joints") renderJoints();
-    if (leavingJoints || name === "joints") renderCanvas();
+    if (leavingJoints || name === "joints" || name === "scene") renderCanvas();
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === `tab-${name}`));
     $("settingsSidebar").scrollTop = 0;
@@ -4981,6 +5132,8 @@
     const next = deepClone(state.spec);
     try {
       GeometryParameters.resolve(next, source, dx);
+      if (state.spec.shapes.some((s,i) => !editable(s) && JSON.stringify(s) !== JSON.stringify(next.shapes[i])))
+        throw Error("Unlock and show linked regions before changing their dimensions.");
     } catch (error) {
       const message = $("geometryMessage");
       message.classList.add("invalid");
@@ -5225,6 +5378,7 @@
   }
 
   function renderInspector() {
+    if (selectedRegions().some(s => !editable(s))) state.selection = null;
     renderGuideTransform();
     // A pick creates a new selection. Keep the scroll position during edits and drags.
     if (state.selection !== inspectedSelection) {
@@ -6243,6 +6397,7 @@
 
   function syncAllUIFromSpec() {
     if (settingsTab === "joints") renderJoints();
+    if (settingsTab === "scene") renderWorkspace();
     if (state.tool === "guide") refreshGuideList();
     const sp = state.spec;
     for (const s of sp.shapes) if (s.kind === "stl") loadMeshPreview(s);

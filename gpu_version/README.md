@@ -5676,6 +5676,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
       polygon holes and the side of polyline walls. STL reflection is unavailable.
     - Move **Along** or **Perpendicular** to the line. Positive distances
       follow the drawing direction or move to its left, respectively.
+  - Open **Scene** to manage regions in the builder.
+    - Assign regions to named layers and hide individual regions or layers without changing simulation inputs.
   - Choose **2D Wave Paddle · Regular Waves** for a piston, sloping beach
     and three wave gauges. For existing geometry select a **Moving** region
     and choose **Moving Body Control → Wave Paddle Generator**. The original

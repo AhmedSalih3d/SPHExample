@@ -1261,3 +1261,10 @@ end
         end
     end
 end
+
+@testset "Scene preview" begin
+    templates = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+    d = CB.discretize_builder_case(wave)
+    @test length(d["particles"]["owner"]) == d["previewCount"]
+    @test length(d["ghosts"]["owner"]) == length(d["ghosts"]["px"])
+end

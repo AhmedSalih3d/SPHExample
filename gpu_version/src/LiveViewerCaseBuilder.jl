@@ -1567,6 +1567,7 @@ function discretize_builder_case(spec::AbstractDict)
     py_out = Float64[]; sizehint!(py_out, est_preview)
     pz_out = Float64[]; sizehint!(pz_out, est_preview)
     ty_out = Int[];     sizehint!(ty_out, est_preview)
+    owners = Int[]; ghost_owners = Int[]
     gr_out = Int[];     sizehint!(gr_out, est_preview)
     rho_out = Float64[]; sizehint!(rho_out, est_preview)
     pr_out = Float64[];  sizehint!(pr_out, est_preview)
@@ -1630,6 +1631,7 @@ function discretize_builder_case(spec::AbstractDict)
                 push!(py_out, Float64(p[2]))
                 push!(pz_out, dims == 3 ? Float64(p[3]) : 0.0)
                 push!(ty_out, tcode)
+                push!(owners, idx)
                 push!(gr_out, gm)
                 push!(rho_out, ρ)
                 push!(pr_out, P)
@@ -1643,7 +1645,7 @@ function discretize_builder_case(spec::AbstractDict)
                     ghost_global_idx += 1
                     p = pts[k]
                     g = ghosts[k]
-                    push!(g_px, Float64(p[1]))
+                    push!(ghost_owners, idx); push!(g_px, Float64(p[1]))
                     push!(g_py, Float64(p[2]))
                     push!(g_pz, dims == 3 ? Float64(p[3]) : 0.0)
                     push!(g_gx, Float64(g[1]))
@@ -1659,7 +1661,7 @@ function discretize_builder_case(spec::AbstractDict)
                     for m in eachindex(sub_pts)
                         p = sub_pts[m]
                         g = ghosts[m]
-                        push!(g_px, Float64(p[1]))
+                        push!(ghost_owners, idx); push!(g_px, Float64(p[1]))
                         push!(g_py, Float64(p[2]))
                         push!(g_pz, dims == 3 ? Float64(p[3]) : 0.0)
                         push!(g_gx, Float64(g[1]))
@@ -1689,7 +1691,7 @@ function discretize_builder_case(spec::AbstractDict)
                                     shift_str, ts_str, Float64(sim_kernel.H), r_sub, dom_lo, dom_hi)
 
     particles = Dict{String, Any}(
-        "x" => px_out, "y" => py_out, "z" => pz_out,
+        "owner" => owners, "x" => px_out, "y" => py_out, "z" => pz_out,
         "type" => ty_out, "group" => gr_out, "rho" => rho_out, "pressure" => pr_out,
     )
     if completeness
@@ -1715,7 +1717,7 @@ function discretize_builder_case(spec::AbstractDict)
         "warnings" => warnings,
         "particles" => particles,
         "ghosts" => Dict(
-            "px" => g_px, "py" => g_py, "pz" => g_pz,
+            "owner" => ghost_owners, "px" => g_px, "py" => g_py, "pz" => g_pz,
             "gx" => g_gx, "gy" => g_gy, "gz" => g_gz,
         ),
     )

@@ -1048,7 +1048,7 @@ input[type="range"] {
 /* ---------------- Right Tabbed Parameter Sidebar ---------------- */
 .tabs-bar {
   display: grid;
-  grid-template-columns: repeat(6, auto);
+  grid-template-columns: repeat(4, 1fr);
   position: sticky;
   top: 0;
   z-index: 3;
@@ -1066,6 +1066,15 @@ input[type="range"] {
 #jointEditor .joint-list { display: grid; gap: 4px; }
 #jointEditor .joint-list button { text-align: left; }
 #jointEditor .joint-list button.active { border-color: #67e8f9; color: #67e8f9; }
+#tab-scene .panel-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 12px; }
+#tab-scene .panel-section > * { min-width: 0; }
+#tab-scene .scene-row input { width: 0; padding: 5px; background: #0c1524; border: 1px solid var(--border); border-radius: 4px; color: inherit; }
+#tab-scene .scene-row .btn-mini { flex: 0 0 auto; }
+#tab-scene .scene-row select { width: 27%; }
+#tab-scene small { color: var(--text-muted); line-height: 1.45; }
+#tab-scene :is(input, select) { min-width: 0; }
+.scene-row { display: flex; gap: 6px; align-items: center; margin: 5px 0; }
+.scene-row > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .tab-btn {
   background: transparent;
