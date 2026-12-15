@@ -140,7 +140,7 @@ if CUDA.functional()
             reference = case.fine.geometry[2].Particles.Position
             @test length(body) == length(reference)
             @test count(==(Moving),graph.result.final_state.resolution.coarse.Type) == 0
-            @test fine.Position[body[order]] ≈ [motion_position(motion,x,graph.meta.TotalTime) for x in reference] atol=1e-12
+            @test fine.Position[body[order]] ≈ [motion_position(motion,x,graph.meta.TotalTime) for x in reference] atol=(T === Float64 ? 1e-12 : 1e-6)
             @test fine.Velocity[body[order]] ≈ [T.(motion_velocity(motion,x,graph.meta.TotalTime)) for x in reference]
             @test all(==(1),fine.Owned[body])
             @test graph.result.final_state.resolution_pose.rotation ≈ motion_state(motion,graph.meta.TotalTime).rotation
@@ -154,7 +154,7 @@ if CUDA.functional()
         run = run_attachment(case;boundary=SimpleMDBC)
         fine = run.result.final_state.resolution.fine
         body = findall(==(Moving),fine.Type)
-        @test all(i -> fine.GhostPoints[i]-fine.Position[i] ≈ SVector(0.02,0.0),body)
+        @test all(i -> isapprox(fine.GhostPoints[i]-fine.Position[i], SVector(0.02,0.0); atol=1e-6),body)
         @test run.result.final_state.resolution_pose.offset ≈ SVector(run.meta.TotalTime,0)
         case = attachment_case(;wall_ghosts=true)
         rotation = RotationMotion(5;times=[0,1],angles=[0,2])
@@ -163,7 +163,7 @@ if CUDA.functional()
         body = findall(==(Moving),fine.Type)
         normal = run.result.final_state.resolution_pose.rotation*SVector(1.0,0.0)
         @test all(i -> fine.GhostNormals[i] ≈ normal,body)
-        @test all(i -> fine.GhostPoints[i]-fine.Position[i] ≈ 0.02normal,body)
+        @test all(i -> isapprox(fine.GhostPoints[i]-fine.Position[i], 0.02normal; atol=1e-6),body)
     end
 
     @testset "motion hierarchy, pauses, initial time and marker three" begin
@@ -218,7 +218,7 @@ if CUDA.functional()
             @test f.angle[1] ≈ 3run.meta.TotalTime
             fine = run.result.final_state.resolution.fine
             positions = fine.Position[findall(==(Floating),fine.Type)]
-            @test all(x -> norm(x-f.center[1]) ≈ sqrt(0.02),positions)
+            @test all(x -> isapprox(norm(x-f.center[1]), sqrt(0.02); atol=(T === Float64 ? 1e-10 : 1e-6)),positions)
         end
     end
 

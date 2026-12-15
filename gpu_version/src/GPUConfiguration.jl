@@ -99,7 +99,7 @@ end
     position_type = position_float_type(meta)
     is_isph = meta.TimeSteppingMode isa ISPHTimeStepping
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+        !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
     use_symmetric = !is_isph && meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && options.radial && symmetric_supported &&
         T === Float32 && position_type === Float32 && D in (2, 3) &&
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
@@ -215,11 +215,14 @@ end
         vr_fastmath = !is_reference && meta.GPUInteractionFastMath
         vr_force_fusion = !is_reference && (viscosity isa ArtificialViscosity ||
             (viscosity isa Laminar && has_radial_gradient(kernel))) && vr_fastmath
-        effective = merge(effective,(;position_type=Float64,
+        vr_position_type = is_reference ? Float64 : position_type
+        vr_origin_shift = !is_reference && origin_shift
+        vr_pair_coordinates = vr_position_type === T ? (vr_origin_shift ? :origin_shifted : :absolute) : :cell_relative
+        effective = merge(effective,(;position_type=vr_position_type, origin_shift=vr_origin_shift, pair_coordinates=vr_pair_coordinates,
             cell_subdivision=1,x_cell_subdivision=meta.GPUXCellSubdivision,
             interaction_fastmath=vr_fastmath,radial_interactions=false,symmetric_interactions=false,fuse_corrector=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=vr_force_fusion,
             interaction_path=:reference,viscosity_path=viscosity isa ZeroViscosity ? :disabled : :reference_ordered,cache_interaction_fields=false,
-            boundary_forces=false,lanes_per_particle=1,compact_buffers=false,async_output=meta.GPUAsyncOutput,
+            boundary_forces=false,lanes_per_particle=1,compact_buffers=meta.GPUCompactBuffers,async_output=meta.GPUAsyncOutput,
             output_buffer_bytes=0,max_steps_per_sync=meta.GPUSyncTimers ? 1 : clamp(meta.GPUMaxStepsPerSync,1,256)))
         if meta.VariableResolution.child !== nothing
             regions,hs = Any[],[kernel.h]
@@ -240,7 +243,7 @@ end
                 requested=true,effective=false,reason=:variable_resolution_backend))
         end
         for (option,requested_value,effective_value) in (
-                (:GPUDoublePosition,meta.GPUDoublePosition,true),
+                (:GPUDoublePosition,meta.GPUDoublePosition,vr_position_type === Float64 && T === Float32 ? true : meta.GPUDoublePosition),
                 (:GPUInteractionFastMath,meta.GPUInteractionFastMath,effective.interaction_fastmath),
                 (:GPUPartitionedCellList,meta.GPUPartitionedCellList,effective.partitioned_cell_list),
                 (:GPURadialInteractions,meta.GPURadialInteractions,false),
@@ -250,7 +253,6 @@ end
                 (:GPUPreloadInteractionTypes,meta.GPUPreloadInteractionTypes,false),
                 (:GPUCacheInteractionFields,meta.GPUCacheInteractionFields,false),
                 (:GPUBoundaryForces,meta.GPUBoundaryForces,effective.boundary_forces),
-                (:GPUCompactBuffers,meta.GPUCompactBuffers,false),
                 (:GPUOutputBufferBytes,meta.GPUOutputBufferBytes,0),
                 (:GPULanesPerParticle,meta.GPULanesPerParticle,1),
                 (:GPUMaxStepsPerSync,meta.GPUMaxStepsPerSync,effective.max_steps_per_sync))

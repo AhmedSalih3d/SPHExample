@@ -648,9 +648,10 @@ function _solve_vr_isph_domain_ppe!(
         @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_matrix_kernel!(
             mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
         )
+        TP = eltype(eltype(p.Position))
         @cuda threads=thr blocks=fblocks GPUPPE.mg_assign_coarse_id_kernel!(
             mg.coarse_id, mg.meta_dev, ws.free_surface, p.Position, p.Type, nothing,
-            p.CellID, nf_dev, c.grid_dev, Float64(k.H⁻¹), nothing, ws.pcg_flags, part_val,
+            p.CellID, nf_dev, c.grid_dev, TP(k.H⁻¹), nothing, ws.pcg_flags, part_val,
         )
         @cuda always_inline=always_inline fastmath=fm threads=thr blocks=fblocks GPUPPE.ppe_coarse_assemble_kernel!(
             mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
@@ -687,13 +688,30 @@ function _solve_vr_isph_domain_ppe!(
             fm, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
     else
+        omega = T(2) / T(3)
         @cuda threads=thr blocks=fblocks GPUPPE.pcg_init_r_kernel!(
             vd.pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
-            mg.coarse_id, mg.r_c, zero(T), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2),
+            nothing, nothing, omega, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(3),
+        )
+        @cuda always_inline=always_inline fastmath=fm threads=thr blocks=fblocks GPUPPE.ppe_apply_kernel!(
+            ws.Ad, ws.z, ws.free_surface, p.Position, p.Type, nothing, c.CellStart, p.CellID,
+            nf_dev, c.grid_dev, k, neg2_vol0, zero(T), false, nothing, nothing,
+            ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+        )
+        @cuda threads=thr blocks=fblocks GPUPPE.mg_vcycle_restrict_kernel!(
+            mg.r_c, ws.r, ws.Ad, mg.coarse_id, nf_dev, ws.pcg_flags,
         )
         GPUPPE._enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fm)
-        @cuda threads=thr blocks=fblocks GPUPPE.pcg_mg_prolong_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+        @cuda threads=thr blocks=fblocks GPUPPE.mg_vcycle_prolong_kernel!(
+            ws.z, mg.coarse_id, mg.u_c, nf_dev, ws.pcg_flags,
+        )
+        @cuda always_inline=always_inline fastmath=fm threads=thr blocks=fblocks GPUPPE.ppe_apply_kernel!(
+            ws.Ad, ws.z, ws.free_surface, p.Position, p.Type, nothing, c.CellStart, p.CellID,
+            nf_dev, c.grid_dev, k, neg2_vol0, zero(T), false, nothing, nothing,
+            ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+        )
+        @cuda threads=thr blocks=fblocks GPUPPE.mg_vcycle_postsmooth_dot_kernel!(
+            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
             nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
         )
     end
@@ -717,7 +735,7 @@ function _solve_vr_isph_domain_ppe!(
                 gkey = (
                     UInt(pointer(p.Position)), UInt(pointer(vd.pressure)), UInt(pointer(c.CellStart)),
                     Int(c.generation), launch_nf, chunk_size, precond_id, start_phase,
-                    mg_gen, mg_key_blocks, precond_param, cache_mode, UInt(0), UInt64(0),
+                    mg_gen, mg_key_blocks, precond_param, cache_mode, UInt64(0),
                 )
                 exec = get(ws.graphs, gkey, nothing)
                 if exec === nothing

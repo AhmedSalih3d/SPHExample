@@ -667,7 +667,7 @@ if CUDA.functional()
             vr_cfg = VariableResolutionConfig(reg; fine_geometry = f_t.geom,
                 fine_constants = f_t.consts, fine_kernel = f_t.kern, particle_reserve = 2048)
             scheme = ISPHTimeStepping(rtol = 1e-4, maxiter = 150, free_surface = true,
-                density_invariant = true, boundary_pressure_bc = :adami,
+                density_invariant = true, boundary_pressure_bc = :adami, preconditioner = :multigrid,
                 shifting_strength = 0.2, max_shift_fraction = 0.05)
             dir = mktempdir()
             m = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(;

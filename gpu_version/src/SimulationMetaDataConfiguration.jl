@@ -393,16 +393,17 @@ that they hold `Float64` positions from the input files onwards.
 `GPUOriginShift = true` (default) keeps device `Position` and `GhostPoints` in
 `Float32` (eliminating `Float64` position arrays and `PosCell` conversions)
 while retaining `Float64` host positions on `AllocateDataStructures`: in
-`RunSimulation`, the `Float64` domain bounding-box midpoint is subtracted in
-`Float64` on upload before converting to `Float32`, and added back in `Float64`
-on download, VTKHDF output, grid-cell export and host measurements. This
+`RunSimulation`, the `Float64` domain bounding-box midpoint (or each refinement
+box midpoint in `VariableResolution`) is subtracted in `Float64` on upload
+before converting to `Float32`, and added back in `Float64` on download, VTKHDF
+output, grid-cell export, floating-body output and host measurements. This
 recovers `Float32` mantissa precision for domains offset far from `(0, 0, 0)`
 wherever the local domain span fits in 24 mantissa bits; set
 `GPUDoublePosition = true` when `Float64` position accumulation itself is
 required, or `GPUOriginShift = false` for unshifted `Float32` coordinates.
 Automatically inactive when `GPUDoublePosition = true`, `FloatType = Float64`,
-`GPULegacyTimestep = true`, `VariableResolution`, `DualSPHysicsSymplectic`,
-or raw device `SimStateSampling`.
+`GPULegacyTimestep = true`, `DualSPHysicsSymplectic`, or raw device
+`SimStateSampling`.
 
 `GPUCompactBuffers = true` omits unused ghost, kernel-output and shifting
 buffers (and omits inactive `Cells`, `Kernel`, `KernelGradient`, `GhostPoints`
@@ -729,10 +730,12 @@ end
     position_float_type(SimMetaData) -> Type
 
 Element precision of the particle positions: `Float64` with
-`GPUDoublePosition` or variable resolution, otherwise the `FloatType` of the meta data. With
-`FloatType = Float64` the option changes nothing.
+`GPUDoublePosition` or reference `DualSPHysicsSymplectic` variable resolution,
+otherwise the `FloatType` of the meta data. With `FloatType = Float64` the
+option changes nothing.
 """
-position_float_type(m::SimulationMetaData{D, T}) where {D, T} = m.GPUDoublePosition || m.VariableResolution !== nothing ? Float64 : T
+position_float_type(m::SimulationMetaData{D, T}) where {D, T} =
+    (m.GPUDoublePosition || (m.VariableResolution !== nothing && m.TimeSteppingMode isa DualSPHysicsSymplectic)) ? Float64 : T
 
 """
     host_position_float_type(SimMetaData) -> Type

@@ -98,7 +98,7 @@ if CUDA.functional()
             @test length(piston) == 90
             trajectory = point_absorber_spring_case(dx=0.02,duration=0.002).motion
             displacement = motion_position(trajectory,SVector(0.0,0.0),0.002)[1]
-            @test maximum(first,coarse.Position[piston]) ≈ displacement atol=1e-12
+            @test maximum(first,coarse.Position[piston]) ≈ displacement atol=1e-6
             @test length(readlines(joinpath(directory,"PointAbsorberSpring2D_Springs.csv"))) == 4
             @test filter(f -> endswith(f, ".vtkhdf"), readdir(directory)) == ["PointAbsorberSpring2D.vtkhdf"]
             @test !any(endswith(".series"), readdir(directory))

@@ -1,24 +1,32 @@
 # The limits remain in reference coordinates. Only two small poses change on
 # the device; all ownership and interface queries use the same accepted pose.
-struct AttachedResolutionLimits{L,P}
+struct AttachedResolutionLimits{L,P,D}
     reference::L
     frames::P
+    origin::SVector{D,Float64}
 end
+AttachedResolutionLimits(reference::L, frames::P) where {L,P} =
+    AttachedResolutionLimits(reference, frames, zero(reference.fine_inner_lo))
 Adapt.@adapt_structure AttachedResolutionLimits
+
+function shift_resolution_limits(limits::AttachedResolutionLimits{L,P,D}, origin::SVector{D,Float64}) where {L,P,D}
+    iszero(origin) && return limits
+    return AttachedResolutionLimits(limits.reference, limits.frames, limits.origin + origin)
+end
 
 @inline resolution_base(limits) = limits
 @inline resolution_base(limits::AttachedResolutionLimits) = limits.reference
 @inline resolution_local(x,limits) = x
-@inline function resolution_local(x,limits::AttachedResolutionLimits)
+@inline function resolution_local(x::SVector{D},limits::AttachedResolutionLimits{<:Any,<:Any,D}) where {D}
     pose = @inbounds limits.frames[1]
-    return transpose(pose.rotation)*(x-pose.offset)
+    return transpose(pose.rotation)*((SVector{D,Float64}(x) + limits.origin) - pose.offset)
 end
 @inline function resolution_owned(x,limits,fine)
     local_x,base = resolution_local(x,limits),resolution_base(limits)
     return inside_box(local_x,base.fine_inner_lo,base.fine_inner_hi) == fine
 end
 resolution_host_limits(limits) = limits
-resolution_host_limits(limits::AttachedResolutionLimits) = AttachedResolutionLimits(limits.reference,Array(limits.frames))
+resolution_host_limits(limits::AttachedResolutionLimits) = AttachedResolutionLimits(limits.reference,Array(limits.frames),limits.origin)
 
 @inline resolution_face(limits,point,normal,dt) = (point,normal,zero(point))
 @inline function resolution_face(limits::AttachedResolutionLimits,point,normal,dt)
@@ -119,17 +127,20 @@ function resolution_motion_subset(system,markers)
     return MotionSystem(nodes)
 end
 
-make_resolution_prescribed(::Nothing,args...) = nothing
-function make_resolution_prescribed(system,geometry,host)
+make_resolution_prescribed(::Nothing,args...;kwargs...) = nothing
+function make_resolution_prescribed(system,geometry,host; origin = nothing)
     markers = [g.GroupMarker for g in geometry if g.Type == Moving]
     subset = resolution_motion_subset(system,markers)
     subset === nothing && return nothing
-    motion = prepare_prescribed_motion(subset,geometry,host)
+    D = length(eltype(host.Position))
+    shift = origin === nothing ? zero(SVector{D,Float64}) : SVector{D,Float64}(origin)
+    motion = prepare_prescribed_motion(subset,geometry,host; origin = shift)
     selected = Int.(Array(motion.indices))
     slots = zeros(Int32,length(host))
     slots[selected] = Int32.(eachindex(selected))
+    ghost_host = [iszero(g) ? zero(SVector{D,Float64}) : SVector{D,Float64}(g) - shift for g in host.GhostPoints[selected]]
     return (;slots=CuArray(slots),scratch=CUDA.zeros(Int32,length(host)),indices=copy(motion.indices),
-        reference=motion.reference,ghosts=CuArray(host.GhostPoints[selected]),normals=CuArray(host.GhostNormals[selected]),motion)
+        reference=motion.reference,ghosts=CuArray(ghost_host),normals=CuArray(host.GhostNormals[selected]),motion)
 end
 
 function resolution_prescribed_coefficients_kernel!(motion,step,fraction)
@@ -138,15 +149,19 @@ function resolution_prescribed_coefficients_kernel!(motion,step,fraction)
     return nothing
 end
 
-function resolution_prescribed_particles_kernel!(x,v,ghosts,normals,a,step,n)
+function resolution_prescribed_particles_kernel!(x,v,ghosts,normals,boundary_slots,a,step,n)
     GPUStepState.step_active(step) || return nothing
     slot = thread_index()
     @inbounds if slot <= n
         i = a.indices[slot]
         pose = a.motion.poses[a.motion.owners[slot]]
-        x[i],v[i] = motion_position(pose,a.reference[slot]),motion_velocity(pose,a.reference[slot])
-        if !iszero(a.ghosts[slot])
-            ghosts[i],normals[i] = motion_position(pose,a.ghosts[slot]),pose.rotation*a.normals[slot]
+        x[i],v[i] = eltype(x)(motion_position(pose,a.reference[slot])),eltype(v)(motion_velocity(pose,a.reference[slot]))
+        if ghosts !== nothing && !iszero(a.ghosts[slot])
+            gidx = boundary_slots === nothing ? i : boundary_slots[i]
+            if gidx != Int32(0)
+                ghosts[gidx] = eltype(ghosts)(motion_position(pose,a.ghosts[slot]))
+                normals[gidx] = eltype(normals)(pose.rotation*a.normals[slot])
+            end
         end
     end
     return nothing
@@ -155,9 +170,11 @@ end
 function place_resolution_prescribed!(domain,step,fraction)
     a,p = domain.prescribed,domain.particles
     a === nothing && return nothing
+    has_ghosts = !isempty(p.GhostPoints)
     @cuda threads=1 resolution_prescribed_coefficients_kernel!(a.motion,step,Float64(fraction))
     @cuda threads=128 blocks=cld(length(a.indices),128) resolution_prescribed_particles_kernel!(p.Position,p.Velocity,
-        p.GhostPoints,p.GhostNormals,a,step,Int32(length(a.indices)))
+        has_ghosts ? p.GhostPoints : nothing, has_ghosts ? p.GhostNormals : nothing, p.BoundarySlot,
+        a,step,Int32(length(a.indices)))
     return nothing
 end
 
@@ -168,21 +185,24 @@ function identity_resolution_pose(::Val{D}) where D
 end
 
 make_resolution_attachment(::Nothing,args...;kwargs...) = nothing
-make_resolution_attachment(::Nothing,::Vector{SPHGeometry{3,T}},host,constants;time) where T = nothing
+make_resolution_attachment(::Nothing,::Vector{SPHGeometry{3,T}},host,constants;kwargs...) where T = nothing
 
-function make_resolution_attachment(config,geometry::Vector{SPHGeometry{3,T}},host,constants;time) where T
+function make_resolution_attachment(config,geometry::Vector{SPHGeometry{3,T}},host,constants;
+        time,position_type::Type{TP}=Float64,origin::SVector{3,Float64}=zero(SVector{3,Float64})) where {T,TP}
     selected = findall(==(config.marker),host.GroupMarker)
     selected = selected[sortperm(host.ID[selected])]
     slots = zeros(Int32,length(host))
     slots[selected] = Int32.(eachindex(selected))
-    floating = FloatingArrays(geometry,host,constants;position_type=Float64,time)
-    center = only(Array(floating.center))
+    floating = FloatingArrays(geometry,host,constants;position_type=TP,time,origin)
+    center = only(floating_state(floating).center)
+    local_clearance = (;lower=config.clearance.lower - origin,upper=config.clearance.upper - origin)
     return (;slots=CuArray(slots),scratch=CUDA.zeros(Int32,length(host)),indices=CuArray(Int32.(selected)),
         reference=CuArray(host.Position[selected]),ghosts=CuArray(host.GhostPoints[selected]),
-        center_reference=center,motion=nothing,floating,clearance=config.clearance)
+        center_reference=center,motion=nothing,floating,clearance=local_clearance,origin)
 end
 
-function make_resolution_attachment(config,geometry,host,constants;time)
+function make_resolution_attachment(config,geometry,host,constants;
+        time,position_type::Type{TP}=Float64,origin::SVector{2,Float64}=zero(SVector{2,Float64})) where {TP}
     selected = findall(==(config.marker),host.GroupMarker)
     selected = selected[sortperm(host.ID[selected])]
     slots = zeros(Int32,length(host))
@@ -191,14 +211,14 @@ function make_resolution_attachment(config,geometry,host,constants;time)
     plain_geometry = [SPHGeometry{2,typeof(constants.dx)}(;Particles=g.Particles,
         Type=g.Type,GroupMarker=g.GroupMarker,Floating=g.Floating) for g in geometry]
     motion = prepare_prescribed_motion(config.motion,plain_geometry,host)
-    floating = motion === nothing ? FloatingArrays(geometry,host,constants;position_type=Float64,time) : nothing
+    floating = motion === nothing ? FloatingArrays(geometry,host,constants;position_type=TP,time,origin) : nothing
     motion_slot = motion === nothing ? 0 : findfirst(n -> n.group_marker == config.marker,config.motion.motions)
     # Match FloatingArrays' summation order even with user-supplied IDs.
     center = sum(host.Position[sort(selected)])/length(selected)
     return (;slots=CuArray(slots),scratch=CUDA.zeros(Int32,length(host)),indices=CuArray(Int32.(selected)),
         reference=CuArray(host.Position[selected]),ghosts=CuArray(host.GhostPoints[selected]),
         normals=CuArray(host.GhostNormals[selected]),motion,motion_slot=Int32(motion_slot),floating,
-        center_reference=center,pose=CuArray([identity_resolution_pose()]))
+        center_reference=center,pose=CuArray([identity_resolution_pose()]),origin)
 end
 
 predictor_attachment(::Nothing) = nothing
@@ -235,7 +255,7 @@ function resolution_motion_pose_kernel!(pose,motion,slot,step,fraction)
     return nothing
 end
 
-function resolution_floating_pose_kernel!(poses,center,velocity,omega,angle,turn,reference,step,half)
+function resolution_floating_pose_kernel!(poses,center,velocity,omega,angle,turn,reference,origin,step,half)
     GPUStepState.step_active(step) || return nothing
     @inbounds begin
         theta = Float64(angle[1]) + (half ? Float64(turn[1]) : 0.0)
@@ -243,7 +263,8 @@ function resolution_floating_pose_kernel!(poses,center,velocity,omega,angle,turn
         r = SMatrix{2,2,Float64,4}(c,s,-s,c)
         dr = Float64(omega[1])*SMatrix{2,2,Float64,4}(-s,c,-c,-s)
         z,v = zero(r),zero(reference)
-        poses[1] = MotionPose(r,SVector{2,Float64}(center[1])-r*reference,
+        center_world = SVector{2,Float64}(center[1]) + origin
+        poses[1] = MotionPose(r,center_world-r*reference,
             dr,SVector{2,Float64}(velocity[1])-dr*reference,z,v)
     end
     return nothing
@@ -257,42 +278,51 @@ function sample_resolution_body!(a,step,fraction)
         half = fraction == 0.5
         @cuda threads=1 resolution_floating_pose_kernel!(a.pose,half ? f.center_half : f.center,
             half ? f.velocity_half : f.velocity,half ? f.omega_half : f.omega,f.angle,f.turn,
-            a.center_reference,step,half)
+            a.center_reference,a.origin,step,half)
     end
     return nothing
 end
 
-function resolution_body_particles_kernel!(x,v,ghosts,normals,indices,reference,reference_ghosts,reference_normals,poses,step,n)
+function resolution_body_particles_kernel!(x,v,ghosts,normals,boundary_slots,indices,reference,reference_ghosts,reference_normals,poses,origin,step,n)
     GPUStepState.step_active(step) || return nothing
     slot = thread_index()
     @inbounds if slot <= n
         i,pose = indices[slot],poses[1]
-        x[i] = motion_position(pose,reference[slot])
-        v[i] = motion_velocity(pose,reference[slot])
-        if !iszero(reference_ghosts[slot])
-            ghosts[i] = motion_position(pose,reference_ghosts[slot])
-            normals[i] = pose.rotation*reference_normals[slot]
+        x[i] = eltype(x)(motion_position(pose,reference[slot]) - origin)
+        v[i] = eltype(v)(motion_velocity(pose,reference[slot]))
+        if ghosts !== nothing && !iszero(reference_ghosts[slot])
+            gidx = boundary_slots === nothing ? i : boundary_slots[i]
+            if gidx != Int32(0)
+                ghosts[gidx] = eltype(ghosts)(motion_position(pose,reference_ghosts[slot]) - origin)
+                normals[gidx] = eltype(normals)(pose.rotation*reference_normals[slot])
+            end
         end
     end
     return nothing
 end
 
-function resolution_fixed_body_particles_kernel!(x,v,ghosts,indices,reference,reference_ghosts,
+function resolution_fixed_body_particles_kernel!(x,v,ghosts,boundary_slots,indices,reference,reference_ghosts,
         center_reference,center,velocity,orientation,omega,clearance,step,n)
     GPUStepState.step_active(step) || return nothing
     slot = thread_index()
     @inbounds if slot <= n
         i = indices[slot]
         q = SVector{4,Float64}(orientation[1])
+        c_local = SVector{3,Float64}(center[1])
         offset = GPUFloating.rotate_vector(q,reference[slot]-center_reference)
-        position = center[1]+offset
+        position = c_local+offset
         if !inside_box(position,clearance.lower,clearance.upper)
             CUDA.atomic_xchg!(pointer(step.i,GPUStepState.I_STOP),RESOLUTION_BODY_CLEARANCE_ERROR)
             return nothing
         end
-        x[i],v[i] = position,velocity[1]+cross(omega[1],convert(eltype(v),offset))
+        x[i],v[i] = eltype(x)(position),velocity[1]+cross(omega[1],convert(eltype(v),offset))
         # UpdatedMDBC rotates its reference-frame normal itself.
-        ghosts[i] = center[1]+GPUFloating.rotate_vector(q,reference_ghosts[slot]-center_reference)
+        if ghosts !== nothing
+            gidx = boundary_slots === nothing ? i : boundary_slots[i]
+            if gidx != Int32(0)
+                ghosts[gidx] = eltype(ghosts)(c_local+GPUFloating.rotate_vector(q,reference_ghosts[slot]-center_reference))
+            end
+        end
     end
     return nothing
 end
@@ -300,15 +330,18 @@ end
 function place_resolution_body!(domain,step; half=false)
     a,p = domain.attachment,domain.particles
     n = length(a.indices)
+    has_ghosts = !isempty(p.GhostPoints)
     if hasproperty(a,:clearance)
         f = a.floating
-        @cuda threads=128 blocks=cld(n,128) resolution_fixed_body_particles_kernel!(p.Position,p.Velocity,p.GhostPoints,
+        @cuda threads=128 blocks=cld(n,128) resolution_fixed_body_particles_kernel!(p.Position,p.Velocity,
+            has_ghosts ? p.GhostPoints : nothing, p.BoundarySlot,
             a.indices,a.reference,a.ghosts,a.center_reference,half ? f.center_half : f.center,
             half ? f.velocity_half : f.velocity,half ? f.orientation_half : f.orientation,
             half ? f.omega_half : f.omega,a.clearance,step,Int32(n))
     else
-        @cuda threads=128 blocks=cld(n,128) resolution_body_particles_kernel!(p.Position,p.Velocity,p.GhostPoints,p.GhostNormals,
-            a.indices,a.reference,a.ghosts,a.normals,a.pose,step,Int32(n))
+        @cuda threads=128 blocks=cld(n,128) resolution_body_particles_kernel!(p.Position,p.Velocity,
+            has_ghosts ? p.GhostPoints : nothing, has_ghosts ? p.GhostNormals : nothing, p.BoundarySlot,
+            a.indices,a.reference,a.ghosts,a.normals,a.pose,a.origin,step,Int32(n))
     end
     return nothing
 end

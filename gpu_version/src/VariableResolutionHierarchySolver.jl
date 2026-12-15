@@ -92,15 +92,21 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             partitioned = cfg.effective.partitioned_cell_list
             pack_vel_rho = cfg.effective.pack_vel_rho
             use_ghost_cache = !(boundary_mode isa NoMDBC)
+            use_origin_shift = cfg.effective.origin_shift
+            vr_pos_type = cfg.effective.position_type
+            compact = cfg.effective.compact_buffers
             domains = ntuple(n) do i
                 ci = plan.configs[max(1,i-1)]
                 pair = pairs[max(1,i-1)]
                 area = prod(resolution_base(pair).fine_outer_hi-resolution_base(pair).fine_outer_lo)
                 reserve = ci.particle_reserve === nothing ? max(1024,ceil(Int,2area/plan.constants[i].dx^2)) : ci.particle_reserve
+                level_origin = i == 1 ? resolution_coarse_origin(geometries[1], plan.configs[1].region, use_origin_shift) :
+                    resolution_box_origin(plan.configs[i-1].region, use_origin_shift)
                 make_resolution_domain(geometries[i],plan.constants[i],plan.kernels[i],pair,i>1,reserve;
                     resident=true,standard=true,pairwise_timestep=!meta.GPULegacyTimestep,
                     shifting=typeof(meta).parameters[3] === PlanarShifting,boundary_mode,attachment_config=i == n ? attachment : nothing,
-                    time=initial_time,id_stride=n,id_offset=i,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
+                    time=initial_time,id_stride=n,id_offset=i,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
+                    position_type=vr_pos_type,origin=level_origin,compact)
             end
             h = resolution_hierarchy(pairs,domains)
             for d in (domains...,map(d -> d.predictor,domains)...)
@@ -134,7 +140,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                 if !isempty(floating_dev.springs)
                     spring_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Springs.csv"),"w")
                     println(spring_history,"Time,Body,Spring,Anchor:0,Anchor:1,Attachment:0,Attachment:1,Length,Extension,Force:0,Force:1,Torque")
-                    host_springs = Array(floating_dev.springs)
+                    host_springs = _world_host_springs(floating_dev)
                     host_spring_starts = Array(floating_dev.spring_starts)
                     host_nbodies = Int(floating_dev.nbodies)
                 end
@@ -251,7 +257,9 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                                 snapshot_from_staging(slot.domains[i], domains[i], h_levels[i];
                                     include_buffers=config.include_buffers, scheme, resolution_level=Int8(i-1))
                             end
-                            body_snap = _staged_body_copy(slot.body)
+                            leaf_att = last(domains).attachment
+                            body_origin = leaf_att === nothing || leaf_att.floating === nothing ? nothing : leaf_att.floating.origin
+                            body_snap = _staged_body_copy(slot.body, body_origin)
                             write_hierarchy_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap; dt=job.dt)
                         finally
                             isopen(free_slots) && put!(free_slots, slot)

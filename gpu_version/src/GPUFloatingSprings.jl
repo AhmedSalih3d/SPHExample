@@ -93,14 +93,19 @@ function floating_spring_state(f)
     springs,starts = Array(f.springs),Array(f.spring_starts)
     state = floating_state(f)
     D = floating_dimension(f.center)
+    origin = hasproperty(f, :origin) ? f.origin : zero(SVector{D, Float64})
+    shifted = !iszero(origin)
     records = NamedTuple[]
     for b in 1:Int(f.nbodies), j in starts[b]:starts[b+1]-1
         spring = springs[j]
+        world_spring = shifted ? DeviceSpring(SVector{D, Float64}(spring.anchor) + origin,
+            SVector{D, Float64}(spring.offset), spring.stiffness, spring.damping,
+            spring.rest_length, spring.coulomb_force) : spring
         orientation = D == 2 ? state.angle[b] : state.orientation[b]
-        point = state.center[b]+spring_offset(spring.offset,orientation)
-        force,torque = spring_load(spring,state.center[b],state.velocity[b],state.omega[b],orientation)
-        length = sqrt(sum(abs2,point-spring.anchor))
-        push!(records,(;body=b,spring=j,anchor=spring.anchor,attachment=point,length,
+        point = state.center[b] + spring_offset(world_spring.offset, orientation)
+        force,torque = spring_load(world_spring, state.center[b], state.velocity[b], state.omega[b], orientation)
+        length = sqrt(sum(abs2, point - world_spring.anchor))
+        push!(records,(;body=b,spring=j,anchor=world_spring.anchor,attachment=point,length,
             extension=length-spring.rest_length,force,torque))
     end
     return records
