@@ -8457,6 +8457,7 @@
         try {
           const isOBJ = /\.obj$/i.test(file.name);
           if (!isOBJ && !/\.stl$/i.test(file.name)) throw Error("Export the CAD model as STL or triangulated OBJ.");
+          const unitScale = await BuilderSTL.declaredScale(file, isOBJ);
           const mesh = isOBJ ? BuilderSTL.triangulatedOBJ(await file.text()) : file;
           const filename = isOBJ ? file.name.replace(/\.obj$/i, ".stl") : file.name;
           const b64 = await new Promise((resolve, reject) => {
@@ -8495,6 +8496,7 @@
             const existing = state.spec.shapes.find((sh) => sh.id === targetId);
             if (existing) {
               existing.path = data.path;
+              if (unitScale !== null) existing.scale = unitScale;
               existing.stlBounds = data.bounds;
               existing.triangleCount = data.triangleCount;
               existing.checkClosed = data.closed !== false;
@@ -8505,7 +8507,7 @@
             const stem = String(data.filename || "STLMesh").replace(/\.[^.]+$/, "");
             s.name = stem || `STL_${state.spec.shapes.length + 1}`;
             s.path = data.path;
-            s.scale = 1.0;
+            s.scale = unitScale ?? 1.0;
             s.tx = 0.0; s.ty = 0.0; s.tz = 0.0;
             s.rx = 0.0; s.ry = 0.0; s.rz = 0.0;
             s.checkClosed = data.closed !== false;

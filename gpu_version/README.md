@@ -5776,8 +5776,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   - Use **Import CAD Mesh** to open an STL or triangulated OBJ in the 3D
     viewport. OBJ triangles are converted to STL for the existing mesh
     workflow. For STEP or IGES models, export an STL from your CAD program
-    first. Check the imported dimensions and adjust **Scale** in Properties
-    if the file uses units other than metres.
+    first. LiveBuilder applies explicit unit declarations such as `units=mm`
+    in an STL header or early OBJ comment. Check **Scale** in Properties
+    when the file has no recognized unit declaration.
   - In **Select** mode, set **Transform Gizmo** to **Selected Item** or
     **All Items** to edit shapes, STL meshes and probes together. Drag an
     axis arrow to translate, the white center to move in the view plane

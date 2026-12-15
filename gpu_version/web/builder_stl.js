@@ -1,5 +1,24 @@
 // Raw facets stay outside the JSON case, undo history, and sweep parameter picker.
 const BuilderSTL = (() => {
+  async function declaredScale(file, isOBJ) {
+    // STL headers and OBJ comments may carry exporter-specific unit declarations.
+    const header = await file.slice(0, isOBJ ? 65536 : 80).text();
+    const metadata = isOBJ ? header.split(/\r?\n/).filter(line => /^\s*#/.test(line)).join("\n") : header;
+    const metres = new Map([
+      ...["m", "meter", "meters", "metre", "metres"].map(unit => [unit, 1]),
+      ...["mm", "millimeter", "millimeters", "millimetre", "millimetres"].map(unit => [unit, 0.001]),
+      ...["cm", "centimeter", "centimeters", "centimetre", "centimetres"].map(unit => [unit, 0.01]),
+      ...["in", "inch", "inches"].map(unit => [unit, 0.0254]),
+      ...["ft", "foot", "feet"].map(unit => [unit, 0.3048]),
+    ]);
+    const scales = new Set();
+    for (const match of metadata.matchAll(/\bunits?\s*[:=]\s*([a-z]+)\b/gi)) {
+      const scale = metres.get(match[1].toLowerCase());
+      if (scale === undefined) return null;
+      scales.add(scale);
+    }
+    return scales.size === 1 ? scales.values().next().value : null;
+  }
   function triangulatedOBJ(source) {
     const vertices = [], faces = [];
     for (const [index, raw] of source.split(/\r?\n/).entries()) {
@@ -133,5 +152,5 @@ const BuilderSTL = (() => {
     ctx.restore();
   }
 
-  return { store, geometry, contains, draw, triangulatedOBJ, has: path => meshes.has(path) };
+  return { store, geometry, contains, draw, triangulatedOBJ, declaredScale, has: path => meshes.has(path) };
 })();
