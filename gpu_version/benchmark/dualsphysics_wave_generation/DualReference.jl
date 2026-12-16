@@ -10,8 +10,12 @@ end
 const QUICK = "--quick" in ARGS
 const RUN_DIR = QUICK ? (@__DIR__) : joinpath(@__DIR__, "full")
 const DSPH_OUT_DIR = joinpath(RUN_DIR, "reference")
-const CORRECTED_PRESSURE = "--corrected-pressure" in ARGS
-const OUTPUT_DIR = joinpath(RUN_DIR, CORRECTED_PRESSURE ? "output_corrected" : "output")
+const SYMMETRIC_PRESSURE = "--symmetric-pressure" in ARGS
+if SYMMETRIC_PRESSURE && ("--corrected-pressure" in ARGS)
+    error("Pass at most one of --symmetric-pressure or --corrected-pressure")
+end
+const CORRECTED_PRESSURE = !SYMMETRIC_PRESSURE
+const OUTPUT_DIR = joinpath(RUN_DIR, SYMMETRIC_PRESSURE ? "output_symmetric" : "output")
 
 function run_dual_reference()
     root = dual_root()

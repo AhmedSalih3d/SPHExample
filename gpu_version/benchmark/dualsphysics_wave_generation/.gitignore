@@ -1,5 +1,6 @@
 output/
 output_corrected/
+output_symmetric/
 reference/
 full/
 __pycache__/

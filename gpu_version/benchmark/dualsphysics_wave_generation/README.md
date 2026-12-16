@@ -23,17 +23,17 @@ The default copies the installed XML unchanged. The quick case changes the reque
 
 ## Comparing pressure gradients
 
-After running the default case, keep its outputs and run the corrected variant.
+By default, `WaveGeneration.jl` runs the corrected-pressure configuration with `FreeSlipMDBCNoPenetration`, non-ALE interior Fickian shifting (`ale = false`, `repulsion = 0.0`, double-buffered 1-byte `FreeSurfaceMasks` excluding particles within $2h$ of free-surface nodes $\operatorname{tr}(B) < 1.7$ in 2D / $2.75$ in 3D), and symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`. For well-supported interior particles outside the $2h$ free-surface zone it blends wall-normal pressure toward the symmetric force using the multi-wall normal tensor $M_w = \sum_{j \in \text{wall}} V_j W_{ij}\,(\mathbf{n}_j \otimes \mathbf{n}_j)$ and a smooth ramp over $\lambda_{\min} \in [0.80, 0.90]$, decoupling orthogonal wall normals at corners while keeping tangential pressure purely corrected. Short-range contact protects the half-spacing gap and damps approach along the wall normal. The contact adds no tangential force. Weakly supported and free-surface-zone particles use symmetric pressure. In both Julia variants, the piston ghosts reflect through the physical wall using the full displacement from each boundary particle to its ghost.
+
+To compare against the symmetric-pressure / ALE baseline (`ConsistentShifting`, `FreeSlipMDBC`, no divergence cleaning), keep the default outputs and run the symmetric variant:
 
 ```powershell
-julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/WaveGeneration.jl --corrected-pressure --reuse-reference
+julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/WaveGeneration.jl --symmetric-pressure --reuse-reference
 ```
 
-The corrected variant writes to `full/output_corrected/` (or `output_corrected/` with `--quick`). Pass the same `--corrected-pressure` flag when rebuilding the visualization with pvpython. Budget another 8 GB for the full case. The symmetric solver remains the default.
+The symmetric variant writes to `full/output_symmetric/` (or `output_symmetric/` with `--quick`). Pass the same `--symmetric-pressure` flag when rebuilding its visualization with `pvpython` (`--corrected-pressure` is accepted as an alias for the default). Budget another 8 GB for the full case.
 
-With both Julia outputs available, the **Pressure comparison** tab and `PressureComparison.png` show the final two periods of gauge elevation and the history of local velocity and pressure fluctuations. Every fifth output frame, a separate affine fit removes the local mean and linear trend in each 2 m square over −140 ≤ x < 0 m and −35 ≤ z < −5 m. The plots show particle RMS residuals in this interior region. They include unresolved wave curvature and exclude the walls and free surface. The CSV summarizes residuals over the same final periods used for the Stokes comparison.
-
-The corrected case uses `FreeSlipMDBCNoPenetration` with non-ALE interior Fickian shifting (`ale = false`, `repulsion = 0.0`, double-buffered 1-byte `FreeSurfaceMasks` excluding particles within $2h$ of free-surface nodes $\operatorname{tr}(B) < 1.7$ in 2D / $2.75$ in 3D) and symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`. For well-supported interior particles outside the $2h$ free-surface zone it blends wall-normal pressure toward the symmetric force using the multi-wall normal tensor $M_w = \sum_{j \in \text{wall}} V_j W_{ij}\,(\mathbf{n}_j \otimes \mathbf{n}_j)$ and a smooth ramp over $\lambda_{\min} \in [0.80, 0.90]$, decoupling orthogonal wall normals at corners while keeping tangential pressure purely corrected. Short-range contact protects the half-spacing gap and damps approach along the wall normal. The contact adds no tangential force. Weakly supported and free-surface-zone particles use symmetric pressure. In both Julia cases, the piston ghosts reflect through the physical wall using the full displacement from each boundary particle to its ghost.
+With both `output/` and `output_symmetric/` available, the **Pressure comparison** tab and `PressureComparison.png` show the final two periods of gauge elevation and the history of local velocity and pressure fluctuations. Every fifth output frame, a separate affine fit removes the local mean and linear trend in each 2 m square over −140 ≤ x < 0 m and −35 ≤ z < −5 m. The plots show particle RMS residuals in this interior region. They include unresolved wave curvature and exclude the walls and free surface. The CSV summarizes residuals over the same final periods used for the Stokes comparison.
 
 The corrected pressure force does not conserve momentum pairwise. Check force balance separately before using it for load predictions.
 
@@ -92,3 +92,19 @@ The corrected interior pressure is smoother, but velocity fluctuations grow near
 The updated corrected-pressure run completed 1,001 frames at full resolution without a recorded wall crossing. The smallest centre-to-wall gap in saved frames was 0.117 m at the piston. In the floor strip at 25.08 s, RMS speed decreased from 0.583 m/s in the earlier corrected run to 0.093 m/s. DualSPHysics measured 0.088 m/s. Over the final ten periods, floor RMS speeds were 0.117 m/s and 0.109 m/s respectively.
 
 The elevation RMSE against Stokes II decreased from 0.268 m to 0.207 m. The pressure-probe RMSE against DualSPHysics decreased from 1.921 kPa to 0.841 kPa. Localized velocity spikes persist near the piston and surface at some times. The maximum saved particle speed was 16.2 m/s.
+
+### Current default result (`--quick` on an RTX A1000 Laptop GPU)
+
+With the multi-wall normal tensor $M_w$, non-ALE interior Fickian shifting (`ale = false`) with $2h$ `FreeSurfaceMasks`, symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`, and uniform Tait $\gamma=7$ cloned-pressure boundaries enabled by default, the `--quick` case (`40,495` particles, `dp = 0.597 m`, `60.8 s`, `321` frames) produced:
+
+| Metric | SPHExampleGPU (default) | DualSPHysics 6.0 |
+| --- | ---: | ---: |
+| Logged runtime | 111–130 s | 356.55 s |
+| Adaptive steps | 109,782 | 109,821 |
+| GPU buffers | 5.18 MiB final live | 10.98 MiB maximum allocated |
+| Elevation RMSE against Stokes II, 45.6–60.8 s | 0.152 m | 0.126 m |
+| Elevation RMSE against DualSPHysics, full run | 0.065 m | — |
+| Pressure probe RMSE against DualSPHysics | 0.392 kPa | — |
+| Floor-layer RMS speed, bottom 3 m | 0.1085 m/s | 0.1254 m/s |
+| Interior velocity / pressure residual | 0.00382 m/s / 0.0424 kPa | 0.00387 m/s / 0.0405 kPa |
+| Largest fluid speed in saved frames | 1.675 m/s | — |

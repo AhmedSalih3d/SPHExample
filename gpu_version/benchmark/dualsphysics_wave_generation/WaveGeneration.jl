@@ -297,7 +297,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
     if visualize
         script = joinpath(CASE_DIR, "paraview_wave_generation.py")
         options = QUICK ? ["--quick"] : String[]
-        CORRECTED_PRESSURE && push!(options, "--corrected-pressure")
+        SYMMETRIC_PRESSURE && push!(options, "--symmetric-pressure")
         run(`pvpython --disable-registry $script $options`)
         state = joinpath(OUTPUT_DIR, "WaveGenerationComparison.pvsm")
         run(`paraview --state=$state`; wait = false)
