@@ -1,5 +1,7 @@
 output/
 reference/
+full/
+__pycache__/
 *.vtkhdf
 *.pvsm
 *.png

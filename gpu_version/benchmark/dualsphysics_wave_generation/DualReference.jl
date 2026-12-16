@@ -7,15 +7,20 @@ function dual_root()
     error("Set DUALSPHYSICS_ROOT to the DualSPHysics v6.0 folder containing bin and examples")
 end
 
+const QUICK = "--quick" in ARGS
+const RUN_DIR = QUICK ? (@__DIR__) : joinpath(@__DIR__, "full")
+const DSPH_OUT_DIR = joinpath(RUN_DIR, "reference")
+const OUTPUT_DIR = joinpath(RUN_DIR, "output")
+
 function run_dual_reference()
     root = dual_root()
     bin = joinpath(root, "bin", "windows")
     definition = read(joinpath(root, "examples", "benchmarks", "03_WaveGeneration", "WaveGeneration_Def.xml"), String)
     for (old, new) in ("regularWaves=\"25\"" => "regularWaves=\"8\"", "Dp=\"waveH/10\"" => "Dp=\"waveH/5\"")
         occursin(old, definition) || error("Unexpected benchmark definition, missing $old")
-        definition = replace(definition, old => new)
+        QUICK && (definition = replace(definition, old => new))
     end
-    out = joinpath(@__DIR__, "reference")
+    out = DSPH_OUT_DIR
     mkpath(out)
     cd(out) do
         write("WaveGen_Def.xml", definition)
@@ -26,5 +31,20 @@ function run_dual_reference()
         for (prefix, types) in (("PartFluid", "+fluid"), ("PartBound", "+fixed,+moving"))
             run(`$(tool("PartVTK")) -dirdata data -savevtk particles/$prefix -onlytype:-all,$types`)
         end
+    end
+end
+
+# Reject stale or incomplete reference runs before replacing Julia output.
+function verify_reference(case, duration, interval)
+    log = read(joinpath(DSPH_OUT_DIR, "Run.out"), String)
+    occursin("Finished execution (code=0)", log) || error("Incomplete DualSPHysics run")
+    for (key, target) in (("CaseNfluid", length(case.fluid_pos)), ("CaseNfixed", length(case.fixed_pos)),
+                          ("CaseNmoving", length(case.piston_pos)), ("TimeMax", duration), ("TimePart", interval),
+                          ("Dp", case.dp), ("KernelH", case.h), ("Cs0", case.c0))
+        field = match(Regex("^" * key * "=([0-9.,]+)", "m"), log)
+        isnothing(field) && error("DualSPHysics log is missing $key")
+        value = parse(Float64, replace(field[1], "," => ""))
+        # GenCase prints dp and h to six decimals and computes Cs0 from rounded inputs.
+        isapprox(value, target; atol = 1e-6, rtol = 1e-7) || error("DualSPHysics $key = $value, expected $target")
     end
 end

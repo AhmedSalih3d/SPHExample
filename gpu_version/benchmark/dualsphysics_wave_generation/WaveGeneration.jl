@@ -11,8 +11,6 @@ using Printf
 include("DualReference.jl")
 
 const CASE_DIR = @__DIR__
-const OUTPUT_DIR = joinpath(CASE_DIR, "output")
-const DSPH_OUT_DIR = joinpath(CASE_DIR, "reference")
 
 function solve_wavelength(g::Float64, depth::Float64, period::Float64)
     omega = 2pi / period
@@ -31,8 +29,8 @@ function build_wave_generation_case(;
     depth::Float64 = 40.0,
     wave_period::Float64 = 7.60,
     wave_height::Float64 = 3.00,
-    regular_waves::Int = 8,
-    dp_target::Float64 = 0.60,
+    regular_waves::Int = QUICK ? 8 : 25,
+    dp_target::Float64 = QUICK ? 0.60 : 0.30,
 )
     g = 9.81
     rho0 = 1000.0
@@ -177,6 +175,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         length(case.fluid_pos) + length(case.fixed_pos) + length(case.piston_pos))
     @printf("  T_end = %.2f s (%d periods), dt_out = %.4f s\n", T_end, case.regular_waves, dt_out)
 
+    verify_reference(case, T_end, dt_out)
     traj = reference_piston()
     motion = PrescribedMotion(10; group_marker = 10, translation = traj)
 
@@ -291,7 +290,8 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         joinpath(OUTPUT_DIR, "sph_elevation_x0.csv"), nrow(df), maximum(df.elevation_m), minimum(df.elevation_m))
     if visualize
         script = joinpath(CASE_DIR, "paraview_wave_generation.py")
-        run(`pvpython --disable-registry $script`)
+        options = QUICK ? ["--quick"] : String[]
+        run(`pvpython --disable-registry $script $options`)
         state = joinpath(OUTPUT_DIR, "WaveGenerationComparison.pvsm")
         run(`paraview --state=$state`; wait = false)
     end
