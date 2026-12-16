@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from paraview.simple import (
+    AnnotateTime,
     AssignViewToLayout,
     CSVReader,
     ColorBy,
@@ -71,6 +72,11 @@ def make_dambreak_2d_comparison(args):
         disp_line.AmbientColor = [1.0, 0.90, 0.15]
         disp_line.Ambient = 1.0
         disp_line.LineWidth = 2.5
+
+        sph_time = AnnotateTime(registrationName="SPHExampleGPU Time")
+        sph_time.Format = "t = %.2f s"
+        disp_sph_time = Show(sph_time, particle_view, "TextSourceRepresentation")
+        disp_sph_time.WindowLocation = "Upper Right Corner"
 
         chart_hint = layout.SplitViewVertical(particle_view, 0.54)
 
@@ -136,6 +142,11 @@ def make_dambreak_2d_comparison(args):
                 ds_label.Text = "DualSPHysics v6.0 | mDBC No-slip | dp = 0.01 m"
                 disp_lbl = Show(ds_label, ds_view, "TextSourceRepresentation")
                 disp_lbl.WindowLocation = "Upper Left Corner"
+
+                ds_time = AnnotateTime(registrationName="DualSPHysics Time")
+                ds_time.Format = "t = %.2f s"
+                disp_ds_time = Show(ds_time, ds_view, "TextSourceRepresentation")
+                disp_ds_time.WindowLocation = "Upper Right Corner"
     else:
         layout = CreateLayout(name="DualSPHysics 2D Dam Break")
         chart_hint = 0
