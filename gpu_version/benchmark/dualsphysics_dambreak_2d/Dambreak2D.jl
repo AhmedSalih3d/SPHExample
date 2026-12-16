@@ -199,7 +199,7 @@ function run_dualsphysics_dambreak_2d(;
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-        WendlandC2();
+        physics_preset == :wcsph_w6_rk4_antuono ? WendlandC6() : WendlandC2();
         h = FloatType(h),
     )
 
@@ -304,15 +304,21 @@ function run_dualsphysics_dambreak_2d(;
         ArtificialViscosity(α = α_visco; boundary_factor = 1)
     elseif physics_preset == :laminar_sps
         LaminarSPS(ν₀ = 1e-6)
-    elseif physics_preset == :standard_visco
+    elseif physics_preset == :standard_visco || physics_preset == :wcsph_w6_rk4_antuono
         ArtificialViscosity(α = 0.01; boundary_factor = 1)
     elseif physics_preset == :isph
         ArtificialViscosity(α = 0.02; boundary_factor = 1)
     else
-        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, :standard_visco, or :isph)"))
+        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, :standard_visco, :isph, or :wcsph_w6_rk4_antuono)"))
     end
-    SimDensityDiffusion = physics_preset == :isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion()
-    SimTimeStepping = physics_preset == :isph ?
+    SimDensityDiffusion = if physics_preset == :isph
+        ZeroDensityDiffusion()
+    elseif physics_preset == :wcsph_w6_rk4_antuono
+        AntuonoDensityDiffusion()
+    else
+        FourtakasDensityDiffusion()
+    end
+    SimTimeStepping = if physics_preset == :isph
         ISPHTimeStepping(
             rtol = 1e-3,
             maxiter = 150,
@@ -324,8 +330,12 @@ function run_dualsphysics_dambreak_2d(;
             boundary_pressure_bc = :neumann,
             shifting_strength = 0.2,
             max_shift_fraction = 0.05,
-        ) :
+        )
+    elseif physics_preset == :wcsph_w6_rk4_antuono
+        RK4TimeStepping()
+    else
         SymplecticTimeStepping()
+    end
     SimMetaData.TimeSteppingMode = SimTimeStepping
 
     mkpath(SimMetaData.SaveLocation)
