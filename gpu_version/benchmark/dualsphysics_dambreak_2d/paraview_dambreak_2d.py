@@ -27,6 +27,7 @@ from paraview.simple import (
     SaveState,
     SetActiveView,
     Show,
+    TemporalShiftScale,
     Text,
 )
 
@@ -88,10 +89,17 @@ def make_dambreak_2d_comparison(args):
                 ds_view.CameraViewUp = [0.0, 0.0, 1.0]
                 ds_view.CameraParallelScale = 0.60 * tank_height
 
-                ds_fluid = LegacyVTKReader(
-                    registrationName="DualSPHysics v6.0 Fluid",
+                ds_fluid_raw = LegacyVTKReader(
+                    registrationName="DualSPHysics v6.0 Fluid Raw",
                     FileNames=[str(p.resolve()) for p in fluid_vtks],
                 )
+                # DualSPHysics legacy VTK series uses integer frame indices 0..N (TimeOut = 0.01 s);
+                # scale by 0.01 so playback aligns 1-to-1 with SPHExampleGPU VTKHDF timestamps.
+                ds_fluid = TemporalShiftScale(
+                    registrationName="DualSPHysics v6.0 Fluid",
+                    Input=ds_fluid_raw,
+                )
+                ds_fluid.Scale = 0.01
                 ds_fluid.UpdatePipeline()
                 disp_f = Show(ds_fluid, ds_view, "GeometryRepresentation")
                 disp_f.Representation = "Points"

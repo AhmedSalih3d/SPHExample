@@ -17,19 +17,9 @@ using Statistics: mean
 # Physics / Experimental-Match Toggle
 #   :dualsphysics_xml -> Matches DualSPHysics v6.0 Dambreak2D_Def.xml
 #                        (ArtVisco alpha = 1e-6*8/(h*c0) ~ 4.92e-6, SimpleMDBC).
-#                        Agrees with DualSPHysics v6.0 to ~1 Dp (RMSE = 0.0106 m);
-#                        EXP RMSE = 0.2558 m.
-#   :laminar_sps      -> Physical water viscosity + SPS eddy viscosity
-#                        (LaminarSPS(ν₀ = 1e-6), SimpleMDBC).
-#                        EXP RMSE = 0.2480 m.
-#   :standard_visco   -> Standard WCSPH violent-flow viscosity + no-slip mDBC
-#                        (ArtificialViscosity(α = 0.01), UpdatedMDBCNoPenetration).
-#                        Adds realistic floor shear drag; EXP RMSE = 0.2144 m.
-#   :isph             -> Matrix-free GPU ISPH (free_surface = true, Adami wall BC,
-#                        Laminar(ν₀ = 1e-6), ZeroDensityDiffusion, NoMDBC).
-# Override via environment variable SPH_PHYSICS_PRESET.
-# ==============================================================================
-const PHYSICS_PRESET = Symbol(get(ENV, "SPH_PHYSICS_PRESET", "isph")) #dualsphysics_xml"))
+# Direct 1-to-1 WCSPH match with DualSPHysics Dambreak2D_Def.xml parameters
+# (WendlandC2, FourtakasDensityDiffusion, SymplecticTimeStepping,
+#  ArtificialViscosity(α = α_visco), UpdatedMDBCNoPenetration).
 
 function _wendland_c2_2d(r::Float64, h::Float64)
     q = r / h
@@ -148,13 +138,6 @@ end
 function run_dualsphysics_dambreak_2d(;
     dp::Float64 = parse(Float64, get(ENV, "SPH_DP", "0.01")),
     duration::Float64 = parse(Float64, get(ENV, "SPH_DURATION", "1.5")),
-    physics_preset::Symbol = PHYSICS_PRESET,
-    mdbc_mode::AbstractString = get(
-        ENV,
-        "SPH_MDBC",
-        physics_preset == :standard_visco ? "UpdatedMDBCNoPenetration" :
-        physics_preset == :isph ? "UpdatedMDBCNoPenetration" : "SimpleMDBC",
-    ),
     open_paraview::Bool = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true",
     dualsphysics_csv::AbstractString = get(
         ENV,
@@ -199,7 +182,7 @@ function run_dualsphysics_dambreak_2d(;
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-        physics_preset == :wcsph_w6_rk4_antuono ? WendlandC6() : WendlandC2();
+        WendlandC2();
         h = FloatType(h),
     )
 
@@ -267,27 +250,16 @@ function run_dualsphysics_dambreak_2d(;
 
     SimulationGeometry = [FixedBoundary, Water]
 
+    mdbc_mode = "UpdatedMDBCNoPenetration"
     save_dir = joinpath(@__DIR__, "runs", "dambreak2d_dp$(dp)_$(mdbc_mode)")
     output_times = collect(0.01:0.01:duration)
-
-    BMode = if mdbc_mode == "SimpleMDBC"
-        SimpleMDBC
-    elseif mdbc_mode == "UpdatedMDBC"
-        UpdatedMDBC
-    elseif mdbc_mode == "UpdatedMDBCNoPenetration"
-        UpdatedMDBCNoPenetration
-    elseif mdbc_mode == "NoMDBC"
-        NoMDBC
-    else
-        throw(ArgumentError("Unsupported SPH_MDBC=$mdbc_mode (expected SimpleMDBC, UpdatedMDBC, UpdatedMDBCNoPenetration, or NoMDBC)"))
-    end
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
         NoKernelOutput,
-        BMode,
+        UpdatedMDBCNoPenetration,
         StoreLog,
     }(
         SimulationName = "Dambreak2D",
@@ -300,42 +272,9 @@ function run_dualsphysics_dambreak_2d(;
         OpenLogFile = false,
     )
 
-    SimViscosity = if physics_preset == :dualsphysics_xml
-        ArtificialViscosity(α = α_visco; boundary_factor = 1)
-    elseif physics_preset == :laminar_sps
-        LaminarSPS(ν₀ = 1e-6)
-    elseif physics_preset == :standard_visco || physics_preset == :wcsph_w6_rk4_antuono
-        ArtificialViscosity(α = 0.01; boundary_factor = 1)
-    elseif physics_preset == :isph
-        ArtificialViscosity(α = 0.02; boundary_factor = 1)
-    else
-        throw(ArgumentError("Unsupported physics_preset=$physics_preset (expected :dualsphysics_xml, :laminar_sps, :standard_visco, :isph, or :wcsph_w6_rk4_antuono)"))
-    end
-    SimDensityDiffusion = if physics_preset == :isph
-        ZeroDensityDiffusion()
-    elseif physics_preset == :wcsph_w6_rk4_antuono
-        AntuonoDensityDiffusion()
-    else
-        FourtakasDensityDiffusion()
-    end
-    SimTimeStepping = if physics_preset == :isph
-        ISPHTimeStepping(
-            rtol = 1e-3,
-            maxiter = 150,
-            free_surface = true,
-            free_surface_detection = :kernel_sum,
-            free_surface_threshold = 0.90,
-            density_invariant = false,
-            pressure_gradient = :symmetric,
-            boundary_pressure_bc = :neumann,
-            shifting_strength = 0.2,
-            max_shift_fraction = 0.05,
-        )
-    elseif physics_preset == :wcsph_w6_rk4_antuono
-        RK4TimeStepping()
-    else
-        SymplecticTimeStepping()
-    end
+    SimViscosity = ArtificialViscosity(α = α_visco; boundary_factor = 1)
+    SimDensityDiffusion = FourtakasDensityDiffusion()
+    SimTimeStepping = SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
 
     mkpath(SimMetaData.SaveLocation)
