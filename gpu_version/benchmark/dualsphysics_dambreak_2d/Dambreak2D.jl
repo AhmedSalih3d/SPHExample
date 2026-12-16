@@ -318,10 +318,10 @@ function run_dualsphysics_dambreak_2d(;
             maxiter = 150,
             free_surface = true,
             free_surface_detection = :kernel_sum,
-            free_surface_threshold = 0.80,
+            free_surface_threshold = 0.90,
             density_invariant = false,
             pressure_gradient = :symmetric,
-            boundary_pressure_bc = :adami,
+            boundary_pressure_bc = :neumann,
             shifting_strength = 0.2,
             max_shift_fraction = 0.05,
         ) :

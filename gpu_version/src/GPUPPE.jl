@@ -1128,6 +1128,7 @@ function isph_viscous_kernel!(
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
     vol0 = m0 / rho0
+    c_contact = T(0.15) * c0
     offsets = contact_offsets(boundary_data)
     bslots = (offsets !== nothing && hasproperty(boundary_data, :slots)) ? boundary_data.slots : nothing
     av = is_fluid ? grav : zero(SVector{D, T})
@@ -1173,10 +1174,10 @@ function isph_viscous_kernel!(
                     if offsets !== nothing
                         if is_fluid && !Partitioned && ptj != Int32(Fluid)
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         elseif !is_fluid && ptj == Int32(Fluid)
                             slot_i = bslots === nothing ? i : bslots[i]
-                            av -= normal_contact_rate(offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c0)
+                            av -= normal_contact_rate(offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c_contact)
                         end
                     end
                 end
@@ -1214,7 +1215,7 @@ function isph_viscous_kernel!(
                             SimKernel.h, c0, nu_i, zero(T), true)
                         if offsets !== nothing
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         end
                     end
                 end
@@ -1245,7 +1246,7 @@ function isph_viscous_kernel!(
                                 SimKernel.h, c0, nu_i, zero(T), true)
                             if offsets !== nothing
                                 slot_j = bslots === nothing ? j : bslots[j]
-                                av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c0)
+                                av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                             end
                         end
                     end
