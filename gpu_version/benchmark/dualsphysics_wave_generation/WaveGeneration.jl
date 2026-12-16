@@ -8,11 +8,11 @@ using HDF5
 using CSV
 using DataFrames
 using Printf
-using Statistics
+include("DualReference.jl")
 
 const CASE_DIR = @__DIR__
 const OUTPUT_DIR = joinpath(CASE_DIR, "output")
-const DSPH_OUT_DIR = raw"C:\DualSPHysics_v6.0.0\DualSPHysics_v6.0\examples\benchmarks\03_WaveGeneration\WaveGen_dp06_out"
+const DSPH_OUT_DIR = joinpath(CASE_DIR, "reference")
 
 function solve_wavelength(g::Float64, depth::Float64, period::Float64)
     omega = 2pi / period
@@ -40,14 +40,14 @@ function build_wave_generation_case(;
     dp = depth / floor(depth / dp_target + 0.5)
     dpm = dp / 2.0
     h = 1.3 * sqrt(2.0) * dp
-    c0 = 20.0 * sqrt(g * depth)
+    c0 = 20.0 * sqrt(g * (depth - dp))  # GenCase uses the vertical span of fluid centres
 
     wavelength = solve_wavelength(g, depth, wave_period)
     domain_up = 0.1 * wavelength
     domain_beach = domain_up + 1.5 * wavelength
     piston_x = domain_beach - floor((domain_beach + 2.0 * wavelength) / dp + 0.5) * dp
     domain_down = piston_x - 4.0 * wave_height
-    tank_top = 3.0 * wave_height
+    tank_top = -depth - dpm + round((depth + dpm + 3wave_height) / dp) * dp
 
     n_layers = 6
     x_bot_min = piston_x - dpm - (floor((piston_x - domain_down) / dp + 0.5)) * dp
@@ -115,37 +115,53 @@ function build_wave_generation_case(;
     )
 end
 
-function extract_sph_elevation(vtkhdf_path::String, x_probe::Float64, half_width::Float64)
-    times = Float64[]
-    etas = Float64[]
-    h5open(vtkhdf_path, "r") do f
-        root = haskey(f["VTKHDF"], "Particles") ? f["VTKHDF"]["Particles"] : f["VTKHDF"]
-        step_values = read(root["Steps"]["Values"])
-        point_offsets = read(root["Steps"]["PointOffsets"])
-        n_pts = read(root["NumberOfPoints"])
-        all_pts = read(root["Points"])
-        all_type = read(root["PointData"]["Type"])
-        for s in eachindex(step_values)
-            i0 = Int(point_offsets[s]) + 1
-            i1 = i0 + Int(n_pts[s]) - 1
-            zmax = -Inf
-            for i in i0:i1
-                all_type[i] == 1 || continue
-                x = Float64(all_pts[1, i])
-                abs(x - x_probe) <= half_width || continue
-                z = Float64(all_pts[2, i])
-                if z > zmax
-                    zmax = z
+# Follow MeasureTool's vertical line and 0.4 Wendland kernel-sum threshold.
+function extract_sph_elevation(path, case)
+    h = case.h
+    mass = case.rho0 * case.dp^2
+    levels = -6.0:0.01:5.99
+    weights = zeros(length(levels))
+    h5open(path, "r") do f
+        root = f["VTKHDF/Particles"]
+        times = vec(read(root["Steps/Values"]))
+        offsets = vec(read(root["Steps/PointOffsets"]))
+        counts = vec(read(root["NumberOfPoints"]))
+        elevation = map(eachindex(times)) do step
+            fill!(weights, 0)
+            indices = (offsets[step] + 1):(offsets[step] + counts[step])
+            points = root["Points"][:, indices]
+            types = root["PointData/Type"][indices]
+            densities = root["PointData/Density"][indices]
+            for i in eachindex(types)
+                types[i] == 1 || continue
+                x, z = points[1, i], points[2, i]
+                abs(x) < 2h && abs(z) < 6 + 2h || continue
+                factor = mass / densities[i] * 7 / (4pi * h^2)
+                for j in searchsortedfirst(levels, z - 2h):searchsortedlast(levels, z + 2h)
+                    q = hypot(x, z - levels[j]) / h
+                    q < 2 && (weights[j] += factor * (1 - q/2)^4 * (1 + 2q))
                 end
             end
-            push!(times, Float64(step_values[s]))
-            push!(etas, isfinite(zmax) ? zmax : 0.0)
+            j = findlast(>=(0.4), weights)
+            (isnothing(j) || j == length(levels)) && error("Gauge outside range at frame $step")
+            levels[j] + 0.01 * (weights[j] - 0.4) / (weights[j] - weights[j+1])
         end
+        return DataFrame(time = times, elevation_m = elevation .- first(elevation))
     end
-    return DataFrame(time = times, elevation_m = etas)
 end
 
-function run_wave_generation()
+function reference_piston()
+    rows = readlines(joinpath(DSPH_OUT_DIR, "WavePaddle_mkb0010.csv"))
+    header = findfirst(line -> startswith(line, "Time [s];"), rows)
+    samples = [split(line, ';') for line in rows[header+1:end] if !isempty(strip(line))]
+    times = [parse(Float64, row[1]) for row in samples]
+    positions = [SVector(parse(Float64, row[2]), 0.0) for row in samples]
+    velocities = [(positions[i+1] - positions[i-1]) / (times[i+1] - times[i-1]) for i in 2:length(times)-1]
+    return SampledTrajectory(times, positions; velocities = [zero(first(positions)), velocities..., zero(last(positions))])
+end
+
+function run_wave_generation(; visualize = true, reuse_reference = false)
+    reuse_reference || run_dual_reference()
     mkpath(OUTPUT_DIR)
     case = build_wave_generation_case()
     T_end = case.regular_waves * case.wave_period
@@ -161,17 +177,7 @@ function run_wave_generation()
         length(case.fluid_pos) + length(case.fixed_pos) + length(case.piston_pos))
     @printf("  T_end = %.2f s (%d periods), dt_out = %.4f s\n", T_end, case.regular_waves, dt_out)
 
-    traj = piston_wave_trajectory(;
-        height = case.wave_height,
-        period = case.wave_period,
-        depth = case.depth,
-        duration = T_end + 10.0 * case.wave_period,
-        gravity = case.g,
-        start = 0.0,
-        ramp = 2.0 * case.wave_period,
-        order = 2,
-        direction = (1.0, 0.0),
-    )
+    traj = reference_piston()
     motion = PrescribedMotion(10; group_marker = 10, translation = traj)
 
     damping = DampingZone(
@@ -239,7 +245,7 @@ function run_wave_generation()
         FloatType,
         ConsistentShifting,
         NoKernelOutput,
-        UpdatedMDBCNoPenetration,
+        FreeSlipMDBC,
         StoreLog,
     }(
         SimulationName = "WaveGeneration2D",
@@ -279,13 +285,19 @@ function run_wave_generation()
     @printf("SPHExampleGPU WaveGeneration2D finished in %.2f s\n", elapsed)
 
     vtkhdf = joinpath(OUTPUT_DIR, "WaveGeneration2D.vtkhdf")
-    df = extract_sph_elevation(vtkhdf, 0.0, 1.5 * case.dp)
+    df = extract_sph_elevation(vtkhdf, case)
     CSV.write(joinpath(OUTPUT_DIR, "sph_elevation_x0.csv"), df)
     @printf("Saved free-surface elevation at x=0 to %s (%d frames, max=%.3f m, min=%.3f m)\n",
         joinpath(OUTPUT_DIR, "sph_elevation_x0.csv"), nrow(df), maximum(df.elevation_m), minimum(df.elevation_m))
+    if visualize
+        script = joinpath(CASE_DIR, "paraview_wave_generation.py")
+        run(`pvpython --disable-registry $script`)
+        state = joinpath(OUTPUT_DIR, "WaveGenerationComparison.pvsm")
+        run(`paraview --state=$state`; wait = false)
+    end
     return elapsed
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_wave_generation()
+    run_wave_generation(; visualize = !("--no-view" in ARGS), reuse_reference = "--reuse-reference" in ARGS)
 end

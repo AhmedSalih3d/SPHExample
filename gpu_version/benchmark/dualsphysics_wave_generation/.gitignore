@@ -1,4 +1,5 @@
 output/
+reference/
 *.vtkhdf
 *.pvsm
 *.png

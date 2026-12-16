@@ -1,238 +1,194 @@
-import os
-import glob
 import csv
 import math
-import struct
-import h5py
-import numpy as np
+import re
+from pathlib import Path
+
 from paraview.simple import *
 
-CASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_DIR = os.path.join(CASE_DIR, "output")
-DSPH_DIR = r"C:\DualSPHysics_v6.0.0\DualSPHysics_v6.0\examples\benchmarks\03_WaveGeneration\WaveGen_dp06_out"
-
-VTKHDF_PATH = os.path.join(OUT_DIR, "WaveGeneration2D.vtkhdf")
-DSPH_FLUID_PATTERN = os.path.join(DSPH_DIR, "particles", "PartFluid_*.vtk")
-DSPH_BOUND_PATTERN = os.path.join(DSPH_DIR, "particles", "PartBound_*.vtk")
-PADDLE_CSV = os.path.join(DSPH_DIR, "WavePaddle_mkb0010.csv")
-
-DT_OUT = 7.60 / 40.0  # 0.19 s
-TARGET_TIME = 45.60   # 6 periods (well-developed regular wave train)
+CASE = Path(__file__).resolve().parent
+OUT = CASE / "output"
+REF = CASE / "reference"
+BLUE = [0.02, 0.43, 0.78]
+ORANGE = [0.89, 0.32, 0.08]
+INK = [0.12, 0.19, 0.29]
+DT = 0.19
+END = 60.8
 
 
-def extract_sph_elevation_csv(out_csv, x_probe=0.0, half_width=0.90):
-    with h5py.File(VTKHDF_PATH, "r") as f:
-        root = f["VTKHDF"]["Particles"] if "Particles" in f["VTKHDF"] else f["VTKHDF"]
-        step_values = root["Steps"]["Values"][:]
-        point_offsets = root["Steps"]["PointOffsets"][:]
-        n_pts = root["NumberOfPoints"][:]
-        pts = root["Points"][:]
-        types = root["PointData"]["Type"][:]
-
-    rows = []
-    for s in range(len(step_values)):
-        i0 = int(point_offsets[s])
-        i1 = i0 + int(n_pts[s])
-        p = pts[i0:i1]
-        t = types[i0:i1]
-        mask = (t == 1) & (np.abs(p[:, 0] - x_probe) <= half_width)
-        zmax = float(np.max(p[mask, 1])) + 0.5 * 0.597014925 if np.any(mask) else 0.0
-        rows.append((float(step_values[s]), zmax))
-
-    with open(out_csv, "w", newline="") as fp:
-        w = csv.writer(fp)
-        w.writerow(["time", "elevation_m"])
-        w.writerows(rows)
-    return rows
+def trace(path, column, dual=False):
+    with path.open(encoding="utf-8-sig") as file:
+        if dual:
+            header = next(line for line in file if "Time [s]" in line)
+            reader = csv.DictReader(file, fieldnames=header.strip().split(";"), delimiter=";")
+            column = next(name for name in reader.fieldnames if column in name)
+        else:
+            reader = csv.DictReader(file)
+        rows = [(float(row["Time [s]" if dual else "time"]), float(row[column])) for row in reader]
+    if len(rows) < 2 or not all(math.isfinite(t) and math.isfinite(y) for t, y in rows):
+        raise ValueError(f"Invalid elevation samples in {path}")
+    if any(b[0] <= a[0] for a, b in zip(rows, rows[1:])):
+        raise ValueError(f"Times must increase in {path}")
+    samples = [(t, y) for t, y in rows if 0 <= t <= END + 0.001]
+    if len(samples) < 2:
+        raise ValueError(f"No usable trace in the simulation interval in {path}")
+    return samples
 
 
-def extract_analytical_csv(out_csv):
-    rows = []
-    with open(PADDLE_CSV, "r") as fp:
-        header_found = False
-        for line in fp:
-            if line.startswith("Time [s];"):
-                header_found = True
-                continue
-            if not header_found:
-                continue
-            parts = line.strip().split(";")
-            if len(parts) < 4:
-                continue
-            t = float(parts[0])
-            if t > 60.85:
-                break
-            eta_o2 = float(parts[3])
-            rows.append((t, eta_o2))
-    with open(out_csv, "w", newline="") as fp:
-        w = csv.writer(fp)
-        w.writerow(["time", "elevation_m"])
-        w.writerows(rows)
-    return rows
+def series(view, name, rows, color, dashed=False):
+    path = OUT / (name + ".csv")
+    with path.open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["time", "eta"])
+        writer.writerows(rows)
+    source = CSVReader(registrationName=name, FileName=[str(path)])
+    display = Show(source, view)
+    display.UseIndexForXAxis = 0
+    display.XArrayName = "time"
+    display.SeriesVisibility = ["eta"]
+    display.SeriesLabel = ["eta", name]
+    display.SeriesColor = ["eta"] + [str(c) for c in color]
+    display.SeriesLineThickness = ["eta", "2" if dashed else "3"]
+    if dashed:
+        display.SeriesLineStyle = ["eta", "2"]
 
+
+def chart(view):
+    sph = trace(OUT / "sph_elevation_x0.csv", "elevation_m")
+    gauge = next((REF / "measure").glob("WaveGauge*Elevation*.csv"))
+    dual = trace(gauge, "Elevation", True)
+    theory = trace(REF / "WavePaddle_mkb0010.csv", "Elevation_o2", True)
+    for rows in (sph, dual):
+        if len(rows) != 321 or any(abs(t - i * DT) > 0.001 for i, (t, _) in enumerate(rows)):
+            raise ValueError("Expected 321 gauge frames at 0.19 s intervals")
+    series(view, "SPHExampleGPU", sph, BLUE)
+    series(view, "DualSPHysics 6.0", [(t, y - dual[0][1]) for t, y in dual], ORANGE)
+    series(view, "Stokes II", theory, [0.36, 0.4, 0.49], True)
+    experiment = CASE / "experiment.csv"
+    if experiment.exists():
+        series(view, "Experiment", trace(experiment, "elevation_m"), [0.09, 0.58, 0.41])
+    view.ChartTitle = "Surface elevation   /   x = 0 m"
+    view.ChartTitleColor = INK
+    view.ChartTitleFontSize = 14
+    view.BottomAxisTitle = "Time (s)"
+    view.LeftAxisTitle = "Elevation (m)"
+    view.BottomAxisUseCustomRange = 1
+    view.BottomAxisRangeMinimum = 0
+    view.BottomAxisRangeMaximum = END
+    for axis in ("Bottom", "Left"):
+        for prop, value in (("TitleFontSize", 11), ("LabelFontSize", 10), ("GridColor", [0.88, 0.91, 0.94]),
+                            ("TitleColor", INK), ("LabelColor", INK)):
+            setattr(view, axis + "Axis" + prop, value)
+    view.LegendLocation = "TopLeft"
+    view.LegendFontSize = 12
+    view.HideTimeMarker = 0
+
+
+def dual_particles(kind):
+    files = sorted((REF / "particles").glob(f"Part{kind}_*.vtk"))
+    if len(files) != 321:
+        raise ValueError(f"Expected 321 {kind} files, found {len(files)}")
+    raw = LegacyVTKReader(registrationName=f"Dual {kind}", FileNames=list(map(str, files)))
+    timed = TemporalShiftScale(Input=raw)
+    timed.Scale = DT
+    xy = Transform(registrationName=f"Dual {kind} XY", Input=timed)
+    xy.Transform.Rotate = [-90, 0, 0]
+    return xy
+
+
+def panel(view, fluid, walls, velocity, title, detail, accent):
+    view.UseColorPaletteForBackground = 0
+    view.Background = [0.95, 0.97, 0.99]
+    view.InteractionMode = "2D"
+    view.CameraPosition = [-22, -15, 450]
+    view.CameraFocalPoint = [-22, -15, 0]
+    view.CameraParallelProjection = 1
+    view.CameraParallelScale = 34
+    view.OrientationAxesVisibility = 0
+    for source in (walls, fluid):
+        display = Show(source, view)
+        display.ColorArrayName = ["POINTS", ""]
+        display.Representation = "Points"
+        display.PointSize = 3
+        display.DiffuseColor = INK
+        display.AmbientColor = INK
+    ColorBy(display, ("POINTS", velocity, "Magnitude"))
+    lut = GetColorTransferFunction(velocity)
+    lut.RGBPoints = [0, 0.05, 0.19, 0.39, 0.5, 0.02, 0.53, 0.75,
+                     1, 0.09, 0.81, 0.75, 1.5, 1, 0.79, 0.32]
+    lut.ColorSpace = "RGB"
+    lut.AutomaticRescaleRangeMode = "Never"
+    if velocity == "Velocity":
+        bar = GetScalarBar(lut, view)
+        bar.WindowLocation = "Any Location"
+        bar.Orientation = "Horizontal"
+        bar.Position = [0.37, 0.83]
+        bar.ScalarBarLength = 0.26
+        bar.ScalarBarThickness = 7
+        bar.Title = "Speed (m/s)"
+        bar.ComponentTitle = ""
+        bar.TitleColor = bar.LabelColor = INK
+        bar.TitleFontSize = bar.LabelFontSize = 10
+        bar.UseCustomLabels = 1
+        bar.CustomLabels = [0, 0.5, 1, 1.5]
+        bar.AddRangeLabels = 0
+        display.SetScalarBarVisibility(view, True)
+    line = Line(registrationName="Gauge", Point1=[0, -6, 1], Point2=[0, 6, 1])
+    marker = Show(line, view)
+    marker.DiffuseColor = ORANGE
+    marker.LineWidth = 2
+    for label, location, color in [(title, "Upper Left Corner", accent), (detail, "Upper Right Corner", INK)]:
+        text = Text(Text=label)
+        caption = Show(text, view)
+        caption.WindowLocation = location
+        caption.Color = color
+        caption.FontSize = 13
+        caption.Bold = 1
+    clock = AnnotateTime(Format="t = {time:.2f} s")
+    stamp = Show(clock, view)
+    stamp.WindowLocation = "Lower Right Corner"
+    stamp.Color = INK
+    stamp.FontSize = 10
 
 def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    sph_csv = os.path.join(OUT_DIR, "sph_elevation_x0.csv")
-    ana_csv = os.path.join(OUT_DIR, "analytical_stokes2_x0.csv")
-    sph_rows = extract_sph_elevation_csv(sph_csv)
-    ana_rows = extract_analytical_csv(ana_csv)
-    print(f"Extracted SPH elevation: {len(sph_rows)} frames, max={max(r[1] for r in sph_rows):.3f} m, min={min(r[1] for r in sph_rows):.3f} m")
-    print(f"Extracted Stokes-2 analytical: {len(ana_rows)} samples, max={max(r[1] for r in ana_rows):.3f} m, min={min(r[1] for r in ana_rows):.3f} m")
-
-    dsph_fluid_files = sorted(glob.glob(DSPH_FLUID_PATTERN))
-    dsph_bound_files = sorted(glob.glob(DSPH_BOUND_PATTERN))
-    if not dsph_bound_files:
-        static_bound = os.path.join(DSPH_DIR, "WaveGen_Bound.vtk")
-        if os.path.exists(static_bound):
-            dsph_bound_files = [static_bound]
-    assert dsph_fluid_files, f"No DualSPHysics fluid VTKs found at {DSPH_FLUID_PATTERN}"
-
-    # 1. SPHExampleGPU source (2D in XY plane -> rotate/keep XY)
-    sph_reader = VTKHDFReader(registrationName="SPHExampleGPU", FileName=[VTKHDF_PATH])
-    sph_particles = ExtractBlock(registrationName="SPH_Particles", Input=sph_reader)
-    sph_particles.Selectors = ["/Root/Particles"]
-    sph_pc = ConvertToPointCloud(registrationName="SPH_PointCloud", Input=sph_particles)
-    sph_fluid = Threshold(registrationName="SPH_Fluid", Input=sph_pc)
-    sph_fluid.Scalars = ["POINTS", "Type"]
-    sph_fluid.LowerThreshold = 0.5
-    sph_fluid.UpperThreshold = 1.5
-    sph_bound = Threshold(registrationName="SPH_Boundary", Input=sph_pc)
-    sph_bound.Scalars = ["POINTS", "Type"]
-    sph_bound.LowerThreshold = -0.5
-    sph_bound.UpperThreshold = 0.5
-
-    # 2. DualSPHysics v6.0 source (2D in XZ plane -> Transform to XY plane for identical camera)
-    dsph_fluid_raw = LegacyVTKReader(registrationName="DSPH_Fluid_Raw", FileNames=dsph_fluid_files)
-    dsph_fluid_ts = TemporalShiftScale(registrationName="DSPH_Fluid_Synced", Input=dsph_fluid_raw)
-    dsph_fluid_ts.Scale = DT_OUT
-    dsph_fluid = Transform(registrationName="DSPH_Fluid", Input=dsph_fluid_ts)
-    dsph_fluid.Transform = "Transform"
-    dsph_fluid.Transform.Rotate = [-90.0, 0.0, 0.0]
-
-    dsph_bound_raw = LegacyVTKReader(registrationName="DSPH_Bound_Raw", FileNames=dsph_bound_files)
-    dsph_bound_ts = TemporalShiftScale(registrationName="DSPH_Bound_Synced", Input=dsph_bound_raw)
-    dsph_bound_ts.Scale = DT_OUT
-    dsph_bound = Transform(registrationName="DSPH_Bound", Input=dsph_bound_ts)
-    dsph_bound.Transform = "Transform"
-    dsph_bound.Transform.Rotate = [-90.0, 0.0, 0.0]
-
-    # Layout: 3 rows (Top: SPHExampleGPU, Middle: DualSPHysics, Bottom: Elevation plot)
-    view_sph = GetActiveViewOrCreate("RenderView")
-    layout = GetLayout()
-    view_dsph = CreateView("RenderView")
-    view_chart = CreateView("XYChartView")
-
-    layout.SplitVertical(0, 0.34)
-    layout.SplitVertical(2, 0.50)
-    layout.AssignView(1, view_sph)
-    layout.AssignView(5, view_dsph)
-    layout.AssignView(6, view_chart)
-
-    # Display SPHExampleGPU
-    d_sph_f = Show(sph_fluid, view_sph)
-    ColorBy(d_sph_f, ("POINTS", "Velocity", "Magnitude"))
-    d_sph_f.PointSize = 3.0
-    vel_lut = GetColorTransferFunction("Velocity")
-    vel_lut.ApplyPreset("Cool to Warm", True)
-    vel_lut.RescaleTransferFunction(0.0, 2.0)
-
-    d_sph_b = Show(sph_bound, view_sph)
-    d_sph_b.DiffuseColor = [0.35, 0.35, 0.35]
-    d_sph_b.PointSize = 2.0
-
-    t1 = Text(registrationName="Title_SPH")
-    t1.Text = "SPHExampleGPU (dp=0.60m, 121.4 s, 3.1x faster)"
-    td1 = Show(t1, view_sph)
-    td1.WindowLocation = "Upper Left Corner"
-    td1.FontSize = 10
-
-    at1 = AnnotateTime(registrationName="Time_SPH")
-    at1.Format = "t = {time:.2f} s"
-    atd1 = Show(at1, view_sph)
-    atd1.WindowLocation = "Upper Right Corner"
-    atd1.FontSize = 10
-
-    # Display DualSPHysics
-    d_dsph_f = Show(dsph_fluid, view_dsph)
-    ColorBy(d_dsph_f, ("POINTS", "Vel", "Magnitude"))
-    d_dsph_f.PointSize = 3.0
-    vel_lut_d = GetColorTransferFunction("Vel")
-    vel_lut_d.ApplyPreset("Cool to Warm", True)
-    vel_lut_d.RescaleTransferFunction(0.0, 2.0)
-
-    d_dsph_b = Show(dsph_bound, view_dsph)
-    d_dsph_b.DiffuseColor = [0.35, 0.35, 0.35]
-    d_dsph_b.PointSize = 2.0
-
-    t2 = Text(registrationName="Title_DSPH")
-    t2.Text = "DualSPHysics v6.0 (dp=0.60m, 374.0 s)"
-    td2 = Show(t2, view_dsph)
-    td2.WindowLocation = "Upper Left Corner"
-    td2.FontSize = 10
-
-    at2 = AnnotateTime(registrationName="Time_DSPH")
-    at2.Format = "t = {time:.2f} s"
-    atd2 = Show(at2, view_dsph)
-    atd2.WindowLocation = "Upper Right Corner"
-    atd2.FontSize = 10
-
-    # Identical 2D camera showing the entire wave flume (-185 to +145, z = -42 to +10)
-    for v in (view_sph, view_dsph):
-        v.InteractionMode = "2D"
-        v.CameraPosition = [-20.0, -16.0, 450.0]
-        v.CameraFocalPoint = [-20.0, -16.0, 0.0]
-        v.CameraViewUp = [0.0, 1.0, 0.0]
-        v.CameraParallelProjection = 1
-        v.CameraParallelScale = 36.0
-        v.OrientationAxesVisibility = 0
-
-    # Chart: SPHExampleGPU vs Stokes 2nd-order analytical elevation at x = 0.0
-    r_sph_csv = CSVReader(registrationName="SPH_Elevation_CSV", FileName=[sph_csv])
-    r_ana_csv = CSVReader(registrationName="Stokes2_Analytical_CSV", FileName=[ana_csv])
-
-    d_c_sph = Show(r_sph_csv, view_chart)
-    d_c_sph.UseIndexForXAxis = 0
-    d_c_sph.XArrayName = "time"
-    d_c_sph.SeriesVisibility = ["elevation_m"]
-    d_c_sph.SeriesLabel = ["elevation_m", "SPHExampleGPU (x=0)"]
-    d_c_sph.SeriesColor = ["elevation_m", "0.12", "0.47", "0.71"]
-    d_c_sph.SeriesLineThickness = ["elevation_m", "2"]
-
-    d_c_ana = Show(r_ana_csv, view_chart)
-    d_c_ana.UseIndexForXAxis = 0
-    d_c_ana.XArrayName = "time"
-    d_c_ana.SeriesVisibility = ["elevation_m"]
-    d_c_ana.SeriesLabel = ["elevation_m", "2nd-order Stokes Theory (x=0)"]
-    d_c_ana.SeriesColor = ["elevation_m", "0.85", "0.15", "0.15"]
-    d_c_ana.SeriesLineStyle = ["elevation_m", "2"]
-    d_c_ana.SeriesLineThickness = ["elevation_m", "2"]
-
-    view_chart.ChartTitle = "Free-Surface Elevation at x = 0 m"
-    view_chart.ChartTitleFontSize = 12
-    view_chart.BottomAxisTitle = "Time [s]"
-    view_chart.BottomAxisTitleFontSize = 10
-    view_chart.BottomAxisLabelFontSize = 9
-    view_chart.LeftAxisTitle = "Elevation [m]"
-    view_chart.LeftAxisTitleFontSize = 10
-    view_chart.LeftAxisLabelFontSize = 9
-    view_chart.LeftAxisUseCustomRange = 1
-    view_chart.LeftAxisRangeMinimum = -2.0
-    view_chart.LeftAxisRangeMaximum = 2.0
-    view_chart.LegendLocation = "TopLeft"
-    view_chart.LegendFontSize = 9
-
-    # Advance to TARGET_TIME
+    layout = CreateLayout(name="Regular waves")
+    layout.SplitVertical(0, 0.30)
+    layout.SplitVertical(2, 3 / 7)
+    top, bottom, plot = CreateView("RenderView"), CreateView("RenderView"), CreateView("XYChartView")
+    for slot, view in [(1, top), (5, bottom), (6, plot)]:
+        layout.AssignView(slot, view)
+    layout.SetSize(1600, 1000)
+    reader = VTKHDFReader(registrationName="Wave tank", FileName=[str(OUT / "WaveGeneration2D.vtkhdf")])
+    particles = ExtractBlock(Input=reader, Selectors=["/Root/Particles"])
+    cloud = ConvertToPointCloud(Input=particles)
+    fluid = Threshold(Input=cloud, Scalars=["POINTS", "Type"], LowerThreshold=1, UpperThreshold=1)
+    walls = Threshold(Input=cloud, Scalars=["POINTS", "Type"], LowerThreshold=2, UpperThreshold=3)
+    dual_fluid = dual_particles("Fluid")
+    dual_walls = dual_particles("Bound")
+    chart(plot)
+    sph_log = (OUT / "SimulationOutput.log").read_text(encoding="utf-8")
+    dual_log = (REF / "Run.out").read_text(errors="replace")
+    sph = float(re.findall(r"Simulation took ([\d.]+)", sph_log)[-1])
+    dual = float(re.search(r"Simulation Runtime\.+:\s*([\d.]+)", dual_log)[1])
+    for token in ("Total number of particles: 40495", "Part_0320"):
+        if token not in sph_log:
+            raise ValueError(f"Unexpected Julia run, missing {token}")
+    for token in ("CaseNp=40,495", "Dp=0.597015", "TimeMax=60.8", "TimePart=0.19", "Finished execution (code=0)"):
+        if token not in dual_log:
+            raise ValueError(f"Unexpected reference run, missing {token}")
+    faster = "SPHExampleGPU" if sph < dual else "DualSPHysics"
+    difference = f"{faster}   /   {abs(dual-sph):.2f} s less"
+    panel(top, fluid, walls, "Velocity", f"SPHExampleGPU    /    {sph:.2f} s", "40,495 particles    /    60.8 s simulated", BLUE)
+    panel(bottom, dual_fluid, dual_walls, "Vel", f"DualSPHysics 6.0    /    {dual:.2f} s", difference, ORANGE)
     scene = GetAnimationScene()
+    keeper = GetTimeKeeper()
+    keeper.SuppressedTimeSources = [s for s in keeper.TimeSources if s != reader]
     scene.UpdateAnimationUsingDataTimeSteps()
-    scene.AnimationTime = TARGET_TIME
+    if len(keeper.TimestepValues) != 321:
+        raise ValueError("Expected the Julia output timeline")
+    scene.AnimationTime = reader.TimestepValues[240]
     RenderAllViews()
-
-    pvsm_path = os.path.join(OUT_DIR, "WaveGenerationComparison.pvsm")
-    png_path = os.path.join(OUT_DIR, "WaveGenerationComparison.png")
-    SaveState(pvsm_path)
-    SaveScreenshot(png_path, layout, ImageResolution=[1600, 1100])
-    print(f"Saved {pvsm_path} and {png_path}")
+    SaveState(str(OUT / "WaveGenerationComparison.pvsm"))
+    SaveScreenshot(str(OUT / "WaveGenerationComparison.png"), layout, ImageResolution=[1600, 1000])
 
 
 if __name__ == "__main__":
