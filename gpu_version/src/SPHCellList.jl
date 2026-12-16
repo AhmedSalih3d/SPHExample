@@ -4712,8 +4712,9 @@ end
         open_boundary=SimOpenBoundaries,floating=any(g -> g.Type == Floating,SimGeometry))
     if BMode === UpdatedMDBCNoPenetration
         SimMetaData.VariableResolution === nothing && SimMetaData.Periodicity === nothing &&
-            (SimTimeStepping isa SymplecticTimeStepping || SimTimeStepping isa ISPHTimeStepping) && SMode === NoShifting ||
-            throw(ArgumentError("UpdatedMDBCNoPenetration requires uniform, nonperiodic symplectic or ISPH stepping without shifting"))
+            (SimTimeStepping isa SymplecticTimeStepping || SimTimeStepping isa ISPHTimeStepping) &&
+            (SMode === NoShifting || SMode <: ConsistentShifting) ||
+            throw(ArgumentError("UpdatedMDBCNoPenetration requires uniform, nonperiodic symplectic or ISPH stepping with NoShifting or ConsistentShifting"))
     end
     if SimMetaData.VariableResolution !== nothing && SimTimeStepping isa DualSPHysicsSymplectic && SimTimeStepping.respect_stability_limits
         throw(ArgumentError("Current-stage timestep retries require uniform resolution; strict variable-resolution stepping is not implemented"))
