@@ -147,8 +147,19 @@ function reference_piston()
     samples = [split(line, ';') for line in rows[header+1:end] if !isempty(strip(line))]
     times = [parse(Float64, row[1]) for row in samples]
     positions = [SVector(parse(Float64, row[2]), 0.0) for row in samples]
-    velocities = [(positions[i+1] - positions[i-1]) / (times[i+1] - times[i-1]) for i in 2:length(times)-1]
-    return SampledTrajectory(times, positions; velocities = [zero(first(positions)), velocities..., zero(last(positions))])
+    n = length(times)
+    velocities = Vector{SVector{2, Float64}}(undef, n)
+    velocities[1] = zero(first(positions))
+    velocities[n] = zero(last(positions))
+    if n >= 3
+        velocities[2] = (positions[3] - positions[1]) / (times[3] - times[1])
+        velocities[n-1] = (positions[n] - positions[n-2]) / (times[n] - times[n-2])
+    end
+    for i in 3:n-2
+        dt = (times[i+1] - times[i-1]) / 2
+        velocities[i] = (-positions[i+2] + 8 * positions[i+1] - 8 * positions[i-1] + positions[i-2]) / (12 * dt)
+    end
+    return SampledTrajectory(times, positions; velocities = velocities)
 end
 
 function run_wave_generation(; visualize = true, reuse_reference = false)

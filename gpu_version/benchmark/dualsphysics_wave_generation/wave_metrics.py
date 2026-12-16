@@ -78,7 +78,7 @@ def solver_metrics(case, out, ref):
         "duration_s": case.end,
         "frames": case.frames,
         "sph_gpu": field(sph, r"^GPU: ([^,]+)", str),
-        "dual_gpu": field(dual, r'^Device selected: \d+ "([^"]+)"', str),
+        "dual_gpu": field(dual, r'^Device (?:selected|default): \d+ "([^"]+)"', str),
         "sph_runtime_s": field(sph, r"Simulation took ([\d.]+)"),
         "dual_runtime_s": field(dual, r"^Simulation Runtime\.+:\s*([\d.]+)"),
         "sph_steps": field(sph, r"Solver throughput: .*\((\d+) steps\)", int),

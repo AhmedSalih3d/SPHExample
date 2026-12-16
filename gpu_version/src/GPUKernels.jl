@@ -73,7 +73,7 @@ using ..DampingZones: damped_velocity
 using ..GPUPairwiseTimesteps: reset_pair_signal!, store_pair_signal!, acoustic_denominator, clear_pair_signal_partials!, DisjointPairOffset
 using ..GPUPairwiseTimesteps: PairSignalPartials, pair_signal_accumulator, reduced_pair_signal
 using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!
-using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
+using ..GPUDivergenceCleaning: cleaning_psi, cleaning_acceleration, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
     cleaning_rk4_stage!, cleaning_rk4_final!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
@@ -201,13 +201,16 @@ end
 # (Marrone et al. 2010; Sun et al. 2019, Eq. 20–21).
 #---------------------------------------------------------------
 
-struct _FreeSurfaceShiftAcc{D, T, M, P}
+struct _FreeSurfaceShiftAcc{D, T, M, P, WM}
     grad::SVector{D, T}
     grad_plain::SVector{D, T}
     wall_dir::SVector{D, T}
     B::SVector{M, T}
     pressure_diff::P
+    wall_M::WM
 end
+@inline _FreeSurfaceShiftAcc(grad::SVector{D, T}, grad_plain::SVector{D, T}, wall_dir::SVector{D, T}, B::SVector{M, T}, pressure_diff::P) where {D, T, M, P} =
+    _FreeSurfaceShiftAcc(grad, grad_plain, wall_dir, B, pressure_diff, nothing)
 
 @inline _zero_sym_tensor(::Val{2}, ::Type{T}) where {T} = SVector{3, T}(zero(T), zero(T), zero(T))
 @inline _zero_sym_tensor(::Val{3}, ::Type{T}) where {T} = SVector{6, T}(zero(T), zero(T), zero(T), zero(T), zero(T), zero(T))
@@ -215,10 +218,25 @@ end
 @inline function _init_shift_acc(::Val{D}, ::Type{T}, ::Val{FlagShift}, ::Val{TIC} = Val(false)) where {D, T, FlagShift, TIC}
     if (is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)) || TIC
         z = zero(SVector{D, T})
-        return _FreeSurfaceShiftAcc(z, z, z, _zero_sym_tensor(Val(D), T), corrected_pressure_enabled(Val(FlagShift)) ? z : nothing)
+        cp = corrected_pressure_enabled(Val(FlagShift))
+        zm = _zero_sym_tensor(Val(D), T)
+        return _FreeSurfaceShiftAcc(z, z, z, zm, cp ? z : nothing, cp ? zm : nothing)
     end
     return zero(SVector{D, T})
 end
+
+@inline _accum_wall_normal_tensor(::Nothing, n, w) = nothing
+@inline function _accum_wall_normal_tensor(M::SVector{3, T}, n::SVector{2, T}, w::T) where {T}
+    return SVector{3, T}(M[1] + w * n[1] * n[1], M[2] + w * n[1] * n[2], M[3] + w * n[2] * n[2])
+end
+@inline function _accum_wall_normal_tensor(M::SVector{6, T}, n::SVector{3, T}, w::T) where {T}
+    return SVector{6, T}(
+        M[1] + w * n[1] * n[1], M[2] + w * n[1] * n[2], M[3] + w * n[1] * n[3],
+        M[4] + w * n[2] * n[2], M[5] + w * n[2] * n[3], M[6] + w * n[3] * n[3],
+    )
+end
+@inline _add_sym_diag(M::SVector{3, T}, ε::T) where {T} = SVector{3, T}(M[1] + ε, M[2], M[3] + ε)
+@inline _add_sym_diag(M::SVector{6, T}, ε::T) where {T} = SVector{6, T}(M[1] + ε, M[2], M[3], M[4] + ε, M[5], M[6] + ε)
 
 @inline function _accum_sym_tensor(B::SVector{3, T}, x::SVector{2, T}, g::SVector{2, T}, vol::T) where {T}
     return SVector{3, T}(
@@ -260,31 +278,35 @@ end
     )
 end
 
-@inline _accum_shift_grad(acc::SVector{D, T}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false) where {D, T} =
+@inline _accum_shift_grad(acc::SVector{D, T}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false, wall_n::SVector{D, T} = zero(x), w_wall::T = zero(T)) where {D, T} =
     acc + (weight * vol) * g
 
-@inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false) where {D, T, M}
+@inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false, wall_n::SVector{D, T} = zero(x), w_wall::T = zero(T)) where {D, T, M}
     g_vol = vol * g
+    wm = (wall_j && acc.wall_M !== nothing && w_wall > zero(T)) ? _accum_wall_normal_tensor(acc.wall_M, wall_n, vol * w_wall) : acc.wall_M
     return _FreeSurfaceShiftAcc(
         acc.grad + weight * g_vol,
         acc.grad_plain + g_vol,
         wall_j ? (acc.wall_dir + g_vol) : acc.wall_dir,
         _accum_sym_tensor(acc.B, x, g, vol),
         acc.pressure_diff,
+        wm,
     )
 end
 
-@inline _accum_shift_grad_radial(acc::SVector{D, T}, x::SVector{D, T}, radial_factor::T, vol::T, weight::T, wall_j::Bool = false) where {D, T} =
+@inline _accum_shift_grad_radial(acc::SVector{D, T}, x::SVector{D, T}, radial_factor::T, vol::T, weight::T, wall_j::Bool = false, wall_n::SVector{D, T} = zero(x), w_wall::T = zero(T)) where {D, T} =
     acc + ((weight * vol) * radial_factor) * x
 
-@inline function _accum_shift_grad_radial(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, radial_factor::T, vol::T, weight::T, wall_j::Bool = false) where {D, T, M}
+@inline function _accum_shift_grad_radial(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, radial_factor::T, vol::T, weight::T, wall_j::Bool = false, wall_n::SVector{D, T} = zero(x), w_wall::T = zero(T)) where {D, T, M}
     g_vol = (vol * radial_factor) * x
+    wm = (wall_j && acc.wall_M !== nothing && w_wall > zero(T)) ? _accum_wall_normal_tensor(acc.wall_M, wall_n, vol * w_wall) : acc.wall_M
     return _FreeSurfaceShiftAcc(
         acc.grad + weight * g_vol,
         acc.grad_plain + g_vol,
         wall_j ? (acc.wall_dir + g_vol) : acc.wall_dir,
         _accum_sym_tensor_radial(acc.B, x, g_vol),
         acc.pressure_diff,
+        wm,
     )
 end
 
@@ -295,6 +317,7 @@ end
         lanes_sum(acc.wall_dir, Val(K)),
         lanes_sum(acc.B, Val(K)),
         acc.pressure_diff === nothing ? nothing : lanes_sum(acc.pressure_diff, Val(K)),
+        acc.wall_M === nothing ? nothing : lanes_sum(acc.wall_M, Val(K)),
     )
 end
 
@@ -303,7 +326,7 @@ end
 @inline function _pressure_pair(acc, mode, fluid, pi, pj, volume, grad)
     if corrected_pressure_enabled(mode) && acc isa _FreeSurfaceShiftAcc && fluid
         diff = acc.pressure_diff + ((pj - pi) * volume) * grad
-        return _FreeSurfaceShiftAcc(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, diff), zero(pi)
+        return _FreeSurfaceShiftAcc(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, diff, acc.wall_M), zero(pi)
     end
     return acc, pi + pj
 end
@@ -316,18 +339,26 @@ end
             symmetric = acc.pressure_diff + (2 * p) * acc.grad_plain
             wall_gradient = acc.wall_dir
             wall_squared = dot(wall_gradient, wall_gradient)
-            if λ >= oftype(p, 0.90)
-                if free_slip_contact_enabled(boundary_data)
+            if free_slip_contact_enabled(boundary_data)
+                if acc.wall_M !== nothing
+                    # Smooth free-surface ramp and multi-wall normal tensor M_w = ∑ V_j W_ij (n_j ⊗ n_j):
+                    # grad_p = symmetric + β * ε * (M_w + ε I)^(-1) * (corrected - symmetric).
+                    # Orthogonal corners decouple into diagonal entries (no 45° cross-coupling).
+                    β = clamp((λ - oftype(p, 0.80)) / oftype(p, 0.10), zero(p), one(p))
+                    if β > zero(p)
+                        corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
+                        ε = oftype(p, 0.03)
+                        grad_p = symmetric + (β * ε) * _sym_solve_normal(_add_sym_diag(acc.wall_M, ε), corrected - symmetric)
+                        return a - inv_rho * grad_p
+                    end
+                elseif λ >= oftype(p, 0.90)
                     corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
-                    # Preserve the wall-normal part of the symmetric reaction
-                    # smoothly as wall support increases. The contact force
-                    # supplies the remaining short-range normal reaction.
                     scale = wall_squared + oftype(p, 0.01) / h^2
                     normal_reaction = wall_gradient * (dot(wall_gradient, symmetric - corrected) / scale)
                     return a - inv_rho * (corrected + normal_reaction)
-                elseif wall_squared <= oftype(p, 1e-20)
-                    return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
                 end
+            elseif λ >= oftype(p, 0.90) && wall_squared <= oftype(p, 1e-20)
+                return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
             end
             a -= inv_rho * symmetric
         end
@@ -427,7 +458,7 @@ end
     )
 end
 
-@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, wall_dir::SVector{D, T}, B) where {D, T}
+@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, wall_dir::SVector{D, T}, B, wall_M = nothing) where {D, T}
     λmin = _sym_min_eigenvalue(B)
     g_out = if λmin >= T(0.90)
         ∇C
@@ -446,13 +477,19 @@ end
         end
     end
     # Enforce the Sun et al. (2019) Eq. 22 wall no-normal-shifting condition
-    # (δu · n_w = 0) on wall-adjacent fluid particles: wall_dir = ∑_{j∈wall} Vⱼ ∇ᵢWᵢⱼ
-    # points into the wall, so projecting out the wall-normal component prevents
-    # both wall penetration and the spurious -ρᵢ ∇·δu density sink along walls.
-    w2 = dot(wall_dir, wall_dir)
-    if w2 > T(1e-20)
-        nw = wall_dir * (one(T) / sqrt(w2))
-        g_out = g_out - dot(g_out, nw) * nw
+    # (δu · n_w = 0) on wall-adjacent fluid particles. When the multi-wall
+    # normal tensor M_w = ∑ V_j W_ij (n_j ⊗ n_j) is available, suppress every
+    # active wall-normal direction independently (preventing corner shifting
+    # into orthogonal walls); otherwise fall back to rank-1 wall_dir projection.
+    if wall_M !== nothing && !iszero(wall_M)
+        ε = T(0.005)
+        g_out = ε * _sym_solve_normal(_add_sym_diag(wall_M, ε), g_out)
+    else
+        w2 = dot(wall_dir, wall_dir)
+        if w2 > T(1e-20)
+            nw = wall_dir * (one(T) / sqrt(w2))
+            g_out = g_out - dot(g_out, nw) * nw
+        end
     end
     return g_out
 end
@@ -460,7 +497,7 @@ end
 @inline _finalize_shift_grad(∇C::SVector, ::Val) = ∇C
 @inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}) where {FlagShift}
     if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
-        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B)
+        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M)
     end
     return acc.grad
 end
@@ -1016,8 +1053,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         if cleaning !== nothing && typeᵢ == Fluid
                             # Keep this divergence separate from density diffusion.
                             divergence_sum += volume_j * density_symmetric_term
-                            psi_j = cleaning_psi(cleaning,j,ParticleType[j],T)
-                            acc += ((psi_i-psi_j)*volume_j) * ∇ᵢWᵢⱼ
+                            acc += cleaning_acceleration(cleaning, psi_i, j, ParticleType[j], volume_j, ∇ᵢWᵢⱼ)
                         end
                         # DBC walls take density from the fluid, not other walls.
                         wall_pair = wallᵢ && is_wall(ParticleType[j])
@@ -1036,6 +1072,10 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
                             if forces
                                 acc -= (mass_j * ρᵢ⁻¹) * dot(δvⱼ, ∇ᵢWᵢⱼ) * vᵢⱼ
+                            end
+                            if cleaning !== nothing
+                                psi_j = ParticleType[j] == Fluid ? cleaning_psi(cleaning, j, Fluid, T) : (cleaning.model.symmetric_gradient ? psi_i : zero(T))
+                                divergence_sum += ((psi_i * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(psi_j * δvⱼ + psi_i * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j) * inv(c₀ * c₀)
                             end
                         end
 
@@ -1200,16 +1240,30 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
 
                         if is_concentration_shifting(Val(FlagShift)) || TIC
                             if typeᵢ == Fluid
+                                wall_j_flag = is_wall(ParticleType[j])
                                 w_rep = one(T)
-                                if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+                                wall_n = zero(xᵢⱼ)
+                                w_wall = zero(T)
+                                want_wall_M = wall_j_flag && corrected_pressure_enabled(Val(FlagShift)) && offsets !== nothing && slotⱼ != Int32(0)
+                                if (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) || want_wall_M
                                     w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
-                                    wr = w_shift * inv_W_dx
-                                    wr2 = wr * wr
-                                    w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
+                                    if want_wall_M
+                                        off_j = @inbounds offsets[slotⱼ]
+                                        off_sq = dot(off_j, off_j)
+                                        if off_sq > zero(T)
+                                            wall_n = off_j * (one(T) / sqrt(off_sq))
+                                            w_wall = w_shift
+                                        end
+                                    end
+                                    if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+                                        wr = w_shift * inv_W_dx
+                                        wr2 = wr * wr
+                                        w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
+                                    end
                                 end
                                 ∇C = radial_grad ?
-                                    _accum_shift_grad_radial(∇C, xᵢⱼ, radial_factor, volume_j, w_rep, is_wall(ParticleType[j])) :
-                                    _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, is_wall(ParticleType[j]))
+                                    _accum_shift_grad_radial(∇C, xᵢⱼ, radial_factor, volume_j, w_rep, wall_j_flag, wall_n, w_wall) :
+                                    _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, wall_j_flag, wall_n, w_wall)
                             end
                         elseif FlagShift === true
                             MLcond = MLᵢ * MotionLimiterValue(T, ParticleType[j])
@@ -1436,8 +1490,7 @@ preserving reference pair orientation after sorting periodic sources.
     density_symmetric_term = radial_grad ? radial_factor * v_dot_x : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
     if cleaning !== nothing
         divergence_sum += volume_j * density_symmetric_term
-        psi_j = cleaning_psi(cleaning, j, Fluid, T)
-        acc += ((psi_i - psi_j) * volume_j) * ∇ᵢWᵢⱼ
+        acc += cleaning_acceleration(cleaning, psi_i, j, Fluid, volume_j, ∇ᵢWᵢⱼ)
     end
     dρdt += ρᵢ * volume_j * density_symmetric_term
     if ShiftVelocity !== nothing && δvᵢ !== nothing
@@ -1445,6 +1498,10 @@ preserving reference pair orientation after sorting periodic sources.
         # Sun et al. (2019) Eq. 14–15 consistent ALE shifting transport fluxes.
         dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
         acc -= (mass_eff * ρᵢ⁻¹) * dot(δvⱼ, ∇ᵢWᵢⱼ) * vᵢⱼ
+        if cleaning !== nothing
+            psi_j = cleaning_psi(cleaning, j, Fluid, T)
+            divergence_sum += ((psi_i * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(psi_j * δvⱼ + psi_i * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j) * inv(c₀ * c₀)
+        end
     end
 
     same_cell = pair_order === nothing ? ((j >= own_lo) & (j <= own_hi)) : (anchor_i == @inbounds(pair_order.cells[j]))
@@ -1650,8 +1707,7 @@ end
     density_symmetric_term = radial_grad ? radial_factor * v_dot_x : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
     if cleaning !== nothing && typeᵢ == Fluid
         divergence_sum += volume_j * density_symmetric_term
-        psi_j = cleaning_psi(cleaning, j, typeⱼ, T)
-        acc += ((psi_i - psi_j) * volume_j) * ∇ᵢWᵢⱼ
+        acc += cleaning_acceleration(cleaning, psi_i, j, typeⱼ, volume_j, ∇ᵢWᵢⱼ)
     end
     wall_pair = wallᵢ && wallⱼ
     if !wall_pair
@@ -1660,6 +1716,9 @@ end
     if δvᵢ !== nothing && typeᵢ == Fluid
         # Wall neighbor j has δvⱼ = 0, so Eq. 14 reduces to 2 ρᵢ (δvᵢ · ∇Wᵢⱼ) Vⱼ and Eq. 15 vanishes.
         dρdt += (T(2) * ρᵢ * dot(δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
+        if cleaning !== nothing
+            divergence_sum += ((T(2) * psi_i * dot(δvᵢ, ∇ᵢWᵢⱼ)) * volume_j) * inv(c₀ * c₀)
+        end
     end
 
     # Fluid-Wall and Wall-Wall pairs never contribute to Linear/Complex/Fourtakas/Antuono
@@ -1781,15 +1840,28 @@ end
     if is_concentration_shifting(Val(FlagShift)) || (∇C isa _FreeSurfaceShiftAcc)
         if typeᵢ == Fluid
             w_rep = one(T)
-            if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+            wall_n = zero(xᵢⱼ)
+            w_wall = zero(T)
+            want_wall_M = wallⱼ && corrected_pressure_enabled(Val(FlagShift)) && offsets !== nothing && slotⱼ != Int32(0)
+            if (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) || want_wall_M
                 w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
-                wr = w_shift * inv_W_dx
-                wr2 = wr * wr
-                w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
+                if want_wall_M
+                    off_j = @inbounds offsets[slotⱼ]
+                    off_sq = dot(off_j, off_j)
+                    if off_sq > zero(T)
+                        wall_n = off_j * (one(T) / sqrt(off_sq))
+                        w_wall = w_shift
+                    end
+                end
+                if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+                    wr = w_shift * inv_W_dx
+                    wr2 = wr * wr
+                    w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
+                end
             end
             ∇C = radial_grad ?
-                _accum_shift_grad_radial(∇C, xᵢⱼ, radial_factor, volume_j, w_rep, wallⱼ) :
-                _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, wallⱼ)
+                _accum_shift_grad_radial(∇C, xᵢⱼ, radial_factor, volume_j, w_rep, wallⱼ, wall_n, w_wall) :
+                _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, wallⱼ, wall_n, w_wall)
         end
     elseif FlagShift === true
         MLcond = MLᵢ * MotionLimiterValue(T, typeⱼ)
@@ -3179,7 +3251,7 @@ function unified_partitioned_interaction_kernel!(
         corr_d2 = zero(T)
         corr_ov = zero(T)
         @inbounds if valid & (lane == Int32(0))
-            acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
+            acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), nothing, SimKernel.h)
             type_out = FrozenParticles ? ParticleType[i] : Fluid
             if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion

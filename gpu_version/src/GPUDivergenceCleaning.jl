@@ -49,17 +49,20 @@ struct DivergenceCleaning{T<:AbstractFloat}
     sigma::T
     courant::T
     absolute_pressure::Bool
-    function DivergenceCleaning{T}(kappa, sigma, courant, absolute_pressure::Bool = true) where {T<:AbstractFloat}
+    symmetric_gradient::Bool
+    function DivergenceCleaning{T}(kappa, sigma, courant, absolute_pressure::Bool = true, symmetric_gradient::Bool = false) where {T<:AbstractFloat}
         k, s, c = T(kappa), T(sigma), T(courant)
         all(isfinite,(k,s,c)) && k > 0 && 0 <= s <= 1 && 0 < c <= 0.5 ||
             throw(ArgumentError("DivergenceCleaning requires finite kappa > 0, 0 ≤ sigma ≤ 1 and 0 < courant ≤ 0.5"))
-        new{T}(k,s,c,absolute_pressure)
+        new{T}(k,s,c,absolute_pressure,symmetric_gradient)
     end
 end
 
-function DivergenceCleaning(; kappa = 10.,sigma = 1.,courant = 0.1,pressure_mode = :absolute)
-    pressure_mode in (:absolute,:positive) || throw(ArgumentError("pressure_mode must be :absolute or :positive"))
-    return DivergenceCleaning{Float64}(kappa,sigma,courant,pressure_mode === :absolute)
+function DivergenceCleaning(; kappa = 10., sigma = 1., courant = 0.1,
+                            pressure_mode = :absolute, gradient = :difference)
+    pressure_mode in (:absolute, :positive) || throw(ArgumentError("pressure_mode must be :absolute or :positive"))
+    gradient in (:difference, :symmetric) || throw(ArgumentError("gradient must be :difference or :symmetric"))
+    return DivergenceCleaning{Float64}(kappa, sigma, courant, pressure_mode === :absolute, gradient === :symmetric)
 end
 
 function validate_cleaning(model, meta, kernel, scheme; open_boundary = nothing, floating = false)
@@ -85,7 +88,7 @@ end
 
 CleaningWorkspace(::Nothing, n, ::Type{T}) where {T} = nothing
 function CleaningWorkspace(model::DivergenceCleaning, n, ::Type{T}) where {T}
-    typed = DivergenceCleaning{T}(model.kappa,model.sigma,model.courant,model.absolute_pressure)
+    typed = DivergenceCleaning{T}(model.kappa, model.sigma, model.courant, model.absolute_pressure, model.symmetric_gradient)
     return CleaningWorkspace(typed,CUDA.zeros(T,n),CUDA.zeros(T,n),CUDA.zeros(T,n),ReductionWorkspace{SVector{1,T}}(n))
 end
 
@@ -101,10 +104,22 @@ end
 @inline cleaning_psi(::Nothing, i, type, ::Type{T}) where {T} = zero(T)
 @inline cleaning_psi(fields, i, type, ::Type{T}) where {T} = type == Fluid ? (@inbounds fields.psi[i]) : zero(T)
 
+@inline function cleaning_acceleration(fields, psi_i::T, j, type_j, volume_j, grad) where {T}
+    if fields.model.symmetric_gradient
+        psi_j = type_j == Fluid ? (@inbounds fields.psi[j]) : psi_i
+        return -((psi_i + psi_j) * volume_j) * grad
+    else
+        psi_j = type_j == Fluid ? (@inbounds fields.psi[j]) : zero(T)
+        return ((psi_i - psi_j) * volume_j) * grad
+    end
+end
+
 @inline cleaning_derivative!(::Nothing, i, type, divergence_sum, pressure, density, c0, h) = nothing
 @inline function cleaning_derivative!(fields, i, type, divergence_sum, pressure, density, c0, h)
+    speed = local_speed(fields.model, pressure, density)
+    decay_speed = fields.model.symmetric_gradient ? max(speed, c0) : speed
     @inbounds fields.derivative[i] = type == Fluid ?
-        c0*c0*divergence_sum - (fields.model.sigma*local_speed(fields.model,pressure,density)/h)*fields.psi[i] : zero(density)
+        c0*c0*divergence_sum - (fields.model.sigma*decay_speed/h)*fields.psi[i] : zero(density)
     return nothing
 end
 
@@ -200,8 +215,11 @@ end
 cleaning_configuration(configuration,::Nothing) = configuration
 function cleaning_configuration(configuration,state::CleaningWorkspace)
     m = state.model
-    parameters = (; method = :fourtakas_velocity_divergence,kappa = m.kappa,sigma = m.sigma,courant = m.courant,
-        pressure_extension = m.absolute_pressure ? :absolute : :nonnegative,wall_psi = :zero,scalar_integration = :explicit_midpoint)
+    parameters = (; method = :fourtakas_velocity_divergence, kappa = m.kappa, sigma = m.sigma, courant = m.courant,
+        pressure_extension = m.absolute_pressure ? :absolute : :nonnegative,
+        gradient = m.symmetric_gradient ? :symmetric : :difference,
+        wall_psi = m.symmetric_gradient ? :mirror : :zero,
+        scalar_integration = :explicit_midpoint)
     return merge(configuration,(; effective = merge(configuration.effective,(; divergence_cleaning = parameters))))
 end
 

@@ -44,6 +44,35 @@ const Corrected = typeof(ConsistentShifting(corrected_pressure = true))
             end
         end
     end
+
+    # Multi-wall normal tensor M_w decouples orthogonal walls at a corner:
+    # a pure floor error (0, Δz) must not leak into x, and a corner suppresses
+    # both wall-normal shifting directions instead of projecting along 45°.
+    for T in (Float32, Float64)
+        mode = Val(Corrected)
+        contact = (; free_slip_contact = Val(true))
+        B_id = SVector{3, T}(one(T), zero(T), one(T))
+        wall_M_corner = SVector{3, T}(T(0.2), zero(T), T(0.3))
+        gp = SVector{2, T}(zero(T), T(1))
+        pdiff = SVector{2, T}(T(5), T(10))
+        acc_c = GK._FreeSurfaceShiftAcc(gp, gp, SVector{2, T}(-one(T), -one(T)), B_id, pdiff, wall_M_corner)
+        p = T(100)
+        res = GK._finish_pressure(zero(SVector{2, T}), acc_c, true, p, one(T), mode, Val(false), contact, one(T))
+        # x-component has symmetric_x = pdiff[1] = 5, corrected_x = 5 -> exact 5 (no leak from z!).
+        @test res[1] ≈ -T(5)
+        # z-component blends between corrected_z = 10 and symmetric_z = 210 with ε / (0.3 + ε).
+        ε = T(0.03)
+        expected_z = -(T(210) + (ε / (T(0.3) + ε)) * (T(10) - T(210)))
+        @test res[2] ≈ expected_z
+        # Smooth ramp at λ = 0.85 gives β = 0.5 in the interior (wall_M = 0).
+        B_mid = SVector{3, T}(T(0.85), zero(T), one(T))
+        acc_mid = GK._FreeSurfaceShiftAcc(gp, gp, zero(SVector{2, T}), B_mid, pdiff, SVector{3, T}(zero(T), zero(T), zero(T)))
+        res_mid = GK._finish_pressure(zero(SVector{2, T}), acc_mid, true, p, one(T), mode, Val(false), contact, one(T))
+        @test res_mid[2] ≈ -(T(210) + T(0.5) * (T(10) - T(210)))
+        # Multi-wall shifting projection suppresses both normal components at a corner.
+        g_shift = GK.project_free_surface_gradient(SVector{2, T}(one(T), -one(T)), gp, SVector{2, T}(-one(T), -one(T)), B_id, wall_M_corner)
+        @test abs(g_shift[1]) < T(0.05) && abs(g_shift[2]) < T(0.05)
+    end
 end
 
 @testset "Free-slip normal contact" begin

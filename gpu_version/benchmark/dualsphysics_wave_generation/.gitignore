@@ -1,4 +1,5 @@
 output/
+output_corrected/
 reference/
 full/
 __pycache__/

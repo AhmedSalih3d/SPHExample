@@ -8,6 +8,9 @@ const STEP = SPHExampleGPU.GPUStepState
 
 @testset "divergence cleaning parameters and decay sign" begin
     @test DivergenceCleaning().sigma == 1
+    @test !DivergenceCleaning().symmetric_gradient
+    @test DivergenceCleaning(gradient=:symmetric).symmetric_gradient
+    @test_throws ArgumentError DivergenceCleaning(gradient=:unknown)
     @test DC.local_speed(DivergenceCleaning(),-100.,1000.) ≈ sqrt(10.)
     @test DC.local_speed(DivergenceCleaning(pressure_mode=:positive),-100.,1000.) == 0
     @test_throws ArgumentError DivergenceCleaning(pressure_mode=:unknown)
@@ -414,6 +417,49 @@ if CUDA.functional()
             @test all(isfinite,result.final_state.divergence_cleaning.psi)
             @test maximum(abs,result.final_state.divergence_cleaning.psi) > 0
         end
+    end
+
+    @testset "symmetric divergence cleaning matches Neumann wall and c0 decay floor" begin
+        f = fixture(2, Float64; double_position = true, cache = false)
+        (; gpu, support, cl, kernel, constants) = f
+        sym_model = DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric)
+        sym_clean = DC.CleaningWorkspace(sym_model, length(gpu), Float64)
+        copyto!(sym_clean.psi, Array(f.cleaning.psi))
+        ctx_none = merge(context(f, 1), (; divergence_cleaning = nothing))
+        ctx_sym  = merge(context(f, 1), (; divergence_cleaning = sym_clean))
+        step = HostStep(0.0, 0.0)
+        launch_prepare_interactions!(gpu.Position, step; inverse_density = support.InvDensity,
+            pressure = support.Pressure, Density = gpu.Density, ParticleType = gpu.Type,
+            SimConstants = constants, boundary_mode = NoMDBC())
+        DR.launch_solver_interactions!(ctx_none, gpu.Position, gpu.Density, gpu.Velocity, support.PosCells, step)
+        base_acc = Array(gpu.Acceleration)
+        DR.launch_solver_interactions!(ctx_sym, gpu.Position, gpu.Density, gpu.Velocity, support.PosCells, step)
+        sym_acc = Array(gpu.Acceleration) .- base_acc
+        sym_rate = Array(sym_clean.derivative)
+
+        x, v, rho, types, psi = Array(gpu.Position), Array(gpu.Velocity), Array(gpu.Density), Array(gpu.Type), Array(sym_clean.psi)
+        exp_acc = zero.(v)
+        exp_rate = zero.(rho)
+        for i in eachindex(x)
+            types[i] == Fluid || continue
+            div_sum = 0.0
+            for j in eachindex(x)
+                (i == j || types[j] == Frozen) && continue
+                sep = SVector{2, Float64}(x[i] - x[j])
+                r2 = dot(sep, sep)
+                r2 <= kernel.H² || continue
+                g = ∇Wᵢⱼ(kernel, sqrt(r2) * kernel.h⁻¹, sep)
+                vol = constants.m₀ / rho[j]
+                div_sum += vol * dot(v[i] - v[j], g)
+                psi_j = types[j] == Fluid ? psi[j] : psi[i]
+                exp_acc[i] -= (psi[i] + psi_j) * vol * g
+            end
+            p = EquationOfStateGamma7(rho[i], constants.c₀, constants.ρ₀, inv(constants.ρ₀), constants.BackgroundPressure)
+            decay_speed = max(DC.local_speed(sym_clean.model, p, rho[i]), constants.c₀)
+            exp_rate[i] = constants.c₀^2 * div_sum - (sym_clean.model.sigma * decay_speed / kernel.h) * psi[i]
+        end
+        @test sym_acc ≈ exp_acc rtol = 1e-11 atol = 1e-11
+        @test sym_rate ≈ exp_rate rtol = 1e-11 atol = 1e-11
     end
 end
 
