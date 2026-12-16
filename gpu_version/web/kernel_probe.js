@@ -195,10 +195,6 @@ export function evaluateKernel(kp, r) {
 
 export function computeParticlePressure(rho, ptype, kp) {
   const rho0 = Math.max(kp.rho0, 1e-6);
-  const isPb = ptype === 2 || ptype === 3 || ptype === 4;
-  if (kp.clonedWallP && isPb) {
-    return kp.c0 * kp.c0 * (rho - rho0) + kp.pBg;
-  }
   const ratio = Math.max(rho / rho0, 0.01);
   return ((kp.c0 * kp.c0 * rho0) / kp.gamma) * (Math.pow(ratio, kp.gamma) - 1.0) + kp.pBg;
 }

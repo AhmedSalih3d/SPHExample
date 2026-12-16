@@ -2080,7 +2080,6 @@ function computeFluidSampleStats(frame, simInit, colorField) {
   const gamma = c ? c.gamma : 7.0;
   const pBg = c ? c.backgroundPressure : 0.0;
   const is3D = frame.dimensions === 3;
-  const clonedWall = (frame.fieldMask & FIELD_CLONED_WALL_P) !== 0;
   const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
   const hasDirectPressure = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
   const accOff = SPHV_HEADER_BYTES + n * PARTICLE_STRIDE + (frame.gridCellCount || 0) * GRID_CELL_STRIDE;
@@ -2135,12 +2134,9 @@ function computeFluidSampleStats(frame, simInit, colorField) {
       const rho = f32[base + 3];
       const vx = f32[base + 4], vy = f32[base + 5], vz = f32[base + 6];
       const spd = Math.hypot(vx, vy, vz);
-      const isPb = ptype === 2 || ptype === 3 || ptype === 4;
       const prs = prsF32
         ? prsF32[i]
-        : (clonedWall && isPb
-          ? c0 * c0 * (rho - rho0) + pBg
-          : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg);
+        : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg;
       let v = spd;
       if (colorField === 1) v = prs;
       else if (colorField === 2) v = rho;

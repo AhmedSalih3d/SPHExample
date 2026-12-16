@@ -64,6 +64,7 @@ using ..SPHViscosityModels
 using ..SPHViscosityModels: ArtificialViscosityLike, LaminarLike, LaminarSPSLike, device_viscosity
 using ..SPHDensityDiffusionModels
 using ..SimulationEquations
+using ..SimulationEquations: inverse_equation_of_state_gamma7_clamped
 using ..SimulationGeometry
 using ..PeriodicBoundaries: PeriodicBoundary
 using ..GPUCellGrid
@@ -635,8 +636,7 @@ function prepare_interactions_kernel!(Position, step, n::Int32,
             ρ = Density[i]
             store_inverse_density!(InvDensity, i, ρ)
             if Pressure !== nothing
-                type = boundary_mode isa ClonedPressureBoundary ? ParticleType[i] : Fluid
-                store_pressure!(Pressure, i, particle_pressure(ρ, type, SimConstants.c₀, SimConstants.ρ₀, boundary_mode, inv(SimConstants.ρ₀), SimConstants.BackgroundPressure))
+                store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, SimConstants.c₀, SimConstants.ρ₀, inv(SimConstants.ρ₀), SimConstants.BackgroundPressure))
             end
         end
         if motion !== nothing
@@ -674,9 +674,8 @@ function launch_prepare_interactions!(Position, step;
                                       vel_rho = nothing, cell_overflow = nothing)
     inverse_density === nothing || (Density !== nothing && length(inverse_density) == length(Density) == length(Position)) ||
         throw(DimensionMismatch("Reciprocal cache and evaluated density must have one entry per particle"))
-    pressure === nothing || (Density !== nothing && SimConstants !== nothing && length(pressure) == length(Density) == length(Position) &&
-        (!(boundary_mode isa ClonedPressureBoundary) || (ParticleType !== nothing && length(ParticleType) == length(Position)))) ||
-        throw(DimensionMismatch("Pressure cache, evaluated density, constants and UpdatedMDBC types must match particle count"))
+    pressure === nothing || (Density !== nothing && SimConstants !== nothing && length(pressure) == length(Density) == length(Position)) ||
+        throw(DimensionMismatch("Pressure cache, evaluated density and constants must match particle count"))
     pos_cells === nothing && motion === nothing && inverse_density === nothing && pressure === nothing && return nothing
     n = length(Position)
     n == 0 && return nothing
@@ -835,11 +834,8 @@ end
 # Particle interactions (gather)
 #---------------------------------------------------------------
 
-@inline interaction_pressure(::Nothing, i, ρ, type, c₀, ρ₀, ::Nothing, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ)) = EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
-@inline function interaction_pressure(::Nothing, i, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ))
-    p = is_pressure_boundary(type) ? c₀^2 * (ρ - ρ₀) : EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹)
-    return iszero(p_bg) ? p : p + p_bg
-end
+@inline interaction_pressure(::Nothing, i, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ)) =
+    EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
 @inline interaction_pressure(cache, i, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ)) = @inbounds cache[i]
 @inline interaction_particle_mass(::Nothing,i,default) = default
 @inline interaction_particle_mass(masses,i,default) = @inbounds masses.values[masses.groups[i]]

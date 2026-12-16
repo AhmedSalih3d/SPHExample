@@ -177,10 +177,6 @@ fn compute_pressure(rho: f32, ptype: u32, cloned_wall: bool) -> f32 {
     let c0 = u.eosParams.y;
     let gamma = u.eosParams.z;
     let p_bg = u.eosParams.w;
-    let is_pb = (ptype == 2u) || (ptype == 3u) || (ptype == 4u);
-    if (cloned_wall && is_pb) {
-        return c0 * c0 * (rho - rho0) + p_bg;
-    }
     let ratio = max(rho / rho0, 0.01);
     var ratioPow: f32;
     if (abs(gamma - 7.0) < 1e-4) {

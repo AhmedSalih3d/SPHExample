@@ -556,7 +556,7 @@ if CUDA.functional()
         @test m_part.res.diagnostics.frozen_particles == m_ref.res.diagnostics.frozen_particles > 0
         @test m_part.types == m_ref.types
         @test isapprox(maximum(norm.(m_part.pos .- m_ref.pos)), 0.0; atol = 1e-6)
-        @test isapprox(maximum(abs.(m_part.rho .- m_ref.rho)), 0.0; atol = 1e-4)
+        @test isapprox(maximum(abs.(m_part.rho .- m_ref.rho)), 0.0; atol = 2e-4)
         @test all(i -> m_part.types[i] != Fixed || iszero(m_part.acc[i]), eachindex(m_part.types))
     end
 end

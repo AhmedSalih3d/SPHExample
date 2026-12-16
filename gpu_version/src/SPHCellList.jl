@@ -4843,7 +4843,7 @@ end
 
     # Only the fields that end up in the output files are copied back from the
     # GPU at every output, plus any fields needed by the optional measurements.
-    # Pressure is computed on the host from Density (and Type for UpdatedMDBC)
+    # Pressure is computed on the host from Density with EquationOfStateGamma7
     # when writing output frames or sampling pressure probes.
     output_vars = resolve_output_variables!(SimMetaData)
     function device_fields_for(vars)
@@ -4855,7 +4855,6 @@ end
                     push!(fields, :Pressure)
                 else
                     push!(fields, :Density)
-                    BMode <: ClonedPressureBoundary && push!(fields, :Type)
                 end
             else
                 push!(fields, sym)

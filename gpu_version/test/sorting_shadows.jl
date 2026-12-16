@@ -91,9 +91,7 @@ end
                 @test pointer(gpu.Acceleration) == acceleration_pointer
                 @test Array(gpu.Acceleration) == expected_acceleration
                 densities, types = Array(gpu.Density), Array(gpu.Type)
-                expected_pressure = [mode isa UpdatedMDBC && types[i] in (Fixed, Moving) ?
-                    f.constants.c₀^2 * (densities[i] - f.constants.ρ₀) :
-                    EquationOfStateGamma7(densities[i], f.constants.c₀, f.constants.ρ₀) for i in eachindex(ids)]
+                expected_pressure = [EquationOfStateGamma7(densities[i], f.constants.c₀, f.constants.ρ₀) for i in eachindex(ids)]
                 @test [particle_pressure(densities[i], types[i], f.constants.c₀, f.constants.ρ₀, mode)
                     for i in eachindex(ids)] ≈ expected_pressure rtol = T(1e-5)
                 back = deepcopy(f.host)

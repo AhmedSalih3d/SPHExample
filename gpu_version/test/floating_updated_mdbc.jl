@@ -57,7 +57,7 @@ if CUDA.functional()
             @test Array(support.boundary_data.active)[slot]
             @test Array(support.boundary_data.velocity)[slot] ≈ velocity(x) atol=1e-5
             @test Array(support.boundary_data.tangent_velocity)[slot] ≈ velocity(x) atol=1e-5
-            @test Array(gpu.Density)[owner] ≈ T(1000)+pressure/c.c₀^2 atol=(T === Float32 ? 0.003 : 1e-9)
+            @test Array(gpu.Density)[owner] ≈ InverseEquationOfStateGamma7(pressure,c.c₀,c.ρ₀) atol=(T === Float32 ? 0.003 : 1e-9)
             @test particle_pressure(Array(gpu.Density)[owner],Floating,c.c₀,c.ρ₀,UpdatedMDBC()) ≈ pressure atol=(T === Float32 ? 2. : 1e-6)
             K.launch_interactions!(support.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,support.∇Cᵢ,support.∇◌rᵢ,
                 gpu.Position,gpu.Density,gpu.Velocity,gpu.Type,cells.CellStart,gpu.CellID,cells.grid_dev,step,

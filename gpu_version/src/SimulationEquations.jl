@@ -1,6 +1,6 @@
 module SimulationEquations
 
-export EquationOfState, EquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, TaylorInverseHydrostaticEquationOfState, Estimate7thRoot, taylor_root7_minus_one
+export EquationOfState, EquationOfStateGamma7, InverseEquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, TaylorInverseHydrostaticEquationOfState, Estimate7thRoot, taylor_root7_minus_one
 
 using StaticArrays
 using FastPow
@@ -13,8 +13,7 @@ using ..SimulationMetaDataConfiguration: NoMDBC, ClonedPressureBoundary
 end
 
 @inline function particle_pressure(ρ, type, c₀, ρ₀, boundary_mode = NoMDBC(), ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ))
-    p = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? c₀^2 * (ρ - ρ₀) : EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹)
-    return iszero(p_bg) ? p : p + p_bg
+    return EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
 end
 
 # Equation of State in Weakly-Compressible SPH
@@ -75,6 +74,45 @@ end
     t
 end
 @inline InverseHydrostaticEquationOfState(ρ₀, P, invCb) = ρ₀ * ( Estimate7thRoot( 1 + (P * invCb)) - 1)
+
+# Estimate7thRoot reaches Float32 machine precision in 2 Newton steps; Float64
+# needs one refinement step so EOS inversion round-trips to full precision.
+@inline _exact_7th_root(x::Float32) = Estimate7thRoot(x)
+@inline function _exact_7th_root(x::Float64)
+    t = Estimate7thRoot(x)
+    @fastmath begin
+        t2 = t * t
+        t3 = t2 * t
+        t4 = t2 * t2
+        xot4 = x / t4
+        return t - t * (t3 - xot4) / (4 * t3 + 3 * xot4)
+    end
+end
+
+# Invert Tait γ=7 EOS P = Cb * ((ρ/ρ₀)^7 - 1) to `(ρ, P_clamped)`, guarding
+# P > -Cb so 1 + P/Cb stays strictly positive before taking the 7th root.
+# Floor x_min = 1e-7 keeps ρ >= 0.1*ρ₀ and P >= -0.9999999*Cb (finite 1/ρ² and
+# representable in Float32 and Float64) while keeping ρ and P consistent.
+@inline function inverse_equation_of_state_gamma7_clamped(P, c₀, ρ₀)
+    T = promote_type(typeof(P), typeof(c₀), typeof(ρ₀))
+    p = T(P)
+    c = T(c₀)
+    r0 = T(ρ₀)
+    Cb = (c^2 * r0) / T(7)
+    invCb = inv(Cb)
+    x_min = T(1e-7)
+    x = one(T) + p * invCb
+    if !(x > x_min)
+        x = x_min
+        p = -Cb * (one(T) - x_min)
+    end
+    return r0 * _exact_7th_root(x), p
+end
+
+@inline function InverseEquationOfStateGamma7(P, c₀, ρ₀, p_bg = zero(P))
+    gauge = iszero(p_bg) ? P : P - p_bg
+    return first(inverse_equation_of_state_gamma7_clamped(gauge, c₀, ρ₀))
+end
 
 # Horner degree-3 Taylor expansion of (1 + u)^(1/7) - 1 around u = 0:
 # u * (1/7 + u * (-3/49 + u * (13/343))).

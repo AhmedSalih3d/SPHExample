@@ -15,10 +15,6 @@ function computePressure(rho, ptype, eos, clonedWall) {
   const c0 = eos.c0 || 35.0;
   const gamma = eos.gamma || 7.0;
   const pBg = eos.pBg || 0.0;
-  const isPb = (ptype === 2 || ptype === 3 || ptype === 4);
-  if (clonedWall && isPb) {
-    return c0 * c0 * (rho - rho0) + pBg;
-  }
   const ratio = Math.max(rho / rho0, 0.01);
   let ratioPow;
   if (Math.abs(gamma - 7.0) < 1e-4) {

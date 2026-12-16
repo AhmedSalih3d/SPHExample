@@ -1086,14 +1086,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         rho0 = T(ρ₀)
         inv_rho0 = inv(rho0)
         bg = T(p_bg)
-        if boundary_mode isa ClonedPressureBoundary && types !== nothing
-            @inbounds for i in eachindex(dest, density, types)
-                dest[i] = particle_pressure(T(density[i]), types[i], c0, rho0, boundary_mode, inv_rho0, bg)
-            end
-        else
-            @inbounds for i in eachindex(dest, density)
-                dest[i] = EquationOfStateGamma7(T(density[i]), c0, rho0, inv_rho0, bg)
-            end
+        @inbounds for i in eachindex(dest, density)
+            dest[i] = EquationOfStateGamma7(T(density[i]), c0, rho0, inv_rho0, bg)
         end
         return dest
     end
@@ -2405,9 +2399,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     function _vtk_output_field(s::VTKOutputState, name::AbstractString)
         name == "Type" && return map!(Int8, s.type_buf, s.SimParticles.Type)
         if name == "Pressure" && !s.has_host_pressure
-            types = s.SimMetaData.Iteration > 0 && s.boundary_mode isa ClonedPressureBoundary && hasproperty(s.SimParticles, :Type) ?
-                s.SimParticles.Type : nothing
-            return fill_pressure!(s.press_buf, s.SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+            return fill_pressure!(s.press_buf, s.SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, nothing, s.p_bg)
         end
         src = _vtk_field_source(s, name)
         buf = get(s.vec_bufs, name, nothing)
@@ -2438,20 +2430,13 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             fill_shifted_field!(view(fw.positions, :, cols), positions, dl_origin)
         end
         dens_idx = 0
-        type_idx = 0
         for (buf, name) in zip(fw.data, s.output_vars)
             sym = Symbol(name)
             idx = _vtk_find_field(fields, sym)
             if sym === :Pressure && idx == 0
                 dens_idx == 0 && (dens_idx = _vtk_find_field(fields, :Density))
                 density = buffers[dens_idx]
-                types = if s.boundary_mode isa ClonedPressureBoundary
-                    type_idx == 0 && (type_idx = _vtk_find_field(fields, :Type))
-                    buffers[type_idx]
-                else
-                    nothing
-                end
-                fill_pressure!(view(buf, cols), density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                fill_pressure!(view(buf, cols), density, s.c₀, s.ρ₀, s.boundary_mode, nothing, s.p_bg)
                 continue
             end
             src = buffers[idx]
@@ -2524,11 +2509,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             else
                 cols = next_columns(fw)
                 fill_field!(view(fw.positions, :, cols), SimParticles.Position)
-                types = s.SimMetaData.Iteration > 0 && s.boundary_mode isa ClonedPressureBoundary && hasproperty(SimParticles, :Type) ?
-                    SimParticles.Type : nothing
                 for (buf, name) in zip(fw.data, output_vars)
                     if name == "Pressure"
-                        fill_pressure!(view(buf, cols), SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                        fill_pressure!(view(buf, cols), SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, nothing, s.p_bg)
                     else
                         src = _vtk_field_source(s, name)
                         if buf isa AbstractMatrix
@@ -2555,8 +2538,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                     sym = Symbol(name)
                     if sym === :Pressure && !haskey(fidx, :Pressure)
                         density = download.buffers[fidx[:Density]]
-                        types = s.boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
-                        output_data[i] = fill_pressure!(s.press_buf, density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                        output_data[i] = fill_pressure!(s.press_buf, density, s.c₀, s.ρ₀, s.boundary_mode, nothing, s.p_bg)
                         continue
                     end
                     src = download.buffers[fidx[sym]]

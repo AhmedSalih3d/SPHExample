@@ -77,8 +77,9 @@ Select `DBCPlus` as the boundary-mode type parameter of `SimulationMetaData`
 to test **DBC+**: UpdatedMDBC's fluid-ghost pressure reconstruction, support
 checks and gravity/prescribed-acceleration correction, with **physical DBC wall
 velocity for both continuity and viscosity** instead of mirrored viscous velocity.
-Wall density encodes the reconstructed linear wall pressure and is not
-independently integrated. Fluid pressure retains the Tait EOS. Ghost points
+Wall density encodes the reconstructed wall pressure through the same Tait
+gamma-seven EOS (`InverseEquationOfStateGamma7`) as the fluid and is not
+independently integrated. Ghost points
 and finite nonzero normals are required; existing translation/motion and
 floating-body restrictions of the cloned-pressure path apply.
 
@@ -1358,8 +1359,13 @@ the same mirrored no-slip treatment as UpdatedMDBC. See
   Cloned boundary density is not advanced through continuity or clamped by the
   time-step kernels, preserving negative boundary pressure.
 
-The boundary cloning law is the presentation's linear law
-`P = c₀² (ρ - ρ₀)`; fluid pressure retains the solver's existing gamma-seven EOS.
+Pressure cloning evaluates `P_g = EquationOfStateGamma7(ρ_g)` using the same
+Tait gamma-seven EOS as fluid particles, adds `ρ₀ (g - a_w) · (x_b - x_g)`
+(plus approach impedance when enabled), and inverts back to `ρ_b` via
+`InverseEquationOfStateGamma7` (guarding `1 + P_b / C_b >= 1e-7`, i.e.
+`P_b > -C_b`). Both fluid and cloned wall particles then evaluate pressure
+uniformly with `EquationOfStateGamma7`, eliminating any EOS jump at arbitrary
+depth or Mach number while preserving negative wall pressures.
 Prescribed translation supports both `SimMotion` (`PrescribedMotion` /
 `MotionSystem`, supplying exact analytical stage accelerations) and the existing
 piecewise-constant `MotionDetails` API (where wall acceleration at a velocity

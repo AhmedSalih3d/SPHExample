@@ -344,11 +344,17 @@ end
     return shep
 end
 
-@inline function cloned_boundary_state(density, normal, displacement, gravity, acceleration, c₀, ρ₀)
+@inline function cloned_boundary_pressure(density, normal, displacement, gravity, acceleration, c₀, ρ₀)
     # Momentum balance gives grad(P) = rho0 * (gravity - wall acceleration).
     # displacement is xb - xg: a submerged bottom wall has greater pressure.
-    pressure = c₀^2 * (density - ρ₀) + ρ₀ * dot(gravity - acceleration, normal) * dot(displacement, normal)
-    return ρ₀ + pressure / c₀^2, pressure
+    # Evaluate P_g with the fluid's Tait γ=7 EOS so cloned walls have zero EOS jump.
+    return EquationOfStateGamma7(density, c₀, ρ₀) +
+        ρ₀ * dot(gravity - acceleration, normal) * dot(displacement, normal)
+end
+
+@inline function cloned_boundary_state(density, normal, displacement, gravity, acceleration, c₀, ρ₀)
+    pressure = cloned_boundary_pressure(density, normal, displacement, gravity, acceleration, c₀, ρ₀)
+    return inverse_equation_of_state_gamma7_clamped(pressure, c₀, ρ₀)
 end
 
 @inline function approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
@@ -505,21 +511,22 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             zero(normal)
         end
         diff = ghost_cache !== nothing ? ghost_cache.diff[owner] : SVector{D, T}(Position[i] - gp)
-        ρ, pressure = cloned_boundary_state(density, normal, diff,
-                                            gravity, acceleration, c₀, ρ₀)
         ghost_velocity = active ? updated_ghost_velocity(A_mat, b.velocity, SimConstants.dx) : zero(normal)
         wall_velocity = Velocity[i]
-        if NormalImpedance && active
-            pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
-            ρ = ρ₀ + pressure / c₀^2
+        ρ_wall = ρ₀
+        p_wall = zero(T)
+        if active
+            pressure = cloned_boundary_pressure(density, normal, diff, gravity, acceleration, c₀, ρ₀)
+            if NormalImpedance
+                pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
+            end
+            ρ_wall, p_wall = inverse_equation_of_state_gamma7_clamped(pressure, c₀, ρ₀)
         end
-        ρ_wall = active ? ρ : ρ₀
         Density[i] = ρ_wall
         if vel_rho !== nothing && !(Density isa VelRhoRhoView)
             store_vel_rho!(vel_rho, i, wall_velocity, ρ_wall)
         end
         store_inverse_density!(InvDensity, i, ρ_wall)
-        p_wall = active ? pressure : zero(T)
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
         # With rotation, the physical surface is halfway from boundary to ghost.
         # Mirror about its velocity so a co-rotating affine fluid has no false shear.

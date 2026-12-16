@@ -7,7 +7,7 @@ if CUDA.functional()
     CL = SPHExampleGPU.SPHCellList
     for D in (2, 3), T in (Float32, Float64), compact in (false, true), cache in (false, true)
         f = updated_mdbc_fixture(Val(D), T, T; boundary_mode = DBCPlus)
-        gpu = upload_particles(f.host; boundary_only = compact)
+        gpu = upload_particles(f.host; position_type = T, boundary_only = compact)
         cl = CellListWorkspace{D,T}(length(gpu))
         CL.rebuild_cell_list!(gpu, cl, f.kernel.H⁻¹)
         support = GPUSupportArrays{D,T}(length(gpu); updated_mdbc = true,
@@ -46,7 +46,7 @@ if CUDA.functional()
         GK = SPHExampleGPU.GPUKernels
         for T in (Float32, Float64)
             f = updated_mdbc_fixture(Val(2), T, T; boundary_mode = DBCPlusImpedance)
-            gpu = upload_particles(f.host; boundary_only = true)
+            gpu = upload_particles(f.host; position_type = T, boundary_only = true)
             cl = CellListWorkspace{2,T}(length(gpu))
             SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, f.kernel.H⁻¹)
             support = GPUSupportArrays{2,T}(length(gpu); updated_mdbc = true,

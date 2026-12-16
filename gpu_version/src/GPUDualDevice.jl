@@ -3986,7 +3986,6 @@ function SPHCellList.run_dual_gpu(;
                     push!(fs, :Pressure)
                 else
                     push!(fs, :Density)
-                    cloned_boundary && push!(fs, :Type)
                 end
             else
                 push!(fs, sym)

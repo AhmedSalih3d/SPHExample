@@ -31,11 +31,46 @@ using Test, SPHExampleGPU, CUDA, StaticArrays, LinearAlgebra
         rho, pressure = GK.cloned_boundary_state(T(1000), normal, -T(0.1) * normal,
             -T(9.81) * normal, zero(normal), T(20), T(1000))
         @test pressure ≈ T(981)
-        @test rho ≈ T(1000) + T(981 / 400)
+        @test rho ≈ InverseEquationOfStateGamma7(T(981), T(20), T(1000)) rtol = 5eps(T)
+        @test EquationOfStateGamma7(rho, T(20), T(1000)) ≈ pressure atol = (T === Float32 ? T(0.1) : T(1e-9))
         rho, pressure = GK.cloned_boundary_state(T(999), normal, -T(0.1) * normal,
             zero(normal), zero(normal), T(20), T(1000))
-        @test pressure ≈ -T(400)
-        @test rho ≈ T(999)
+        expected_neg = EquationOfStateGamma7(T(999), T(20), T(1000))
+        @test pressure ≈ expected_neg rtol = 5eps(T)
+        @test rho ≈ T(999) rtol = 5eps(T)
+
+        # Deep hydrostatic water (z = -40 m, c₀ = 393.2 m/s): exact Tait fluid -> zero EOS jump on cloned wall
+        c0_deep = T(393.2)
+        rho0 = T(1000)
+        g_deep = T(9.81)
+        p_fluid_40m = rho0 * g_deep * T(40)
+        rho_fluid_40m = InverseEquationOfStateGamma7(p_fluid_40m, c0_deep, rho0)
+        dz_wall = T(0.1)
+        rho_b_40m, p_b_40m = GK.cloned_boundary_state(rho_fluid_40m, normal, -dz_wall * normal,
+            -g_deep * normal, zero(normal), c0_deep, rho0)
+        expected_p_b_40m = p_fluid_40m + rho0 * g_deep * dz_wall
+        # Linear EOS had a -2.98 kPa (-2980 Pa) systematic deficit here; Tait γ=7 has zero EOS jump.
+        @test p_b_40m ≈ expected_p_b_40m atol = (T === Float32 ? T(25) : T(1e-7))
+        @test particle_pressure(rho_b_40m, Fixed, c0_deep, rho0, UpdatedMDBC()) ≈ p_b_40m atol = (T === Float32 ? T(25) : T(1e-7))
+        @test EquationOfStateGamma7(rho_b_40m, c0_deep, rho0) ==
+            particle_pressure(rho_b_40m, Fixed, c0_deep, rho0, UpdatedMDBC())
+
+        # Negative wall pressure guard for P_b <= -Cb keeps density strictly positive and consistent with EOS.
+        Cb_deep = (c0_deep^2 * rho0) / T(7)
+        rho_clamped, p_clamped = GK.cloned_boundary_state(rho0, normal, -T(1.0) * normal,
+            zero(normal), -T(3e4) * normal, c0_deep, rho0)
+        @test isfinite(rho_clamped)
+        @test rho_clamped ≈ T(0.1) * rho0 rtol = T(1e-5)
+        @test p_clamped > -Cb_deep
+        @test p_clamped ≈ -Cb_deep * (one(T) - T(1e-7)) rtol = T(1e-6)
+        @test EquationOfStateGamma7(rho_clamped, c0_deep, rho0) ≈ p_clamped rtol = T(1e-5)
+
+        # InverseEquationOfStateGamma7 round-trip including BackgroundPressure
+        for p_test in (-T(5000), -T(400), zero(T), T(981), T(25000))
+            p_bg = T(1200)
+            r_rt = InverseEquationOfStateGamma7(p_test + p_bg, T(20), rho0, p_bg)
+            @test EquationOfStateGamma7(r_rt, T(20), rho0, inv(rho0), p_bg) ≈ p_test + p_bg atol = (T === Float32 ? T(0.25) : T(1e-8))
+        end
     end
 end
 
@@ -131,16 +166,17 @@ if CUDA.functional()
                     gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart,
                     cl.grid_dev, step, f.kernel, f.constants, sup.boundary_data; lanes = Val(K), pos_cells = sup.PosCells,
                     compact_ghosts = Val(compact), inverse_density = sup.InvDensity, pressure = sup.Pressure)
+                expected_wet_p = EquationOfStateGamma7(T(999), f.constants.c₀, f.constants.ρ₀)
                 if cache
                     @test Array(sup.InvDensity) ≈ inv.(Array(gpu.Density)) rtol = 2eps(T)
-                    @test Array(sup.Pressure)[only(Array(gpu.GhostIndex))] ≈ (dry ? zero(T) : -T(400)) atol = T(0.5)
+                    @test Array(sup.Pressure)[only(Array(gpu.GhostIndex))] ≈ (dry ? zero(T) : expected_wet_p) atol = T(0.5)
                 end
                 idx = only(Array(gpu.GhostIndex))
                 slot = compact ? 1 : idx
                 @test Array(sup.boundary_data.active)[slot] == !dry
                 @test Array(gpu.Density)[idx] ≈ (dry ? T(1000) : T(999)) rtol = 1e-5
                 @test particle_pressure(Array(gpu.Density)[idx], Array(gpu.Type)[idx],
-                    f.constants.c₀, f.constants.ρ₀, UpdatedMDBC()) ≈ (dry ? zero(T) : -T(400)) atol = T(0.5)
+                    f.constants.c₀, f.constants.ρ₀, UpdatedMDBC()) ≈ (dry ? zero(T) : expected_wet_p) atol = T(0.5)
                 @test Array(gpu.Velocity)[idx] == zero(SVector{D, T})
                 @test Array(sup.boundary_data.velocity)[slot] == zero(SVector{D, T})
                 tangent = Array(sup.boundary_data.tangent_velocity)[slot]
@@ -196,7 +232,7 @@ if CUDA.functional()
             wall_pressure = particle_pressure(f.host.Density[wall], f.host.Type[wall],
                 f.constants.c₀, f.constants.ρ₀, UpdatedMDBC())
             @test wall_pressure < 0
-            @test wall_pressure ≈ f.constants.c₀^2 * (f.host.Density[wall] - f.constants.ρ₀)
+            @test wall_pressure ≈ EquationOfStateGamma7(f.host.Density[wall], f.constants.c₀, f.constants.ρ₀)
             @test f.host.Velocity[wall] == zero(SVector{2, Float32})
             @test f.host.Position[wall] ≈ SVector(0.5, 0.0)
             @test f.metadata.Iteration > 0
@@ -357,6 +393,75 @@ if CUDA.functional()
             direct = run_updated_sim_motion(false)
             graphed = run_updated_sim_motion(true)
             @test direct == graphed
+        end
+    end
+
+    @testset "Deep hydrostatic (40 m) Tait γ=7 cloned wall has zero EOS jump" begin
+        GK = SPHExampleGPU.GPUKernels
+        CL = SPHExampleGPU.SPHCellList
+        for T in (Float32, Float64)
+            dx = T(0.04)
+            c0 = T(393.2)
+            rho0 = T(1000)
+            g = T(9.81)
+            depth0 = T(40)
+            wall = SVector{2, Float64}(0.5, 0.0)
+            normal = SVector{2, T}(zero(T), dx)
+            ghost = wall + SVector{2, Float64}(normal)
+            fluid = [ghost + SVector{2, Float64}(Float64(dx) * ix, Float64(dx) * iy) for ix in -3:3, iy in -3:3] |> vec
+            fluid_rho = T[InverseEquationOfStateGamma7(rho0 * g * (depth0 - T(p[2])), c0, rho0) for p in fluid]
+            wall_rho0 = InverseEquationOfStateGamma7(rho0 * g * depth0, c0, rho0)
+            geometry = [
+                SPHGeometry{2, T}(Particles = particle_struct_array([wall], wall_rho0;
+                    GhostPoints = [ghost], GhostNormals = [normal]), GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(fluid; Density = fluid_rho, GroupMarker = 2, Type = Fluid),
+            ]
+            meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, UpdatedMDBC}(
+                SimulationName = "DeepHydrostatic40m", SaveLocation = mktempdir(),
+                GPUDoublePosition = true, GPUCompactBuffers = true,
+                VisualizeInParaview = false, OpenLogFile = false)
+            constants = SimulationConstants{T}(2; dx, c₀ = c0, ρ₀ = rho0, g)
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); dx)
+            host = AllocateDataStructures(geometry, meta)
+            gpu = upload_particles(host, meta)
+            cl = CellListWorkspace{2, Float64}(length(gpu))
+            CL.rebuild_cell_list!(gpu, cl, kernel.H⁻¹)
+            step = HostStep(T(1e-5), 0.0)
+            expected_p_wall = rho0 * g * depth0 # 392,400 Pa
+
+            accs = Vector{Vector{SVector{2, T}}}()
+            for cache in (false, true)
+                sup = GPUSupportArrays{2, T}(length(gpu); position_type = Float64, updated_mdbc = true,
+                    cache_interaction_fields = cache, boundary_slots = gpu.BoundarySlot,
+                    boundary_count = length(gpu.GhostIndex))
+                launch_pos_cells!(sup.PosCells, gpu.Position, gpu.CellID, cl.grid_dev, step, kernel)
+                if cache
+                    GK.launch_prepare_interactions!(gpu.Position, step;
+                        inverse_density = sup.InvDensity, pressure = sup.Pressure, Density = gpu.Density,
+                        SimConstants = constants, boundary_mode = UpdatedMDBC())
+                end
+                GK.launch_updated_mdbc!(gpu.Density, gpu.Position, gpu.Velocity,
+                    gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart,
+                    cl.grid_dev, step, kernel, constants, sup.boundary_data;
+                    pos_cells = sup.PosCells, compact_ghosts = Val(true),
+                    inverse_density = sup.InvDensity, pressure = sup.Pressure)
+                wall_idx = only(Array(gpu.GhostIndex))
+                rho_wall = Array(gpu.Density)[wall_idx]
+                p_from_rho = particle_pressure(rho_wall, Fixed, c0, rho0, UpdatedMDBC())
+                # Old linear EOS had a -2980 Pa deficit here; Tait γ=7 matches exact hydrostatic pressure.
+                @test abs(p_from_rho - expected_p_wall) < (T === Float32 ? T(40) : T(1.0))
+                if cache
+                    p_cached = Array(sup.Pressure)[wall_idx]
+                    @test abs(p_cached - expected_p_wall) < (T === Float32 ? T(40) : T(1.0))
+                end
+                launch_interactions!(sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+                    gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
+                    ZeroDensityDiffusion(), ZeroViscosity(), kernel, constants, Val(false), Val(false);
+                    pos_cells = sup.PosCells, boundary_data = sup.boundary_data,
+                    inverse_density = sup.InvDensity, pressure = sup.Pressure)
+                push!(accs, Array(gpu.Acceleration))
+            end
+            @test accs[1] ≈ accs[2] rtol = (T === Float32 ? T(1e-4) : T(1e-10)) atol = (T === Float32 ? T(1e-3) : T(1e-9))
         end
     end
 end
