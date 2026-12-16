@@ -7,11 +7,12 @@ from paraview.simple import *
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from wave_metrics import FULL, QUICK, diagnostics, gauge_metrics, rmse, solver_metrics, write_summary
+from wave_metrics import FULL, QUICK, diagnostics, gauge_metrics, residual_history, rmse, solver_metrics, write_summary
 
 CASE = QUICK if "--quick" in sys.argv else FULL
 RUN = ROOT if CASE == QUICK else ROOT / "full"
-OUT = RUN / "output"
+CORRECTED = "--corrected-pressure" in sys.argv
+OUT = RUN / ("output_corrected" if CORRECTED else "output")
 REF = RUN / "reference"
 HDF = OUT / "WaveGeneration2D.vtkhdf"
 BLUE = [0.02, 0.43, 0.78]
@@ -116,6 +117,40 @@ def diagnostic_layout(metrics, files, sph, dual, difference):
     return layout
 
 
+def pressure_layout(metrics, corrected, dual):
+    baseline = RUN / "output" / HDF.name
+    if not CORRECTED or not baseline.exists():
+        return None
+    layout = CreateLayout(name="Pressure comparison")
+    layout.SplitVertical(0, 1 / 3)
+    layout.SplitVertical(2, 0.5)
+    gauge, speed, pressure = [CreateView("XYChartView") for _ in range(3)]
+    for slot, view in zip((1, 5, 6), (gauge, speed, pressure)):
+        layout.AssignView(slot, view)
+    layout.SetSize(1800, 1120)
+    format_chart(gauge, "Surface elevation at x = 0 m    /    final two periods", "Elevation (m)")
+    gauge.BottomAxisRangeMinimum = CASE.end - 2 * CASE.period
+    format_chart(speed, "Local velocity fluctuations    /    flume interior", "RMS (m/s)")
+    format_chart(pressure, "Local pressure fluctuations    /    flume interior", "RMS (kPa)")
+    gauge.LegendLocation = "BottomLeft"
+    speed.LegendLocation = "TopRight"
+    pressure.LegendLocation = "TopRight"
+    original = trace(baseline.parent / "sph_elevation_x0.csv", "elevation_m")
+    series(gauge, "DualSPHysics 6.0", dual, ORANGE, field="Reference")
+    for key, name, color, path, rows in (
+        ("symmetric", "Symmetric", [0.42, 0.35, 0.63], baseline, original),
+        ("corrected", "Corrected", BLUE, HDF, corrected),
+    ):
+        times, v, p = residual_history(CASE, path)
+        series(gauge, name, rows, color)
+        series(speed, name, zip(times, v), color, field="VelocityResidual")
+        series(pressure, name, zip(times, p), color, field="PressureResidual")
+        window = times >= metrics["theory_window_start_s"] - 0.001
+        metrics[key + "_velocity_residual_m_s"] = rmse(v[window], 0)
+        metrics[key + "_pressure_residual_kpa"] = rmse(p[window], 0)
+    return layout
+
+
 def particle_files(kind):
     files = [REF / "particles" / f"Part{kind}_{i:04d}.vtk" for i in range(CASE.frames)]
     for file in files:
@@ -194,7 +229,7 @@ def panel(view, fluid, walls, velocity, title, detail, footer, accent):
 def main():
     metrics = solver_metrics(CASE, OUT, REF)
     files = particle_files("Fluid")
-    layout = CreateLayout(name="Regular waves")
+    layout = CreateLayout(name="Corrected pressure" if CORRECTED else "Regular waves")
     layout.SplitVertical(0, 0.30)
     layout.SplitVertical(2, 3 / 7)
     top, bottom, plot = CreateView("RenderView"), CreateView("RenderView"), CreateView("XYChartView")
@@ -210,11 +245,13 @@ def main():
     dual_walls = dual_particles("Bound", particle_files("Bound"))
     sph, dual, difference = chart(plot, metrics)
     extra = diagnostic_layout(metrics, files, sph, dual, difference)
+    comparison = pressure_layout(metrics, sph, dual)
     delta = metrics["dual_minus_sph_s"]
     faster = "SPHExampleGPU" if delta > 0 else "DualSPHysics"
     window = f"Stokes II RMSE   /   last {CASE.window} periods"
+    label = "SPHExampleGPU (corrected)" if CORRECTED else "SPHExampleGPU"
     panel(top, fluid, walls, "Velocity",
-          f"SPHExampleGPU    /    {metrics['sph_runtime_s']:,.2f} s    /    {metrics['sph_final_live_bytes']/2**20:.2f} MiB live",
+          f"{label}    /    {metrics['sph_runtime_s']:,.2f} s    /    {metrics['sph_final_live_bytes']/2**20:.2f} MiB live",
           f"{window}    {metrics['sph_stokes_rmse_m']:.3f} m",
           f"{CASE.particles:,} particles    /    dp = {CASE.dp:.6f} m    /    {CASE.end:g} s simulated", BLUE)
     panel(bottom, dual_fluid, dual_walls, "Vel",
@@ -236,6 +273,8 @@ def main():
     SaveState(str(OUT / "WaveGenerationComparison.pvsm"))
     SaveScreenshot(str(OUT / "WaveGenerationComparison.png"), layout, ImageResolution=[1800, 1120])
     SaveScreenshot(str(OUT / "WaveDiagnostics.png"), extra, ImageResolution=[1800, 1120])
+    if comparison is not None:
+        SaveScreenshot(str(OUT / "PressureComparison.png"), comparison, ImageResolution=[1800, 1120])
 
 
 if __name__ == "__main__":

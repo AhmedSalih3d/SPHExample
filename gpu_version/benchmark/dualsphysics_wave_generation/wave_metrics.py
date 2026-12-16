@@ -136,6 +136,47 @@ def field_sample(case, points, velocity, pressure, density, vertical):
     return float(probe) / 1000, float(energy) / 1e6
 
 
+def local_residual(points, velocity, pressure):
+    """Particle RMS after removing an affine flow and pressure in each 2 m square."""
+    x, z = points[:, 0], points[:, 1]
+    keep = (x >= -140) & (x < 0) & (z >= -35) & (z < -5)
+    x, z = x[keep].astype(float) + 140, z[keep].astype(float) + 35
+    cells = (x // 2 * 15 + z // 2).astype(int)
+    basis = np.array([np.ones_like(x), x % 2 - 1, z % 2 - 1])
+    values = np.column_stack((velocity[keep, :2], pressure[keep] / 1000)).astype(float)
+
+    def sums(v):
+        return np.bincount(cells, v, minlength=70 * 15)
+
+    # Solve one three-parameter fit per cell for each of u, w and p.
+    gram = np.array([[sums(a*b) for b in basis] for a in basis]).transpose(2, 0, 1)
+    rhs = np.array([[sums(a*b) for b in values.T] for a in basis]).transpose(2, 0, 1)
+    fit = np.linalg.solve(gram, rhs)
+    residual = values - np.einsum("ij,jik->jk", basis, fit[cells])
+    mse = np.mean(residual**2, axis=0)
+    return np.sqrt(mse[0] + mse[1]), np.sqrt(mse[2])
+
+
+def residual_history(case, path):
+    with h5py.File(path, "r") as f:
+        root = f["VTKHDF/Particles"]
+        offsets = root["Steps/PointOffsets"][:].ravel()
+        counts = root["NumberOfPoints"][:].ravel()
+        times = root["Steps/Values"][:].ravel()
+        if (len(times) != case.frames or not np.all(counts == case.particles)
+                or not np.allclose(times, np.arange(case.frames) * case.dt, atol=0.001, rtol=0)):
+            raise ValueError(f"Incompatible output in {path}")
+        fields = root["PointData"]
+        rows = []
+        for i in range(0, case.frames, 5):
+            sl = slice(int(offsets[i]), int(offsets[i]) + case.particles)
+            fluid = fields["Type"][sl] == 1
+            v, p = local_residual(root["Points"][sl][fluid], fields["Velocity"][sl][fluid],
+                                  fields["Pressure"][sl][fluid])
+            rows.append((times[i], v, p))
+        return np.array(rows).T
+
+
 def diagnostics(case, path, files):
     # Process one frame at a time. VTKHDF uses XY, PartVTK uses XZ.
     reader = vtkPolyDataReader()

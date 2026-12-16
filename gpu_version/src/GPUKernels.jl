@@ -77,7 +77,8 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_pred
     cleaning_rk4_stage!, cleaning_rk4_final!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface,
+    corrected_pressure_enabled
 
 export launch_interactions!, launch_symmetric_interactions!, launch_renormalized_density_gradient!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_rk4_stage!, launch_rk4_final!,
@@ -200,11 +201,12 @@ end
 # (Marrone et al. 2010; Sun et al. 2019, Eq. 20–21).
 #---------------------------------------------------------------
 
-struct _FreeSurfaceShiftAcc{D, T, M}
+struct _FreeSurfaceShiftAcc{D, T, M, P}
     grad::SVector{D, T}
     grad_plain::SVector{D, T}
     wall_dir::SVector{D, T}
     B::SVector{M, T}
+    pressure_diff::P
 end
 
 @inline _zero_sym_tensor(::Val{2}, ::Type{T}) where {T} = SVector{3, T}(zero(T), zero(T), zero(T))
@@ -213,7 +215,7 @@ end
 @inline function _init_shift_acc(::Val{D}, ::Type{T}, ::Val{FlagShift}, ::Val{TIC} = Val(false)) where {D, T, FlagShift, TIC}
     if (is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)) || TIC
         z = zero(SVector{D, T})
-        return _FreeSurfaceShiftAcc(z, z, z, _zero_sym_tensor(Val(D), T))
+        return _FreeSurfaceShiftAcc(z, z, z, _zero_sym_tensor(Val(D), T), corrected_pressure_enabled(Val(FlagShift)) ? z : nothing)
     end
     return zero(SVector{D, T})
 end
@@ -263,11 +265,12 @@ end
 
 @inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false) where {D, T, M}
     g_vol = vol * g
-    return _FreeSurfaceShiftAcc{D, T, M}(
+    return _FreeSurfaceShiftAcc(
         acc.grad + weight * g_vol,
         acc.grad_plain + g_vol,
         wall_j ? (acc.wall_dir + g_vol) : acc.wall_dir,
         _accum_sym_tensor(acc.B, x, g, vol),
+        acc.pressure_diff,
     )
 end
 
@@ -276,21 +279,52 @@ end
 
 @inline function _accum_shift_grad_radial(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, radial_factor::T, vol::T, weight::T, wall_j::Bool = false) where {D, T, M}
     g_vol = (vol * radial_factor) * x
-    return _FreeSurfaceShiftAcc{D, T, M}(
+    return _FreeSurfaceShiftAcc(
         acc.grad + weight * g_vol,
         acc.grad_plain + g_vol,
         wall_j ? (acc.wall_dir + g_vol) : acc.wall_dir,
         _accum_sym_tensor_radial(acc.B, x, g_vol),
+        acc.pressure_diff,
     )
 end
 
 @inline function lanes_sum(acc::_FreeSurfaceShiftAcc{D, T, M}, ::Val{K}) where {D, T, M, K}
-    return _FreeSurfaceShiftAcc{D, T, M}(
+    return _FreeSurfaceShiftAcc(
         lanes_sum(acc.grad, Val(K)),
         lanes_sum(acc.grad_plain, Val(K)),
         lanes_sum(acc.wall_dir, Val(K)),
         lanes_sum(acc.B, Val(K)),
+        acc.pressure_diff === nothing ? nothing : lanes_sum(acc.pressure_diff, Val(K)),
     )
+end
+
+# Accumulate pressure separately so the inverse moment matrix never rotates
+# viscosity, ALE transport, cleaning or other contributions to acceleration.
+@inline function _pressure_pair(acc, mode, fluid, pi, pj, volume, grad)
+    if corrected_pressure_enabled(mode) && acc isa _FreeSurfaceShiftAcc && fluid
+        diff = acc.pressure_diff + ((pj - pi) * volume) * grad
+        return _FreeSurfaceShiftAcc(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, diff), zero(pi)
+    end
+    return acc, pi + pj
+end
+
+@inline function _finish_pressure(a, acc, fluid, p, inv_rho, mode, ::Val{TIC}) where {TIC}
+    if fluid && (corrected_pressure_enabled(mode) || TIC)
+        λ = _sym_min_eigenvalue(acc.B)
+        if corrected_pressure_enabled(mode)
+            # A wall can complete the moment matrix even when fluid support is
+            # one-sided. Keep the pressure reaction there pairwise symmetric.
+            if λ >= oftype(p, 0.90) && dot(acc.wall_dir, acc.wall_dir) <= oftype(p, 1e-20)
+                return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
+            end
+            # Recover the symmetric sum using (pj - pi) + 2pi = pj + pi.
+            a -= inv_rho * (acc.pressure_diff + (2 * p) * acc.grad_plain)
+        end
+        if TIC && p < zero(p) && λ >= oftype(p, 0.75)
+            a += (2 * p * inv_rho) * acc.grad_plain
+        end
+    end
+    return a
 end
 
 @inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
@@ -843,7 +877,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0 && typeᵢ == Fluid) ?
             inv(Wᵢⱼ(SimKernel, dx * h⁻¹)) : zero(T)
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-        if TIC
+        if TIC || corrected_pressure_enabled(Val(FlagShift))
             tic_type = typeᵢ
             tic_P = Pᵢ
             tic_inv_rho = ρᵢ⁻¹
@@ -1130,7 +1164,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             Pⱼ = (vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing && viscous_dt === nothing) ? Pⱼ_packed :
                                 (viscous_dt === nothing ? interaction_pressure(Pressure,j,ρⱼ,ParticleType[j],c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
                                 dual_pressure(ρⱼ,SimConstants,Val(FastMath),ρ₀⁻¹))
-                            Pfac = viscous_dt === nothing ? (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹) : (Pᵢ + Pⱼ) / (ρᵢ * ρⱼ)
+                            ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
+                            Pfac = viscous_dt === nothing ? pressure_sum * (ρᵢ⁻¹ * ρⱼ⁻¹) : pressure_sum / (ρᵢ * ρⱼ)
                             f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
                                 tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
                             if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike && viscous_dt === nothing
@@ -1223,10 +1258,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        if TIC && tic_type == Fluid && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
-            # Exact Sun et al. (2018) Eq. 14 correction: -∑ mⱼ(Pⱼ-Pᵢ)/(ρᵢρⱼ)∇W = -∑ mⱼ(Pᵢ+Pⱼ)/(ρᵢρⱼ)∇W + (2Pᵢ/ρᵢ)∑ Vⱼ∇W.
-            acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
-        end
+        acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
         if density_budget !== nothing
             density_budget.continuity[i] = continuity_budget
             density_budget.diffusion[i] = diffusion_budget
@@ -1492,7 +1524,8 @@ preserving reference pair orientation after sorting periodic sources.
     neg_p_scale = -(mass_eff * ρᵢ⁻¹)
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
-    neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
+    ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), true, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
+    neg_p_term = pressure_sum * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
         if defer_grad
             acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
@@ -1715,7 +1748,8 @@ end
         neg_p_scale = -(mass_j * ρᵢ⁻¹)
         f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
-        neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_j * f_ab
+        ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
+        neg_p_term = pressure_sum * (neg_p_scale * ρⱼ⁻¹) - mass_j * f_ab
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
             if defer_grad
                 acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
@@ -1824,7 +1858,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-            if TIC
+            if TIC || corrected_pressure_enabled(Val(FlagShift))
                 tic_active = true
                 tic_P = Pᵢ
                 tic_inv_rho = ρᵢ⁻¹
@@ -2220,9 +2254,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        if TIC && tic_active && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
-            acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
-        end
+        acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
         out_i = InplaceTargets ? source_i : i
         type_out = FrozenParticles ? ParticleType[source_i] : Fluid
         if cleaning !== nothing
@@ -2779,7 +2811,7 @@ function unified_partitioned_interaction_kernel!(
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
-            if TIC
+            if TIC || corrected_pressure_enabled(Val(FlagShift))
                 tic_active = true
                 tic_P = Pᵢ
                 tic_inv_rho = ρᵢ⁻¹
@@ -3136,9 +3168,7 @@ function unified_partitioned_interaction_kernel!(
         corr_d2 = zero(T)
         corr_ov = zero(T)
         @inbounds if valid & (lane == Int32(0))
-            if TIC && tic_active && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
-                acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
-            end
+            acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
             type_out = FrozenParticles ? ParticleType[i] : Fluid
             if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion

@@ -7,10 +7,23 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave_metrics import FULL, QUICK, WaveCase, field_sample, gauge_metrics
+from wave_metrics import FULL, QUICK, WaveCase, field_sample, gauge_metrics, local_residual
 
 
 class WaveMetricsTests(unittest.TestCase):
+    def test_local_residual_removes_affine_fields(self):
+        x, z = np.meshgrid(np.arange(-139.5, 0), np.arange(-34.5, -5))
+        x, z = x.ravel(), z.ravel()
+        points = np.column_stack((x, z))
+        velocity = np.column_stack((2*x - z, 3*z + 1))
+        pressure = 1000 * (x + 2*z)
+        np.testing.assert_allclose(local_residual(points, velocity, pressure), (0, 0), atol=1e-10)
+        # A checkerboard is orthogonal to the constant and both slopes in every square.
+        alternating = (-1.)**(x + z)
+        velocity[:, 0] += 0.125 * alternating
+        pressure += 250 * alternating
+        np.testing.assert_allclose(local_residual(points, velocity, pressure), (0.125, 0.25))
+
     def test_windows_and_time_alignment(self):
         for case, start in ((FULL, 114.0), (QUICK, 45.6)):
             times = np.arange(case.frames) * case.dt

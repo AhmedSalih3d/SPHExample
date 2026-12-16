@@ -21,6 +21,20 @@ The default copies the installed XML unchanged. The quick case changes the reque
 - Rebuild only the visualization with `pvpython --disable-registry gpu_version/benchmark/dualsphysics_wave_generation/paraview_wave_generation.py`. Append `--quick` for the short case.
 - Run the diagnostic checks with `pvpython --disable-registry gpu_version/benchmark/dualsphysics_wave_generation/test_wave_metrics.py`.
 
+## Comparing pressure gradients
+
+After running the default case, keep its outputs and run the corrected variant.
+
+```powershell
+julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/WaveGeneration.jl --corrected-pressure --reuse-reference
+```
+
+The corrected variant writes to `full/output_corrected/` (or `output_corrected/` with `--quick`). Pass the same `--corrected-pressure` flag when rebuilding the visualization with pvpython. Budget another 8 GB for the full case. The symmetric solver remains the default.
+
+With both Julia outputs available, the **Pressure comparison** tab and `PressureComparison.png` show the final two periods of gauge elevation and the history of local velocity and pressure fluctuations. Every fifth output frame, a separate affine fit removes the local mean and linear trend in each 2 m square over −140 ≤ x < 0 m and −35 ≤ z < −5 m. The plots show particle RMS residuals in this interior region. They include unresolved wave curvature and exclude the walls and free surface. The CSV summarizes residuals over the same final periods used for the Stokes comparison.
+
+The correction uses the inverse shifting moment matrix only for well-supported interior particles. Fluid particles next to walls and near the surface retain symmetric pressure. This reduces the risk of wall penetration, but the interior force does not conserve momentum pairwise. Check force balance separately before using it for load predictions.
+
 ## Reading the comparison
 
 Open `WaveGenerationComparison.pvsm` in the selected output folder. The state references local files by absolute path. Its two tabs also have PNG previews, `WaveGenerationComparison.png` and `WaveDiagnostics.png`. The output includes `comparison.csv` with timings, steps, GPU models, byte counts and errors, plus the plotted time series.
@@ -51,3 +65,22 @@ One sequential pair on GPU 0 with Julia 1.12.7, CUDA.jl 6.4.2 and DualSPHysics 6
 | Elevation RMSE against Stokes II, 114–190 s | 0.248 m | 0.118 m |
 
 Julia used 1,534.11 s less time. Across all 190 s, the two solvers differed by 0.1185 m RMS in elevation, 0.917 kPa RMS in probe pressure and 0.0647 MJ/m RMS in kinetic energy per unit width. The largest absolute elevation difference reached 0.334 m. The smaller Julia crests and increasing difference late in the run warrant further investigation before treating the solutions as equivalent.
+
+### Corrected-pressure trial on the same full case
+
+The experimental mode completed all 1,001 frames. All fluid positions, velocities and densities were finite. No saved frame showed fluid crossing the piston, bottom or right wall.
+
+| Metric | Symmetric | Corrected |
+| --- | ---: | ---: |
+| Interior velocity residual at 3.8 s (m/s) | 0.11191 | 0.00063 |
+| Interior velocity RMS residual, final ten periods (m/s) | 0.06033 | 0.05528 |
+| Interior pressure RMS residual, final ten periods (kPa) | 0.682 | 0.237 |
+| Elevation RMSE against Stokes II, final ten periods (m) | 0.248 | 0.268 |
+| Elevation RMSE against DualSPHysics, full run (m) | 0.1185 | 0.1380 |
+| Pressure probe RMSE against DualSPHysics (kPa) | 0.917 | 1.921 |
+| Kinetic energy RMSE against DualSPHysics (MJ/m) | 0.0647 | 0.2488 |
+| Largest fluid speed in saved frames (m/s) | 2.28 | 4.23 |
+| Logged runtime (s) | 301.75 | 317.60 |
+| Steps / cell-list rebuilds | 680,101 / 885 | 685,421 / 1,356 |
+
+The corrected interior pressure is smoother, but velocity fluctuations grow near the floor and the wave crests overshoot. Keep the symmetric setting for reference calculations. The two full timings include different startup costs and adaptive trajectories. In four warmed alternating pairs of the first 3.8 s on a second RTX 5080, both modes took about 5.2 s. The symmetric and corrected runs took 13,605 and 13,606 steps, seven and nine rebuilds, and 443 and 444 state readbacks respectively. Each mode reproduced its own final positions, velocities and densities across all four repeats. These timings do not establish an isolated kernel speed difference.

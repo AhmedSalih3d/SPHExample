@@ -97,6 +97,33 @@ velocity and does not guarantee impermeability.
 and retains its mirrored tangential wall velocity for viscosity. Both
 impedance variants use ghost points and normals.
 
+## Experimental corrected pressure gradient
+
+The symmetric pressure force remains the default. To try a corrected gradient,
+use this shifting type in `SimulationMetaData` for uniform-resolution WCSPH.
+
+```julia
+shift = typeof(ConsistentShifting(corrected_pressure = true))
+meta = SimulationMetaData{2, Float32, shift, NoKernelOutput, FreeSlipMDBC, StoreLog}(
+    SimulationName = "Waves", SaveLocation = "output",
+    TimeSteppingMode = SymplecticTimeStepping())
+```
+
+For interior fluid targets whose shifting moment matrix satisfies `λ_min(Bᵢ) ≥ 0.90`
+and whose wall gradient has squared norm at most `1e-20`, the pressure acceleration is
+`-Bᵢ⁻¹ ∑ⱼ Vⱼ (Pⱼ - Pᵢ) ∇ᵢWᵢⱼ / ρᵢ`. The fluid gather accumulates this difference
+separately so constant pressure contributes zero and the solve affects only
+pressure. It reuses the existing matrix and neighbor pass. Free-surface
+detection must stay enabled. Weakly supported and wall-adjacent fluid targets
+recover the symmetric sum from the difference and the volume-weighted gradient sum.
+Wall targets keep the original force. When tensile instability control is
+enabled, it still applies to eligible negative-pressure fallback targets.
+
+The corrected operator is not pairwise conservative. Check net force and
+momentum drift before using it for load or long-duration predictions.
+See the [wave benchmark](benchmark/dualsphysics_wave_generation/README.md)
+and [2D and 3D GPU tests](test/corrected_pressure.jl).
+
 ## Optional experimental velocity-divergence cleaning
 
 The GPU solver implements the hyperbolic/parabolic velocity-divergence method

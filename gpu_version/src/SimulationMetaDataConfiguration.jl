@@ -37,7 +37,7 @@ end
 @inline is_planar_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: PlanarShifting
 
 """
-    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0, repulsion=0.2, free_surface=true)
+    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0, repulsion=0.2, free_surface=true, corrected_pressure=false)
 
 Consistent Arbitrary Lagrangian-Eulerian (ALE) particle shifting following
 Sun et al. (2019, δ⁺-SPH Eq. 14–21). Fluid particles move with `u + δu` in both
@@ -60,28 +60,39 @@ in enclosed or low-pressure flows, or with free-surface flows such as dam breaks
 and waves.
 Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`,
 `repulsion = 0.2`, `free_surface = true`), or
-`typeof(ConsistentShifting(fraction; strength, repulsion, free_surface))` to customize.
-"""
-struct ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface} <: ShiftingMode end
+`typeof(ConsistentShifting(fraction; strength, repulsion, free_surface, corrected_pressure))` to customize.
 
-function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2, free_surface::Bool = true)
+Experimental `corrected_pressure=true` uses the inverse shifting moment matrix
+on pressure differences for well-supported interior fluid targets (λ_min ≥ 0.90)
+away from walls. Wall-adjacent targets retain the symmetric reaction.
+This preserves constant pressures but sacrifices pairwise momentum conservation.
+It requires free-surface detection. Other targets retain symmetric pressure.
+"""
+struct ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface, CorrectedPressure} <: ShiftingMode end
+
+ConsistentShifting{F,S,R,FS}() where {F,S,R,FS} = ConsistentShifting{F,S,R,FS,false}()
+
+function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2, free_surface::Bool = true, corrected_pressure::Bool = false)
+    corrected_pressure && !free_surface && throw(ArgumentError("Corrected pressure requires free_surface=true"))
     limit = Float64(fraction)
     coeff = Float64(strength)
     rep   = Float64(repulsion)
     limit >= 0 || throw(ArgumentError("ConsistentShifting velocity fraction must be nonnegative"))
     coeff >= 0 || throw(ArgumentError("ConsistentShifting strength must be nonnegative"))
     rep   >= 0 || throw(ArgumentError("ConsistentShifting repulsion must be nonnegative"))
-    return ConsistentShifting{limit, coeff, rep, free_surface}()
+    return ConsistentShifting{limit, coeff, rep, free_surface, corrected_pressure}()
 end
 
 @inline shifting_fraction(::Type{ConsistentShifting}) = 0.5
-@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Fraction
+@inline shifting_fraction(::Type{<:ConsistentShifting{F}}) where {F} = F
 @inline shifting_strength(::Type{ConsistentShifting}) = 2.0
-@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Strength
+@inline shifting_strength(::Type{<:ConsistentShifting{F,S}}) where {F,S} = S
 @inline shifting_repulsion(::Type{ConsistentShifting}) = 0.2
-@inline shifting_repulsion(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Repulsion
+@inline shifting_repulsion(::Type{<:ConsistentShifting{F,S,R}}) where {F,S,R} = R
 @inline shifting_free_surface(::Type{ConsistentShifting}) = true
-@inline shifting_free_surface(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = FreeSurface
+@inline shifting_free_surface(::Type{<:ConsistentShifting{F,S,R,FS}}) where {F,S,R,FS} = FS
+@inline corrected_pressure_enabled(::Val) = false
+@inline corrected_pressure_enabled(::Val{ConsistentShifting{F,S,R,true,true}}) where {F,S,R} = true
 @inline is_consistent_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting
 @inline is_concentration_shifting(::Val{Mode}) where {Mode} = is_planar_shifting(Val(Mode)) || is_consistent_shifting(Val(Mode))
 

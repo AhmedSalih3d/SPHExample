@@ -10,7 +10,8 @@ end
 const QUICK = "--quick" in ARGS
 const RUN_DIR = QUICK ? (@__DIR__) : joinpath(@__DIR__, "full")
 const DSPH_OUT_DIR = joinpath(RUN_DIR, "reference")
-const OUTPUT_DIR = joinpath(RUN_DIR, "output")
+const CORRECTED_PRESSURE = "--corrected-pressure" in ARGS
+const OUTPUT_DIR = joinpath(RUN_DIR, CORRECTED_PRESSURE ? "output_corrected" : "output")
 
 function run_dual_reference()
     root = dual_root()
