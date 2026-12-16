@@ -304,7 +304,7 @@ function main()
     )
 
     SimViscosity = ArtificialViscosity(α = alpha; boundary_factor = 1)
-    SimDensityDiffusion = FourtakasDensityDiffusion()
+    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
     SimTimeStepping = SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
 
