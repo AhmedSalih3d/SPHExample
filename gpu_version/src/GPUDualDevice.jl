@@ -1410,10 +1410,10 @@ function _make_support_arrays(::Val{D}, ::Type{T}, ::Type{TP},
     return GPUSupportArrays{D, T, TP, typeof(drhodt), typeof(pos_half), typeof(pos4_half),
         typeof(vel_half), typeof(rho_half), typeof(pc), typeof(vr_half), typeof(bdata),
         typeof(inv_rho), Nothing, Nothing, typeof(pair_signal), Nothing, Nothing,
-        typeof(sv), typeof(sv_half), typeof(dgrad)}(
+        typeof(sv), typeof(sv_half), typeof(dgrad), Nothing}(
         drhodt, vel_half, pos_half, pos4_half, rho_half,
         inv_rho, pressure, inv_rho_half, pressure_half,
-        grad_c, div_r, sv, sv_half, dgrad,
+        grad_c, div_r, sv, sv_half, dgrad, nothing,
         pc, pc_half, nothing, vr_half, bdata, pbounds,
         nothing, nothing, pair_signal, nothing, nothing,
         false, false, false)

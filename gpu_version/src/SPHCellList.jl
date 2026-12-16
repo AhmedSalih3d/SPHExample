@@ -25,7 +25,7 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, host_position_float_type, WallContactMDBC
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_ale, host_position_float_type, WallContactMDBC
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -1172,7 +1172,7 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV, SV2, DG}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV, SV2, DG, FSM}
     dρdtI::DR
     Velocityₙ⁺::VV
     Positionₙ⁺::PV
@@ -1187,6 +1187,7 @@ struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{
     ShiftVelocity::SV
     ShiftVelocityₙ⁺::SV2
     DensityGradient::DG
+    FreeSurfaceMasks::FSM
     PosCells::PC
     PosCellsₙ⁺::PC
     VelRho::Nothing
@@ -1242,7 +1243,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
+    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
     rk4::Bool; isph::Bool
     reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
@@ -1260,6 +1261,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               no_penetration::Bool = false,
                               free_slip_contact::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
+                              non_ale_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
                               rk4::Bool = false,
                               isph::Bool = false,
@@ -1286,7 +1288,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact
-    cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
+    cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting; cfg.non_ale_shifting = non_ale_shifting
     cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
     cfg.pack_vel_rho = pack_vel_rho; cfg.pack_vel_rho_p = pack_vel_rho_p; cfg.pack_position = pack_position
@@ -1305,7 +1307,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4, isph,
+    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
        reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1383,7 +1385,8 @@ end
     shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
     shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector || rk4)) ? CUDA.zeros(SVector{D, T}, n) : nothing
     density_grad = antuono_diffusion ? CUDA.zeros(SVector{D, T}, n) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half), typeof(density_grad)}(
+    fs_masks = non_ale_shifting ? (CUDA.zeros(UInt8, n), CUDA.zeros(UInt8, n)) : nothing
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half), typeof(density_grad), typeof(fs_masks)}(
         rate_buf,
         velₙ⁺,
         posₙ⁺,
@@ -1398,6 +1401,7 @@ end
         shift_vel,
         shift_vel_half,
         density_grad,
+        fs_masks,
         pc,
         pcₙ⁺,
         vr,
@@ -1447,6 +1451,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
+        non_ale_shifting = !isph && S <: ConsistentShifting && !shifting_ale(S),
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         isph,
@@ -1527,6 +1532,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
+        non_ale_shifting = !isph && S <: ConsistentShifting && !shifting_ale(S),
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         isph,
@@ -1816,6 +1822,15 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
             @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_sv, ELEMENTWISE_THREADS) gather_kernel!(
                 cl.Perm, (support.ShiftVelocity,), (support.∇Cᵢ,), n_sv)
             copyto!(support.ShiftVelocity, support.∇Cᵢ)
+        end
+    end
+    if support !== nothing && support.FreeSurfaceMasks !== nothing
+        fs_a, fs_b = support.FreeSurfaceMasks
+        n_fs = Int32(length(fs_a))
+        if n_fs > Int32(0)
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_fs, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (fs_a,), (fs_b,), n_fs)
+            copyto!(fs_a, fs_b)
         end
     end
     update_rotation_indices!(rotation, cl)
@@ -2373,6 +2388,8 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
     icfg.tensile_instability_control = get(ctx, :tensile_instability_control, Val(false))
     icfg.shift_velocity = images === nothing ? (shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity) : images.sorted.ShiftVelocity
+    icfg.free_surface_masks = (sup.FreeSurfaceMasks === nothing || images !== nothing) ? nothing :
+        (cleaning_half ? (sup.FreeSurfaceMasks[2], sup.FreeSurfaceMasks[1]) : (sup.FreeSurfaceMasks[1], sup.FreeSurfaceMasks[2]))
     if SimDensityDiffusion isa AntuonoDensityDiffusion
         sup.DensityGradient !== nothing ||
             throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))

@@ -80,6 +80,12 @@ const Corrected = typeof(ConsistentShifting(corrected_pressure = true))
         @test iszero(GK.project_free_surface_gradient(SVector{2, T}(one(T), one(T)), gp, zero(SVector{2, T}), B_mid, nothing, false))
         dv_ricci = GK.consistent_shifting_velocity(SVector{2, T}(T(0.1), zero(T)), zero(SVector{2, T}), zero(T), T(400), T(0.001), T(1.0), T(0.5), 0.5, 2.0, false)
         @test dv_ricci ≈ SVector{2, T}(T(-1.0), zero(T))
+        # In the 2h free-surface zone (`in_fs_zone = true`), non-ALE mode falls back
+        # to symmetric pressure and zeroes shifting even when λ_min >= 0.90.
+        mode_noale = Val(typeof(ConsistentShifting(corrected_pressure = true, ale = false)))
+        res_fs = GK._finish_pressure(zero(SVector{2, T}), acc_c, true, p, one(T), mode_noale, Val(false), contact, one(T), true)
+        @test res_fs ≈ -(pdiff + (2 * p) * gp)
+        @test iszero(GK._finalize_shift_grad(acc_c, mode_noale, true))
     end
 end
 

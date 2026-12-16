@@ -331,34 +331,39 @@ end
     return acc, pi + pj
 end
 
-@inline function _finish_pressure(a, acc, fluid, p, inv_rho, mode, ::Val{TIC}, boundary_data = nothing, h = one(p)) where {TIC}
+@inline _sym_trace(B::SVector{3, T}) where {T} = B[1] + B[3]
+@inline _sym_trace(B::SVector{6, T}) where {T} = B[1] + B[4] + B[6]
+
+@inline function _finish_pressure(a, acc, fluid, p, inv_rho, mode, ::Val{TIC}, boundary_data = nothing, h = one(p), in_fs_zone::Bool = false) where {TIC}
     if fluid && (corrected_pressure_enabled(mode) || TIC)
         λ = _sym_min_eigenvalue(acc.B)
         if corrected_pressure_enabled(mode)
             # Recover the symmetric sum using (pj - pi) + 2pi = pj + pi.
             symmetric = acc.pressure_diff + (2 * p) * acc.grad_plain
-            wall_gradient = acc.wall_dir
-            wall_squared = dot(wall_gradient, wall_gradient)
-            if free_slip_contact_enabled(boundary_data)
-                if acc.wall_M !== nothing
-                    # Smooth free-surface ramp and multi-wall normal tensor M_w = ∑ V_j W_ij (n_j ⊗ n_j):
-                    # grad_p = symmetric + β * ε * (M_w + ε I)^(-1) * (corrected - symmetric).
-                    # Orthogonal corners decouple into diagonal entries (no 45° cross-coupling).
-                    β = clamp((λ - oftype(p, 0.80)) / oftype(p, 0.10), zero(p), one(p))
-                    if β > zero(p)
+            if !in_fs_zone
+                wall_gradient = acc.wall_dir
+                wall_squared = dot(wall_gradient, wall_gradient)
+                if free_slip_contact_enabled(boundary_data)
+                    if acc.wall_M !== nothing
+                        # Smooth free-surface ramp and multi-wall normal tensor M_w = ∑ V_j W_ij (n_j ⊗ n_j):
+                        # grad_p = symmetric + β * ε * (M_w + ε I)^(-1) * (corrected - symmetric).
+                        # Orthogonal corners decouple into diagonal entries (no 45° cross-coupling).
+                        β = clamp((λ - oftype(p, 0.80)) / oftype(p, 0.10), zero(p), one(p))
+                        if β > zero(p)
+                            corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
+                            ε = oftype(p, 0.03)
+                            grad_p = symmetric + (β * ε) * _sym_solve_normal(_add_sym_diag(acc.wall_M, ε), corrected - symmetric)
+                            return a - inv_rho * grad_p
+                        end
+                    elseif λ >= oftype(p, 0.90)
                         corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
-                        ε = oftype(p, 0.03)
-                        grad_p = symmetric + (β * ε) * _sym_solve_normal(_add_sym_diag(acc.wall_M, ε), corrected - symmetric)
-                        return a - inv_rho * grad_p
+                        scale = wall_squared + oftype(p, 0.01) / h^2
+                        normal_reaction = wall_gradient * (dot(wall_gradient, symmetric - corrected) / scale)
+                        return a - inv_rho * (corrected + normal_reaction)
                     end
-                elseif λ >= oftype(p, 0.90)
-                    corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
-                    scale = wall_squared + oftype(p, 0.01) / h^2
-                    normal_reaction = wall_gradient * (dot(wall_gradient, symmetric - corrected) / scale)
-                    return a - inv_rho * (corrected + normal_reaction)
+                elseif λ >= oftype(p, 0.90) && wall_squared <= oftype(p, 1e-20)
+                    return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
                 end
-            elseif λ >= oftype(p, 0.90) && wall_squared <= oftype(p, 1e-20)
-                return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
             end
             a -= inv_rho * symmetric
         end
@@ -494,9 +499,12 @@ end
     return g_out
 end
 
-@inline _finalize_shift_grad(∇C::SVector, ::Val) = ∇C
-@inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}) where {FlagShift}
+@inline _finalize_shift_grad(∇C::SVector, ::Val, in_fs_zone::Bool = false) = ∇C
+@inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}, in_fs_zone::Bool = false) where {FlagShift}
     if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
+        if !shifting_ale(Val(FlagShift)) && in_fs_zone
+            return zero(acc.grad)
+        end
         return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M, shifting_ale(Val(FlagShift)))
     end
     return acc.grad
@@ -857,7 +865,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{TIC} = Val(false),
                              ShiftVelocity = nothing,
                              DensityGradient = nothing,
-                             ::Val{InplaceTargets} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC, InplaceTargets}
+                             ::Val{InplaceTargets} = Val(false),
+                             FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -892,6 +901,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     tic_type = Frozen
     tic_P = zero(T)
     tic_inv_rho = zero(T)
+    fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
+    fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
+    near_fs = false
 
     slotᵢ = valid ? boundary_slot(boundary_data, ParticleType, source_i) : Int32(0)
     @inbounds if valid && (!FrozenParticles || ParticleType[source_i] != Frozen) && boundary_enabled(boundary_data, slotᵢ)
@@ -1004,6 +1016,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                     skip_solid_pair = (NativeRigid || (boundary_data !== nothing &&
                         (typeᵢ == Floating || ParticleType[j] == Floating))) && typeᵢ != Fluid && ParticleType[j] != Fluid
                     if xᵢⱼ² <= H² && boundary_enabled(boundary_data, slotⱼ) && !skip_wall_pair && !skip_solid_pair
+                        if fs_in !== nothing && typeᵢ == Fluid && ParticleType[j] == Fluid
+                            near_fs |= (@inbounds fs_in[j]) != 0x00
+                        end
                         dᵢⱼ   = sqrt(xᵢⱼ²)
                         q     = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
                         radial_grad = viscous_dt === nothing &&
@@ -1315,6 +1330,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         if FlagShift === true
             ∇r = lanes_sum(∇r, Val(K))
         end
+        if fs_in !== nothing
+            near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
+        end
     end
 
     pred_ov = zero(T)
@@ -1323,13 +1341,19 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h)
+        out_i = InplaceTargets ? source_i : i
+        in_fs_zone = false
+        if fs_out !== nothing && tic_type == Fluid && (∇C isa _FreeSurfaceShiftAcc)
+            is_fs = _sym_trace(∇C.B) < (D == 2 ? T(1.7) : T(2.75))
+            fs_out[out_i] = UInt8(is_fs)
+            in_fs_zone = is_fs | near_fs
+        end
+        acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h, in_fs_zone)
         if density_budget !== nothing
             density_budget.continuity[i] = continuity_budget
             density_budget.diffusion[i] = diffusion_budget
             density_budget.absolute[i] = absolute_budget
         end
-        out_i = InplaceTargets ? source_i : i
         if cleaning !== nothing
             density_i = Density[source_i]
             pressure_i = EquationOfStateGamma7(density_i,c₀,ρ₀,ρ₀⁻¹,BackgroundPressure)
@@ -1343,7 +1367,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             # Gravity belongs to the particle, not to each neighbor-gather lane.
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
-        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
+        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift), in_fs_zone) : nothing
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, out_i, acc, dρdt, step, SimConstants, nothing, nothing, nothing, nothing, grad_c)
         if corrector_output !== nothing
             acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
@@ -1892,7 +1916,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ::Val{TIC} = Val(false),
                                                ShiftVelocity = nothing,
                                                DensityGradient = nothing,
-                                               ::Val{InplaceTargets} = Val(false)) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
+                                               ::Val{InplaceTargets} = Val(false),
+                                               FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1926,6 +1951,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     tic_active = false
     tic_P = zero(T)
     tic_inv_rho = zero(T)
+    fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
+    fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
+    near_fs = false
 
     source_i = i
 
@@ -2018,6 +2046,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                     xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                     xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                     if xᵢⱼ² <= H²
+                                        if fs_in !== nothing
+                                            near_fs |= (@inbounds fs_in[j]) != 0x00
+                                        end
                                         dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
                                             partitioned_fluid_fluid_pair(
                                                 dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
@@ -2090,6 +2121,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                 xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
+                                    if fs_in !== nothing
+                                        near_fs |= (@inbounds fs_in[j]) != 0x00
+                                    end
                                     dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
@@ -2329,6 +2363,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if FlagShift === true
             ∇r = lanes_sum(∇r, Val(K))
         end
+        if fs_in !== nothing
+            near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
+        end
     end
 
     pred_ov = zero(T)
@@ -2337,9 +2374,15 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h)
         out_i = InplaceTargets ? source_i : i
         type_out = FrozenParticles ? ParticleType[source_i] : Fluid
+        in_fs_zone = false
+        if fs_out !== nothing && type_out == Fluid && (∇C isa _FreeSurfaceShiftAcc)
+            is_fs = _sym_trace(∇C.B) < (D == 2 ? T(1.7) : T(2.75))
+            fs_out[out_i] = UInt8(is_fs)
+            in_fs_zone = is_fs | near_fs
+        end
+        acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h, in_fs_zone)
         if cleaning !== nothing
             density_i = Density[source_i]
             pressure_i = EquationOfStateGamma7(density_i, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
@@ -2352,7 +2395,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if IncludeGravity
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
         end
-        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
+        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift), in_fs_zone) : nothing
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, out_i, acc, dρdt, step, SimConstants, FrozenParticles ? nothing : Val(Fluid), nothing, nothing, nothing, grad_c)
         if corrector_output !== nothing
             acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
@@ -2827,7 +2870,8 @@ function unified_partitioned_interaction_kernel!(
         corrector_output = nothing,
         ::Val{TIC} = Val(false),
         ShiftVelocity = nothing,
-        DensityGradient = nothing) where {D, T, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
+        DensityGradient = nothing,
+        FreeSurfaceMasks = nothing) where {D, T, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     bid = blockIdx().x
@@ -2865,6 +2909,9 @@ function unified_partitioned_interaction_kernel!(
         tic_active = false
         tic_P = zero(T)
         tic_inv_rho = zero(T)
+        fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
+        fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
+        near_fs = false
         hoist_alpha_grad = (FlagShift === false) && !TIC && (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
             (SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}) &&
@@ -2981,6 +3028,9 @@ function unified_partitioned_interaction_kernel!(
                                 r2_1 = dot(x1, x1)
                                 r2_2 = dot(x2, x2)
                                 if j1 != i && r2_1 <= H²
+                                    if fs_in !== nothing
+                                        near_fs |= (@inbounds fs_in[j1]) != 0x00
+                                    end
                                     dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
@@ -2996,6 +3046,9 @@ function unified_partitioned_interaction_kernel!(
                                     acc_y += Δacc[2]
                                 end
                                 if j2 != i && r2_2 <= H²
+                                    if fs_in !== nothing
+                                        near_fs |= (@inbounds fs_in[j2]) != 0x00
+                                    end
                                     dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
@@ -3018,6 +3071,9 @@ function unified_partitioned_interaction_kernel!(
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
+                                    if fs_in !== nothing
+                                        near_fs |= (@inbounds fs_in[j]) != 0x00
+                                    end
                                     dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
@@ -3243,6 +3299,9 @@ function unified_partitioned_interaction_kernel!(
             if corrector_output !== nothing
                 pair_rate = lanes_max(pair_rate, Val(K))
             end
+            if fs_in !== nothing
+                near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
+            end
         end
 
         pred_ov = zero(T)
@@ -3251,8 +3310,14 @@ function unified_partitioned_interaction_kernel!(
         corr_d2 = zero(T)
         corr_ov = zero(T)
         @inbounds if valid & (lane == Int32(0))
-            acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), nothing, SimKernel.h)
             type_out = FrozenParticles ? ParticleType[i] : Fluid
+            in_fs_zone = false
+            if fs_out !== nothing && type_out == Fluid && (∇C isa _FreeSurfaceShiftAcc)
+                is_fs = _sym_trace(∇C.B) < (D == 2 ? T(1.7) : T(2.75))
+                fs_out[i] = UInt8(is_fs)
+                in_fs_zone = is_fs | near_fs
+            end
+            acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), nothing, SimKernel.h, in_fs_zone)
             if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion
             end
@@ -3267,7 +3332,7 @@ function unified_partitioned_interaction_kernel!(
             known_state = reuse_epilogue_state ? (Pairs === Position ? pᵢ_pos : nothing, vᵢ_saved, ρᵢ_saved) : nothing
             known_cell = reuse_epilogue_state ? c_saved : nothing
             known_grid = reuse_epilogue_state ? grid : nothing
-            grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
+            grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift), in_fs_zone) : nothing
             acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants,
                 FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid, grad_c)
             if corrector_output !== nothing
@@ -3772,11 +3837,12 @@ mutable struct _InteractionLaunchCfg
     wall_cell_start::Any; wall_row_mask::Any; n_fluid_dev::Any; n_fluid::Any
     wall_dispatch::Any; stationary_walls::Any; has_floating::Any
     vel_rho::Any; cell_overflow::Any; spherical_row_clip::Any; l2_policy::Any
-    tensile_instability_control::Any; shift_velocity::Any; density_gradient::Any
+    tensile_instability_control::Any; shift_velocity::Any; density_gradient::Any; free_surface_masks::Any
     function _InteractionLaunchCfg()
         cfg = new()
         cfg.wall_target_indices = nothing
         cfg.inplace_targets = Val(false)
+        cfg.free_surface_masks = nothing
         return cfg
     end
 end
@@ -3809,7 +3875,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               l2_policy = nothing,
                               tensile_instability_control::Val = Val(false),
                               shift_velocity = nothing,
-                              density_gradient = nothing)
+                              density_gradient = nothing,
+                              free_surface_masks = nothing)
     cfg = _InteractionLaunchCfg()
     cfg.dρdtI = dρdtI; cfg.Acceleration = Acceleration; cfg.Kernel = Kernel; cfg.KernelGradient = KernelGradient
     cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.Position = Position; cfg.Density = Density
@@ -3837,6 +3904,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     cfg.tensile_instability_control = tensile_instability_control
     cfg.shift_velocity = shift_velocity
     cfg.density_gradient = density_gradient
+    cfg.free_surface_masks = free_surface_masks
     return _launch_interactions_impl!(cfg)
 end
 
@@ -3851,7 +3919,7 @@ end
        pair_signal_precleared, pair_signal_trailing_zeroed, short_row_bit_walk, boundary_mode,
        wall_cell_start, wall_row_mask, n_fluid_dev, n_fluid, wall_dispatch, stationary_walls,
        has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy, tensile_instability_control,
-       shift_velocity, density_gradient) = cfg
+       shift_velocity, density_gradient, free_surface_masks) = cfg
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -4059,7 +4127,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity, density_gradient)
+                    boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity, density_gradient, free_surface_masks)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -4086,7 +4154,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, Val(false), free_surface_masks)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -4129,7 +4197,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, inplace_targets)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, inplace_targets, free_surface_masks)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -4190,7 +4258,7 @@ end
             CellStart, CellID, grid, step,
             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
             FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
-            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity, density_gradient, inplace_targets)
+            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity, density_gradient, inplace_targets, free_surface_masks)
     finally
         l2_win === nothing || reset_stream_access_policy!(s1)
     end
