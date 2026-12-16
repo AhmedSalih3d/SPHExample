@@ -193,16 +193,27 @@ def diagnostics(case, path, files):
         for i, file in enumerate(files):
             sl = slice(int(offsets[i]), int(offsets[i] + counts[i]))
             fluid = fields["Type"][sl] == 1
-            sph = field_sample(case, root["Points"][sl][fluid], fields["Velocity"][sl][fluid],
-                               fields["Pressure"][sl][fluid], fields["Density"][sl][fluid], 1)
+            points, velocity = root["Points"][sl][fluid], fields["Velocity"][sl][fluid]
+            sph = field_sample(case, points, velocity, fields["Pressure"][sl][fluid], fields["Density"][sl][fluid], 1)
+            sph_floor = floor_speed_rms(points, velocity, 1)
             reader.SetFileName(str(file))
             reader.Update()
             data = reader.GetOutput()
             arrays = data.GetPointData()
-            dual = field_sample(case, vtk_to_numpy(data.GetPoints().GetData()), vtk_to_numpy(arrays.GetArray("Vel")),
-                                vtk_to_numpy(arrays.GetArray("Press")), vtk_to_numpy(arrays.GetArray("Rhop")), 2)
-            samples.append((*sph, *dual))
+            points, velocity = vtk_to_numpy(data.GetPoints().GetData()), vtk_to_numpy(arrays.GetArray("Vel"))
+            dual = field_sample(case, points, velocity, vtk_to_numpy(arrays.GetArray("Press")),
+                                vtk_to_numpy(arrays.GetArray("Rhop")), 2)
+            samples.append((*sph, *dual, sph_floor, floor_speed_rms(points, velocity, 2)))
     return np.array(samples).T
+
+
+def floor_speed_rms(points, velocity, vertical):
+    """RMS speed in the bottom 3 m between x = -140 m and the gauge."""
+    x, z = points[:, 0], points[:, vertical]
+    strip = velocity[(x >= -140) & (x < 0) & (z >= -40) & (z < -37)]
+    if not len(strip):
+        raise ValueError("No fluid in the floor sampling region")
+    return float(np.sqrt(np.einsum("ij,ij->", strip, strip, dtype=np.float64) / len(strip)))
 
 
 def write_summary(out, metrics):

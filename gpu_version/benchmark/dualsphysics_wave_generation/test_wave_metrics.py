@@ -7,10 +7,16 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave_metrics import FULL, QUICK, WaveCase, field_sample, gauge_metrics, local_residual
+from wave_metrics import FULL, QUICK, WaveCase, field_sample, floor_speed_rms, gauge_metrics, local_residual
 
 
 class WaveMetricsTests(unittest.TestCase):
+    def test_floor_speed_uses_only_the_physical_strip(self):
+        velocity = np.array([[3., 4., 0.], [0., 0., 0.], [10., 0., 0.], [10., 0., 0.]])
+        points = np.column_stack(([-100., -50., 1., -50.], [-40., -39., -39., -37.], np.zeros(4)))
+        self.assertAlmostEqual(floor_speed_rms(points, velocity, 1), 5 / np.sqrt(2))
+        self.assertAlmostEqual(floor_speed_rms(points[:, [0, 2, 1]], velocity, 2), 5 / np.sqrt(2))
+
     def test_local_residual_removes_affine_fields(self):
         x, z = np.meshgrid(np.arange(-139.5, 0), np.arange(-34.5, -5))
         x, z = x.ravel(), z.ravel()

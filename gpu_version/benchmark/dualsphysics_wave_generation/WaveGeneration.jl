@@ -71,19 +71,15 @@ function build_wave_generation_case(;
 
     fixed_pos = SVector{2, Float64}[]
     fixed_ghosts = SVector{2, Float64}[]
-    fixed_normals = SVector{2, Float64}[]
 
     for x in xs_bot, z in zs_bot
         push!(fixed_pos, SVector(x, z))
         if x <= domain_beach
             dz = -depth - z
-            push!(fixed_normals, SVector(0.0, 1.0))
             push!(fixed_ghosts, SVector(x, z + 2.0 * dz))
         else
             dx = domain_beach - x
             dz = -depth - z
-            nrm = hypot(dx, dz)
-            push!(fixed_normals, SVector(dx / nrm, dz / nrm))
             push!(fixed_ghosts, SVector(x + 2.0 * dx, z + 2.0 * dz))
         end
     end
@@ -91,23 +87,20 @@ function build_wave_generation_case(;
     for x in xs_right, z in zs_right
         push!(fixed_pos, SVector(x, z))
         dx = domain_beach - x
-        push!(fixed_normals, SVector(-1.0, 0.0))
         push!(fixed_ghosts, SVector(x + 2.0 * dx, z))
     end
 
     piston_pos = SVector{2, Float64}[]
     piston_ghosts = SVector{2, Float64}[]
-    piston_normals = SVector{2, Float64}[]
     for x in xs_piston, z in zs_piston
         push!(piston_pos, SVector(x, z))
         dx = piston_x - x
-        push!(piston_normals, SVector(1.0, 0.0))
         push!(piston_ghosts, SVector(x + 2.0 * dx, z))
     end
 
     return (;
-        fluid_pos, fixed_pos, fixed_ghosts, fixed_normals,
-        piston_pos, piston_ghosts, piston_normals,
+        fluid_pos, fixed_pos, fixed_ghosts,
+        piston_pos, piston_ghosts,
         dp, h, c0, rho0, gamma, g, depth, wave_period, wave_height,
         regular_waves, wavelength, domain_up, domain_beach, piston_x, tank_top,
     )
@@ -204,7 +197,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
             case.fixed_pos,
             SimConstants.ρ₀;
             GhostPoints = case.fixed_ghosts,
-            GhostNormals = case.fixed_normals,
+            GhostNormals = case.fixed_ghosts .- case.fixed_pos,
         ),
         GroupMarker = 1,
         Type = Fixed,
@@ -216,7 +209,8 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
             case.piston_pos,
             SimConstants.ρ₀;
             GhostPoints = case.piston_ghosts,
-            GhostNormals = case.piston_normals,
+            # The moving-wall kernel reconstructs the ghost from this offset.
+            GhostNormals = case.piston_ghosts .- case.piston_pos,
         ),
         GroupMarker = 10,
         Type = Moving,
@@ -244,7 +238,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         FloatType,
         CORRECTED_PRESSURE ? typeof(ConsistentShifting(corrected_pressure = true)) : ConsistentShifting,
         NoKernelOutput,
-        FreeSlipMDBC,
+        CORRECTED_PRESSURE ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,
     }(
         SimulationName = "WaveGeneration2D",

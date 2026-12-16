@@ -95,15 +95,19 @@ def chart(view, metrics):
 
 def diagnostic_layout(metrics, files, sph, dual, difference):
     layout = CreateLayout(name="Wave diagnostics")
-    layout.SplitVertical(0, 1 / 3)
-    layout.SplitVertical(2, 0.5)
-    views = [CreateView("XYChartView") for _ in range(3)]
-    for slot, view in zip((1, 5, 6), views):
+    layout.SplitVertical(0, 0.5)
+    layout.SplitHorizontal(1, 0.5)
+    layout.SplitHorizontal(2, 0.5)
+    views = [CreateView("XYChartView") for _ in range(4)]
+    for slot, view in zip((3, 4, 5, 6), views):
         layout.AssignView(slot, view)
     layout.SetSize(1800, 1120)
-    pa, ea, pb, eb = diagnostics(CASE, HDF, files)
+    pa, ea, pb, eb, floor_a, floor_b = diagnostics(CASE, HDF, files)
     metrics["pressure_pair_rmse_kpa"] = rmse(pa, pb)
     metrics["energy_pair_rmse_mj_per_m"] = rmse(ea, eb)
+    start = round(metrics["theory_window_start_s"] / CASE.dt)
+    metrics["sph_floor_rms_m_s"] = rmse(floor_a[start:], 0)
+    metrics["dual_floor_rms_m_s"] = rmse(floor_b[start:], 0)
     series(views[0], "SPH minus Dual", difference, [0.34, 0.25, 0.64], field="Difference")
     format_chart(views[0], "Elevation difference    /    SPHExampleGPU minus DualSPHysics", "Difference (m)")
     views[0].ShowLegend = 0
@@ -114,6 +118,10 @@ def diagnostic_layout(metrics, files, sph, dual, difference):
         series(view, "SPHExampleGPU", zip((p[0] for p in sph), a), BLUE, field=field)
         series(view, "DualSPHysics 6.0", zip((p[0] for p in dual), b), ORANGE, field=field)
         format_chart(view, f"{title}    /    RMSE   {rmse(a, b):.3f} {unit}", f"{field} ({unit})")
+    series(views[3], "SPHExampleGPU", zip((p[0] for p in sph), floor_a), BLUE, field="FloorSpeed")
+    series(views[3], "DualSPHysics 6.0", zip((p[0] for p in dual), floor_b), ORANGE, field="FloorSpeed")
+    format_chart(views[3], "Floor-layer speed   /   bottom 3 m", "RMS speed (m/s)")
+    views[3].LegendLocation = "TopRight"
     return layout
 
 
@@ -258,6 +266,7 @@ def main():
           f"DualSPHysics 6.0    /    {metrics['dual_runtime_s']:,.2f} s    /    {metrics['dual_reported_gpu_bytes']/2**20:.2f} MiB allocated",
           f"{window}    {metrics['dual_stokes_rmse_m']:.3f} m",
           f"{faster} used {abs(delta):,.2f} s less    /    Dual-to-Julia time ratio   {metrics['dual_over_sph_runtime']:.2f}", ORANGE)
+    AddCameraLink(top, bottom, "Wave tank cameras")
     scene = GetAnimationScene()
     keeper = GetTimeKeeper()
     keeper.SuppressedTimeSources = [s for s in keeper.TimeSources if s != reader]

@@ -19,7 +19,7 @@ using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_co
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
     prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!,
-    contact_offsets, normal_contact_rate
+    contact_offsets, normal_contact_rate, free_slip_contact_enabled
 
 export PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
        launch_isph_viscous!, launch_isph_wall_velocity!, launch_adami_wall_pressure!, launch_isph_shift!,
@@ -1128,7 +1128,7 @@ function isph_viscous_kernel!(
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
     vol0 = m0 / rho0
-    c_contact = T(0.15) * c0
+    c_contact = free_slip_contact_enabled(boundary_data) ? c0 : T(0.15) * c0
     offsets = contact_offsets(boundary_data)
     bslots = (offsets !== nothing && hasproperty(boundary_data, :slots)) ? boundary_data.slots : nothing
     av = is_fluid ? grav : zero(SVector{D, T})
@@ -1174,10 +1174,10 @@ function isph_viscous_kernel!(
                     if offsets !== nothing
                         if is_fluid && !Partitioned && ptj != Int32(Fluid)
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                            av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         elseif !is_fluid && ptj == Int32(Fluid)
                             slot_i = bslots === nothing ? i : bslots[i]
-                            av -= normal_contact_rate(offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c_contact)
+                            av -= normal_contact_rate(boundary_data, offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c_contact)
                         end
                     end
                 end
@@ -1215,7 +1215,7 @@ function isph_viscous_kernel!(
                             SimKernel.h, c0, nu_i, zero(T), true)
                         if offsets !== nothing
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                            av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         end
                     end
                 end
@@ -1246,7 +1246,7 @@ function isph_viscous_kernel!(
                                 SimKernel.h, c0, nu_i, zero(T), true)
                             if offsets !== nothing
                                 slot_j = bslots === nothing ? j : bslots[j]
-                                av += normal_contact_rate(offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                                av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                             end
                         end
                     end

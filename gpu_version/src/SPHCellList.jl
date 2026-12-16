@@ -25,7 +25,7 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, host_position_float_type
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, host_position_float_type, WallContactMDBC
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -1242,7 +1242,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
+    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
     rk4::Bool; isph::Bool
     reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
@@ -1258,6 +1258,7 @@ end
 
 function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated_mdbc::Bool = false,
                               no_penetration::Bool = false,
+                              free_slip_contact::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
                               rk4::Bool = false,
@@ -1284,7 +1285,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
-    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration
+    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
     cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
@@ -1304,7 +1305,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4, isph,
+    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4, isph,
        reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1360,9 +1361,10 @@ end
     boundary_data = updated_mdbc ? (; active = CUDA.ones(Bool, boundary_count),
         velocity = CUDA.zeros(SVector{D, T}, boundary_count),
         tangent_velocity = CUDA.zeros(SVector{D, T}, boundary_count), slots = boundary_slots) : nothing
-    if no_penetration
+    if no_penetration || free_slip_contact
         updated_mdbc || throw(ArgumentError("Normal contact requires UpdatedMDBC state"))
         boundary_data = merge(boundary_data, (; contact_offsets = CUDA.zeros(SVector{D,T}, boundary_count)))
+        free_slip_contact && (boundary_data = merge(boundary_data, (; free_slip_contact = Val(true))))
     end
     inverse_density = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
     pressure = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
@@ -1441,6 +1443,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
+        free_slip_contact = B === FreeSlipMDBCNoPenetration,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -1520,6 +1523,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(n; position_type = position_float_type(meta),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
+        free_slip_contact = B === FreeSlipMDBCNoPenetration,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -4710,11 +4714,11 @@ end
         throw(ArgumentError("Pairwise timestep limiter provenance is not implemented; set GPULegacyTimestep=true for the legacy diagnostic"))
     validate_cleaning(SimDivergenceCleaning,SimMetaData,SimKernel,SimTimeStepping;
         open_boundary=SimOpenBoundaries,floating=any(g -> g.Type == Floating,SimGeometry))
-    if BMode === UpdatedMDBCNoPenetration
+    if BMode <: WallContactMDBC
         SimMetaData.VariableResolution === nothing && SimMetaData.Periodicity === nothing &&
             (SimTimeStepping isa SymplecticTimeStepping || SimTimeStepping isa ISPHTimeStepping) &&
             (SMode === NoShifting || SMode <: ConsistentShifting) ||
-            throw(ArgumentError("UpdatedMDBCNoPenetration requires uniform, nonperiodic symplectic or ISPH stepping with NoShifting or ConsistentShifting"))
+            throw(ArgumentError("$BMode requires uniform, nonperiodic symplectic or ISPH stepping with NoShifting or ConsistentShifting"))
     end
     if SimMetaData.VariableResolution !== nothing && SimTimeStepping isa DualSPHysicsSymplectic && SimTimeStepping.respect_stability_limits
         throw(ArgumentError("Current-stage timestep retries require uniform resolution; strict variable-resolution stepping is not implemented"))
@@ -4880,7 +4884,7 @@ end
 
     if BMode <: ClonedPressureBoundary
         if any(==(Floating), SimParticles.Type)
-            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC) ||
+            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC, FreeSlipMDBCNoPenetration) ||
                 throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC or FreeSlipMDBC mode"))
             SimRigidBodyDynamics === nothing && SimMetaData.Periodicity === nothing ||
                 throw(ArgumentError("Floating cloned-pressure boundaries currently require nonperiodic ordinary rigid bodies"))

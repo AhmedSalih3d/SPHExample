@@ -1189,7 +1189,7 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
                                 cap::Int, gcap::Int;
                                 pack_pos4::Bool, pack_vr::Bool, pack_vrp::Bool,
                                 use_pos_cells::Bool, use_mdbc::Bool, cloned_boundary::Bool,
-                                no_penetration::Bool, store_kernel::Bool,
+                                no_penetration::Bool, free_slip_contact::Bool, store_kernel::Bool,
                                 need_grad_c::Bool, need_div_r::Bool,
                                 cache_fields::Bool, consistent_shift::Bool,
                                 antuono::Bool, deterministic::Bool) where {D, T, TP, I, G}
@@ -1244,7 +1244,7 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
         cloned_boundary ? CUDA.ones(Bool, gcap) : nothing,
         cloned_boundary ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         cloned_boundary ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
-        (cloned_boundary && no_penetration) ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
+        (cloned_boundary && (no_penetration || free_slip_contact)) ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         CuVector{Int32}(undef, cap),
         CuVector{Int32}(undef, cap),
         CuVector{Int32}(undef, deterministic ? max(1, cld(cap, 2)) : 0),
@@ -1422,7 +1422,7 @@ end
 function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_ghosts::Int,
                            origin::SVector{D, Float64};
                            pack_pos4::Bool, pack_vr::Bool, pack_vrp::Bool,
-                           use_mdbc::Bool, cloned_boundary::Bool, no_penetration::Bool,
+                           use_mdbc::Bool, cloned_boundary::Bool, no_penetration::Bool, free_slip_contact::Bool,
                            store_kernel::Bool, need_grad_c::Bool, need_div_r::Bool,
                            cache_fields::Bool, consistent_shift::Bool, antuono::Bool,
                            deterministic::Bool) where {D, T, TP, I, G}
@@ -1487,7 +1487,11 @@ function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_gho
                   velocity = _subcu(b.bd_vel, n_ghosts),
                   tangent_velocity = _subcu(b.bd_tvel, n_ghosts),
                   slots = bslot_a)
-        no_penetration ? merge(base, (; contact_offsets = _subcu(b.bd_contact, n_ghosts))) : base
+        if no_penetration || free_slip_contact
+            base = merge(base, (; contact_offsets = _subcu(b.bd_contact, n_ghosts)))
+            free_slip_contact && (base = merge(base, (; free_slip_contact = Val(true))))
+        end
+        base
     else
         nothing
     end
@@ -2013,6 +2017,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     pack_pos4 = alloc_opts.pack_pos4, pack_vr = alloc_opts.pack_vr,
                     pack_vrp = alloc_opts.pack_vrp, use_mdbc = alloc_opts.use_mdbc,
                     cloned_boundary = alloc_opts.cloned_boundary, no_penetration = alloc_opts.no_penetration,
+                    free_slip_contact = alloc_opts.free_slip_contact,
                     store_kernel = alloc_opts.store_kernel, need_grad_c = alloc_opts.need_grad_c,
                     need_div_r = alloc_opts.need_div_r, cache_fields = alloc_opts.cache_fields,
                     consistent_shift = alloc_opts.consistent_shift, antuono = alloc_opts.antuono,
@@ -3924,6 +3929,7 @@ function SPHCellList.run_dual_gpu(;
     boundary_mode = BMode()
     cloned_boundary = BMode <: ClonedPressureBoundary
     no_penetration = BMode === UpdatedMDBCNoPenetration
+    free_slip_contact = BMode === FreeSlipMDBCNoPenetration
     SingleNeighbor = SimTimeStepping isa SingleNeighborTimeStepping
     FlagKernel = Val(KMode === StoreKernelOutput)
     FlagShift = Val((SMode <: PlanarShifting || SMode <: ConsistentShifting) ? SMode : false)
@@ -4069,7 +4075,7 @@ function SPHCellList.run_dual_gpu(;
         all(g -> g <= typemax(UInt16), SimParticles.GroupMarker) ? UInt16 : eltype(SimParticles.GroupMarker)
 
     alloc_opts = (; pack_pos4, pack_vr, pack_vrp, use_pos_cells, use_mdbc = UseMDBC,
-                    cloned_boundary, no_penetration, store_kernel = KMode === StoreKernelOutput,
+                    cloned_boundary, no_penetration, free_slip_contact, store_kernel = KMode === StoreKernelOutput,
                     need_grad_c, need_div_r, cache_fields, consistent_shift, antuono, deterministic)
 
     inter_opts = (;
@@ -4095,7 +4101,7 @@ function SPHCellList.run_dual_gpu(;
     GPType = UseMDBC ? SVector{Dimensions, PositionType} : Nothing
     GNType = UseMDBC ? SVector{Dimensions, FloatType} : Nothing
     SVType = consistent_shift ? SVector{Dimensions, FloatType} : Nothing
-    COType = no_penetration ? SVector{Dimensions, FloatType} : Nothing
+    COType = (no_penetration || free_slip_contact) ? SVector{Dimensions, FloatType} : Nothing
     RecT = DualParticleRecord{Dimensions, FloatType, PositionType, id_type, grp_type, GPType, GNType, SVType}
     BStateT = HaloBoundaryState{Dimensions, FloatType, COType}
     recs1 = RecT[]

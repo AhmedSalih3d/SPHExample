@@ -34,7 +34,32 @@ const Corrected = typeof(ConsistentShifting(corrected_pressure = true))
             # Wall neighbors can produce a full-rank matrix on a one-sided fluid stencil.
             wall = GK._FreeSurfaceShiftAcc(a.grad, a.grad_plain, base, a.B, a.pressure_diff)
             @test GK._finish_pressure(base, wall, true, p, one(T), mode, Val(false)) ≈ base + symmetric
+            contact = (; free_slip_contact = Val(true))
+            wall_result = GK._finish_pressure(base, wall, true, p, one(T), mode, Val(false), contact, one(T))
+            if scale == 1
+                # The correction at a contacted wall adds only a normal reaction.
+                @test wall_result ≈ base * (dot(base, base + symmetric) / (dot(base, base) + T(0.01)))
+            else
+                @test wall_result ≈ base + symmetric
+            end
         end
+    end
+end
+
+@testset "Free-slip normal contact" begin
+    data = (; free_slip_contact = Val(true))
+    for T in (Float32, Float64), D in (2, 3)
+        normal = SVector{D,T}(ntuple(d -> T(d == D), D))
+        tangent = SVector{D,T}(ntuple(d -> T(d == 1), D))
+        contact(offset, separation, velocity) = GK.normal_contact_rate(data, offset, separation, velocity, one(T), T(20))
+        @test iszero(contact(normal, normal, tangent))
+        @test iszero(contact(normal, T(1.8) * normal, -normal))
+        @test iszero(contact(2 * normal, normal, -normal))
+        overlap = T(0.9) * normal
+        spring = contact(normal, overlap, tangent)
+        @test spring ≈ T(2.5) * normal
+        @test contact(normal, overlap, tangent + normal) == spring
+        @test dot(contact(normal, overlap, tangent - normal), normal) > dot(spring, normal)
     end
 end
 
@@ -102,6 +127,45 @@ if CUDA.functional()
         for D in (2,3), T in (Float32, Float64), partitioned in (false,true)
             check_gather(D, T, partitioned)
         end
+    end
+
+    @testset "Free-slip contact in the GPU wall gather" begin
+        dx = 0.1f0
+        c = SimulationConstants{Float32}(2; dx, c₀ = 20, g = 0)
+        k = SPHKernelInstance{2,Float32}(WendlandC2(); h = 1.3f0 * dx)
+        offset = SVector(0f0, dx)
+        wall = SVector(0f0, -dx / 2)
+        fluid = SVector(0f0, 0.4f0 * dx)
+        velocity = SVector(0.7f0, -0.5f0)
+        geom = [
+            SPHGeometry{2,Float32}(Particles = particle_struct_array([wall], c.ρ₀;
+                GhostPoints = [wall + offset], GhostNormals = [offset]), GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2,Float32}(Particles = particle_struct_array([fluid], c.ρ₀; Velocity = [velocity]),
+                GroupMarker = 2, Type = Fluid),
+        ]
+        meta = SimulationMetaData{2,Float32,Corrected,NoKernelOutput,FreeSlipMDBCNoPenetration,NoLog}(
+            SimulationName = "FreeSlipContact", SaveLocation = tempdir(), GPUPartitionedCellList = true)
+        gpu = upload_particles(AllocateDataStructures(geom, meta), meta)
+        cl = CellListWorkspace{2,Float32}(length(gpu); reach = 1, x_reach = 1, partitioned = true)
+        sup = GPUSupportArrays{2,Float32}(gpu, meta; kernel = k, partitioned_images = false)
+        SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, k.H⁻¹; support = sup, constants = c, kernel = k)
+        fill!(sup.boundary_data.contact_offsets, offset)
+        launch_interactions!(
+            sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+            gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID,
+            SPHExampleGPU.GPUCellGrid.kernel_grid(cl), HostStep(0.001f0, 0f0),
+            ZeroDensityDiffusion(), ZeroViscosity(), k, c, Val(false), Val(Corrected);
+            lanes = Val(1), boundary_forces = Val(false), fastmath = false, pos_cells = sup.PosCells,
+            boundary_data = sup.boundary_data, boundary_mode = FreeSlipMDBCNoPenetration(),
+            wall_cell_start = SPHExampleGPU.GPUCellGrid.wall_cell_start(cl),
+            wall_row_mask = SPHExampleGPU.GPUCellGrid.wall_row_mask(cl),
+            n_fluid_dev = cl.n_fluid_dev, n_fluid = cl.n_fluid)
+        fluid_index = only(findall(==(Fluid), Array(gpu.Type)))
+        separation = fluid - wall
+        weight = (c.m₀ / c.ρ₀) * Wᵢⱼ(k, norm(separation) * k.h⁻¹)
+        expected = weight * GK.normal_contact_rate(sup.boundary_data, offset, separation, velocity, dx, c.c₀)
+        @test expected[2] > 0
+        @test Array(gpu.Acceleration)[fluid_index] ≈ expected rtol = 1f-5
     end
 end
 

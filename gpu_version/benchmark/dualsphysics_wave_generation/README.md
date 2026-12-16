@@ -33,19 +33,21 @@ The corrected variant writes to `full/output_corrected/` (or `output_corrected/`
 
 With both Julia outputs available, the **Pressure comparison** tab and `PressureComparison.png` show the final two periods of gauge elevation and the history of local velocity and pressure fluctuations. Every fifth output frame, a separate affine fit removes the local mean and linear trend in each 2 m square over −140 ≤ x < 0 m and −35 ≤ z < −5 m. The plots show particle RMS residuals in this interior region. They include unresolved wave curvature and exclude the walls and free surface. The CSV summarizes residuals over the same final periods used for the Stokes comparison.
 
-The correction uses the inverse shifting moment matrix only for well-supported interior particles. Fluid particles next to walls and near the surface retain symmetric pressure. This reduces the risk of wall penetration, but the interior force does not conserve momentum pairwise. Check force balance separately before using it for load predictions.
+The corrected case uses `FreeSlipMDBCNoPenetration`. For well-supported particles it blends the wall-normal pressure force toward the symmetric force as wall support increases. Short-range contact protects the half-spacing gap and damps approach along the wall normal. The contact adds no tangential force. Weakly supported particles use symmetric pressure. In both Julia cases, the piston ghosts reflect through the physical wall using the full displacement from each boundary particle to its ghost.
+
+The corrected pressure force does not conserve momentum pairwise. Check force balance separately before using it for load predictions.
 
 ## Reading the comparison
 
 Open `WaveGenerationComparison.pvsm` in the selected output folder. The state references local files by absolute path. Its two tabs also have PNG previews, `WaveGenerationComparison.png` and `WaveDiagnostics.png`. The output includes `comparison.csv` with timings, steps, GPU models, byte counts and errors, plus the plotted time series.
 
-**Regular waves** shows both tanks on a common speed scale. Press Play to advance both. The orange line marks the x = 0 m gauge. Both numerical curves use the fluid kernel-sum threshold 0.4 at 0.01 m vertical spacing from −6 m, with the initial level subtracted. Julia interpolates the threshold crossing. DualSPHysics uses MeasureTool.
+**Regular waves** shows both tanks with linked cameras and a common speed scale. Press Play to advance both. The orange line marks the x = 0 m gauge. Both numerical curves use the fluid kernel-sum threshold 0.4 at 0.01 m vertical spacing from −6 m, with the initial level subtracted. Julia interpolates the threshold crossing. DualSPHysics uses MeasureTool.
 
 - The solver RMSE compares the two elevations on the common 0.19 s grid over the entire run. The signed difference is Julia minus DualSPHysics.
 - Stokes II RMSE compares each solver to `Elevation_o2` at the theory timestamps every 0.38 s. The last ten periods (114–190 s) exclude startup and wave travel to the gauge. Quick mode uses the last two periods (45.6–60.8 s). Numerical values are linearly interpolated in time without adjusting phase or amplitude.
 - For laboratory measurements, place `experiment.csv` beside this README with columns `time,elevation_m` in seconds and metres, strictly increasing time, the same time origin and still-water datum. Rebuild the visualization. The green trace appears only when measurements are supplied.
 
-**Wave diagnostics** shows the signed elevation difference, pressure at x = 0 m and z = −6 m, and total fluid kinetic energy per metre of flume width. Pressure uses normalized, volume-weighted Wendland C2 interpolation of exported fluid pressures. Energy sums ½ m |v|² with particle mass per width ρ₀ dp². Pressure and energy errors pair corresponding output frames. Both use the same fluid-only calculation on each solver's particle data.
+**Wave diagnostics** shows the signed elevation difference, pressure at x = 0 m and z = −6 m, total fluid kinetic energy per metre of flume width, and RMS speed in the bottom 3 m between x = −140 m and the gauge. Pressure uses normalized, volume-weighted Wendland C2 interpolation of exported fluid pressures. Energy sums ½ m |v|² with particle mass per width ρ₀ dp². Pressure and energy errors pair corresponding output frames. All curves use fluid particles only.
 
 ## Timing and memory scope
 
@@ -66,9 +68,9 @@ One sequential pair on GPU 0 with Julia 1.12.7, CUDA.jl 6.4.2 and DualSPHysics 6
 
 Julia used 1,534.11 s less time. Across all 190 s, the two solvers differed by 0.1185 m RMS in elevation, 0.917 kPa RMS in probe pressure and 0.0647 MJ/m RMS in kinetic energy per unit width. The largest absolute elevation difference reached 0.334 m. The smaller Julia crests and increasing difference late in the run warrant further investigation before treating the solutions as equivalent.
 
-### Corrected-pressure trial on the same full case
+### Earlier corrected-pressure trial on the same full case
 
-The experimental mode completed all 1,001 frames. All fluid positions, velocities and densities were finite. No saved frame showed fluid crossing the piston, bottom or right wall.
+The earlier implementation used a symmetric wall fallback without normal contact. It completed all 1,001 frames. All fluid positions, velocities and densities were finite. No saved frame showed fluid crossing the piston, bottom or right wall.
 
 | Metric | Symmetric | Corrected |
 | --- | ---: | ---: |
@@ -84,3 +86,9 @@ The experimental mode completed all 1,001 frames. All fluid positions, velocitie
 | Steps / cell-list rebuilds | 680,101 / 885 | 685,421 / 1,356 |
 
 The corrected interior pressure is smoother, but velocity fluctuations grow near the floor and the wave crests overshoot. Keep the symmetric setting for reference calculations. The two full timings include different startup costs and adaptive trajectories. In four warmed alternating pairs of the first 3.8 s on a second RTX 5080, both modes took about 5.2 s. The symmetric and corrected runs took 13,605 and 13,606 steps, seven and nine rebuilds, and 443 and 444 state readbacks respectively. Each mode reproduced its own final positions, velocities and densities across all four repeats. These timings do not establish an isolated kernel speed difference.
+
+### Free-slip boundary result
+
+The updated corrected-pressure run completed 1,001 frames at full resolution without a recorded wall crossing. The smallest centre-to-wall gap in saved frames was 0.117 m at the piston. In the floor strip at 25.08 s, RMS speed decreased from 0.583 m/s in the earlier corrected run to 0.093 m/s. DualSPHysics measured 0.088 m/s. Over the final ten periods, floor RMS speeds were 0.117 m/s and 0.109 m/s respectively.
+
+The elevation RMSE against Stokes II decreased from 0.268 m to 0.207 m. The pressure-probe RMSE against DualSPHysics decreased from 1.921 kPa to 0.841 kPa. Localized velocity spikes persist near the piston and surface at some times. The maximum saved particle speed was 16.2 m/s.

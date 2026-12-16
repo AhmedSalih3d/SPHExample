@@ -6,7 +6,7 @@ using TimerOutputs
 
 export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShifting, ConsistentShifting,
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
-       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, ClonedPressureBoundary,
+       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, FreeSlipMDBCNoPenetration, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
        TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic, ISPHTimeStepping,
        OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
@@ -63,8 +63,10 @@ Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`,
 `typeof(ConsistentShifting(fraction; strength, repulsion, free_surface, corrected_pressure))` to customize.
 
 Experimental `corrected_pressure=true` uses the inverse shifting moment matrix
-on pressure differences for well-supported interior fluid targets (λ_min ≥ 0.90)
-away from walls. Wall-adjacent targets retain the symmetric reaction.
+on pressure differences for well-supported interior fluid targets (λ_min ≥ 0.90).
+With `FreeSlipMDBCNoPenetration`, the wall-normal pressure approaches the symmetric
+reaction as wall support increases. Other boundary modes retain the symmetric
+reaction at wall-adjacent targets.
 This preserves constant pressures but sacrifices pairwise momentum conservation.
 It requires free-surface detection. Other targets retain symmetric pressure.
 """
@@ -161,8 +163,21 @@ Fluid and floating neighbors receive equal and opposite pair forces.
 """
 struct UpdatedMDBCNoPenetration <: ClonedPressureBoundary end
 
+"""
+    FreeSlipMDBCNoPenetration
+
+Free-slip mDBC with a normal-only contact force near the reflected surface.
+A spring responds when a fluid centre comes within half a particle spacing
+of the wall. Damping acts on approaching normal velocity. With corrected
+pressure, the wall-normal pressure force transitions toward the symmetric
+force as wall support increases. Tangential motion remains free slip.
+"""
+struct FreeSlipMDBCNoPenetration <: ClonedPressureBoundary end
+
+const WallContactMDBC = Union{UpdatedMDBCNoPenetration,FreeSlipMDBCNoPenetration}
+
 @inline mirror_wall_viscosity(mode) = mode isa Union{UpdatedMDBC,UpdatedMDBCWithImpedance,UpdatedMDBCNoPenetration}
-@inline free_slip_wall_viscosity(mode) = mode isa FreeSlipMDBC
+@inline free_slip_wall_viscosity(mode) = mode isa Union{FreeSlipMDBC,FreeSlipMDBCNoPenetration}
 @inline normal_wall_impedance(mode) = mode isa Union{DBCPlusImpedance,UpdatedMDBCWithImpedance}
 
 abstract type LogMode end

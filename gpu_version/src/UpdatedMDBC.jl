@@ -47,6 +47,7 @@ end
     (slot == 0 ? zero(eltype(velocity)) : data.tangent_velocity[slot]) : velocity[i]
 
 @inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
+@inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
 
 # The physical surface is halfway between a boundary particle and its ghost.
 # Return a normal acceleration per unit neighbor volume. The caller weights
@@ -67,6 +68,26 @@ end
     inv_dx = inv(dx)
     overlap = clamp((T(0.5) - depth)*length_offset*inv_dx, zero(T), T(0.25))
     return (sound_speed*inv_dx * ramp * (inward_speed + sound_speed*overlap)) * normal
+end
+
+@inline function normal_contact_rate(data, offset::SVector{D,T}, separation, relative_velocity, dx, sound_speed) where {D,T}
+    if !free_slip_contact_enabled(data)
+        return normal_contact_rate(offset, separation, relative_velocity, dx, sound_speed)
+    end
+    offset_squared = dot(offset, offset)
+    if !(zero(T) < offset_squared < (T(1.75) * dx)^2 && dot(separation, separation) < (T(1.7) * dx)^2)
+        return zero(offset)
+    end
+    offset_length = sqrt(offset_squared)
+    normal = offset / offset_length
+    gap = dot(separation, normal) - offset_length / 2
+    # Leave the initial half-spacing gap unloaded. Ramp the approach damping
+    # before the fluid centre reaches the spring's half-spacing clearance.
+    activation = clamp((T(0.7) * dx - gap) / (T(0.3) * dx), zero(T), one(T))
+    overlap = max(T(0.5) * dx - gap, zero(T))
+    frequency = T(0.25) * sound_speed / dx
+    inward_speed = max(-dot(relative_velocity, normal), zero(T))
+    return frequency * (4 * activation * inward_speed + frequency * overlap) * normal
 end
 
 # An infinity-norm condition estimate uses only fixed-size arithmetic, including

@@ -308,17 +308,28 @@ end
     return acc, pi + pj
 end
 
-@inline function _finish_pressure(a, acc, fluid, p, inv_rho, mode, ::Val{TIC}) where {TIC}
+@inline function _finish_pressure(a, acc, fluid, p, inv_rho, mode, ::Val{TIC}, boundary_data = nothing, h = one(p)) where {TIC}
     if fluid && (corrected_pressure_enabled(mode) || TIC)
         λ = _sym_min_eigenvalue(acc.B)
         if corrected_pressure_enabled(mode)
-            # A wall can complete the moment matrix even when fluid support is
-            # one-sided. Keep the pressure reaction there pairwise symmetric.
-            if λ >= oftype(p, 0.90) && dot(acc.wall_dir, acc.wall_dir) <= oftype(p, 1e-20)
-                return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
-            end
             # Recover the symmetric sum using (pj - pi) + 2pi = pj + pi.
-            a -= inv_rho * (acc.pressure_diff + (2 * p) * acc.grad_plain)
+            symmetric = acc.pressure_diff + (2 * p) * acc.grad_plain
+            wall_gradient = acc.wall_dir
+            wall_squared = dot(wall_gradient, wall_gradient)
+            if λ >= oftype(p, 0.90)
+                if free_slip_contact_enabled(boundary_data)
+                    corrected = _sym_solve_normal(acc.B, acc.pressure_diff)
+                    # Preserve the wall-normal part of the symmetric reaction
+                    # smoothly as wall support increases. The contact force
+                    # supplies the remaining short-range normal reaction.
+                    scale = wall_squared + oftype(p, 0.01) / h^2
+                    normal_reaction = wall_gradient * (dot(wall_gradient, symmetric - corrected) / scale)
+                    return a - inv_rho * (corrected + normal_reaction)
+                elseif wall_squared <= oftype(p, 1e-20)
+                    return a - inv_rho * _sym_solve_normal(acc.B, acc.pressure_diff)
+                end
+            end
+            a -= inv_rho * symmetric
         end
         if TIC && p < zero(p) && λ >= oftype(p, 0.75)
             a += (2 * p * inv_rho) * acc.grad_plain
@@ -1114,11 +1125,11 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         if forces
                             if offsets !== nothing
                                 if typeᵢ == Fluid && slotⱼ != 0
-                                    contact = normal_contact_rate(offsets[slotⱼ], xᵢⱼ, vᵢⱼ, dx, c₀)
+                                    contact = normal_contact_rate(boundary_data, offsets[slotⱼ], xᵢⱼ, vᵢⱼ, dx, c₀)
                                     weight = FlagKernel ? kernel_value : SPHKernels.Wᵢⱼ(SimKernel, q)
                                     acc += (mass_j / ρ₀ * weight) * contact
                                 elseif typeᵢ == Floating && slotᵢ != 0 && ParticleType[j] == Fluid
-                                    contact = normal_contact_rate(offsets[slotᵢ], -xᵢⱼ, -vᵢⱼ, dx, c₀)
+                                    contact = normal_contact_rate(boundary_data, offsets[slotᵢ], -xᵢⱼ, -vᵢⱼ, dx, c₀)
                                     weight = FlagKernel ? kernel_value : SPHKernels.Wᵢⱼ(SimKernel, q)
                                     acc -= (mass_j / ρ₀ * weight) * contact
                                 end
@@ -1258,7 +1269,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
+        acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h)
         if density_budget !== nothing
             density_budget.continuity[i] = continuity_budget
             density_budget.diffusion[i] = diffusion_budget
@@ -1705,11 +1716,11 @@ end
     if forces
         if offsets !== nothing
             if typeᵢ == Fluid && slotⱼ != Int32(0)
-                contact = normal_contact_rate(@inbounds(offsets[slotⱼ]), xᵢⱼ, vᵢⱼ, dx, c₀)
+                contact = normal_contact_rate(boundary_data, @inbounds(offsets[slotⱼ]), xᵢⱼ, vᵢⱼ, dx, c₀)
                 weight = FlagKernel ? kernel_value : SPHKernels.Wᵢⱼ(SimKernel, q)
                 acc += (mass_j / ρ₀ * weight) * contact
             elseif typeᵢ == Floating && slotᵢ != Int32(0) && typeⱼ == Fluid
-                contact = normal_contact_rate(@inbounds(offsets[slotᵢ]), -xᵢⱼ, -vᵢⱼ, dx, c₀)
+                contact = normal_contact_rate(boundary_data, @inbounds(offsets[slotᵢ]), -xᵢⱼ, -vᵢⱼ, dx, c₀)
                 weight = FlagKernel ? kernel_value : SPHKernels.Wᵢⱼ(SimKernel, q)
                 acc -= (mass_j / ρ₀ * weight) * contact
             end
@@ -2254,7 +2265,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
-        acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC))
+        acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h)
         out_i = InplaceTargets ? source_i : i
         type_out = FrozenParticles ? ParticleType[source_i] : Fluid
         if cleaning !== nothing

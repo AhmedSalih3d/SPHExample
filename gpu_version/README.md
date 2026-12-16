@@ -104,7 +104,7 @@ use this shifting type in `SimulationMetaData` for uniform-resolution WCSPH.
 
 ```julia
 shift = typeof(ConsistentShifting(corrected_pressure = true))
-meta = SimulationMetaData{2, Float32, shift, NoKernelOutput, FreeSlipMDBC, StoreLog}(
+meta = SimulationMetaData{2, Float32, shift, NoKernelOutput, FreeSlipMDBCNoPenetration, StoreLog}(
     SimulationName = "Waves", SaveLocation = "output",
     TimeSteppingMode = SymplecticTimeStepping())
 ```
@@ -114,10 +114,15 @@ and whose wall gradient has squared norm at most `1e-20`, the pressure accelerat
 `-Bᵢ⁻¹ ∑ⱼ Vⱼ (Pⱼ - Pᵢ) ∇ᵢWᵢⱼ / ρᵢ`. The fluid gather accumulates this difference
 separately so constant pressure contributes zero and the solve affects only
 pressure. It reuses the existing matrix and neighbor pass. Free-surface
-detection must stay enabled. Weakly supported and wall-adjacent fluid targets
-recover the symmetric sum from the difference and the volume-weighted gradient sum.
-Wall targets keep the original force. When tensile instability control is
-enabled, it still applies to eligible negative-pressure fallback targets.
+detection must stay enabled. Weakly supported fluid targets recover the
+symmetric sum from the difference and the volume-weighted gradient sum.
+With `FreeSlipMDBCNoPenetration`, supported fluid targets blend the
+wall-normal pressure force toward the symmetric force as wall support
+increases. Normal contact adds a spring below half a particle spacing and
+damps approaching motion. Set `GhostNormals` to `GhostPoints .- Position`
+so moving walls retain the reflected offsets. Other boundary modes use the
+symmetric fallback for wall-adjacent fluid. When tensile instability control
+is enabled, it still applies to eligible negative-pressure fallback targets.
 
 The corrected operator is not pairwise conservative. Check net force and
 momentum drift before using it for load or long-duration predictions.
