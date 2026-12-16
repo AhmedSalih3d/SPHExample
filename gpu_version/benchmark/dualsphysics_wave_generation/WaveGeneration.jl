@@ -247,7 +247,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        CORRECTED_PRESSURE ? typeof(ConsistentShifting(corrected_pressure = true)) : ConsistentShifting,
+        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false)) : ConsistentShifting,
         NoKernelOutput,
         CORRECTED_PRESSURE ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,
@@ -284,6 +284,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         SimTimeStepping = SimTimeStepping,
         SimMotion = MotionSystem((motion,)),
         SimDamping = damping,
+        SimDivergenceCleaning = CORRECTED_PRESSURE ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU WaveGeneration2D finished in %.2f s\n", elapsed)

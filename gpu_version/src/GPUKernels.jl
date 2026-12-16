@@ -78,7 +78,7 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_acceleration, cleaning_der
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface,
-    corrected_pressure_enabled
+    shifting_ale, corrected_pressure_enabled
 
 export launch_interactions!, launch_symmetric_interactions!, launch_renormalized_density_gradient!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_rk4_stage!, launch_rk4_final!,
@@ -458,11 +458,11 @@ end
     )
 end
 
-@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, wall_dir::SVector{D, T}, B, wall_M = nothing) where {D, T}
+@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, wall_dir::SVector{D, T}, B, wall_M = nothing, ale::Bool = true) where {D, T}
     λmin = _sym_min_eigenvalue(B)
     g_out = if λmin >= T(0.90)
         ∇C
-    elseif λmin <= T(0.20)
+    elseif !ale || λmin <= T(0.20)
         zero(SVector{D, T})
     else
         n_raw = _sym_solve_normal(B, -∇C_plain)
@@ -497,7 +497,7 @@ end
 @inline _finalize_shift_grad(∇C::SVector, ::Val) = ∇C
 @inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}) where {FlagShift}
     if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
-        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M)
+        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M, shifting_ale(Val(FlagShift)))
     end
     return acc.grad
 end
@@ -1066,7 +1066,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 absolute_budget += abs(contribution)
                             end
                         end
-                        if ShiftVelocity !== nothing && typeᵢ == Fluid
+                        if ShiftVelocity !== nothing && shifting_ale(Val(FlagShift)) && typeᵢ == Fluid
                             δvⱼ = ParticleType[j] == Fluid ? ShiftVelocity[j] : zero(SVector{D, T})
                             # Sun et al. (2019) Eq. 14–15 consistent ALE shifting transport fluxes.
                             dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
@@ -1493,7 +1493,7 @@ preserving reference pair orientation after sorting periodic sources.
         acc += cleaning_acceleration(cleaning, psi_i, j, Fluid, volume_j, ∇ᵢWᵢⱼ)
     end
     dρdt += ρᵢ * volume_j * density_symmetric_term
-    if ShiftVelocity !== nothing && δvᵢ !== nothing
+    if ShiftVelocity !== nothing && shifting_ale(Val(FlagShift)) && δvᵢ !== nothing
         δvⱼ = @inbounds ShiftVelocity[j]
         # Sun et al. (2019) Eq. 14–15 consistent ALE shifting transport fluxes.
         dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
@@ -1713,7 +1713,7 @@ end
     if !wall_pair
         dρdt += ρᵢ * volume_j * density_symmetric_term
     end
-    if δvᵢ !== nothing && typeᵢ == Fluid
+    if δvᵢ !== nothing && shifting_ale(Val(FlagShift)) && typeᵢ == Fluid
         # Wall neighbor j has δvⱼ = 0, so Eq. 14 reduces to 2 ρᵢ (δvᵢ · ∇Wᵢⱼ) Vⱼ and Eq. 15 vanishes.
         dρdt += (T(2) * ρᵢ * dot(δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
         if cleaning !== nothing
@@ -5060,7 +5060,26 @@ include("UpdatedMDBC.jl")
 end
 
 @inline function consistent_shifting_velocity(gradient::SVector{D, T}, velocity, u_global, c₀, dt, h, dx,
-                                              fraction::Float64, strength::Float64) where {D, T}
+                                              fraction::Float64, strength::Float64, ale::Bool = true) where {D, T}
+    if !ale
+        # Ricci et al. (2024) non-ALE interior Fickian shifting:
+        # δr = -(0.005 * strength) * h^2 * ∇C (0.01 * h^2 * ∇C at default strength = 2.0),
+        # capped at min(0.1 dx, 0.01 / |∇C|) so it stays independent of u_global and
+        # prevents free-surface/density drift without ALE continuity fluxes.
+        dt_f = Float64(dt)
+        dt_f > 0.0 || return zero(SVector{D, T})
+        g_f = SVector{D, Float64}(gradient)
+        gnorm = norm(g_f)
+        gnorm == 0.0 && return zero(SVector{D, T})
+        h_f = Float64(h)
+        dr = (-(0.005 * strength) * h_f * h_f) * g_f
+        drnorm = norm(dr)
+        max_dr = min(0.1 * Float64(dx), 0.01 / gnorm)
+        if drnorm > max_dr
+            dr = dr * (max_dr / drnorm)
+        end
+        return SVector{D, T}(dr / dt_f)
+    end
     # Sun et al. (2019) Eq. 19 uses the global flow speed scale U_max (capped at
     # Ma = 0.1 * c₀ so an isolated jet/splash cannot trigger runaway shifting) so
     # shifting stays active at hyperbolic stagnation points where local velocity vanishes.
@@ -5151,7 +5170,7 @@ end
                     grad_c = known_grad_c !== nothing ? known_grad_c : ∇Cᵢ[i]
                     dst_sv[i] = consistent_shifting_velocity(
                         grad_c, vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
-                        shifting_fraction(FlagShift), shifting_strength(FlagShift))
+                        shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
                 end
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
@@ -5274,7 +5293,7 @@ end
             if is_consistent_shifting(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
                 sv_out[i] = consistent_shifting_velocity(
                     known_grad_c, v_next, step_umax(step), c₀, dt, get(out, :h, zero(T)), SimConstants.dx,
-                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift))
+                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), shifting_ale(flag_shift))
             end
             store_vec!(out.position, i, x_next)
             if canonical_dst
@@ -5474,7 +5493,7 @@ end
                 if is_consistent_shifting(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
                     sv_out[i] = consistent_shifting_velocity(
                         known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
-                        _shifting_fraction(flag_shift), _shifting_strength(flag_shift))
+                        _shifting_fraction(flag_shift), _shifting_strength(flag_shift), shifting_ale(flag_shift))
                 end
                 if canonical_dst
                     store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
@@ -5591,7 +5610,7 @@ end
             if is_consistent_shifting(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
                 sv_out[i] = consistent_shifting_velocity(
                     known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
-                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift))
+                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), shifting_ale(flag_shift))
             end
             if canonical_dst
                 store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
@@ -6099,7 +6118,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
                 ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
-                shifting_fraction(FlagShift), shifting_strength(FlagShift))
+                shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
         end
         if canonical_dst
             store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
@@ -6405,7 +6424,7 @@ function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
                     if dst_sv !== nothing
                         dst_sv[i] = consistent_shifting_velocity(
                             ∇Cᵢ[i], v_next, step_umax(step), SimConstants.c₀, dt, h, SimConstants.dx,
-                            shifting_fraction(FlagShift), shifting_strength(FlagShift))
+                            shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
                     end
                 end
 
@@ -6565,7 +6584,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
         if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
                 ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
-                shifting_fraction(FlagShift), shifting_strength(FlagShift))
+                shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
         end
         if canonical_dst
             store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)

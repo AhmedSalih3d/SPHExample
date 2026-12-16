@@ -72,6 +72,14 @@ const Corrected = typeof(ConsistentShifting(corrected_pressure = true))
         # Multi-wall shifting projection suppresses both normal components at a corner.
         g_shift = GK.project_free_surface_gradient(SVector{2, T}(one(T), -one(T)), gp, SVector{2, T}(-one(T), -one(T)), B_id, wall_M_corner)
         @test abs(g_shift[1]) < T(0.05) && abs(g_shift[2]) < T(0.05)
+        # Non-ALE mode (`ale = false`) zeroes free-surface shifting (λ_min < 0.90)
+        # and uses Ricci's interior Fickian displacement capped at min(0.1 dx, 0.01 / |∇C|).
+        @test SM.shifting_ale(Val(ConsistentShifting))
+        @test !SM.shifting_ale(Val(typeof(ConsistentShifting(corrected_pressure = true, ale = false))))
+        @test SM.corrected_pressure_enabled(Val(typeof(ConsistentShifting(corrected_pressure = true, ale = false))))
+        @test iszero(GK.project_free_surface_gradient(SVector{2, T}(one(T), one(T)), gp, zero(SVector{2, T}), B_mid, nothing, false))
+        dv_ricci = GK.consistent_shifting_velocity(SVector{2, T}(T(0.1), zero(T)), zero(SVector{2, T}), zero(T), T(400), T(0.001), T(1.0), T(0.5), 0.5, 2.0, false)
+        @test dv_ricci ≈ SVector{2, T}(T(-1.0), zero(T))
     end
 end
 
