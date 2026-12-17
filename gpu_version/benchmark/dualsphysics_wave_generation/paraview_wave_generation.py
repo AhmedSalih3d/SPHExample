@@ -16,10 +16,11 @@ from wave_metrics import (
 CASE = QUICK if "--quick" in sys.argv else FULL
 RUN = ROOT if CASE == QUICK else ROOT / "full"
 SYMMETRIC = "--symmetric-pressure" in sys.argv
-if SYMMETRIC and "--corrected-pressure" in sys.argv:
-    raise ValueError("Pass at most one of --symmetric-pressure or --corrected-pressure")
-CORRECTED = not SYMMETRIC
-OUT = RUN / ("output_symmetric" if SYMMETRIC else "output")
+CONSERVATIVE = "--conservative-pressure" in sys.argv
+if sum(bool(flag) for flag in (SYMMETRIC, CONSERVATIVE, "--corrected-pressure" in sys.argv)) > 1:
+    raise ValueError("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
+CORRECTED = not SYMMETRIC and not CONSERVATIVE
+OUT = RUN / ("output_symmetric" if SYMMETRIC else ("output_conservative" if CONSERVATIVE else "output"))
 REF = RUN / "reference"
 THEORY_ONLY = "--theory-only" in sys.argv or not (REF / "Run.out").is_file()
 HDF = OUT / "WaveGeneration2D.vtkhdf"
@@ -135,13 +136,20 @@ def diagnostic_layout(metrics, files, sph, dual, difference):
 
 
 def pressure_layout(metrics, current, dual):
-    other_dir = RUN / ("output" if SYMMETRIC else "output_symmetric")
-    other_hdf = other_dir / HDF.name
-    if not other_hdf.exists():
+    candidates = [
+        ("symmetric", "Symmetric", [0.42, 0.35, 0.63], RUN / "output_symmetric"),
+        ("corrected", "Corrected", BLUE, RUN / "output"),
+        ("conservative", "Conservative", GREEN, RUN / "output_conservative"),
+    ]
+    present = []
+    for key, name, color, folder in candidates:
+        path = folder / HDF.name
+        csv_path = folder / "sph_elevation_x0.csv"
+        if path.exists() and csv_path.exists():
+            rows = current if folder == OUT else trace(csv_path, "elevation_m")
+            present.append((key, name, color, path, rows))
+    if len(present) < 2:
         return None
-    sym_path, cor_path = (HDF, other_hdf) if SYMMETRIC else (other_hdf, HDF)
-    other_rows = trace(other_dir / "sph_elevation_x0.csv", "elevation_m")
-    sym_rows, cor_rows = (current, other_rows) if SYMMETRIC else (other_rows, current)
     layout = CreateLayout(name="Pressure comparison")
     layout.SplitVertical(0, 1 / 3)
     layout.SplitVertical(2, 0.5)
@@ -157,10 +165,7 @@ def pressure_layout(metrics, current, dual):
     speed.LegendLocation = "TopRight"
     pressure.LegendLocation = "TopRight"
     series(gauge, "DualSPHysics 6.0", dual, ORANGE, field="Reference")
-    for key, name, color, path, rows in (
-        ("symmetric", "Symmetric", [0.42, 0.35, 0.63], sym_path, sym_rows),
-        ("corrected", "Corrected", BLUE, cor_path, cor_rows),
-    ):
+    for key, name, color, path, rows in present:
         times, v, p = residual_history(CASE, path)
         series(gauge, name, rows, color)
         series(speed, name, zip(times, v), color, field="VelocityResidual")
@@ -249,7 +254,7 @@ def panel(view, fluid, walls, velocity, title, detail, footer, accent):
 def main_theory_only():
     import numpy as np
     metrics = sph_only_metrics(CASE, OUT)
-    layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else "Regular waves (theory)")
+    layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else ("Conservative pressure (theory)" if CONSERVATIVE else "Regular waves (theory)"))
     layout.SplitVertical(0, 0.42)
     top, plot = CreateView("RenderView"), CreateView("XYChartView")
     for slot, view in [(1, top), (2, plot)]:
@@ -343,13 +348,13 @@ def main_theory_only():
     )
     views[3].LegendLocation = "TopRight"
 
-    label = "SPHExampleGPU (symmetric)" if SYMMETRIC else "SPHExampleGPU"
+    label = "SPHExampleGPU (symmetric)" if SYMMETRIC else ("SPHExampleGPU (conservative)" if CONSERVATIVE else "SPHExampleGPU")
     panel(
         top, fluid, walls, "Velocity",
         f"{label}    /    {metrics['sph_runtime_s']:,.2f} s    /    {metrics['sph_final_live_bytes']/2**20:.2f} MiB live",
         f"Stokes II RMSE {m_s2['raw_rmse_m']:.3f} m   /   Fenton 5th (Q=0) {m_f5c['raw_rmse_m']:.3f} m   (last {CASE.window} periods)",
         f"{CASE.particles:,} particles    /    dp = {CASE.dp:.6f} m    /    {CASE.end:g} s simulated    /    max |v| = {max_speed:.2f} m/s",
-        BLUE,
+        GREEN if CONSERVATIVE else BLUE,
     )
     scene = GetAnimationScene()
     keeper = GetTimeKeeper()
@@ -373,7 +378,7 @@ def main():
         return
     metrics = solver_metrics(CASE, OUT, REF)
     files = particle_files("Fluid")
-    layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else "Regular waves")
+    layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else ("Conservative pressure" if CONSERVATIVE else "Regular waves"))
     layout.SplitVertical(0, 0.30)
     layout.SplitVertical(2, 3 / 7)
     top, bottom, plot = CreateView("RenderView"), CreateView("RenderView"), CreateView("XYChartView")
@@ -393,11 +398,11 @@ def main():
     delta = metrics["dual_minus_sph_s"]
     faster = "SPHExampleGPU" if delta > 0 else "DualSPHysics"
     window = f"Stokes II RMSE   /   last {CASE.window} periods"
-    label = "SPHExampleGPU (symmetric)" if SYMMETRIC else "SPHExampleGPU"
+    label = "SPHExampleGPU (symmetric)" if SYMMETRIC else ("SPHExampleGPU (conservative)" if CONSERVATIVE else "SPHExampleGPU")
     panel(top, fluid, walls, "Velocity",
           f"{label}    /    {metrics['sph_runtime_s']:,.2f} s    /    {metrics['sph_final_live_bytes']/2**20:.2f} MiB live",
           f"{window}    {metrics['sph_stokes_rmse_m']:.3f} m",
-          f"{CASE.particles:,} particles    /    dp = {CASE.dp:.6f} m    /    {CASE.end:g} s simulated", BLUE)
+          f"{CASE.particles:,} particles    /    dp = {CASE.dp:.6f} m    /    {CASE.end:g} s simulated", GREEN if CONSERVATIVE else BLUE)
     panel(bottom, dual_fluid, dual_walls, "Vel",
           f"DualSPHysics 6.0    /    {metrics['dual_runtime_s']:,.2f} s    /    {metrics['dual_reported_gpu_bytes']/2**20:.2f} MiB allocated",
           f"{window}    {metrics['dual_stokes_rmse_m']:.3f} m",

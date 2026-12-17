@@ -395,18 +395,22 @@ function _cp_solver_residual_kernel!(residual, dinv, active, lambda_a, free_surf
                         xij = SVector{D, T}(xi - Position[j])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
-                            if free_surface_mask !== nothing && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid)) && free_surface_mask[j] != UInt8(0)
+                            if !Partitioned && Int32(ParticleType[j]) != Int32(Fluid)
                                 near_fs = true
-                            end
-                            d = sqrt(r2)
-                            q = d * h⁻¹
-                            Vj = m₀ / Density[j]
-                            Asph = (Vi * Vj) * ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            e = xij / d
-                            r_acc += Asph
-                            D_acc += abs(dot(Asph, e)) * (e * e')
-                            if fs_thresh > zero(T)
-                                w_sum += Vj * Wᵢⱼ(SimKernel, q)
+                            else
+                                if free_surface_mask !== nothing && free_surface_mask[j] != UInt8(0)
+                                    near_fs = true
+                                end
+                                d = sqrt(r2)
+                                q = d * h⁻¹
+                                Vj = m₀ / Density[j]
+                                Asph = (Vi * Vj) * ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                e = xij / d
+                                r_acc += Asph
+                                D_acc += abs(dot(Asph, e)) * (e * e')
+                                if fs_thresh > zero(T)
+                                    w_sum += Vj * Wᵢⱼ(SimKernel, q)
+                                end
                             end
                         end
                     end
@@ -419,16 +423,8 @@ function _cp_solver_residual_kernel!(residual, dinv, active, lambda_a, free_surf
                         xij = SVector{D, T}(xi - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
-                            d = sqrt(r2)
-                            q = d * h⁻¹
-                            Vj = m₀ / Density[widx]
-                            Asph = (Vi * Vj) * ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            e = xij / d
-                            r_acc += Asph
-                            D_acc += abs(dot(Asph, e)) * (e * e')
-                            if fs_thresh > zero(T)
-                                w_sum += Vj * Wᵢⱼ(SimKernel, q)
-                            end
+                            near_fs = true
+                            break
                         end
                         widx += Int32(1)
                     end
