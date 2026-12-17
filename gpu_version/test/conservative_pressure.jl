@@ -11,9 +11,9 @@ using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
         m0 = 1000.0 * dx^D
         kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
         rng = Iterators.product(ntuple(_ -> -2:2, D)...)
-        pts = [SVector{D, Float64}(Tuple(idx)) * dx +
-               SVector{D, Float64}(ntuple(d -> 0.12 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
-               for idx in rng]
+        pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
+                   SVector{D, Float64}(ntuple(d -> 0.12 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
+                   for idx in rng])
         n = length(pts)
         rho = [1000.0 + 5.0 * sin(Float64(i)) for i in 1:n]
         p_const = fill(12_000.0, n)
@@ -52,6 +52,74 @@ using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
             launch_conservative_pressure_acceleration!(
                 d_acc, ws, gpu.Position, gpu.Density, d_pres, cl.CellStart, cl.grid_dev, kern, m0, cfg)
             @test Array(d_acc) ≈ a40_l[Array(cl.Perm)] rtol = 1e-10 atol = 1e-10
+        end
+    end
+end
+
+@testset "Pressurized disordered cloud: momentum conservation + P0 cancellation" begin
+    # Combined physical test where BOTH properties are essential:
+    # A finite disordered 2D/3D fluid cloud with high background pressure P0 = 50 kPa
+    # plus a physical pressure gradient G (p = P0 + G·x).
+    # - Difference SPH (p_j - p_i) cancels P0 but violates momentum conservation (|∑ m_i a_i| >> 0).
+    # - Standard symmetric SPH conserves momentum but suffers severe P0 contamination.
+    # - ConservativePressure with free_surface_threshold = 0.85 preserves exact pairwise
+    #   momentum conservation AND cancels P0 in the interior (preventing outer boundary
+    #   kernel-deficiency residuals from diffusing inward).
+    for D in (2, 3)
+        dx = 0.05
+        rho0 = 1000.0
+        m0 = rho0 * dx^D
+        kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
+        half = D == 2 ? 5 : 3
+        rng = Iterators.product(ntuple(_ -> -half:half, D)...)
+        pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
+                   SVector{D, Float64}(ntuple(d -> 0.12 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
+                   for idx in rng])
+        n = length(pts)
+        rho = [rho0 + 5.0 * sin(Float64(i)) for i in 1:n]
+        P0 = 50_000.0
+        G = SVector{D, Float64}(ntuple(d -> d == 1 ? 2000.0 : (d == D ? -9810.0 : 0.0), D))
+        p_const = fill(P0, n)
+        p_comb = [P0 + dot(G, pts[i]) for i in 1:n]
+
+        L_int = (half - 2) * dx
+        interior = findall(i -> all(abs(pts[i][d]) <= L_int for d in 1:D), 1:n)
+        a_exact = [-G / rho[i] for i in 1:n]
+
+        # Standard symmetric SPH (iter = 0): exact momentum, severe P0 contamination
+        a0_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, ConservativePressure(iterations = 0))
+        a0_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, ConservativePressure(iterations = 0))
+        @test norm(sum(m0 .* a0_g)) < 1e-10
+        err0_c = maximum(i -> norm(a0_c[i]), interior)
+        err0_g = maximum(i -> norm(a0_g[i] - a_exact[i]), interior)
+        @test err0_c > 10.0
+        @test err0_g > 10.0
+
+        # ConservativePressure with free-surface Dirichlet λ = 0: BOTH properties satisfied
+        cfg_fs = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85)
+        afs_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_fs)
+        afs_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_fs)
+        @test norm(sum(m0 .* afs_c)) < 1e-10
+        @test norm(sum(m0 .* afs_g)) < 1e-10
+        @test maximum(i -> norm(afs_c[i]), interior) < 1e-2 * err0_c
+        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 2e-2 * err0_g
+
+        if CUDA.functional()
+            geom = [SPHGeometry{D, Float64}(pts; Density = rho, GroupMarker = 1, Type = Fluid)]
+            meta = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_FS", SaveLocation = tempdir(), GPUDoublePosition = true)
+            host = AllocateDataStructures(geom, meta)
+            gpu = upload_particles(host; position_type = Float64)
+            cl = CellListWorkspace{D, Float64}(n)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kern.H⁻¹)
+            ws = ConservativePressureWorkspace{D, Float64}(n)
+            d_pres = CuArray(p_comb[Array(cl.Perm)])
+            d_acc = CUDA.zeros(SVector{D, Float64}, n)
+            launch_conservative_pressure_acceleration!(
+                d_acc, ws, gpu.Position, gpu.Density, d_pres, cl.CellStart, cl.grid_dev, kern, m0, cfg_fs)
+            acc_gpu = Array(d_acc)
+            @test acc_gpu ≈ afs_g[Array(cl.Perm)] rtol = 1e-10 atol = 1e-10
+            @test norm(sum(m0 .* acc_gpu)) < 1e-10
         end
     end
 end

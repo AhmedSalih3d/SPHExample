@@ -28,8 +28,8 @@ using CUDA
 using LinearAlgebra: dot
 using StaticArrays
 using ..SPHKernels: Wᵢⱼ, ∇Wᵢⱼ
-using ..GPUCellGrid: CellGrid, LoadedBrickGrid, load_grid, cell_size, cell_index_3d,
-                     linear_cell, row_particle_range, pair_vector, thread_index
+using ..GPUCellGrid: CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
+                     row_range, bin_scale, reach, thread_index
 
 export ConservativePressure, ConservativePressureWorkspace,
        solve_conservative_pressure_lambda!, launch_conservative_pressure_acceleration!,
@@ -87,20 +87,24 @@ function _cp_residual_kernel!(residual, diag, active, Position, Density, CellSta
     i > n && return nothing
     grid = load_grid(gridarg)
     D = length(eltype(Position))
-    (; h⁻¹, H, H²) = SimKernel
-    s = cell_size(grid, H)
+    (; h⁻¹, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, H⁻¹)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ / Density[i]
         r_acc = zero(SVector{D, T})
         d_acc = zero(T)
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
-        ci = cell_index_3d(xi, grid, s)
-        for dz in (D == 3 ? (-Int32(1):Int32(1)) : (Int32(0):Int32(0)))
-            cz = ci[3] + dz
-            for dy in -Int32(1):Int32(1)
-                cy = ci[2] + dy
-                jlo, jhi = row_particle_range(grid, CellStart, ci[1], cy, cz)
+        c = linear_cell(grid, cell_coords(xi, inv_s))
+        for dz in dz_lo:dz_hi
+            zoff = dz * ny
+            for dy in -R:R
+                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 j = jlo
                 while j <= jhi
                     if j != i
@@ -141,18 +145,22 @@ function _cp_jacobi_kernel!(lambda_out, lambda_in, residual, diag, active, Posit
     end
     grid = load_grid(gridarg)
     D = length(eltype(Position))
-    (; h⁻¹, H, H²) = SimKernel
-    s = cell_size(grid, H)
+    (; h⁻¹, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, H⁻¹)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ / Density[i]
         rhs = residual[i]
-        ci = cell_index_3d(xi, grid, s)
-        for dz in (D == 3 ? (-Int32(1):Int32(1)) : (Int32(0):Int32(0)))
-            cz = ci[3] + dz
-            for dy in -Int32(1):Int32(1)
-                cy = ci[2] + dy
-                jlo, jhi = row_particle_range(grid, CellStart, ci[1], cy, cz)
+        c = linear_cell(grid, cell_coords(xi, inv_s))
+        for dz in dz_lo:dz_hi
+            zoff = dz * ny
+            for dy in -R:R
+                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 j = jlo
                 while j <= jhi
                     if j != i
@@ -183,20 +191,24 @@ function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, Ce
     i > n && return nothing
     grid = load_grid(gridarg)
     D = length(eltype(Position))
-    (; h⁻¹, H, H²) = SimKernel
-    s = cell_size(grid, H)
+    (; h⁻¹, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, H⁻¹)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ / Density[i]
         pi = Pressure[i]
         li = lambda[i]
         f_acc = zero(SVector{D, T})
-        ci = cell_index_3d(xi, grid, s)
-        for dz in (D == 3 ? (-Int32(1):Int32(1)) : (Int32(0):Int32(0)))
-            cz = ci[3] + dz
-            for dy in -Int32(1):Int32(1)
-                cy = ci[2] + dy
-                jlo, jhi = row_particle_range(grid, CellStart, ci[1], cy, cz)
+        c = linear_cell(grid, cell_coords(xi, inv_s))
+        for dz in dz_lo:dz_hi
+            zoff = dz * ny
+            for dy in -R:R
+                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 j = jlo
                 while j <= jhi
                     if j != i
