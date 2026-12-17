@@ -1316,4 +1316,28 @@ end
     d = CB.discretize_builder_case(wave)
     @test length(d["particles"]["owner"]) == d["previewCount"]
     @test length(d["ghosts"]["owner"]) == length(d["ghosts"]["px"])
+
+    @testset "FreeSlipMDBC, Ricci ALE shifting, and DivergenceCleaning in CaseBuilder" begin
+        root = SPHExampleGPU
+        SM = root.SimulationMetaDataConfiguration
+        @test CB._resolve_boundary_mode(root, "FreeSlipMDBC") === SM.FreeSlipMDBC
+        @test CB._resolve_boundary_mode(root, "FreeSlipMDBCNoPenetration") === SM.FreeSlipMDBCNoPenetration
+        s_ricci_ale = CB._resolve_shifting_mode(root, "ConsistentShiftingRicciALE")
+        @test SM.shifting_ale(s_ricci_ale) && SM.shifting_ricci(s_ricci_ale) && SM.corrected_pressure_enabled(Val(s_ricci_ale))
+        s_ricci = CB._resolve_shifting_mode(root, "ConsistentShiftingRicci")
+        @test !SM.shifting_ale(s_ricci) && SM.shifting_ricci(s_ricci) && SM.corrected_pressure_enabled(Val(s_ricci))
+
+        wspec = deepcopy(wave)
+        wspec["boundaryMode"] = "FreeSlipMDBCNoPenetration"
+        wspec["shiftingMode"] = "ConsistentShiftingRicciALE"
+        wspec["divergenceCleaning"] = Dict{String, Any}("enabled" => true, "kappa" => 20.0, "courant" => 0.2, "gradient" => "symmetric")
+        dc = CB._build_divergence_cleaning(root, wspec)
+        @test dc isa root.GPUDivergenceCleaning.DivergenceCleaning
+        @test dc.kappa == 20.0 && dc.courant == 0.2 && dc.symmetric_gradient
+        script_w = CB.generate_case_script(wspec)
+        @test occursin("FreeSlipMDBCNoPenetration", script_w)
+        @test occursin("ale = :ricci", script_w)
+        @test occursin("DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric)", script_w)
+        @test !occursin("Expr(:error", string(Meta.parseall(script_w)))
+    end
 end

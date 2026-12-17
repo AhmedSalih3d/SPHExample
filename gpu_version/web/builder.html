@@ -732,6 +732,8 @@
                   <option value="SimpleMDBC" selected>Simple mDBC</option>
                   <option value="UpdatedMDBC">Updated mDBC</option>
                   <option value="UpdatedMDBCNoPenetration">Updated mDBC (No Penetration)</option>
+                  <option value="FreeSlipMDBC">Free-Slip mDBC</option>
+                  <option value="FreeSlipMDBCNoPenetration">Free-Slip mDBC (No Penetration)</option>
                   <option value="DBCPlus">DBCPlus</option>
                 </select>
               </label>
@@ -916,9 +918,28 @@
                 <select id="selShifting">
                   <option value="NoShifting" selected>No Shifting</option>
                   <option value="PlanarShifting">Planar Shifting</option>
-                  <option value="ConsistentShifting">Consistent Shifting</option>
+                  <option value="ConsistentShifting">Consistent Shifting (ALE)</option>
+                  <option value="ConsistentShiftingRicciALE">Consistent Shifting (Ricci ALE + Corrected P)</option>
+                  <option value="ConsistentShiftingRicci">Consistent Shifting (Ricci Non-ALE + Corrected P)</option>
                 </select>
               </label>
+              <label class="ctrl-row" title="Velocity-divergence cleaning (Fourtakas et al. 2025); symmetric gradient + FreeSlipMDBCNoPenetration + Ricci ALE is recommended for wave flumes.">
+                <span>Divergence Cleaning</span>
+                <input id="chkDivClean" type="checkbox" />
+              </label>
+              <div id="divCleanFields" class="sub-card hidden">
+                <div class="grid-2">
+                  <label class="mini-field"><span>κ</span><input id="inpDivCleanKappa" type="number" step="1" min="0.1" value="20" /></label>
+                  <label class="mini-field"><span>Courant</span><input id="inpDivCleanCourant" type="number" step="0.05" min="0.01" max="0.5" value="0.2" /></label>
+                </div>
+                <label class="ctrl-row">
+                  <span>Gradient</span>
+                  <select id="selDivCleanGrad">
+                    <option value="symmetric" selected>Symmetric (Neumann wall)</option>
+                    <option value="difference">Difference</option>
+                  </select>
+                </label>
+              </div>
               <label id="rowTimeStepping" class="ctrl-row">
                 <span>Time Stepping</span>
                 <select id="selTimeStepping">

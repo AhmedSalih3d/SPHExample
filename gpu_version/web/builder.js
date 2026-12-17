@@ -6900,6 +6900,15 @@
 
     $("selDensityDiff").value = (sp.densityDiffusion && sp.densityDiffusion.type) || "LinearDensityDiffusion";
     $("selShifting").value = sp.shiftingMode || "NoShifting";
+    const dc = sp.divergenceCleaning || {};
+    const dcEnabled = Boolean(dc.enabled);
+    if ($("chkDivClean")) {
+      $("chkDivClean").checked = dcEnabled;
+      $("divCleanFields").classList.toggle("hidden", !dcEnabled);
+      $("inpDivCleanKappa").value = dc.kappa ?? 20.0;
+      $("inpDivCleanCourant").value = dc.courant ?? 0.2;
+      $("selDivCleanGrad").value = dc.gradient || "symmetric";
+    }
     const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
     const isIsph = stepping === "ISPHTimeStepping";
     syncInlet(sp, isIsph);
@@ -7248,6 +7257,20 @@
 
     wire("selDensityDiff", (e) => { state.spec.densityDiffusion = { type: e.value }; }, false);
     wire("selShifting", (e) => { state.spec.shiftingMode = e.value; }, true);
+    const ensureDivClean = () => {
+      if (!state.spec.divergenceCleaning) {
+        state.spec.divergenceCleaning = { enabled: false, kappa: 20.0, courant: 0.2, gradient: "symmetric" };
+      }
+      return state.spec.divergenceCleaning;
+    };
+    wire("chkDivClean", (e) => {
+      const dc = ensureDivClean();
+      dc.enabled = e.checked;
+      $("divCleanFields").classList.toggle("hidden", !e.checked);
+    }, false);
+    wire("inpDivCleanKappa", (e) => { ensureDivClean().kappa = Math.max(0.1, Number(e.value) || 20.0); }, false);
+    wire("inpDivCleanCourant", (e) => { ensureDivClean().courant = Math.min(0.5, Math.max(0.01, Number(e.value) || 0.2)); }, false);
+    wire("selDivCleanGrad", (e) => { ensureDivClean().gradient = e.value; }, false);
     wire("selSolver", (e) => {
       setTimeStepping(e.value === "WCSPH" ? $("selTimeStepping").value : e.value);
     }, true);

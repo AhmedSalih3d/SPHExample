@@ -453,23 +453,58 @@ end
 function _resolve_boundary_mode(root, name::AbstractString)
     SM = root.SimulationMetaDataConfiguration
     s = strip(name)
-    s == "NoMDBC"                   && return SM.NoMDBC
-    s == "SimpleMDBC"               && return SM.SimpleMDBC
-    s == "UpdatedMDBC"              && return SM.UpdatedMDBC
-    s == "UpdatedMDBCNoPenetration" && return SM.UpdatedMDBCNoPenetration
-    s == "DBCPlus"                  && return SM.DBCPlus
-    s == "DBCPlusImpedance"         && return SM.DBCPlusImpedance
-    s == "UpdatedMDBCWithImpedance" && return SM.UpdatedMDBCWithImpedance
+    s == "NoMDBC"                    && return SM.NoMDBC
+    s == "SimpleMDBC"                && return SM.SimpleMDBC
+    s == "UpdatedMDBC"               && return SM.UpdatedMDBC
+    s == "UpdatedMDBCNoPenetration"  && return SM.UpdatedMDBCNoPenetration
+    s == "FreeSlipMDBC"              && return SM.FreeSlipMDBC
+    s == "FreeSlipMDBCNoPenetration" && return SM.FreeSlipMDBCNoPenetration
+    s == "DBCPlus"                   && return SM.DBCPlus
+    s == "DBCPlusImpedance"          && return SM.DBCPlusImpedance
+    s == "UpdatedMDBCWithImpedance"  && return SM.UpdatedMDBCWithImpedance
     throw(ArgumentError("Unsupported boundary mode '$name'"))
 end
 
 function _resolve_shifting_mode(root, name::AbstractString)
     SM = root.SimulationMetaDataConfiguration
     s = strip(name)
-    s == "NoShifting"         && return SM.NoShifting
-    s == "PlanarShifting"     && return SM.PlanarShifting
-    s == "ConsistentShifting" && return SM.ConsistentShifting
+    s == "NoShifting"                 && return SM.NoShifting
+    s == "PlanarShifting"             && return SM.PlanarShifting
+    s == "ConsistentShifting"         && return SM.ConsistentShifting
+    s == "ConsistentShiftingRicciALE" && return typeof(SM.ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci))
+    s == "ConsistentShiftingRicci"    && return typeof(SM.ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false))
     throw(ArgumentError("Unsupported shifting mode '$name'"))
+end
+
+function _shifting_mode_code(name::AbstractString)
+    s = strip(name)
+    s == "ConsistentShiftingRicciALE" && return "typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci))"
+    s == "ConsistentShiftingRicci"    && return "typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false))"
+    return s
+end
+
+function _build_divergence_cleaning(root, spec::AbstractDict)
+    dc = get(spec, "divergenceCleaning", nothing)
+    dc isa AbstractDict || return nothing
+    _get_bool(dc, "enabled", false) || return nothing
+    kappa = _get_f64(dc, "kappa", 20.0)
+    courant = _get_f64(dc, "courant", 0.2)
+    grad_str = lowercase(strip(_get_str(dc, "gradient", "symmetric")))
+    grad = grad_str == "symmetric" ? :symmetric : grad_str == "difference" ? :difference :
+        throw(ArgumentError("Unsupported divergenceCleaning gradient '$grad_str' (expected symmetric or difference)"))
+    return root.GPUDivergenceCleaning.DivergenceCleaning(; kappa = kappa, courant = courant, gradient = grad)
+end
+
+function _divergence_cleaning_code(spec::AbstractDict)
+    dc = get(spec, "divergenceCleaning", nothing)
+    dc isa AbstractDict || return nothing
+    _get_bool(dc, "enabled", false) || return nothing
+    kappa = _get_f64(dc, "kappa", 20.0)
+    courant = _get_f64(dc, "courant", 0.2)
+    grad_str = lowercase(strip(_get_str(dc, "gradient", "symmetric")))
+    grad_str in ("symmetric", "difference") ||
+        throw(ArgumentError("Unsupported divergenceCleaning gradient '$grad_str' (expected symmetric or difference)"))
+    return "DivergenceCleaning(; kappa = $(_fmt_num(kappa)), courant = $(_fmt_num(courant)), gradient = :$(grad_str))"
 end
 
 function _resolve_float_type(name::AbstractString)
@@ -2422,7 +2457,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "    SimMetaData = SimulationMetaData{")
     println(io, "        Dimensions,")
     println(io, "        FloatType,")
-    println(io, "        $(shift_str),")
+    println(io, "        $(_shifting_mode_code(shift_str)),")
     println(io, "        $(kmode_str),")
     println(io, "        boundary_mode,")
     println(io, "        StoreLog,")
@@ -2489,6 +2524,8 @@ function generate_case_script(spec::AbstractDict)::String
     joints = _builder_joints(spec, dims)
     damping = _builder_damping(spec, dims)
     damping.zones === nothing || println(io, "            SimDamping = ($(damping.code),),")
+    dc_code = _divergence_cleaning_code(spec)
+    dc_code === nothing || println(io, "            SimDivergenceCleaning = $(dc_code),")
     joints === nothing || println(io, "            SimRigidBodyDynamics = $(joints.code),")
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
@@ -3220,13 +3257,14 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
 
     joints = _builder_joints(spec, dims)
     sim_damping = _builder_damping(spec, dims).zones
+    sim_divergence_cleaning = _build_divergence_cleaning(root, spec)
     sim_rigid = joints === nothing ? nothing : joints.dynamics
     sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
 
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_damping, sim_dual_gpu, sim_open,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_damping, sim_divergence_cleaning, sim_dual_gpu, sim_open,
     )
 end
 
@@ -3499,6 +3537,7 @@ function _run_one_case(viewer, built)
             kwargs[:SimMotion] = built.sim_motion
         end
         built.sim_damping === nothing || (kwargs[:SimDamping] = built.sim_damping)
+        built.sim_divergence_cleaning === nothing || (kwargs[:SimDivergenceCleaning] = built.sim_divergence_cleaning)
         built.sim_rigid === nothing || (kwargs[:SimRigidBodyDynamics] = built.sim_rigid)
         result = CL.RunSimulation(; kwargs...)
         return result.termination_reason === :cancelled
