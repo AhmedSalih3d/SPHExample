@@ -1,6 +1,6 @@
 # DualSPHysics 01_Sloshing (SPHERIC Test 10) 3D Benchmark
 
-Recreates the DualSPHysics [Sloshing Tank benchmark](https://dualsphysics.github.io/docs/benchmarks/sloshing/) (SPHERIC Test 10, `01_Sloshing`) in `SPHExampleGPU` with a 1-to-1 physics setup (`WendlandC2`, `FourtakasDensityDiffusion`, `SymplecticTimeStepping`, `UpdatedMDBCNoPenetration`, and tank-frame `ExternalForce` from `SloshingAccData.csv`).
+Recreates the DualSPHysics [Sloshing Tank benchmark](https://dualsphysics.github.io/docs/benchmarks/sloshing/) (SPHERIC Test 10, `01_Sloshing`) in `SPHExampleGPU` with a 1-to-1 physics setup (`WendlandC2`, `FourtakasDensityDiffusion`, `SymplecticTimeStepping`, `UpdatedMDBCNoPenetration`, hydrostatic initialization, difference-form `ale = :ricci` shifting with $2h$ `FreeSurfaceMasks` and pairwise-conservative symmetric pressure, symmetric `DivergenceCleaning`, and tank-frame `ExternalForce` from `SloshingAccData.csv`). Set `SPH_DIVCLEAN=0` to disable divergence cleaning.
 
 ## Quick Start
 

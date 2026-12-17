@@ -264,10 +264,13 @@ function main()
         Motion = nothing,
     )
 
+    water_level = maximum(last, fluid_positions)
+    fluid_density = hydrostatic_density(fluid_positions, SimConstants; water_level)
+
     Water = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
             Position = [SVector{3, FloatType}(p) for p in fluid_positions],
-            Density = fill(SimConstants.ρ₀, length(fluid_positions)),
+            Density = fluid_density,
         )),
         GroupMarker = 2,
         Type = Fluid,
@@ -285,10 +288,13 @@ function main()
 
     output_times = collect(dt_out:dt_out:duration)
 
+    shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
+    use_divclean = get(ENV, "SPH_DIVCLEAN", "1") != "0"
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        shift_mode,
         NoKernelOutput,
         UpdatedMDBCNoPenetration,
         StoreLog,
@@ -328,6 +334,7 @@ function main()
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
         SimExternalForces = ext_force,
+        SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
     )
     elapsed = time() - t_start
     @printf("Simulation finished in %.2f s\n", elapsed)
