@@ -27,7 +27,7 @@ using LinearAlgebra: dot
 using StaticArrays
 using ..SPHKernels: Wᵢⱼ, ∇Wᵢⱼ
 using ..SimulationEquations: EquationOfStateGamma7
-using ..SimulationGeometry: Fluid, Frozen
+using ..SimulationGeometry: Fluid, Frozen, Floating
 using ..GPUStepState: step_active
 using ..GPUCellGrid: CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      row_range, bin_scale, reach, thread_index, resolve_wall_cell_start
@@ -256,10 +256,44 @@ function reorder_conservative_pressure!(st::ConservativePressureState, perm)
     return nothing
 end
 
-# Pass 1: Compute active interior mask, r_i = s_i (F_i^corr - F_i^SPH), and optional 1st-order density rate.
+@inline _cp_contact_offsets(::Nothing) = nothing
+@inline _cp_contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
+@inline _cp_boundary_slots(::Nothing) = nothing
+@inline _cp_boundary_slots(data) = hasproperty(data, :slots) ? data.slots : nothing
+
+# Wall-normal filter: ε (M_w + ε I)^{-1} v — preserves symmetric SPH normal repulsion at walls
+# and corners while retaining 100% 1st-order accuracy tangentially and in the interior.
+@inline function _wall_normal_filter(Mw::SMatrix{2, 2, T, 4}, v::SVector{2, T}, eps::T) where {T}
+    a11 = Mw[1, 1] + eps
+    a22 = Mw[2, 2] + eps
+    a12 = T(0.5) * (Mw[1, 2] + Mw[2, 1])
+    invdet = eps / (a11 * a22 - a12 * a12)
+    return SVector{2, T}((a22 * v[1] - a12 * v[2]) * invdet, (-a12 * v[1] + a11 * v[2]) * invdet)
+end
+
+@inline function _wall_normal_filter(Mw::SMatrix{3, 3, T, 9}, v::SVector{3, T}, eps::T) where {T}
+    a11 = Mw[1, 1] + eps; a22 = Mw[2, 2] + eps; a33 = Mw[3, 3] + eps
+    a12 = T(0.5) * (Mw[1, 2] + Mw[2, 1])
+    a13 = T(0.5) * (Mw[1, 3] + Mw[3, 1])
+    a23 = T(0.5) * (Mw[2, 3] + Mw[3, 2])
+    c11 = a22 * a33 - a23 * a23
+    c22 = a11 * a33 - a13 * a13
+    c33 = a11 * a22 - a12 * a12
+    c12 = a13 * a23 - a12 * a33
+    c13 = a12 * a23 - a13 * a22
+    c23 = a12 * a13 - a11 * a23
+    invdet = eps / (a11 * c11 + a12 * c12 + a13 * c13)
+    return SVector{3, T}(
+        (c11 * v[1] + c12 * v[2] + c13 * v[3]) * invdet,
+        (c12 * v[1] + c22 * v[2] + c23 * v[3]) * invdet,
+        (c13 * v[1] + c23 * v[2] + c33 * v[3]) * invdet,
+    )
+end
+
+# Pass 1: Compute active interior mask, r_i = s_i ε (M_w + ε I)^{-1} (F_i^corr - F_i^SPH), and optional 1st-order density rate.
 function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                               Position, Density, Velocity, Pressure, ParticleType,
-                              CellStart, WallCellStart, gridarg, SimKernel,
+                              CellStart, WallCellStart, boundary_data, gridarg, SimKernel,
                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, n_active::Int32, step,
                               ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{HasPressure}, ::Val{ApplyDensity},
                               ::Val{WarmStart}) where {T, Partitioned, CheckTypes, HasPressure, ApplyDensity, WarmStart}
@@ -299,12 +333,18 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
         fsph = zero(SVector{D, T})
         gp_diff = zero(SVector{D, T})
         Bi = zero(SMatrix{D, D, T, L})
+        Mw = zero(SMatrix{D, D, T, L})
+        wall_dir = zero(SVector{D, T})
+        w_wall_sum = zero(T)
         J_raw = zero(SMatrix{D, D, T, L})
         dri_sph = zero(T)
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
         c = linear_cell(grid, cell_coords(xi, inv_s))
         WallStart = (CheckTypes && Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
+        offsets = CheckTypes ? _cp_contact_offsets(boundary_data) : nothing
+        slots = CheckTypes ? _cp_boundary_slots(boundary_data) : nothing
         near_fs = false
+        has_wall = false
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in -R:R
@@ -334,8 +374,27 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                                 dri_sph += Vj * dot(vi - vj, g)
                                 J_raw += Vj * ((vj - vi) * g')
                             end
+                            need_w = (fs_thresh > zero(T)) || !is_fluid_j
+                            wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
                             if fs_thresh > zero(T)
-                                w_sum += Vj * Wᵢⱼ(SimKernel, q)
+                                w_sum += Vj * wj
+                            end
+                            if !is_fluid_j
+                                has_wall = true
+                                if offsets !== nothing
+                                    slot_j = slots === nothing ? j : slots[j]
+                                    if slot_j != Int32(0)
+                                        off_j = offsets[slot_j]
+                                        off_sq = dot(off_j, off_j)
+                                        if off_sq > zero(T)
+                                            nw = off_j * (one(T) / sqrt(off_sq))
+                                            Mw += (Vj * wj) * (nw * nw')
+                                        end
+                                    end
+                                else
+                                    wall_dir += Vj * g
+                                    w_wall_sum += Vj * wj
+                                end
                             end
                         end
                     end
@@ -348,6 +407,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                         xij = SVector{D, T}(xi - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
+                            has_wall = true
                             d = sqrt(r2)
                             q = d * h⁻¹
                             ρw = Density[widx]
@@ -362,8 +422,23 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                                 dri_sph += Vw * dot(vi - vw, g)
                                 J_raw += Vw * ((vw - vi) * g')
                             end
+                            ww = Wᵢⱼ(SimKernel, q)
                             if fs_thresh > zero(T)
-                                w_sum += Vw * Wᵢⱼ(SimKernel, q)
+                                w_sum += Vw * ww
+                            end
+                            if offsets !== nothing
+                                slot_w = slots === nothing ? widx : slots[widx]
+                                if slot_w != Int32(0)
+                                    off_w = offsets[slot_w]
+                                    off_sq = dot(off_w, off_w)
+                                    if off_sq > zero(T)
+                                        nw = off_w * (one(T) / sqrt(off_sq))
+                                        Mw += (Vw * ww) * (nw * nw')
+                                    end
+                                end
+                            else
+                                wall_dir += Vw * g
+                                w_wall_sum += Vw * ww
                             end
                         end
                         widx += Int32(1)
@@ -383,8 +458,19 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
         okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
         if okB
             F_corr = -Vi * (Binv * gp_diff)
+            dF = F_corr - fsph
+            if has_wall
+                if offsets === nothing
+                    wd2 = dot(wall_dir, wall_dir)
+                    if wd2 > zero(T) && w_wall_sum > zero(T)
+                        nw = wall_dir * (one(T) / sqrt(wd2))
+                        Mw = w_wall_sum * (nw * nw')
+                    end
+                end
+                dF = _wall_normal_filter(Mw, dF, T(0.03))
+            end
             active[i] = UInt8(1)
-            r_out[i] = si * (F_corr - fsph)
+            r_out[i] = si * dF
             if ApplyDensity
                 div_corr = zero(T)
                 for d_idx in 1:D, k_idx in 1:D
@@ -778,8 +864,77 @@ function _cp_solver_apply_delta_kernel!(Acceleration, lam, active, Position, Den
     return nothing
 end
 
+# Pure-gather opposite reaction onto Floating particles so fluid + floating linear AND angular
+# momentum are conserved to machine precision (even with custom floating interaction_mass).
+function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active, Position, Density, ParticleType,
+                                              GroupMarker, floating_indices, floating_masses,
+                                              CellStart, gridarg, SimKernel,
+                                              m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T,
+                                              n_floating::Int32, step, ::Val{Partitioned}) where {T, Partitioned}
+    _cp_step_active(step) || return nothing
+    k = thread_index()
+    k > n_floating && return nothing
+    @inbounds w = floating_indices[k]
+    @inbounds if Int32(ParticleType[w]) == Int32(Frozen)
+        return nothing
+    end
+    grid = load_grid(gridarg)
+    D = length(eltype(Position))
+    TP = eltype(eltype(Position))
+    (; h⁻¹, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, TP(H⁻¹))
+    @inbounds begin
+        xw = Position[w]
+        ρw = Density[w]
+        Vw = m₀ / ρw
+        pw = isfinite(beta) ? EquationOfStateGamma7(ρw, c₀, ρ₀, ρ₀⁻¹, p_bg) : zero(T)
+        df_w = zero(SVector{D, T})
+        c = linear_cell(grid, cell_coords(xw, inv_s))
+        for dz in dz_lo:dz_hi
+            zoff = dz * ny
+            for dy in -R:R
+                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                j = jlo
+                while j <= jhi
+                    if j != w && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                        if active[j] != UInt8(0)
+                            # Exact opposite of fluid j's fluid-wall term: x_jw = x_j - x_w
+                            xjw = SVector{D, T}(Position[j] - xw)
+                            r2 = dot(xjw, xjw)
+                            if r2 <= H² && r2 > zero(T)
+                                d = sqrt(r2)
+                                q = d * h⁻¹
+                                ρj = Density[j]
+                                Vj = m₀ / ρj
+                                e = xjw / d
+                                wij = abs((Vj * Vw) * dot(∇Wᵢⱼ(SimKernel, q, xjw, d), e))
+                                df_mag = wij * dot(lam[j], e)
+                                if isfinite(beta)
+                                    pj = EquationOfStateGamma7(ρj, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                    lim = beta * abs(pj + pw) * wij
+                                    df_mag = clamp(df_mag, -lim, lim)
+                                end
+                                df_w -= df_mag * e
+                            end
+                        end
+                    end
+                    j += Int32(1)
+                end
+            end
+        end
+        mw = floating_masses === nothing ? m₀ : floating_masses[GroupMarker[w]]
+        Acceleration[w] += df_w / mw
+    end
+    return nothing
+end
+
 function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Density, Velocity, Pressure,
-                         ParticleType, CellStart, WallCellStart, grid, SimKernel,
+                         ParticleType, CellStart, WallCellStart, boundary_data, grid, SimKernel,
                          m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T,
                          iterations::Int, n_active::Int32, free_surface_mask, dρdtI, step,
                          part_val::Val{Partitioned}, check_types::Val{CheckTypes},
@@ -792,7 +947,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Dens
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_rhs_mask_kernel!(
             ws.lambda, ws.r, ws.active, dρdtI, free_surface_mask,
             Position, Density, Velocity, Pressure, ParticleType,
-            CellStart, WallCellStart, grid, SimKernel,
+            CellStart, WallCellStart, boundary_data, grid, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, n_active, step,
             part_val, check_types, has_pressure, apply_density, warm_start)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
@@ -803,7 +958,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Dens
         @cuda threads=_CP_THREADS blocks=blocks _cp_rhs_mask_kernel!(
             ws.lambda, ws.r, ws.active, dρdtI, free_surface_mask,
             Position, Density, Velocity, Pressure, ParticleType,
-            CellStart, WallCellStart, grid, SimKernel,
+            CellStart, WallCellStart, boundary_data, grid, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, n_active, step,
             part_val, check_types, has_pressure, apply_density, warm_start)
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
@@ -849,7 +1004,7 @@ function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D
                                              CellStart, grid, SimKernel, m₀, cfg::ConservativePressure) where {D, T}
     n = Int32(length(Position))
     n == 0 && return ws.lambda
-    return _run_force_pcg!(ws, Position, Density, nothing, Pressure, nothing, CellStart, nothing, grid, SimKernel,
+    return _run_force_pcg!(ws, Position, Density, nothing, Pressure, nothing, CellStart, nothing, nothing, grid, SimKernel,
                            T(m₀), zero(T), one(T), one(T), zero(T), T(cfg.free_surface_threshold),
                            cfg.iterations, n, nothing, nothing, nothing,
                            Val(false), Val(false), Val(true), Val(false), Val(false), Val(false); fastmath = false)
@@ -888,7 +1043,9 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              Position, Density, ParticleType, CellStart, WallCellStart,
                                              grid, SimKernel, SimConstants, n_fluid;
                                              free_surface_mask = nothing,
+                                             boundary_data = nothing,
                                              dρdtI = nothing, Velocity = nothing,
+                                             GroupMarker = nothing, floating = nothing,
                                              step = nothing) where {D, T}
     (; cfg, ws) = state
     cfg.iterations == 0 && return nothing
@@ -902,7 +1059,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     ρ₀⁻¹ = inv(ρ₀)
     p_bg = T(SimConstants.BackgroundPressure)
     apply_rho = cfg.apply_to_density && dρdtI !== nothing && Velocity !== nothing
-    lam = _run_force_pcg!(ws, Position, Density, Velocity, nothing, ParticleType, CellStart, WallCellStart, grid, SimKernel,
+    lam = _run_force_pcg!(ws, Position, Density, Velocity, nothing, ParticleType, CellStart, WallCellStart, boundary_data, grid, SimKernel,
                           m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold,
                           cfg.iterations, n_active, free_surface_mask, dρdtI, step,
                           part_val, Val(true), Val(false), Val(apply_rho), Val(true), Val(true); fastmath = true)
@@ -911,6 +1068,17 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         Acceleration, lam, ws.active, Position, Density, ParticleType,
         CellStart, WallCellStart, grid, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         n_active, step, part_val)
+    if floating !== nothing && floating.active && GroupMarker !== nothing
+        n_fl = Int32(length(floating.indices))
+        if n_fl > Int32(0)
+            fl_blocks = cld(Int(n_fl), _CP_THREADS)
+            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=true _cp_solver_floating_reaction_kernel!(
+                Acceleration, lam, ws.active, Position, Density, ParticleType,
+                GroupMarker, floating.indices, floating.interaction_mass,
+                CellStart, grid, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
+                n_fl, step, part_val)
+        end
+    end
     return nothing
 end
 

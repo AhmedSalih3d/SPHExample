@@ -130,6 +130,57 @@ momentum drift before using it for load or long-duration predictions.
 See the [wave benchmark](benchmark/dualsphysics_wave_generation/README.md)
 and [2D and 3D GPU tests](test/corrected_pressure.jl).
 
+## 1st-Order Strictly-Central Conservative Pressure Projection
+
+To obtain 1st-order `Bᵢ⁻¹` interior pressure accuracy **while preserving exact
+pairwise linear momentum (`F_ij = -F_ji`) and exact angular momentum
+(`x_ij × F_ij = 0`)**, enable `SimConservativePressure`:
+
+```julia
+RunSimulation(;
+    # Existing SimGeometry, SimMetaData (with corrected_pressure = false), SimConstants, SimKernel, etc.
+    SimConservativePressure = ConservativePressure(;
+        iterations = 4,
+        free_surface_threshold = 0.85,
+        max_correction_ratio = 0.5,
+        apply_to_density = false,
+    ),
+)
+```
+
+`GPUConservativePressure` projects the 1st-order renormalized pressure force
+`F_i^corr = -V_i B_i⁻¹ ∑_j V_j (p_j - p_i) ∇_i W_ij` (with the
+`ε (M_w + ε I)⁻¹` wall-normal no-penetration filter at solid and moving walls)
+onto strictly-central pairwise edge corrections `ΔF_ij = clamp(w_ij ((λ_i - λ_j)·e_ij), -lim_ij, +lim_ij) e_ij`
+by solving the `D`-component tensor Graph-Laplacian (`K = 2` in 2D, `K = 3` in 3D)
+via warm-started matrix-free Block-PCG with zero host-device synchronizations:
+
+- **Boundaries:** Neumann (zero-flux) on the `2h` free-surface fluid zone so
+  free-surface particles stay undisturbed, and Dirichlet `λ_wall = 0` on solid
+  walls so hydrostatic column reactions transfer strictly into fixed boundaries.
+  When `Floating` bodies are active, the exact opposite fluid–floating edge
+  reaction `-ΔF_iw` is gathered onto each floating particle (supporting custom
+  `InteractionMass`) so fluid + floating linear and angular momentum are jointly
+  conserved to machine precision.
+- **Density rate (`apply_to_density`):** Defaults to `false` (preserving
+  energy-consistent continuity and wave-shape accuracy); setting
+  `apply_to_density = true` applies 1st-order `Bᵢ⁻¹` velocity divergence in the
+  interior, reducing violent 3D sloshing impact-pressure overshoot.
+- **Validation (RTX A1000 Laptop GPU):**
+  - **2D/3D disordered pressurized clouds (`P₀ = 50 kPa + G·x`):** `>10⁵×–6×10⁶×`
+    reduction in `P₀ + G` error with exact linear + angular momentum (`~1e-11`).
+  - **2D `03_WaveGeneration --quick` (40,495 particles, 60.8 s):** `0.00426 m/s`
+    interior velocity residual and `0.04996 kPa` pressure residual (`0.04825 kPa`
+    with `apply_to_density = true`), `0.0550 m` Stokes II phase-aligned RMSE
+    (45.5% better than DualSPHysics 6.0), `0.1099 m/s` floor RMS speed, in
+    `269.4 s` (`1.32×` faster than DualSPHysics 6.0).
+  - **3D `01_Sloshing` (SPHERIC Test 10, 57,728 particles, 8.30 s):** Sensor 1
+    RMSE vs experiment drops from `758.9 Pa` (DualSPHysics 6.0) and `717.5 Pa`
+    (`Sym SPH`) to `696.6 Pa` (`apply_to_density = false`) and `620.6 Pa`
+    (`apply_to_density = true`).
+  - See [GPUConservativePressure.jl](src/GPUConservativePressure.jl) and
+    [test/conservative_pressure.jl](test/conservative_pressure.jl).
+
 ## Optional experimental velocity-divergence cleaning
 
 The GPU solver implements the hyperbolic/parabolic velocity-divergence method

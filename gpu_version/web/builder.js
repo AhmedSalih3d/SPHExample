@@ -6909,6 +6909,16 @@
       $("inpDivCleanCourant").value = dc.courant ?? 0.2;
       $("selDivCleanGrad").value = dc.gradient || "symmetric";
     }
+    const cp = sp.conservativePressure || {};
+    const cpEnabled = Boolean(cp.enabled);
+    if ($("chkConsPress")) {
+      $("chkConsPress").checked = cpEnabled;
+      $("consPressFields").classList.toggle("hidden", !cpEnabled);
+      $("inpConsPressIters").value = cp.iterations ?? 4;
+      $("inpConsPressFs").value = cp.freeSurfaceThreshold ?? 0.85;
+      $("inpConsPressBeta").value = cp.maxCorrectionRatio ?? 0.5;
+      $("chkConsPressDensity").checked = Boolean(cp.applyToDensity ?? false);
+    }
     const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
     const isIsph = stepping === "ISPHTimeStepping";
     syncInlet(sp, isIsph);
@@ -7271,6 +7281,21 @@
     wire("inpDivCleanKappa", (e) => { ensureDivClean().kappa = Math.max(0.1, Number(e.value) || 20.0); }, false);
     wire("inpDivCleanCourant", (e) => { ensureDivClean().courant = Math.min(0.5, Math.max(0.01, Number(e.value) || 0.2)); }, false);
     wire("selDivCleanGrad", (e) => { ensureDivClean().gradient = e.value; }, false);
+    const ensureConsPress = () => {
+      if (!state.spec.conservativePressure) {
+        state.spec.conservativePressure = { enabled: false, iterations: 4, freeSurfaceThreshold: 0.85, maxCorrectionRatio: 0.5, applyToDensity: false };
+      }
+      return state.spec.conservativePressure;
+    };
+    wire("chkConsPress", (e) => {
+      const cp = ensureConsPress();
+      cp.enabled = e.checked;
+      $("consPressFields").classList.toggle("hidden", !e.checked);
+    }, false);
+    wire("inpConsPressIters", (e) => { ensureConsPress().iterations = Math.max(1, Math.min(64, Math.round(Number(e.value) || 4))); }, false);
+    wire("inpConsPressFs", (e) => { ensureConsPress().freeSurfaceThreshold = Math.min(1.0, Math.max(0.0, Number(e.value) || 0.0)); }, false);
+    wire("inpConsPressBeta", (e) => { ensureConsPress().maxCorrectionRatio = Math.max(0.05, Number(e.value) || 0.5); }, false);
+    wire("chkConsPressDensity", (e) => { ensureConsPress().applyToDensity = e.checked; }, false);
     wire("selSolver", (e) => {
       setTimeStepping(e.value === "WCSPH" ? $("selTimeStepping").value : e.value);
     }, true);

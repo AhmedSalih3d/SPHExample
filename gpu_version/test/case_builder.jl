@@ -1331,13 +1331,18 @@ end
         wspec["boundaryMode"] = "FreeSlipMDBCNoPenetration"
         wspec["shiftingMode"] = "ConsistentShiftingRicciALE"
         wspec["divergenceCleaning"] = Dict{String, Any}("enabled" => true, "kappa" => 20.0, "courant" => 0.2, "gradient" => "symmetric")
+        wspec["conservativePressure"] = Dict{String, Any}("enabled" => true, "iterations" => 4, "freeSurfaceThreshold" => 0.85, "maxCorrectionRatio" => 0.5, "applyToDensity" => true)
         dc = CB._build_divergence_cleaning(root, wspec)
         @test dc isa root.GPUDivergenceCleaning.DivergenceCleaning
         @test dc.kappa == 20.0 && dc.courant == 0.2 && dc.symmetric_gradient
+        cp = CB._build_conservative_pressure(root, wspec)
+        @test cp isa root.GPUConservativePressure.ConservativePressure
+        @test cp.iterations == 4 && cp.free_surface_threshold == 0.85 && cp.max_correction_ratio == 0.5 && cp.apply_to_density
         script_w = CB.generate_case_script(wspec)
         @test occursin("FreeSlipMDBCNoPenetration", script_w)
         @test occursin("ale = :ricci", script_w)
         @test occursin("DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric)", script_w)
+        @test occursin("ConservativePressure(; iterations = 4, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = true)", script_w)
         @test !occursin("Expr(:error", string(Meta.parseall(script_w)))
     end
 end

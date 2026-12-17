@@ -507,6 +507,30 @@ function _divergence_cleaning_code(spec::AbstractDict)
     return "DivergenceCleaning(; kappa = $(_fmt_num(kappa)), courant = $(_fmt_num(courant)), gradient = :$(grad_str))"
 end
 
+function _build_conservative_pressure(root, spec::AbstractDict)
+    cp = get(spec, "conservativePressure", nothing)
+    cp isa AbstractDict || return nothing
+    _get_bool(cp, "enabled", false) || return nothing
+    iters = max(0, _get_int(cp, "iterations", 4))
+    fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
+    beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
+    apply_rho = _get_bool(cp, "applyToDensity", false)
+    return root.GPUConservativePressure.ConservativePressure(;
+        iterations = iters, free_surface_threshold = fs,
+        max_correction_ratio = beta, apply_to_density = apply_rho)
+end
+
+function _conservative_pressure_code(spec::AbstractDict)
+    cp = get(spec, "conservativePressure", nothing)
+    cp isa AbstractDict || return nothing
+    _get_bool(cp, "enabled", false) || return nothing
+    iters = max(0, _get_int(cp, "iterations", 4))
+    fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
+    beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
+    apply_rho = _get_bool(cp, "applyToDensity", false)
+    return "ConservativePressure(; iterations = $(iters), free_surface_threshold = $(_fmt_num(fs)), max_correction_ratio = $(_fmt_num(beta)), apply_to_density = $(apply_rho))"
+end
+
 function _resolve_float_type(name::AbstractString)
     s = strip(name)
     s == "Float32" && return Float32
@@ -2526,6 +2550,8 @@ function generate_case_script(spec::AbstractDict)::String
     damping.zones === nothing || println(io, "            SimDamping = ($(damping.code),),")
     dc_code = _divergence_cleaning_code(spec)
     dc_code === nothing || println(io, "            SimDivergenceCleaning = $(dc_code),")
+    cp_code = _conservative_pressure_code(spec)
+    cp_code === nothing || println(io, "            SimConservativePressure = $(cp_code),")
     joints === nothing || println(io, "            SimRigidBodyDynamics = $(joints.code),")
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
@@ -3258,13 +3284,14 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     joints = _builder_joints(spec, dims)
     sim_damping = _builder_damping(spec, dims).zones
     sim_divergence_cleaning = _build_divergence_cleaning(root, spec)
+    sim_conservative_pressure = _build_conservative_pressure(root, spec)
     sim_rigid = joints === nothing ? nothing : joints.dynamics
     sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
 
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_damping, sim_divergence_cleaning, sim_dual_gpu, sim_open,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion, sim_rigid, sim_damping, sim_divergence_cleaning, sim_conservative_pressure, sim_dual_gpu, sim_open,
     )
 end
 
@@ -3538,6 +3565,7 @@ function _run_one_case(viewer, built)
         end
         built.sim_damping === nothing || (kwargs[:SimDamping] = built.sim_damping)
         built.sim_divergence_cleaning === nothing || (kwargs[:SimDivergenceCleaning] = built.sim_divergence_cleaning)
+        built.sim_conservative_pressure === nothing || (kwargs[:SimConservativePressure] = built.sim_conservative_pressure)
         built.sim_rigid === nothing || (kwargs[:SimRigidBodyDynamics] = built.sim_rigid)
         result = CL.RunSimulation(; kwargs...)
         return result.termination_reason === :cancelled

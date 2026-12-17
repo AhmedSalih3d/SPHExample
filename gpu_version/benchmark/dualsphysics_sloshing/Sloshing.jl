@@ -22,8 +22,21 @@ using StructArrays
 
 const BENCHMARK_DIR = @__DIR__
 const REFERENCE_DIR = joinpath(BENCHMARK_DIR, "reference")
-const ACC_CSV = joinpath(REFERENCE_DIR, "SloshingAccData.csv")
-const EXP_TXT = joinpath(REFERENCE_DIR, "lateral_water_1x.txt")
+function _find_sloshing_file(rel_candidates...)
+    for p in rel_candidates
+        isfile(p) && return p
+    end
+    return first(rel_candidates)
+end
+const _DSPH_SLOSH_DIR = "C:\\DualSPHysics_v6.0.0\\DualSPHysics_v6.0\\examples\\benchmarks\\01_Sloshing"
+const ACC_CSV = _find_sloshing_file(
+    joinpath(REFERENCE_DIR, "SloshingAccData.csv"),
+    joinpath(_DSPH_SLOSH_DIR, "SloshingAccData.csv"),
+)
+const EXP_TXT = _find_sloshing_file(
+    joinpath(REFERENCE_DIR, "lateral_water_1x.txt"),
+    joinpath(_DSPH_SLOSH_DIR, "reference", "SPHERIC_TestCase10", "data_files", "lateral_water_1x.txt"),
+)
 const PARAVIEW_SCRIPT = joinpath(BENCHMARK_DIR, "paraview_sloshing.py")
 
 # Exact SloshingAcc_Def.xml interior tank dimensions [m]
@@ -227,8 +240,12 @@ function main()
     h = 1.30 * sqrt(3.0) * dp
     alpha = parse(Float64, get(ENV, "SPH_ALPHA", string(1e-6 * 10.0 / (h * c0))))
 
+    use_cp = get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") == "1"
+    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
+    cp_density = get(ENV, "SPH_CP_DENSITY", "0") == "1"
     dp_tag = replace(@sprintf("%.4f", dp), "." => "")
-    run_dir = joinpath(BENCHMARK_DIR, "runs", "dp_$(dp_tag)")
+    run_suffix = use_cp ? (cp_density ? "_cp_rho" : "_cp") : ""
+    run_dir = joinpath(BENCHMARK_DIR, "runs", "dp_$(dp_tag)$(run_suffix)")
     mkpath(run_dir)
 
     Dimensions = 3
@@ -335,6 +352,7 @@ function main()
         SimTimeStepping = SimTimeStepping,
         SimExternalForces = ext_force,
         SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimConservativePressure = use_cp ? ConservativePressure(; iterations = cp_iters, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = cp_density) : nothing,
     )
     elapsed = time() - t_start
     @printf("Simulation finished in %.2f s\n", elapsed)

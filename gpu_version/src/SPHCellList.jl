@@ -2434,7 +2434,9 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         launch_conservative_pressure_delta!(
             cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
-            free_surface_mask = fs_mask, dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, step = icfg.step)
+            free_surface_mask = fs_mask, boundary_data = icfg.boundary_data,
+            dρdtI = icfg.dρdtI, Velocity = icfg.Velocity,
+            GroupMarker = source.GroupMarker, floating = floating, step = icfg.step)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing

@@ -940,6 +940,20 @@
                   </select>
                 </label>
               </div>
+              <label class="ctrl-row" title="1st-order strictly-central Block-PCG conservative pressure force projection (GPUConservativePressure): exact pairwise linear &amp; angular momentum conservation with 1st-order B^-1 interior accuracy.">
+                <span>Conservative Pressure</span>
+                <input id="chkConsPress" type="checkbox" />
+              </label>
+              <div id="consPressFields" class="sub-card hidden">
+                <div class="grid-2">
+                  <label class="mini-field"><span>PCG Iters</span><input id="inpConsPressIters" type="number" step="1" min="1" max="64" value="4" /></label>
+                  <label class="mini-field"><span>FS Threshold</span><input id="inpConsPressFs" type="number" step="0.05" min="0" max="1" value="0.85" /></label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field"><span>Max Ratio β</span><input id="inpConsPressBeta" type="number" step="0.05" min="0.05" max="1" value="0.5" /></label>
+                  <label class="ctrl-row" style="margin:0;"><span>1st-Order dρ/dt</span><input id="chkConsPressDensity" type="checkbox" /></label>
+                </div>
+              </div>
               <label id="rowTimeStepping" class="ctrl-row">
                 <span>Time Stepping</span>
                 <select id="selTimeStepping">

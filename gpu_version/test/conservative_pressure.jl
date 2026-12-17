@@ -151,4 +151,100 @@ end
     end
 end
 
+@testset "Warm-start, permutation reorder, CUDA-graph stop guard, and floating-body reaction transfer" begin
+    if CUDA.functional()
+        for D in (2, 3)
+            dx = 0.05
+            rho0 = 1000.0
+            m0 = rho0 * dx^D
+            kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
+            consts = SimulationConstants{Float64}(D; dx = dx, ρ₀ = rho0, c₀ = 50.0, γ = 7.0, g = 9.81)
+            half = D == 2 ? 5 : 3
+            all_pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
+                           SVector{D, Float64}(ntuple(d -> 0.08 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
+                           for idx in Iterators.product(ntuple(_ -> -half:half, D)...)])
+            # Central 2x2 (or 2x2x2) block is a Floating body surrounded by Fluid!
+            is_fl_body(p) = all(-0.6 * dx <= p[d] <= 1.2 * dx for d in 1:D)
+            fluid_pts = [p for p in all_pts if !is_fl_body(p)]
+            float_pts = [p for p in all_pts if is_fl_body(p)]
+            fluid_rho = [rho0 + 2.0 + 0.5 * sin(Float64(i)) - 0.8 * fluid_pts[i][end] for i in eachindex(fluid_pts)]
+            float_rho = [rho0 + 2.0 - 0.8 * float_pts[i][end] for i in eachindex(float_pts)]
+
+            m_float = 1.7 * m0 # custom InteractionMass to test mass-ratio conservation!
+            fl_details = FloatingDetails{Float64}(
+                RelativeWeight = 1.7,
+                InteractionMass = m_float,
+            )
+            geom = [
+                SPHGeometry{D, Float64}(fluid_pts; Density = fluid_rho, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{D, Float64}(float_pts; Density = float_rho, GroupMarker = 2, Type = Floating, Floating = fl_details),
+            ]
+            meta = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_FL", SaveLocation = tempdir(), GPUDoublePosition = true)
+            host = AllocateDataStructures(geom, meta)
+            gpu = upload_particles(host; position_type = Float64)
+            n = length(host.Position)
+            n_fluid = length(fluid_pts)
+            cl = CellListWorkspace{D, Float64}(n; partitioned = true)
+            floating = SPHExampleGPU.GPUFloating.FloatingArrays(geom, host, consts; position_type = Float64)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kern.H⁻¹; floating = floating)
+
+            cfg = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, max_correction_ratio = 0.5)
+            st = ConservativePressureState(cfg, Val(D), Float64, n)
+
+            # 1) Stopped-step CUDA-graph guard: zeroed Density must not throw DomainError or mutate state
+            stopped = SPHExampleGPU.GPUStepState.StepState{Float64}()
+            stopped.ih[SPHExampleGPU.GPUStepState.I_STOP] = SPHExampleGPU.GPUStepState.STOP_OUTPUT
+            copyto!(stopped.i, stopped.ih)
+            d_zero_rho = CUDA.zeros(Float64, n)
+            d_acc = CUDA.zeros(SVector{D, Float64}, n)
+            launch_conservative_pressure_delta!(
+                st, d_acc, gpu.Position, d_zero_rho, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid;
+                GroupMarker = gpu.GroupMarker, floating = floating,
+                step = stopped)
+            CUDA.synchronize()
+            @test all(iszero, Array(d_acc))
+            @test all(iszero, Array(st.ws.lambda))
+
+            # 2) Warm-start calls + reorder_conservative_pressure! permutation invariance
+            for _ in 1:6
+                fill!(d_acc, zero(SVector{D, Float64}))
+                launch_conservative_pressure_delta!(
+                    st, d_acc, gpu.Position, gpu.Density, gpu.Type,
+                    cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid;
+                    GroupMarker = gpu.GroupMarker, floating = floating)
+            end
+            CUDA.synchronize()
+            lam_before = Array(st.ws.lambda)
+            @test maximum(norm, lam_before) > 0.0
+
+            # Verify exact fluid + floating linear AND angular momentum conservation!
+            acc_all = Array(d_acc)
+            pos_all = Array(gpu.Position)
+            typ_all = Array(gpu.Type)
+            fl_idx = findall(==(Fluid), typ_all)
+            fb_idx = findall(==(Floating), typ_all)
+            @test maximum(norm, acc_all[fb_idx]) > 0.0 # reaction actually transferred onto floating body!
+            lin_total = sum(m0 .* acc_all[fl_idx]) + sum(m_float .* acc_all[fb_idx])
+            @test norm(lin_total) < 1e-10
+            if D == 2
+                ang_fl = sum(pos_all[i][1] * m0 * acc_all[i][2] - pos_all[i][2] * m0 * acc_all[i][1] for i in fl_idx)
+                ang_fb = sum(pos_all[w][1] * m_float * acc_all[w][2] - pos_all[w][2] * m_float * acc_all[w][1] for w in fb_idx)
+                @test abs(ang_fl + ang_fb) < 1e-10
+            else
+                ang_fl = sum(cross(pos_all[i], m0 * acc_all[i]) for i in fl_idx)
+                ang_fb = sum(cross(pos_all[w], m_float * acc_all[w]) for w in fb_idx)
+                @test norm(ang_fl + ang_fb) < 1e-10
+            end
+
+            # Verify reorder_conservative_pressure! permutes ws.lambda identically
+            perm = Int32.(reverse(1:n))
+            SPHExampleGPU.GPUConservativePressure.reorder_conservative_pressure!(st, CuArray(perm))
+            CUDA.synchronize()
+            @test Array(st.ws.lambda) == lam_before[perm]
+        end
+    end
+end
+
 end
