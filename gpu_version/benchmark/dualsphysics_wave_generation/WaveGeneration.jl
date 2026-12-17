@@ -189,7 +189,7 @@ function reference_piston()
     return SampledTrajectory(times, positions; velocities = velocities)
 end
 
-function run_wave_generation(; visualize = true, reuse_reference = false, theory_only = THEORY_ONLY)
+function run_wave_generation(; visualize = true, reuse_reference = false, theory_only = THEORY_ONLY, open_live_viewer = "--live" in ARGS)
     theory_only || reuse_reference || run_dual_reference()
     mkpath(OUTPUT_DIR)
     case = build_wave_generation_case()
@@ -278,9 +278,10 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci)) : ConsistentShifting,
+        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci)) :
+        (CONSERVATIVE_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci)) : ConsistentShifting),
         NoKernelOutput,
-        CORRECTED_PRESSURE ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
+        (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,
     }(
         SimulationName = "WaveGeneration2D",
@@ -315,7 +316,9 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         SimTimeStepping = SimTimeStepping,
         SimMotion = MotionSystem((motion,)),
         SimDamping = damping,
-        SimDivergenceCleaning = CORRECTED_PRESSURE ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimDivergenceCleaning = (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimConservativePressure = CONSERVATIVE_PRESSURE ? ConservativePressure(; iterations = 8, omega = 2 / 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5) : nothing,
+        SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * (CONSERVATIVE_PRESSURE ? " (ConservativePressure)" : ""), open_browser = true) : nothing,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU WaveGeneration2D finished in %.2f s\n", elapsed)

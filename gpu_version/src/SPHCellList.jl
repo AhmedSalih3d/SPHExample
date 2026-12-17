@@ -43,6 +43,8 @@ using ..ExternalForces: prepare_external_forces, launch_external_forces!
 using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning,
     cleaning_fields, cleaning_configuration, reorder_cleaning!
+using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
+    launch_conservative_pressure_delta!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
     validate_periodic_motion, validate_simple_mdbc_motion
@@ -1922,6 +1924,7 @@ mutable struct StepContext
     external_forces::Any
     damping::Any
     divergence_cleaning::Any
+    conservative_pressure::Any
     rotation::Any
     open_boundary::Any
     state::Any
@@ -2199,7 +2202,8 @@ end
 
 function symmetric_interactions_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel, diffusion, viscosity;
                                         floating, external_forces, rotation, open_boundary,
-                                        divergence_cleaning = nothing, density_observer = nothing) where {D,T,S,K,B}
+                                        divergence_cleaning = nothing, conservative_pressure = nothing,
+                                        density_observer = nothing) where {D,T,S,K,B}
     return meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && meta.GPURadialInteractions &&
         radial_interactions_supported(kernel, diffusion, viscosity) &&
         symmetric_interactions_supported(kernel, diffusion, viscosity) &&
@@ -2210,12 +2214,12 @@ function symmetric_interactions_enabled(meta::SimulationMetaData{D,T,S,K,B}, ker
         !meta.GPUSparseGrid &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing &&
-        divergence_cleaning === nothing && density_observer === nothing
+        divergence_cleaning === nothing && conservative_pressure === nothing && density_observer === nothing
 end
 
 function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
-                                  divergence_cleaning = nothing,
+                                  divergence_cleaning = nothing, conservative_pressure = nothing,
                                   symmetric_interactions::Bool = false,
                                   lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
@@ -2226,7 +2230,7 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                  (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
                   divergence_cleaning === nothing && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
-        scheme_ok &&
+        scheme_ok && conservative_pressure === nothing &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing
@@ -2234,7 +2238,7 @@ end
 
 function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
-                                  damping = (), divergence_cleaning = nothing,
+                                  damping = (), divergence_cleaning = nothing, conservative_pressure = nothing,
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false,
                                   lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
@@ -2249,7 +2253,7 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                  (meta.TimeSteppingMode isa RK4TimeStepping && shift_ok && meta.Periodicity === nothing &&
                     rk4_floating_ok && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-        !meta.GPULegacyTimestep && scheme_ok &&
+        !meta.GPULegacyTimestep && scheme_ok && conservative_pressure === nothing &&
         meta.VariableResolution === nothing &&
         isempty(external_forces) &&
         open_boundary === nothing &&
@@ -2419,6 +2423,17 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         icfg.density_gradient = nothing
     end
     GPUKernels._launch_interactions_impl!(icfg)
+    cp_state = get(ctx, :conservative_pressure, nothing)
+    if cp_state !== nothing
+        # Pass the freshly updated 2h free-surface zone mask (slot 2 of free_surface_masks,
+        # just written by _launch_interactions_impl!) so Layers 1..3 inside the 2h free-surface
+        # zone stay strictly undisturbed Sym SPH.
+        fs_mask = icfg.free_surface_masks === nothing ? nothing : icfg.free_surface_masks[2]
+        launch_conservative_pressure_delta!(
+            cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
+            icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
+            free_surface_mask = fs_mask)
+    end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
 end
@@ -3516,7 +3531,7 @@ mutable struct _SimLoopArgs
     SimDensityDiffusion::Any; SimViscosity::Any; SimKernel::Any; SimMetaData::Any
     SimConstants::Any; gpu::Any; cl::Any; sup::Any; red::Any; motion::Any; state::Any
     floating::Any; external_forces::Any; damping::Any; rotation::Any; open_boundary::Any
-    logger::Any; diagnostics::Any; divergence_cleaning::Any; density_observer::Any
+    logger::Any; diagnostics::Any; divergence_cleaning::Any; conservative_pressure::Any; density_observer::Any
     output_clip_times::Any; sample_deadline::Float64; clip_to_sample::Bool
     pair_signal::Any; pipeline::Any; stationary_walls::Bool
     ghost_cache::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any; isph_state::Any
@@ -3574,7 +3589,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
                         cl::CellListWorkspace, sup::GPUSupportArrays, red::Union{ReductionWorkspace, Nothing},
                         motion, state::StepState{FloatType};
                         floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing, logger = nothing, diagnostics = nothing,
-                        divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
+                        divergence_cleaning = nothing, conservative_pressure = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
                         pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
                         ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing,
@@ -3590,7 +3605,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
     a.red = red; a.motion = motion; a.state = state; a.floating = floating
     a.external_forces = external_forces; a.damping = damping; a.rotation = rotation
     a.open_boundary = open_boundary; a.logger = logger; a.diagnostics = diagnostics
-    a.divergence_cleaning = divergence_cleaning; a.density_observer = density_observer
+    a.divergence_cleaning = divergence_cleaning; a.conservative_pressure = conservative_pressure; a.density_observer = density_observer
     a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
     a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
     a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
@@ -3858,7 +3873,7 @@ end
             pos_ptr, Int(cl.generation), 0, cl.grid_initialized::Bool)
     end
     (; SimDensityDiffusion, SimViscosity, SimKernel, SimConstants, gpu, cl, sup, red, motion,
-       floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning,
+       floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning, conservative_pressure,
        density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal,
        stationary_walls, ghost_cache, wall_dispatch, l2_policy, rk4_state, isph_state) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
@@ -3930,14 +3945,14 @@ end
     configuration = rigid_configuration(configuration, floating)
     configuration = cleaning_configuration(configuration,divergence_cleaning)
     use_symmetric = sup.N3LAcc !== nothing && symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
-        floating, external_forces, rotation, open_boundary, divergence_cleaning, density_observer)
+        floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure, density_observer)
     fuse_predictor = !use_symmetric && sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
-        motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
+        motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure,
         symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     fuse_corrector = !use_symmetric && sup.FuseCorrector && sup.FusedStepPartials !== nothing &&
         corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping,
-            divergence_cleaning, density_observer, diagnostics,
+            divergence_cleaning, conservative_pressure, density_observer, diagnostics,
             symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     use_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
@@ -4021,6 +4036,7 @@ end
     ctx.external_forces = external_forces
     ctx.damping = damping
     ctx.divergence_cleaning = divergence_cleaning
+    ctx.conservative_pressure = conservative_pressure
     ctx.rotation = rotation
     ctx.open_boundary = open_boundary
     ctx.state = state
@@ -4608,7 +4624,7 @@ mutable struct _RunSimArgs
     ParticleNormalsPath::Union{Nothing, String}
     SimMeasurements::Union{Nothing, MeasurementConfig}
     SimExternalForces::Any; SimRigidBodyDynamics::Any; SimOpenBoundaries::Any
-    SimDamping::Any; SimDivergenceCleaning::Any; SimDensityObserver::Any
+    SimDamping::Any; SimDivergenceCleaning::Any; SimConservativePressure::Any; SimDensityObserver::Any
     SimStateSampling::Any; SimOutputClipTimes::Union{Nothing, Vector{Float64}}
     SimRotation::Union{Nothing, RotationMotion}
     SimMotion::Union{Nothing, PrescribedMotion, MotionSystem}
@@ -4635,6 +4651,7 @@ function RunSimulation(; SimGeometry::AbstractVector,
     SimOpenBoundaries = nothing,
     SimDamping = nothing,
     SimDivergenceCleaning = nothing,
+    SimConservativePressure::Union{Nothing, ConservativePressure} = nothing,
     # Opt-in synchronous stage observer; see validation case density_budget.jl.
     SimDensityObserver = nothing,
     SimStateSampling = nothing,
@@ -4655,7 +4672,7 @@ function RunSimulation(; SimGeometry::AbstractVector,
     a.ParticleNormalsPath = ParticleNormalsPath; a.SimMeasurements = SimMeasurements
     a.SimExternalForces = SimExternalForces; a.SimRigidBodyDynamics = SimRigidBodyDynamics
     a.SimOpenBoundaries = SimOpenBoundaries; a.SimDamping = SimDamping
-    a.SimDivergenceCleaning = SimDivergenceCleaning; a.SimDensityObserver = SimDensityObserver
+    a.SimDivergenceCleaning = SimDivergenceCleaning; a.SimConservativePressure = SimConservativePressure; a.SimDensityObserver = SimDensityObserver
     a.SimStateSampling = SimStateSampling; a.SimOutputClipTimes = SimOutputClipTimes
     a.SimRotation = SimRotation; a.SimMotion = SimMotion
     a.ParaviewPressureRange = ParaviewPressureRange; a.SimL2Policy = SimL2Policy
@@ -4666,7 +4683,7 @@ end
 @noinline function _run_simulation_body!(a::_RunSimArgs)
     (; SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
        SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath, SimMeasurements,
-       SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning,
+       SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning, SimConservativePressure,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
        ParaviewPressureRange, SimL2Policy, SimLiveViewer, SimRestart, SimDualGPU) = a
     if SimDualGPU !== nothing
@@ -4958,6 +4975,7 @@ end
         gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin)
         red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
         divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
+        conservative_pressure = ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, NumberOfPoints)
         diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
             nothing
         elseif SimTimeStepping isa ISPHTimeStepping
@@ -4976,6 +4994,7 @@ end
             !SimMetaData.GPUSparseGrid &&
             SimExternalForces === nothing && SimRotation === nothing && SimMotion === nothing &&
             SimOpenBoundaries === nothing && SimDivergenceCleaning === nothing &&
+            SimConservativePressure === nothing &&
             SimDensityObserver === nothing && SimRigidBodyDynamics === nothing &&
             !any(g -> g.Type == Floating, SimGeometry)
         partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
@@ -5028,14 +5047,14 @@ end
             copyto!(SimParticles.Velocity, gpu.Velocity)
         end
         symmetric_interactions = symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
-            floating, external_forces, rotation, open_boundary, divergence_cleaning, density_observer = SimDensityObserver)
+            floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure, density_observer = SimDensityObserver)
         fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
-            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
+            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
-            divergence_cleaning, density_observer = SimDensityObserver, diagnostics,
+            divergence_cleaning, conservative_pressure, density_observer = SimDensityObserver, diagnostics,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
@@ -5421,7 +5440,7 @@ end
             end
             @timeit HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
-                                                                 floating = floating, external_forces, damping = device_damping, divergence_cleaning, rotation, open_boundary, logger = SimLogger, diagnostics,
+                                                                 floating = floating, external_forces, damping = device_damping, divergence_cleaning, conservative_pressure, rotation, open_boundary, logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
                                                                  sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch,
                                                                  l2_policy = active_l2_policy, rk4_state, isph_state)

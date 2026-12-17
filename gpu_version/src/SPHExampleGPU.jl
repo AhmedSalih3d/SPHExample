@@ -110,7 +110,8 @@ module SPHExampleGPU
 
     using .GPUConservativePressure
     export GPUConservativePressure, ConservativePressure, ConservativePressureWorkspace,
-           solve_conservative_pressure_lambda!, launch_conservative_pressure_acceleration!,
+           ConservativePressureState, solve_conservative_pressure_lambda!,
+           launch_conservative_pressure_acceleration!, launch_conservative_pressure_delta!,
            conservative_pressure_reference
 
     using .PrescribedRotation

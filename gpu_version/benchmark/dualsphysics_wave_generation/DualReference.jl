@@ -12,11 +12,14 @@ const THEORY_ONLY = "--theory-only" in ARGS
 const RUN_DIR = QUICK ? (@__DIR__) : joinpath(@__DIR__, "full")
 const DSPH_OUT_DIR = joinpath(RUN_DIR, "reference")
 const SYMMETRIC_PRESSURE = "--symmetric-pressure" in ARGS
-if SYMMETRIC_PRESSURE && ("--corrected-pressure" in ARGS)
-    error("Pass at most one of --symmetric-pressure or --corrected-pressure")
+const CONSERVATIVE_PRESSURE = "--conservative-pressure" in ARGS
+if count(identity, (SYMMETRIC_PRESSURE, CONSERVATIVE_PRESSURE, "--corrected-pressure" in ARGS)) > 1
+    error("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
 end
-const CORRECTED_PRESSURE = !SYMMETRIC_PRESSURE
-const OUTPUT_DIR = joinpath(RUN_DIR, SYMMETRIC_PRESSURE ? "output_symmetric" : "output")
+const CORRECTED_PRESSURE = !SYMMETRIC_PRESSURE && !CONSERVATIVE_PRESSURE
+const OUTPUT_DIR = joinpath(RUN_DIR,
+    SYMMETRIC_PRESSURE ? "output_symmetric" :
+    (CONSERVATIVE_PRESSURE ? "output_conservative" : "output"))
 
 function run_dual_reference()
     root = dual_root()
