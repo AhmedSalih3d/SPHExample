@@ -25,7 +25,7 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_ale, host_position_float_type, WallContactMDBC
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_ale, shifting_ricci, host_position_float_type, WallContactMDBC
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -1451,7 +1451,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
-        non_ale_shifting = !isph && S <: ConsistentShifting && !shifting_ale(S),
+        non_ale_shifting = !isph && S <: ConsistentShifting && shifting_ricci(S),
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         isph,
@@ -1532,7 +1532,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
-        non_ale_shifting = !isph && S <: ConsistentShifting && !shifting_ale(S),
+        non_ale_shifting = !isph && S <: ConsistentShifting && shifting_ricci(S),
         antuono_diffusion,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         isph,

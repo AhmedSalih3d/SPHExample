@@ -278,7 +278,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false)) : ConsistentShifting,
+        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci)) : ConsistentShifting,
         NoKernelOutput,
         CORRECTED_PRESSURE ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,

@@ -79,7 +79,7 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_acceleration, cleaning_der
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface,
-    shifting_ale, corrected_pressure_enabled
+    shifting_ale, shifting_ricci, corrected_pressure_enabled
 
 export launch_interactions!, launch_symmetric_interactions!, launch_renormalized_density_gradient!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_rk4_stage!, launch_rk4_final!,
@@ -503,10 +503,10 @@ end
 @inline _finalize_shift_grad(∇C::SVector, ::Val, in_fs_zone::Bool = false) = ∇C
 @inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}, in_fs_zone::Bool = false) where {FlagShift}
     if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
-        if !shifting_ale(Val(FlagShift)) && in_fs_zone
+        if shifting_ricci(Val(FlagShift)) && in_fs_zone
             return zero(acc.grad)
         end
-        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M, shifting_ale(Val(FlagShift)))
+        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B, acc.wall_M, !shifting_ricci(Val(FlagShift)))
     end
     return acc.grad
 end
@@ -1079,14 +1079,27 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         end
                         if ShiftVelocity !== nothing && shifting_ale(Val(FlagShift)) && typeᵢ == Fluid
                             δvⱼ = ParticleType[j] == Fluid ? ShiftVelocity[j] : zero(SVector{D, T})
-                            # Sun et al. (2019) Eq. 14–15 consistent ALE shifting transport fluxes.
-                            dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
-                            if forces
-                                acc -= (mass_j * ρᵢ⁻¹) * dot(δvⱼ, ∇ᵢWᵢⱼ) * vᵢⱼ
-                            end
-                            if cleaning !== nothing
-                                psi_j = ParticleType[j] == Fluid ? cleaning_psi(cleaning, j, Fluid, T) : (cleaning.model.symmetric_gradient ? psi_i : zero(T))
-                                divergence_sum += ((psi_i * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(psi_j * δvⱼ + psi_i * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j) * inv(c₀ * c₀)
+                            if shifting_ricci(Val(FlagShift))
+                                # Exact difference-form ALE advection δvᵢ · ∇(ρ, v, ψ) avoids the
+                                # spurious -2 ρᵢ α h² ‖∇Cᵢ‖² sink from symmetric (ρᵢδvᵢ + ρⱼδvⱼ) sums.
+                                dρdt += dot(δvᵢ, ∇ᵢWᵢⱼ) * (ρⱼ - ρᵢ) * volume_j
+                                if forces
+                                    acc -= (mass_j * ρᵢ⁻¹) * dot(δvⱼ, ∇ᵢWᵢⱼ) * vᵢⱼ
+                                end
+                                if cleaning !== nothing
+                                    psi_j = ParticleType[j] == Fluid ? cleaning_psi(cleaning, j, Fluid, T) : (cleaning.model.symmetric_gradient ? psi_i : zero(T))
+                                    divergence_sum += dot(δvᵢ, ∇ᵢWᵢⱼ) * (psi_j - psi_i) * volume_j * inv(c₀ * c₀)
+                                end
+                            else
+                                # Sun et al. (2019) Eq. 14–15 consistent ALE shifting transport fluxes.
+                                dρdt += (ρᵢ * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(ρⱼ * δvⱼ + ρᵢ * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j
+                                if forces
+                                    acc -= (mass_j * ρᵢ⁻¹) * dot(δvⱼ, ∇ᵢWᵢⱼ) * vᵢⱼ
+                                end
+                                if cleaning !== nothing
+                                    psi_j = ParticleType[j] == Fluid ? cleaning_psi(cleaning, j, Fluid, T) : (cleaning.model.symmetric_gradient ? psi_i : zero(T))
+                                    divergence_sum += ((psi_i * dot(δvᵢ - δvⱼ, ∇ᵢWᵢⱼ) + dot(psi_j * δvⱼ + psi_i * δvᵢ, ∇ᵢWᵢⱼ)) * volume_j) * inv(c₀ * c₀)
+                                end
                             end
                         end
 
@@ -5234,7 +5247,7 @@ end
                     grad_c = known_grad_c !== nothing ? known_grad_c : ∇Cᵢ[i]
                     dst_sv[i] = consistent_shifting_velocity(
                         grad_c, vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
-                        shifting_fraction(FlagShift), shifting_strength(FlagShift), true)
+                        shifting_fraction(FlagShift), shifting_strength(FlagShift), !shifting_ricci(Val(FlagShift)))
                 end
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
@@ -5681,7 +5694,7 @@ end
             if is_consistent_shifting(flag_shift) && shifting_ale(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
                 sv_out[i] = consistent_shifting_velocity(
                     known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
-                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), true)
+                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), !shifting_ricci(flag_shift))
             end
             if canonical_dst
                 store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
@@ -6195,7 +6208,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         if is_consistent_shifting(Val(FlagShift)) && shifting_ale(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
                 ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
-                shifting_fraction(FlagShift), shifting_strength(FlagShift), true)
+                shifting_fraction(FlagShift), shifting_strength(FlagShift), !shifting_ricci(Val(FlagShift)))
         end
         if canonical_dst
             store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)

@@ -80,8 +80,9 @@ ConsistentShifting{F,S,R,FS}() where {F,S,R,FS} = ConsistentShifting{F,S,R,FS,fa
 ConsistentShifting{F,S,R,FS,CP}() where {F,S,R,FS,CP} = ConsistentShifting{F,S,R,FS,CP,true}()
 
 function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2,
-                            free_surface::Bool = true, corrected_pressure::Bool = false, ale::Bool = true)
+                            free_surface::Bool = true, corrected_pressure::Bool = false, ale::Union{Bool, Symbol} = true)
     corrected_pressure && !free_surface && throw(ArgumentError("Corrected pressure requires free_surface=true"))
+    (ale isa Bool || ale === :ricci) || throw(ArgumentError("ConsistentShifting ale must be true, false, or :ricci"))
     limit = Float64(fraction)
     coeff = Float64(strength)
     rep   = Float64(repulsion)
@@ -100,8 +101,11 @@ end
 @inline shifting_free_surface(::Type{ConsistentShifting}) = true
 @inline shifting_free_surface(::Type{<:ConsistentShifting{F,S,R,FS}}) where {F,S,R,FS} = FS
 @inline shifting_ale(::Type{ConsistentShifting}) = true
-@inline shifting_ale(::Type{<:ConsistentShifting{F,S,R,FS,CP,A}}) where {F,S,R,FS,CP,A} = A
+@inline shifting_ale(::Type{<:ConsistentShifting{F,S,R,FS,CP,A}}) where {F,S,R,FS,CP,A} = A === true || A === :ricci
 @inline shifting_ale(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting ? shifting_ale(Mode) : false
+@inline shifting_ricci(::Type{ConsistentShifting}) = false
+@inline shifting_ricci(::Type{<:ConsistentShifting{F,S,R,FS,CP,A}}) where {F,S,R,FS,CP,A} = A === false || A === :ricci
+@inline shifting_ricci(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting ? shifting_ricci(Mode) : false
 @inline corrected_pressure_enabled(::Val) = false
 @inline corrected_pressure_enabled(::Val{<:ConsistentShifting{F,S,R,true,true}}) where {F,S,R} = true
 @inline is_consistent_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting
