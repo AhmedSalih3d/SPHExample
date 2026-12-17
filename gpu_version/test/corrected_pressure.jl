@@ -212,4 +212,42 @@ if CUDA.functional()
     end
 end
 
+if CUDA.functional()
+    @testset "Non-ALE shifting is corrector-only" begin
+        T = Float64
+        V = SVector{2, T}
+        mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false))
+        c = SimulationConstants{T}(2; dx = T(0.5), ρ₀ = T(1000), c₀ = T(400), g = zero(T))
+        k = SPHKernelInstance{2, T}(WendlandC2(); h = T(1.0))
+        dt = T(1e-3)
+        pos0 = CuArray([V(1.0, 2.0)])
+        vel0 = CuArray([V(0.4, -0.2)])
+        acc0 = CuArray([V(0.0, 0.0)])
+        rho0 = CuArray([T(1000)])
+        drdt = CuArray([T(0)])
+        types = CuArray([Fluid])
+        groups = CuArray([Int32(1)])
+        pos_h = CuArray([V(0.0, 0.0)])
+        vel_h = CuArray([V(0.0, 0.0)])
+        rho_h = CuArray([T(0)])
+        # Stale predictor shift velocity must NOT move the predictor when ale = false.
+        sv_stale = CuArray([V(50.0, -50.0)])
+        sv_out = CuArray([V(99.0, 99.0)])
+        grad_c = CuArray([V(0.2, -0.1)])
+        div_r = CuArray([T(2.0)])
+        step = HostStep(dt, T(0))
+        GK.launch_half_step!(pos_h, vel_h, rho_h, pos0, vel0, acc0, rho0, drdt, types, groups,
+            nothing, step, c; SimKernel = k, boundary_mode = NoMDBC(),
+            shift_velocity = sv_stale, ∇Cᵢ = grad_c, flag_shift = Val(mode), shift_velocity_out = sv_out)
+        @test Array(pos_h)[1] ≈ V(1.0, 2.0) + V(0.4, -0.2) * (dt / 2)
+        # Corrector applies the fresh corrector ∇Cᵢ displacement directly.
+        red = SPHExampleGPU.GPUReductions.ReductionWorkspace{SVector{3, T}}(1)
+        GK.launch_final_step!(pos0, vel0, acc0, rho0, drdt, rho_h, pos_h, vel_h, types,
+            grad_c, div_r, step, k, c, red, Val(mode); boundary_mode = NoMDBC(),
+            shift_velocity = sv_stale, shift_velocity_in = sv_out)
+        expected_dv = GK.consistent_shifting_velocity(V(0.2, -0.1), V(0.4, -0.2), T(0), c.c₀, dt, k.h, c.dx, 0.5, 0.75, false)
+        @test Array(pos0)[1] ≈ V(1.0, 2.0) + (V(0.4, -0.2) + expected_dv) * dt
+    end
+end
+
 end

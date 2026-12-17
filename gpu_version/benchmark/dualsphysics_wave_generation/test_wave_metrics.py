@@ -7,7 +7,10 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave_metrics import FULL, QUICK, WaveCase, field_sample, floor_speed_rms, gauge_metrics, local_residual
+from wave_metrics import (
+    FULL, QUICK, WaveCase, fenton5_elevation, fenton5_wavenumber, field_sample,
+    floor_speed_rms, gauge_metrics, local_residual, phase_metrics, stokes2_elevation,
+)
 
 
 class WaveMetricsTests(unittest.TestCase):
@@ -66,6 +69,28 @@ class WaveMetricsTests(unittest.TestCase):
             points[0, 0] = 5
             with self.assertRaises(ValueError):
                 field_sample(case, points, velocity, pressure, density, vertical)
+
+    def test_analytical_wave_theories_and_phase_shift(self):
+        # Stokes II and Fenton 5th-order preserve exact wave height H = 3.0 m
+        # over a steady cycle, and closed-tank Q=0 slows dispersion relative to open-tank.
+        t_cycle = np.linspace(45.6, 53.2, 401)
+        s2 = np.array(stokes2_elevation(QUICK, times=t_cycle))[:, 1]
+        f5_closed = np.array(fenton5_elevation(QUICK, times=t_cycle, closed_tank=True))[:, 1]
+        f5_open = np.array(fenton5_elevation(QUICK, times=t_cycle, closed_tank=False))[:, 1]
+        self.assertAlmostEqual(float(s2.max() - s2.min()), 3.0, places=3)
+        self.assertAlmostEqual(float(f5_closed.max() - f5_closed.min()), 3.0, places=4)
+        self.assertAlmostEqual(float(f5_open.max() - f5_open.min()), 3.0, places=4)
+        k_open = fenton5_wavenumber(closed_tank=False)
+        k_closed = fenton5_wavenumber(closed_tank=True)
+        self.assertLess(k_open, k_closed)
+        # Synthetic arrival lead of 0.125 s must be recovered accurately by phase_metrics.
+        theory = stokes2_elevation(QUICK)
+        t_sph = np.arange(QUICK.frames) * QUICK.dt
+        shifted_vals = np.array(stokes2_elevation(QUICK, times=t_sph + 0.125))[:, 1]
+        sph_shifted = list(zip(t_sph.tolist(), shifted_vals.tolist()))
+        pm = phase_metrics(QUICK, sph_shifted, theory)
+        self.assertAlmostEqual(pm["best_shift_s"], -0.125, delta=0.002)
+        self.assertLess(pm["aligned_rmse_m"], 0.006)
 
 
 if __name__ == "__main__":

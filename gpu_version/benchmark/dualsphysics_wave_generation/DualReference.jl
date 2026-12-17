@@ -8,6 +8,7 @@ function dual_root()
 end
 
 const QUICK = "--quick" in ARGS
+const THEORY_ONLY = "--theory-only" in ARGS
 const RUN_DIR = QUICK ? (@__DIR__) : joinpath(@__DIR__, "full")
 const DSPH_OUT_DIR = joinpath(RUN_DIR, "reference")
 const SYMMETRIC_PRESSURE = "--symmetric-pressure" in ARGS

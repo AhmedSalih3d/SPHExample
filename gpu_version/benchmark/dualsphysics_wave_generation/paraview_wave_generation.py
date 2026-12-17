@@ -7,7 +7,11 @@ from paraview.simple import *
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from wave_metrics import FULL, QUICK, diagnostics, gauge_metrics, residual_history, rmse, solver_metrics, write_summary
+from wave_metrics import (
+    FULL, QUICK, diagnostics, fenton5_elevation, gauge_metrics, phase_metrics,
+    residual_history, rmse, solver_metrics, sph_only_diagnostics, sph_only_metrics,
+    stokes2_elevation, write_summary,
+)
 
 CASE = QUICK if "--quick" in sys.argv else FULL
 RUN = ROOT if CASE == QUICK else ROOT / "full"
@@ -17,9 +21,11 @@ if SYMMETRIC and "--corrected-pressure" in sys.argv:
 CORRECTED = not SYMMETRIC
 OUT = RUN / ("output_symmetric" if SYMMETRIC else "output")
 REF = RUN / "reference"
+THEORY_ONLY = "--theory-only" in sys.argv or not (REF / "Run.out").is_file()
 HDF = OUT / "WaveGeneration2D.vtkhdf"
 BLUE = [0.02, 0.43, 0.78]
 ORANGE = [0.89, 0.32, 0.08]
+GREEN = [0.09, 0.58, 0.41]
 INK = [0.12, 0.19, 0.29]
 
 
@@ -240,7 +246,131 @@ def panel(view, fluid, walls, velocity, title, detail, footer, accent):
     stamp.Color = INK
     stamp.FontSize = 10
 
+def main_theory_only():
+    import numpy as np
+    metrics = sph_only_metrics(CASE, OUT)
+    layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else "Regular waves (theory)")
+    layout.SplitVertical(0, 0.42)
+    top, plot = CreateView("RenderView"), CreateView("XYChartView")
+    for slot, view in [(1, top), (2, plot)]:
+        layout.AssignView(slot, view)
+    layout.SetSize(1800, 1120)
+    reader = VTKHDFReader(registrationName="Wave tank", FileName=[str(HDF)])
+    particles = ExtractBlock(Input=reader, Selectors=["/Root/Particles"])
+    cloud = ConvertToPointCloud(Input=particles)
+    fluid = Threshold(Input=cloud, Scalars=["POINTS", "Type"], LowerThreshold=1, UpperThreshold=1)
+    walls = Threshold(Input=cloud, Scalars=["POINTS", "Type"], LowerThreshold=2, UpperThreshold=3)
+
+    sph = trace(OUT / "sph_elevation_x0.csv", "elevation_m")
+    stokes2 = stokes2_elevation(CASE)
+    fenton5_closed = fenton5_elevation(CASE, closed_tank=True)
+    fenton5_open = fenton5_elevation(CASE, closed_tank=False)
+
+    m_s2 = phase_metrics(CASE, sph, stokes2)
+    m_f5c = phase_metrics(CASE, sph, fenton5_closed)
+    m_f5o = phase_metrics(CASE, sph, fenton5_open)
+    metrics.update({
+        "theory_window_start_s": m_s2["theory_window_start_s"],
+        "sph_stokes_rmse_m": m_s2["raw_rmse_m"],
+        "sph_stokes_aligned_rmse_m": m_s2["aligned_rmse_m"],
+        "sph_stokes_shift_s": m_s2["best_shift_s"],
+        "sph_fenton5_closed_rmse_m": m_f5c["raw_rmse_m"],
+        "sph_fenton5_closed_aligned_rmse_m": m_f5c["aligned_rmse_m"],
+        "sph_fenton5_closed_shift_s": m_f5c["best_shift_s"],
+        "sph_fenton5_open_rmse_m": m_f5o["raw_rmse_m"],
+        "sph_fenton5_open_shift_s": m_f5o["best_shift_s"],
+        "sph_crest_m": m_s2["crest_m"],
+        "sph_trough_m": m_s2["trough_m"],
+        "sph_wave_height_m": m_s2["wave_height_m"],
+        "sph_mean_elevation_m": m_s2["mean_elevation_m"],
+    })
+
+    series(plot, "SPHExampleGPU", sph, BLUE)
+    series(plot, "Fenton 5th (Q=0)", fenton5_closed, GREEN)
+    series(plot, "Stokes II (linear k)", stokes2, [0.36, 0.4, 0.49], True)
+    experiment = ROOT / "experiment.csv"
+    if experiment.exists():
+        series(plot, "Experiment", trace(experiment, "elevation_m"), ORANGE)
+    format_chart(
+        plot,
+        f"Surface elevation at x = 0 m   /   Stokes II RMSE {m_s2['raw_rmse_m']:.3f} m (shift {m_s2['best_shift_s']:+.3f} s)"
+        f"   /   Fenton 5th (Q=0) RMSE {m_f5c['raw_rmse_m']:.3f} m (shift {m_f5c['best_shift_s']:+.3f} s)",
+        "Elevation (m)",
+    )
+
+    extra = CreateLayout(name="Wave diagnostics")
+    extra.SplitVertical(0, 0.5)
+    extra.SplitHorizontal(1, 0.5)
+    extra.SplitHorizontal(2, 0.5)
+    views = [CreateView("XYChartView") for _ in range(4)]
+    for slot, view in zip((3, 4, 5, 6), views):
+        extra.AssignView(slot, view)
+    extra.SetSize(1800, 1120)
+
+    (pa, ea, floor_a), max_speed = sph_only_diagnostics(CASE, HDF)
+    res_t, res_v, res_p = residual_history(CASE, HDF)
+    start = round(metrics["theory_window_start_s"] / CASE.dt)
+    res_win = res_t >= metrics["theory_window_start_s"] - 0.001
+    metrics["sph_floor_rms_m_s"] = rmse(floor_a[start:], 0)
+    metrics["sph_max_speed_m_s"] = max_speed
+    metrics["sph_velocity_residual_m_s"] = rmse(res_v[res_win], 0)
+    metrics["sph_pressure_residual_kpa"] = rmse(res_p[res_win], 0)
+
+    # Panel 1: Zoomed last 2 periods elevation vs Stokes II and Fenton 5th-order (Q=0)
+    series(views[0], "SPHExampleGPU", sph, BLUE, field="ZoomElevation")
+    series(views[0], "Fenton 5th (Q=0)", fenton5_closed, GREEN, field="ZoomElevation")
+    series(views[0], "Stokes II", stokes2, [0.36, 0.4, 0.49], True, field="ZoomElevation")
+    format_chart(views[0], f"Final two periods at x = 0 m   /   H = {m_s2['wave_height_m']:.3f} m", "Elevation (m)")
+    views[0].BottomAxisRangeMinimum = CASE.end - 2 * CASE.period
+    views[0].LegendLocation = "BottomLeft"
+
+    # Panel 2: Probe pressure & KE
+    t_sph = [p[0] for p in sph]
+    series(views[1], "SPHExampleGPU", zip(t_sph, pa), BLUE, field="Pressure")
+    format_chart(views[1], "Pressure at x = 0 m, z = -6 m", "Pressure (kPa)")
+    views[1].ShowLegend = 0
+
+    series(views[2], "SPHExampleGPU", zip(t_sph, ea), BLUE, field="Energy")
+    format_chart(views[2], "Fluid kinetic energy per unit width", "Energy (MJ/m)")
+    views[2].ShowLegend = 0
+
+    series(views[3], "Floor RMS (bottom 3 m)", zip(t_sph, floor_a), BLUE, field="FloorSpeed")
+    series(views[3], "Interior vel residual", zip(res_t, res_v), GREEN, field="FloorSpeed")
+    format_chart(
+        views[3],
+        f"Floor RMS {metrics['sph_floor_rms_m_s']:.4f} m/s   /   Interior vel {metrics['sph_velocity_residual_m_s']:.5f} m/s   /   max |v| {max_speed:.2f} m/s",
+        "Speed (m/s)",
+    )
+    views[3].LegendLocation = "TopRight"
+
+    label = "SPHExampleGPU (symmetric)" if SYMMETRIC else "SPHExampleGPU"
+    panel(
+        top, fluid, walls, "Velocity",
+        f"{label}    /    {metrics['sph_runtime_s']:,.2f} s    /    {metrics['sph_final_live_bytes']/2**20:.2f} MiB live",
+        f"Stokes II RMSE {m_s2['raw_rmse_m']:.3f} m   /   Fenton 5th (Q=0) {m_f5c['raw_rmse_m']:.3f} m   (last {CASE.window} periods)",
+        f"{CASE.particles:,} particles    /    dp = {CASE.dp:.6f} m    /    {CASE.end:g} s simulated    /    max |v| = {max_speed:.2f} m/s",
+        BLUE,
+    )
+    scene = GetAnimationScene()
+    keeper = GetTimeKeeper()
+    keeper.SuppressedTimeSources = [s for s in keeper.TimeSources if s != reader]
+    scene.UpdateAnimationUsingDataTimeSteps()
+    if len(keeper.TimestepValues) != CASE.frames:
+        raise ValueError("Expected the Julia output timeline")
+    scene.AnimationTime = reader.TimestepValues[CASE.frames - 81]
+    SetActiveView(top)
+    SetActiveSource(fluid)
+    RenderAllViews()
+    write_summary(OUT, metrics)
+    SaveState(str(OUT / "WaveGenerationComparison.pvsm"))
+    SaveScreenshot(str(OUT / "WaveGenerationComparison.png"), layout, ImageResolution=[1800, 1120])
+    SaveScreenshot(str(OUT / "WaveDiagnostics.png"), extra, ImageResolution=[1800, 1120])
+
+
 def main():
+    if THEORY_ONLY:
+        main_theory_only()
+        return
     metrics = solver_metrics(CASE, OUT, REF)
     files = particle_files("Fluid")
     layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else "Regular waves")

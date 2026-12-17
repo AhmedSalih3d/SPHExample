@@ -5217,7 +5217,7 @@ end
         ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_old : limit_density(ρ, ρ₀, ML)
         ρ₀⁻¹ = inv(ρ₀)
         if !ReusePredictors || type != Fixed
-            if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
+            if is_consistent_shifting(Val(FlagShift)) && shifting_ale(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
                 δv = shift_velocity[i]
                 xₙ⁺ += (vₙ⁺ + δv) * dt₂ * ML
                 if Carried && shift_velocity_out !== nothing
@@ -5227,14 +5227,14 @@ end
                 xₙ⁺ += vₙ⁺ * dt₂ * ML
             end
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
-            if is_consistent_shifting(Val(FlagShift)) && !Carried && type == Fluid &&
+            if is_consistent_shifting(Val(FlagShift)) && shifting_ale(Val(FlagShift)) && !Carried && type == Fluid &&
                     (known_grad_c !== nothing || ∇Cᵢ !== nothing)
                 dst_sv = shift_velocity_out !== nothing ? shift_velocity_out : shift_velocity
                 if dst_sv !== nothing
                     grad_c = known_grad_c !== nothing ? known_grad_c : ∇Cᵢ[i]
                     dst_sv[i] = consistent_shifting_velocity(
                         grad_c, vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
-                        shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
+                        shifting_fraction(FlagShift), shifting_strength(FlagShift), true)
                 end
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
@@ -5662,8 +5662,15 @@ end
             old_x = load_vec(out.position, i)
             flag_shift = get(out, :flag_shift, Val(false))
             sv_in = get(out, :shift_velocity, nothing)
-            if is_consistent_shifting(flag_shift) && sv_in !== nothing && type == Fluid
-                δv = sv_in[i]
+            if is_consistent_shifting(flag_shift) && type == Fluid &&
+                    (shifting_ale(flag_shift) ? (sv_in !== nothing) : (known_grad_c !== nothing))
+                δv = if shifting_ale(flag_shift)
+                    sv_in[i]
+                else
+                    consistent_shifting_velocity(
+                        known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
+                        _shifting_fraction(flag_shift), _shifting_strength(flag_shift), false)
+                end
                 x = old_x + (vₙ⁺ + δv) * dt
             else
                 x = old_x + vₙ⁺ * dt
@@ -5671,10 +5678,10 @@ end
             store_vec!(out.position, i, x)
             v = damped_velocity(get(out, :damping, ()), x, v, type, dt, step_time(step) + dt)
             sv_out = get(out, :shift_velocity_out, nothing)
-            if is_consistent_shifting(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
+            if is_consistent_shifting(flag_shift) && shifting_ale(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
                 sv_out[i] = consistent_shifting_velocity(
                     known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
-                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), shifting_ale(flag_shift))
+                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift), true)
             end
             if canonical_dst
                 store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
@@ -6167,9 +6174,15 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
             A_FSC = (∇◌rᵢ[i] - A_FST) / (A_FSM - A_FST)
             δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * norm(vₙ⁺) * dt * ∇Cᵢ[i]
             x += (vₙ⁺ * dt + δxᵢ) * ML
-        elseif is_consistent_shifting(Val(FlagShift)) && (shift_velocity_in !== nothing || shift_velocity !== nothing) && type == Fluid
-            sv_src = shift_velocity_in !== nothing ? shift_velocity_in : shift_velocity
-            δv = sv_src[i]
+        elseif is_consistent_shifting(Val(FlagShift)) && (shift_velocity_in !== nothing || shift_velocity !== nothing || !shifting_ale(Val(FlagShift))) && type == Fluid
+            δv = if shifting_ale(Val(FlagShift))
+                sv_src = shift_velocity_in !== nothing ? shift_velocity_in : shift_velocity
+                sv_src[i]
+            else
+                consistent_shifting_velocity(
+                    ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
+                    shifting_fraction(FlagShift), shifting_strength(FlagShift), false)
+            end
             x += (vₙ⁺ + δv) * dt * ML
         else
             x += (vₙ⁺ * dt) * ML
@@ -6179,10 +6192,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         end
         store_vec!(Position, i, x)
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
-        if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
+        if is_consistent_shifting(Val(FlagShift)) && shifting_ale(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
                 ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
-                shifting_fraction(FlagShift), shifting_strength(FlagShift), shifting_ale(Val(FlagShift)))
+                shifting_fraction(FlagShift), shifting_strength(FlagShift), true)
         end
         if canonical_dst
             store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)

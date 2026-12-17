@@ -141,6 +141,33 @@ function extract_sph_elevation(path, case)
     end
 end
 
+function analytical_piston(case, T_end; ramp_periods = 2, dt_sample = 0.05)
+    k = 2pi / case.wavelength
+    kh = k * case.depth
+    omega = 2pi / case.wave_period
+    bisel = (4 * sinh(kh)) / (sinh(2kh) + 2kh) * sinh(kh)
+    amp = 0.5 * case.wave_height / bisel
+    cte2 = (case.wave_height^2) / (32 * case.depth) * (3 * cosh(kh) / sinh(kh)^3 - 2 / bisel)
+    tramp = ramp_periods * case.wave_period
+    times = collect(0.0:dt_sample:(T_end + dt_sample))
+    positions = Vector{SVector{2, Float64}}(undef, length(times))
+    velocities = Vector{SVector{2, Float64}}(undef, length(times))
+    for (i, t) in enumerate(times)
+        s = amp * sin(omega * t) + cte2 * sin(2 * omega * t)
+        ds = amp * omega * cos(omega * t) + 2 * cte2 * omega * cos(2 * omega * t)
+        if t < tramp
+            u = t / tramp
+            r = (3 * u^2 - 8 * u + 6) * u^2
+            dr = (12 * u^3 - 24 * u^2 + 12 * u) / tramp
+        else
+            r, dr = 1.0, 0.0
+        end
+        positions[i] = SVector(s * r, 0.0)
+        velocities[i] = SVector(ds * r + s * dr, 0.0)
+    end
+    return SampledTrajectory(times, positions; velocities = velocities)
+end
+
 function reference_piston()
     rows = readlines(joinpath(DSPH_OUT_DIR, "WavePaddle_mkb0010.csv"))
     header = findfirst(line -> startswith(line, "Time [s];"), rows)
@@ -162,8 +189,8 @@ function reference_piston()
     return SampledTrajectory(times, positions; velocities = velocities)
 end
 
-function run_wave_generation(; visualize = true, reuse_reference = false)
-    reuse_reference || run_dual_reference()
+function run_wave_generation(; visualize = true, reuse_reference = false, theory_only = THEORY_ONLY)
+    theory_only || reuse_reference || run_dual_reference()
     mkpath(OUTPUT_DIR)
     case = build_wave_generation_case()
     T_end = case.regular_waves * case.wave_period
@@ -179,8 +206,12 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         length(case.fluid_pos) + length(case.fixed_pos) + length(case.piston_pos))
     @printf("  T_end = %.2f s (%d periods), dt_out = %.4f s\n", T_end, case.regular_waves, dt_out)
 
-    verify_reference(case, T_end, dt_out)
-    traj = reference_piston()
+    if theory_only
+        traj = analytical_piston(case, T_end)
+    else
+        verify_reference(case, T_end, dt_out)
+        traj = reference_piston()
+    end
     motion = PrescribedMotion(10; group_marker = 10, translation = traj)
 
     damping = DampingZone(
@@ -247,7 +278,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false)) : ConsistentShifting,
+        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = false)) : ConsistentShifting,
         NoKernelOutput,
         CORRECTED_PRESSURE ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,
@@ -298,6 +329,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
         script = joinpath(CASE_DIR, "paraview_wave_generation.py")
         options = QUICK ? ["--quick"] : String[]
         SYMMETRIC_PRESSURE && push!(options, "--symmetric-pressure")
+        theory_only && push!(options, "--theory-only")
         run(`pvpython --disable-registry $script $options`)
         state = joinpath(OUTPUT_DIR, "WaveGenerationComparison.pvsm")
         run(`paraview --state=$state`; wait = false)
@@ -306,5 +338,5 @@ function run_wave_generation(; visualize = true, reuse_reference = false)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_wave_generation(; visualize = !("--no-view" in ARGS), reuse_reference = "--reuse-reference" in ARGS)
+    run_wave_generation(; visualize = !("--no-view" in ARGS), reuse_reference = "--reuse-reference" in ARGS, theory_only = THEORY_ONLY)
 end

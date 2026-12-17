@@ -16,14 +16,15 @@ The driver runs the original DualSPHysics case on GPU 0, exports its fluid, boun
 The default copies the installed XML unchanged. The quick case changes the requested spacing from H/10 to H/5 and reduces the period count. Both use 40 m depth, 3 m wave height, 7.6 s period, 0.19 s output, CFL 0.2 and a two-period piston ramp. Julia interpolates the exported piston displacements with cubic Hermite segments. The driver checks particle counts, spacing, smoothing length, sound speed and time settings before replacing Julia output.
 
 - Set `$env:DUALSPHYSICS_ROOT` to the folder containing `bin` and `examples` if the installation is outside the standard G:, C: or W: locations.
+- Use `--theory-only` to run `SPHExampleGPU` standalone with the exact analytical 2nd-order Madsen/Biesel/Zhao piston trajectory and compare directly against linear-dispersion Stokes II and Fenton (1985) 5th-order nonlinear Stokes theory (closed-tank $Q = 0$ and open-tank $\bar{u} = 0$) without needing DualSPHysics installed.
 - Use `--reuse-reference` to keep the selected case's completed reference run. Its timing will be from that earlier run. Use `--no-view` to skip ParaView and the comparison postprocessing.
 - Close an open state before rerunning. The driver refreshes the generated files in the selected folders.
-- Rebuild only the visualization with `pvpython --disable-registry gpu_version/benchmark/dualsphysics_wave_generation/paraview_wave_generation.py`. Append `--quick` for the short case.
+- Rebuild only the visualization with `pvpython --disable-registry gpu_version/benchmark/dualsphysics_wave_generation/paraview_wave_generation.py`. Append `--quick` for the short case, `--symmetric-pressure` for the symmetric baseline, or `--theory-only` for standalone theory plots.
 - Run the diagnostic checks with `pvpython --disable-registry gpu_version/benchmark/dualsphysics_wave_generation/test_wave_metrics.py`.
 
 ## Comparing pressure gradients
 
-By default, `WaveGeneration.jl` runs the corrected-pressure configuration with `FreeSlipMDBCNoPenetration`, non-ALE interior Fickian shifting (`ale = false`, `repulsion = 0.0`, double-buffered 1-byte `FreeSurfaceMasks` excluding particles within $2h$ of free-surface nodes $\operatorname{tr}(B) < 1.7$ in 2D / $2.75$ in 3D), and symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`. For well-supported interior particles outside the $2h$ free-surface zone it blends wall-normal pressure toward the symmetric force using the multi-wall normal tensor $M_w = \sum_{j \in \text{wall}} V_j W_{ij}\,(\mathbf{n}_j \otimes \mathbf{n}_j)$ and a smooth ramp over $\lambda_{\min} \in [0.80, 0.90]$, decoupling orthogonal wall normals at corners while keeping tangential pressure purely corrected. Short-range contact protects the half-spacing gap and damps approach along the wall normal. The contact adds no tangential force. Weakly supported and free-surface-zone particles use symmetric pressure. In both Julia variants, the piston ghosts reflect through the physical wall using the full displacement from each boundary particle to its ghost.
+By default, `WaveGeneration.jl` runs the corrected-pressure configuration with `FreeSlipMDBCNoPenetration`, corrector-only non-ALE interior Fickian shifting (`strength = 0.75`, `ale = false`, `repulsion = 0.0`, double-buffered 1-byte `FreeSurfaceMasks` excluding particles within $2h$ of free-surface nodes $\operatorname{tr}(B) < 1.7$ in 2D / $2.75$ in 3D), and symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`. For well-supported interior particles outside the $2h$ free-surface zone it blends wall-normal pressure toward the symmetric force using the multi-wall normal tensor $M_w = \sum_{j \in \text{wall}} V_j W_{ij}\,(\mathbf{n}_j \otimes \mathbf{n}_j)$ and a smooth ramp over $\lambda_{\min} \in [0.80, 0.90]$, decoupling orthogonal wall normals at corners while keeping tangential pressure purely corrected. Short-range contact protects the half-spacing gap and damps approach along the wall normal. The contact adds no tangential force. Weakly supported and free-surface-zone particles use symmetric pressure. In both Julia variants, the piston ghosts reflect through the physical wall using the full displacement from each boundary particle to its ghost.
 
 To compare against the symmetric-pressure / ALE baseline (`ConsistentShifting`, `FreeSlipMDBC`, no divergence cleaning), keep the default outputs and run the symmetric variant:
 
@@ -92,6 +93,24 @@ The corrected interior pressure is smoother, but velocity fluctuations grow near
 The updated corrected-pressure run completed 1,001 frames at full resolution without a recorded wall crossing. The smallest centre-to-wall gap in saved frames was 0.117 m at the piston. In the floor strip at 25.08 s, RMS speed decreased from 0.583 m/s in the earlier corrected run to 0.093 m/s. DualSPHysics measured 0.088 m/s. Over the final ten periods, floor RMS speeds were 0.117 m/s and 0.109 m/s respectively.
 
 The elevation RMSE against Stokes II decreased from 0.268 m to 0.207 m. The pressure-probe RMSE against DualSPHysics decreased from 1.921 kPa to 0.841 kPa. Localized velocity spikes persist near the piston and surface at some times. The maximum saved particle speed was 16.2 m/s.
+
+### Current default full-case result (`--theory-only`, 25 periods, RTX A1000 Laptop GPU)
+
+Running the full benchmark (`151,083` particles, `dp = 0.300752 m`, `190 s`, `1,001` frames, `685,186` steps) standalone with corrector-only non-ALE shifting (`strength = 0.75`, `ale = false`), $2h$ `FreeSurfaceMasks`, multi-wall normal tensor $M_w$, `FreeSlipMDBCNoPenetration`, symmetric `DivergenceCleaning(kappa = 20, courant = 0.2, gradient = :symmetric)`, and uniform Tait $\gamma=7$ cloned-pressure boundaries produced over the final 10 periods (`114–190 s`):
+
+| Metric | SPHExampleGPU (default) | Reference |
+| --- | ---: | ---: |
+| Logged runtime (RTX A1000 Laptop GPU) | 1,447.80 s | — |
+| Adaptive steps / final live GPU buffers | 685,186 / 18.77 MiB | — |
+| Elevation RMSE vs Stokes II (linear $k$, `114–190 s`) | 0.110 m | 0.118 m (DualSPHysics 6.0) |
+| Phase shift vs Stokes II (linear $k$) | −0.100 s | −0.105 s (exact closed-tank Fenton 5th) |
+| Elevation RMSE vs Fenton 5th-order ($Q = 0$, `114–190 s`) | 0.066 m raw / 0.036 m zero-mean | — |
+| Phase shift vs Fenton 5th-order ($Q = 0$) | +0.0045 s | 0.000 s |
+| Wave height $H$ at $x = 0\text{ m}$ | 3.031 m | 3.000 m |
+| Floor-layer RMS speed (`bottom 3 m`) | 0.1089 m/s | 0.109 m/s (DualSPHysics 6.0) |
+| Interior velocity / pressure residual | 0.00357 m/s / 0.0133 kPa | — |
+
+The remaining `−0.100 s` lead against linear-dispersion Stokes II matches Fenton (1985) 5th-order closed-tank ($Q = 0$) nonlinear dispersion (`−0.105 s`) to `4.5 ms` (`0.06%` of a wave period). Reducing non-ALE shifting `strength` from `2.0` to `0.75` and applying it only on the corrector cut 190-second geometric volume drift by `2.2×` (`+0.130 m → +0.059 m`), reduced raw Stokes II RMSE from `0.144 m` to `0.110 m`, and reduced interior velocity fluctuations by `43%` (`0.00622 → 0.00357 m/s`).
 
 ### Current default result (`--quick` on an RTX A1000 Laptop GPU)
 
