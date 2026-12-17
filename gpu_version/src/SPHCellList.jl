@@ -44,7 +44,7 @@ using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning,
     cleaning_fields, cleaning_configuration, reorder_cleaning!
 using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
-    launch_conservative_pressure_delta!
+    launch_conservative_pressure_delta!, reorder_conservative_pressure!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
     validate_periodic_motion, validate_simple_mdbc_motion
@@ -1725,6 +1725,7 @@ from grid bounds and neighbor cells even on an expanding grid.
 function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::CellListWorkspace), InverseCutOff;
                             prepared::Bool = false, @nospecialize(support = nothing), @nospecialize(floating = nothing), @nospecialize(rotation = nothing),
                             @nospecialize(divergence_cleaning = nothing),
+                            @nospecialize(conservative_pressure = nothing),
                             @nospecialize(constants = nothing), @nospecialize(boundary_mode = NoMDBC()), discard_acceleration::Bool = false,
                             preserve_pressure::Bool = false, @nospecialize(kernel = nothing),
                             @nospecialize(logger = nothing), time = 0, iteration = 0, sort_inactive::Bool = true, inactive_particles::Bool = false)
@@ -1818,6 +1819,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
 
     reorder_cleaning!(divergence_cleaning,cl.Perm,gpu.Type)
+    reorder_conservative_pressure!(conservative_pressure, cl.Perm)
     if support !== nothing && support.ShiftVelocity !== nothing
         n_sv = Int32(length(support.ShiftVelocity))
         if n_sv > Int32(0)
@@ -2432,7 +2434,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         launch_conservative_pressure_delta!(
             cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
-            free_surface_mask = fs_mask)
+            free_surface_mask = fs_mask, dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, step = icfg.step)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -3618,7 +3620,7 @@ end
         batch_prepared::Bool, skip_wall_outputs::Bool, initialize_external_forces::Bool,
         SingleNeighbor::Bool, cache_final_state::Bool, fuse_corrector::Bool, use_symmetric::Bool,
         timed::Bool, generation::Int, image_generation::Int) where {T}
-    (; gpu, cl, sup, red, floating, rotation, divergence_cleaning, open_boundary,
+    (; gpu, cl, sup, red, floating, rotation, divergence_cleaning, conservative_pressure, open_boundary,
        SimKernel, SimConstants, boundary_mode, logger, pair_signal, diagnostics,
        ghost_cache, l2_policy) = ctx
     if batch_prepared
@@ -3642,7 +3644,7 @@ end
         invalidate_graphs!(state)
         generation = cl.generation
     end
-    rebuild_cell_list!(gpu, cl, SimKernel.H⁻¹; prepared = true, support = sup, floating, rotation, divergence_cleaning,
+    rebuild_cell_list!(gpu, cl, SimKernel.H⁻¹; prepared = true, support = sup, floating, rotation, divergence_cleaning, conservative_pressure,
         constants = SimConstants, boundary_mode, discard_acceleration = true,
         preserve_pressure = cl.nrebuilds == 0, kernel = SimKernel,
         logger, time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,

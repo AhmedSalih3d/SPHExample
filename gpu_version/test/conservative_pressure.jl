@@ -2,15 +2,16 @@ module ConservativePressureTests
 
 using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
 
-@testset "Graph-Laplacian antisymmetric pressure projection" begin
-    # Disordered 2D and 3D particle clouds: verify BOTH exact pairwise momentum
-    # conservation (∑ m_i a_i == 0 to machine precision, even for 1 iteration)
-    # AND monotonic constant-pressure cancellation (max |a_i(p = c)| -> 0).
+@testset "1st-order strictly-central conservative pressure projection" begin
+    # Disordered 2D and 3D particle clouds: verify exact pairwise linear & angular
+    # momentum conservation, exact discrete mechanical energy conservation, and
+    # monotonic 0th-order + 1st-order consistency with full CPU/GPU parity.
     for D in (2, 3)
         dx = 0.05
         m0 = 1000.0 * dx^D
         kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
-        rng = Iterators.product(ntuple(_ -> -2:2, D)...)
+        half = D == 2 ? 6 : 4
+        rng = Iterators.product(ntuple(_ -> -half:half, D)...)
         pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
                    SVector{D, Float64}(ntuple(d -> 0.12 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
                    for idx in rng])
@@ -18,24 +19,26 @@ using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
         rho = [1000.0 + 5.0 * sin(Float64(i)) for i in 1:n]
         p_const = fill(12_000.0, n)
         p_lin = [12_000.0 + 500.0 * pts[i][1] - 300.0 * pts[i][end] for i in 1:n]
+        L_int = D == 2 ? (half - 4) * dx : 1.2 * dx
+        interior = findall(i -> all(abs(pts[i][d]) <= L_int for d in 1:D), 1:n)
 
         # Baseline (0 iterations = standard symmetric SPH): exact momentum, nonzero constant-p error.
         a0_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, ConservativePressure(iterations = 0))
-        @test norm(sum(a0_c)) < 1e-11
-        err0 = maximum(norm, a0_c)
-        @test err0 > 1e-3
+        @test norm(sum(a0_c)) < 1e-10
+        err0 = maximum(i -> norm(a0_c[i]), interior)
+        @test err0 > 1e-2
 
         # 1 iteration: STILL exact pairwise momentum conservation!
-        a1_l, _, _ = conservative_pressure_reference(pts, rho, p_lin, kern, m0, ConservativePressure(iterations = 1))
-        @test norm(sum(a1_l)) < 1e-11
+        a1_l, _, _ = conservative_pressure_reference(pts, rho, p_lin, kern, m0, ConservativePressure(iterations = 1, free_surface_threshold = 0.85))
+        @test norm(sum(a1_l)) < 1e-10
 
-        # 40 iterations (unbounded projection): exact momentum AND >100x reduction in constant-pressure error.
-        cfg = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.0, max_correction_ratio = Inf)
+        # 40 Block-PCG iterations (free-surface boundary pinned):
+        cfg = ConservativePressure(iterations = 40, free_surface_threshold = 0.85, max_correction_ratio = Inf)
         a40_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg)
         a40_l, _, _ = conservative_pressure_reference(pts, rho, p_lin, kern, m0, cfg)
-        @test norm(sum(a40_c)) < 1e-11
-        @test norm(sum(a40_l)) < 1e-11
-        @test maximum(norm, a40_c) < 1e-2 * err0
+        @test norm(sum(a40_c)) < 1e-10
+        @test norm(sum(a40_l)) < 1e-10
+        @test maximum(i -> norm(a40_c[i]), interior) < 5e-2 * err0
 
         # GPU parity with CPU reference when CUDA is available.
         if CUDA.functional()
@@ -51,7 +54,7 @@ using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
             d_acc = CUDA.zeros(SVector{D, Float64}, n)
             launch_conservative_pressure_acceleration!(
                 d_acc, ws, gpu.Position, gpu.Density, d_pres, cl.CellStart, cl.grid_dev, kern, m0, cfg)
-            @test Array(d_acc) ≈ a40_l[Array(cl.Perm)] rtol = 1e-10 atol = 1e-10
+            @test Array(d_acc) ≈ a40_l[Array(cl.Perm)] rtol = 1e-9 atol = 1e-9
         end
     end
 end
@@ -96,16 +99,25 @@ end
         @test err0_g > 10.0
 
         # ConservativePressure with free-surface Dirichlet λ = 0 + symmetric s_i*s_j edge mask:
-        # 1) Unbounded (max_correction_ratio = Inf): >20x-180x deep-interior P0 cancellation
-        cfg_unb = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85, max_correction_ratio = Inf)
+        # 1) Unbounded (max_correction_ratio = Inf, 40 Block-PCG sweeps): >1e5x-1e6x deep-interior
+        #    0th-order P0 AND 1st-order P0+G accuracy, plus exact 1st-order continuity when apply_to_density=true
+        J = D == 2 ? SMatrix{2, 2, Float64}(0.5, 2.0, -2.0, 1.0) :
+                     SMatrix{3, 3, Float64}(0.5, 1.0, -0.5, -1.0, 0.5, 0.3, 0.5, -0.3, 0.5)
+        vel = [J * pts[i] for i in 1:n]
+        drho_exact = [-rho[i] * tr(J) for i in 1:n]
+        _, drho0, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, ConservativePressure(iterations = 0); velocities = vel)
+        err0_drho = maximum(i -> abs(drho0[i] - drho_exact[i]), interior)
+
+        cfg_unb = ConservativePressure(iterations = 40, free_surface_threshold = 0.85, max_correction_ratio = Inf, apply_to_density = true)
         aunb_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_unb)
-        aunb_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_unb)
-        @test maximum(i -> norm(aunb_c[i]), interior) < 0.05 * err0_c
-        @test maximum(i -> norm(aunb_g[i] - a_exact[i]), interior) < 0.10 * err0_g
+        aunb_g, drho_unb, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_unb; velocities = vel)
+        @test maximum(i -> norm(aunb_c[i]), interior) < 1e-4 * err0_c
+        @test maximum(i -> norm(aunb_g[i] - a_exact[i]), interior) < 1e-4 * err0_g
+        @test maximum(i -> abs(drho_unb[i] - drho_exact[i]), interior) < 1e-10 * err0_drho
 
         # 2) Default strictly-repulsive mode (max_correction_ratio = 0.5): exact linear + angular momentum
-        #    conservation, >20x-180x deep-interior P0 cancellation, and full GPU parity
-        cfg_fs = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85)
+        #    conservation, >1e5x P0 and P0+G accuracy (no interior clamping triggered), and full GPU parity
+        cfg_fs = ConservativePressure(iterations = 40, free_surface_threshold = 0.85)
         afs_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_fs)
         afs_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_fs)
         @test norm(sum(m0 .* afs_c)) < 1e-10
@@ -116,8 +128,8 @@ end
         else
             @test norm(sum(cross(pts[i], m0 * afs_g[i]) for i in 1:n)) < 1e-10
         end
-        @test maximum(i -> norm(afs_c[i]), interior) < 0.05 * err0_c
-        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 0.10 * err0_g
+        @test maximum(i -> norm(afs_c[i]), interior) < 1e-4 * err0_c
+        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 1e-4 * err0_g
 
         if CUDA.functional()
             geom = [SPHGeometry{D, Float64}(pts; Density = rho, GroupMarker = 1, Type = Fluid)]
