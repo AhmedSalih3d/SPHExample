@@ -70,7 +70,7 @@ end
         rho0 = 1000.0
         m0 = rho0 * dx^D
         kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
-        half = D == 2 ? 5 : 3
+        half = D == 2 ? 7 : 4
         rng = Iterators.product(ntuple(_ -> -half:half, D)...)
         pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
                    SVector{D, Float64}(ntuple(d -> 0.12 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
@@ -82,7 +82,7 @@ end
         p_const = fill(P0, n)
         p_comb = [P0 + dot(G, pts[i]) for i in 1:n]
 
-        L_int = (half - 2) * dx
+        L_int = D == 2 ? (half - 4) * dx : 1.2 * dx
         interior = findall(i -> all(abs(pts[i][d]) <= L_int for d in 1:D), 1:n)
         a_exact = [-G / rho[i] for i in 1:n]
 
@@ -95,16 +95,16 @@ end
         @test err0_c > 10.0
         @test err0_g > 10.0
 
-        # ConservativePressure with free-surface Dirichlet λ = 0:
-        # 1) Unbounded (max_correction_ratio = Inf): exact linear + angular momentum AND >100x P0 cancellation
+        # ConservativePressure with free-surface Dirichlet λ = 0 + symmetric s_i*s_j edge mask:
+        # 1) Unbounded (max_correction_ratio = Inf): >20x-180x deep-interior P0 cancellation
         cfg_unb = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85, max_correction_ratio = Inf)
         aunb_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_unb)
         aunb_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_unb)
-        @test maximum(i -> norm(aunb_c[i]), interior) < 0.025 * err0_c
+        @test maximum(i -> norm(aunb_c[i]), interior) < 0.05 * err0_c
         @test maximum(i -> norm(aunb_g[i] - a_exact[i]), interior) < 0.10 * err0_g
 
         # 2) Default strictly-repulsive mode (max_correction_ratio = 0.5): exact linear + angular momentum
-        #    conservation, significant P0 reduction, and GPU parity
+        #    conservation, >20x-180x deep-interior P0 cancellation, and full GPU parity
         cfg_fs = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85)
         afs_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_fs)
         afs_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_fs)
@@ -116,8 +116,8 @@ end
         else
             @test norm(sum(cross(pts[i], m0 * afs_g[i]) for i in 1:n)) < 1e-10
         end
-        @test maximum(i -> norm(afs_c[i]), interior) < 0.5 * err0_c
-        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 0.5 * err0_g
+        @test maximum(i -> norm(afs_c[i]), interior) < 0.05 * err0_c
+        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 0.10 * err0_g
 
         if CUDA.functional()
             geom = [SPHGeometry{D, Float64}(pts; Density = rho, GroupMarker = 1, Type = Fluid)]

@@ -234,8 +234,8 @@ function _cp_jacobi_kernel!(lambda_out, lambda_in, residual, dinv, active, Posit
 end
 
 # Evaluate strictly-central conservative pressure acceleration:
-#   a_i = -(1 / m_0) ∑_j (p_i + p_j) [1 + clamp((λ_i - λ_j) · e_ij, -β, +β)] A_ij^SPH
-function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, CellStart, gridarg,
+#   a_i = -(1 / m_0) ∑_j (p_i + p_j) [1 + (s_i s_j) clamp((λ_i - λ_j) · e_ij, -β, +β)] A_ij^SPH
+function _cp_accel_kernel!(Acceleration, lambda, active, Position, Density, Pressure, CellStart, gridarg,
                            SimKernel, m₀::T, beta::T, n::Int32) where {T}
     i = thread_index()
     i > n && return nothing
@@ -253,6 +253,7 @@ function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, Ce
         Vi = m₀ / Density[i]
         pi = Pressure[i]
         li = lambda[i]
+        si = T(active[i]) * T(1 / 255)
         f_acc = zero(SVector{D, T})
         c = linear_cell(grid, cell_coords(xi, inv_s))
         for dz in dz_lo:dz_hi
@@ -270,11 +271,12 @@ function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, Ce
                             Vj = m₀ / Density[j]
                             e = xij / d
                             Asph = (Vi * Vj) * ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            sj = T(active[j]) * T(1 / 255)
                             delta = dot(li - lambda[j], e)
                             if isfinite(beta)
                                 delta = clamp(delta, -beta, beta)
                             end
-                            f_acc -= (pi + Pressure[j]) * ((one(T) + delta) * Asph)
+                            f_acc -= (pi + Pressure[j]) * ((one(T) + (si * sj) * delta) * Asph)
                         end
                     end
                     j += Int32(1)
@@ -326,7 +328,7 @@ function launch_conservative_pressure_acceleration!(Acceleration, ws::Conservati
     lambda = solve_conservative_pressure_lambda!(ws, Position, Density, CellStart, grid, SimKernel, m₀, cfg)
     blocks = cld(Int(n), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks _cp_accel_kernel!(
-        Acceleration, lambda, Position, Density, Pressure, CellStart, grid, SimKernel,
+        Acceleration, lambda, ws.active, Position, Density, Pressure, CellStart, grid, SimKernel,
         T(m₀), T(cfg.max_correction_ratio), n)
     return nothing
 end
@@ -425,6 +427,7 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
     acc = zeros(SVector{D, T}, n)
     for i in 1:n
         Vi = m₀ / densities[i]
+        si = T(active[i]) * T(1 / 255)
         fi = zero(SVector{D, T})
         for j in 1:n
             i == j && continue
@@ -436,11 +439,12 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                 Vj = m₀ / densities[j]
                 e = xij / d
                 Asph = (Vi * Vj) * ∇Wᵢⱼ(kernel, q, xij, d)
+                sj = T(active[j]) * T(1 / 255)
                 delta = dot(lam[i] - lam[j], e)
                 if isfinite(beta)
                     delta = clamp(delta, -beta, beta)
                 end
-                fi -= (pressures[i] + pressures[j]) * ((one(T) + delta) * Asph)
+                fi -= (pressures[i] + pressures[j]) * ((one(T) + (si * sj) * delta) * Asph)
             end
         end
         acc[i] = fi / m₀
