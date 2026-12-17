@@ -247,4 +247,83 @@ end
     end
 end
 
+@testset "RunSimulation integration with SimConservativePressure" begin
+    if CUDA.functional()
+        dx = 0.05
+        rho0 = 1000.0
+        consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = rho0, c₀ = 20.0, γ = 7.0, g = 9.81, CFL = 0.2, δᵩ = 0.1)
+        kern = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.3 * sqrt(2.0) * dx))
+
+        wall_pts = SVector{2, Float64}[]
+        fluid_pts = SVector{2, Float64}[]
+        nx, nz = 8, 6
+        for iz in -2:(nz - 1), ix in -2:(nx + 1)
+            x = (ix + 0.5) * dx
+            z = (iz + 0.5) * dx
+            if 0 <= ix < nx && 0 <= iz < nz
+                iz < 3 && push!(fluid_pts, SVector(x, z))
+            else
+                push!(wall_pts, SVector(x, z))
+            end
+        end
+        xmax = nx * dx
+        wall_ghosts = [2.0 * SVector(clamp(p[1], 0.0, xmax), max(p[2], 0.0)) - p for p in wall_pts]
+        wall_normals = wall_ghosts .- wall_pts
+
+        geom = [
+            SPHGeometry{2, Float32}(
+                Particles = particle_struct_array(wall_pts, consts.ρ₀; GhostPoints = wall_ghosts, GhostNormals = wall_normals),
+                GroupMarker = 1,
+                Type = Fixed,
+            ),
+            SPHGeometry{2, Float32}(
+                fluid_pts;
+                Density = hydrostatic_density(fluid_pts, consts; water_level = maximum(last, fluid_pts)),
+                GroupMarker = 2,
+                Type = Fluid,
+            ),
+        ]
+
+        mktempdir() do out_dir
+            shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
+            meta = SimulationMetaData{2, Float32, shift_mode, NoKernelOutput, UpdatedMDBCNoPenetration, NoLog}(
+                SimulationName = "CP_RunSim",
+                SaveLocation = out_dir,
+                SimulationTime = 0.01,
+                OutputTimes = [0.01],
+                VisualizeInParaview = false,
+                ExportSingleVTKHDF = true,
+                ExportGridCells = false,
+                OpenLogFile = false,
+            )
+            ts = SymplecticTimeStepping()
+            meta.TimeSteppingMode = ts
+            logger = SimulationLogger(out_dir)
+            particles = AllocateDataStructures(geom, meta)
+
+            try
+                RunSimulation(
+                    SimGeometry = geom,
+                    SimMetaData = meta,
+                    SimConstants = consts,
+                    SimKernel = kern,
+                    SimLogger = logger,
+                    SimParticles = particles,
+                    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 1),
+                    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true),
+                    SimTimeStepping = ts,
+                    SimDivergenceCleaning = DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric),
+                    SimConservativePressure = ConservativePressure(; iterations = 4, free_surface_threshold = 0.85, max_correction_ratio = 0.5),
+                )
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+
+            @test isfile(joinpath(out_dir, "CP_RunSim.vtkhdf"))
+            @test all(isfinite, particles.Density)
+            @test all(p -> all(isfinite, p), particles.Position)
+        end
+    end
+end
+
 end

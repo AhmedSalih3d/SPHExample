@@ -2436,7 +2436,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
             free_surface_mask = fs_mask, boundary_data = icfg.boundary_data,
             dρdtI = icfg.dρdtI, Velocity = icfg.Velocity,
-            GroupMarker = source.GroupMarker, floating = floating, step = icfg.step)
+            GroupMarker = gpu.GroupMarker, floating = floating, step = icfg.step)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing

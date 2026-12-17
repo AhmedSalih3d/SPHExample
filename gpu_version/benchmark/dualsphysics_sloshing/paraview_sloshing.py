@@ -39,6 +39,8 @@ def main():
     # --- Top-Left: SPHExampleGPU 3D View ---
     view_sph = CreateView("RenderView")
     view_sph.ViewSize = [900, 520]
+    if hasattr(view_sph, "UseColorPaletteForBackground"):
+        view_sph.UseColorPaletteForBackground = 0
     view_sph.Background = [0.96, 0.96, 0.98]
     view_sph.OrientationAxesVisibility = 0
     AssignViewToLayout(view=view_sph, layout=layout, hint=3 if has_dsph_3d else 1)
@@ -83,7 +85,9 @@ def main():
     sensor_disp.DiffuseColor = [0.9, 0.1, 0.1]
 
     title_sph = Text(registrationName="Title_SPH")
-    title_sph.Text = "SPHExampleGPU (3D WCSPH + UpdatedMDBCNoPenetration)"
+    run_name = os.path.basename(os.path.normpath(run_dir))
+    cp_label = " + ConservativePressure" if ("_cp" in run_name) else ""
+    title_sph.Text = f"SPHExampleGPU (3D WCSPH + UpdatedMDBCNoPenetration{cp_label})"
     title_sph_disp = Show(title_sph, view_sph)
     title_sph_disp.WindowLocation = "Upper Left Corner"
     title_sph_disp.FontSize = 14
@@ -106,6 +110,8 @@ def main():
     if has_dsph_3d:
         view_dsph = CreateView("RenderView")
         view_dsph.ViewSize = [900, 520]
+        if hasattr(view_dsph, "UseColorPaletteForBackground"):
+            view_dsph.UseColorPaletteForBackground = 0
         view_dsph.Background = [0.96, 0.96, 0.98]
         view_dsph.OrientationAxesVisibility = 0
         AssignViewToLayout(view=view_dsph, layout=layout, hint=4)
@@ -190,10 +196,11 @@ def main():
         sph_p_disp.SeriesColor = ["pressure_pa", "0.10", "0.45", "0.85"]
         sph_p_disp.SeriesLineThickness = ["pressure_pa", "2.0"]
 
-    # Jump to first major lateral impact (t = 2.40 s) for the preview PNG
+    # Jump to first major lateral impact (t = 2.40 s), clamped to available timesteps
     scene = GetAnimationScene()
     scene.UpdateAnimationUsingDataTimeSteps()
-    scene.AnimationTime = 2.40
+    timesteps = list(scene.TimeKeeper.TimestepValues) if scene.TimeKeeper.TimestepValues else []
+    scene.AnimationTime = min(2.40, timesteps[-1]) if timesteps else 0.0
     RenderAllViews()
 
     pvsm_path = os.path.join(run_dir, "SloshingComparison.pvsm")

@@ -1,42 +1,54 @@
 # DualSPHysics 01_Sloshing (SPHERIC Test 10) 3D Benchmark
 # Reference: https://dualsphysics.github.io/docs/benchmarks/sloshing/
 #
+# Self-contained and runnable on any PC with a CUDA-capable NVIDIA GPU (uses the
+# SPHERIC Test 10 excitation and experimental pressure datasets bundled in this
+# repository; no local DualSPHysics or ParaView installation is required).
+#
 # Usage:
 #   julia --project=gpu_version gpu_version/benchmark/dualsphysics_sloshing/Sloshing.jl
+#   (or directly: julia gpu_version/benchmark/dualsphysics_sloshing/Sloshing.jl)
 #
 # Optional environment variables:
-#   SPH_DP=0.005              Particle spacing in meters (default: 0.005; DualSPHysics full res: 0.002)
-#   SPH_DURATION=8.30         Simulation duration in seconds (default: 8.30)
-#   SPH_DUALSPHYSICS_DIR=...  Optional DualSPHysics output directory for side-by-side comparison
-#   SPH_SKIP_PARAVIEW=1       Skip pvpython .pvsm/.png generation
+#   SPH_DP=0.010                   Particle spacing in meters (default: 0.010; full SPHERIC res: 0.002)
+#   SPH_DURATION=8.30              Simulation duration in seconds (default: 8.30)
+#   SPH_CONSERVATIVE_PRESSURE=1    Enable 1st-order strictly-central ConservativePressure (default: 1)
+#   SPH_CP_ITERS=4                 ConservativePressure Block-PCG iterations (default: 4)
+#   SPH_CP_DENSITY=0               Apply 1st-order B^-1 velocity divergence to dρ/dt (default: 0)
+#   SPH_DIVCLEAN=1                 Enable symmetric DivergenceCleaning (default: 1)
+#   SPH_ALPHA=...                  Artificial viscosity α (default: 1e-6 * 10 / (h * c0))
+#   SPH_OUTPUT_DIR=...             Custom output directory (default: runs/dp_<dp>[_cp[_rho]])
+#   SPH_ACC_CSV=...                Optional custom 7-column semicolon-separated acceleration CSV
+#   SPH_EXP_DATA=...               Optional custom experimental Sensor 1 pressure file (.csv or .txt)
+#   SPH_DUALSPHYSICS_DIR=...       Optional DualSPHysics output directory for side-by-side comparison
+#   SPH_SKIP_PARAVIEW=1            Skip pvpython .pvsm/.png generation
+#   SPH_PVPYTHON=...               Optional explicit path to pvpython executable
+
+if Base.find_package("SPHExampleGPU") === nothing
+    _gpu_project = normpath(joinpath(@__DIR__, "..", "..", "Project.toml"))
+    if isdefined(Base, :set_active_project)
+        Base.set_active_project(_gpu_project)
+    else
+        import Pkg
+        Pkg.activate(dirname(_gpu_project); io = devnull)
+    end
+end
 
 using CSV
 using CUDA
-using DataFrames
 using HDF5
-using LinearAlgebra: norm
 using Printf
 using SPHExampleGPU
 using StaticArrays
 using StructArrays
 
 const BENCHMARK_DIR = @__DIR__
+const GPU_VERSION_DIR = normpath(joinpath(BENCHMARK_DIR, "..", ".."))
 const REFERENCE_DIR = joinpath(BENCHMARK_DIR, "reference")
-function _find_sloshing_file(rel_candidates...)
-    for p in rel_candidates
-        isfile(p) && return p
-    end
-    return first(rel_candidates)
-end
-const _DSPH_SLOSH_DIR = "C:\\DualSPHysics_v6.0.0\\DualSPHysics_v6.0\\examples\\benchmarks\\01_Sloshing"
-const ACC_CSV = _find_sloshing_file(
-    joinpath(REFERENCE_DIR, "SloshingAccData.csv"),
-    joinpath(_DSPH_SLOSH_DIR, "SloshingAccData.csv"),
-)
-const EXP_TXT = _find_sloshing_file(
-    joinpath(REFERENCE_DIR, "lateral_water_1x.txt"),
-    joinpath(_DSPH_SLOSH_DIR, "reference", "SPHERIC_TestCase10", "data_files", "lateral_water_1x.txt"),
-)
+const BUNDLED_SLOSHING_DIR = joinpath(GPU_VERSION_DIR, "example", "data", "sloshing_tank")
+const BUNDLED_MOTION_DAT = joinpath(BUNDLED_SLOSHING_DIR, "CaseSloshingMotionData.dat")
+const BUNDLED_ACC_CSV = joinpath(BUNDLED_SLOSHING_DIR, "CaseSloshingAccData.csv")
+const BUNDLED_EXP_CSV = joinpath(GPU_VERSION_DIR, "validation cases", "spheric_test_10", "reference", "lateral_water.csv")
 const PARAVIEW_SCRIPT = joinpath(BENCHMARK_DIR, "paraview_sloshing.py")
 
 # Exact SloshingAcc_Def.xml interior tank dimensions [m]
@@ -48,6 +60,15 @@ const TANK_ZMIN =  0.000
 const TANK_ZMAX =  0.508
 const WATER_HEIGHT = 0.093
 const SENSOR_POS = SVector{3, Float64}(-0.450, 0.0, 0.093)
+
+function _env_bool(key::String, default::Bool)
+    raw = strip(get(ENV, key, ""))
+    isempty(raw) && return default
+    val = lowercase(raw)
+    val in ("1", "true", "yes", "on") && return true
+    val in ("0", "false", "no", "off") && return false
+    throw(ArgumentError("Invalid boolean for $key: $(repr(raw)) (use 1/0 or true/false)"))
+end
 
 function build_sloshing_particles(dp::Float64; n_layers::Int = 4)
     wall_positions = SVector{3, Float64}[]
@@ -102,6 +123,65 @@ function build_sloshing_particles(dp::Float64; n_layers::Int = 4)
     return fluid_positions, wall_positions, wall_ghosts, wall_normals
 end
 
+function load_sloshing_external_force(::Type{T}, g::Float64) where {T <: AbstractFloat}
+    env_acc = strip(get(ENV, "SPH_ACC_CSV", ""))
+    if !isempty(env_acc)
+        isfile(env_acc) || error("SPH_ACC_CSV file not found: $env_acc")
+        return ExternalForce{3, T}(2, env_acc; center = (0.0, 0.0, 0.0), global_gravity = false)
+    end
+
+    local_acc = joinpath(REFERENCE_DIR, "SloshingAccData.csv")
+    if isfile(local_acc)
+        return ExternalForce{3, T}(2, local_acc; center = (0.0, 0.0, 0.0), global_gravity = false)
+    end
+
+    # Reconstruct DualSPHysics v6.0 SloshingAccData to Float32 machine precision from the
+    # repository-bundled SPHERIC Test 10 roll angle and angular acceleration tables.
+    if isfile(BUNDLED_MOTION_DAT) && isfile(BUNDLED_ACC_CSV)
+        motion = CSV.File(
+            BUNDLED_MOTION_DAT;
+            header = [:t, :deg],
+            delim = '\t',
+            ignorerepeated = true,
+            comment = "#",
+            types = Float64,
+            strict = true,
+        )
+        acc = CSV.File(
+            BUNDLED_ACC_CSV;
+            header = [:t, :ax, :ay, :az, :alx, :aly, :alz],
+            delim = ';',
+            comment = "#",
+            types = Float64,
+            strict = true,
+        )
+        times = motion.t
+        degs = motion.deg
+        aly = acc.aly
+        length(times) == length(aly) || error("Mismatched sample counts between $(BUNDLED_MOTION_DAT) and $(BUNDLED_ACC_CSV)")
+        linear = [SVector{3, Float64}(-g * sind(degs[k]), 0.0, -g * cosd(degs[k])) for k in eachindex(times)]
+        angular = [SVector{3, Float64}(0.0, aly[k], 0.0) for k in eachindex(times)]
+        return ExternalForce{3, T}(
+            2;
+            times = times,
+            linear_acceleration = linear,
+            angular_acceleration = angular,
+            center = (0.0, 0.0, 0.0),
+            global_gravity = false,
+        )
+    end
+
+    dsph_root = strip(get(ENV, "DUALSPHYSICS_ROOT", ""))
+    if !isempty(dsph_root)
+        cand = joinpath(dsph_root, "examples", "benchmarks", "01_Sloshing", "SloshingAccData.csv")
+        if isfile(cand)
+            return ExternalForce{3, T}(2, cand; center = (0.0, 0.0, 0.0), global_gravity = false)
+        end
+    end
+
+    error("Could not locate sloshing excitation data (checked SPH_ACC_CSV, $(local_acc), and bundled $(BUNDLED_SLOSHING_DIR)).")
+end
+
 @inline function wendland_c2_3d(r::Float64, h::Float64)
     q = r / h
     q >= 2.0 && return 0.0
@@ -119,31 +199,43 @@ function extract_sensor_pressure(vtkhdf_path::String, h::Float64, dp::Float64, r
     pressures = Float64[]
 
     h5open(vtkhdf_path, "r") do f
-        g = f["VTKHDF"]
+        vtk_root = f["VTKHDF"]
+        g = haskey(vtk_root, "Particles") ? vtk_root["Particles"] : vtk_root
         step_values = read(g["Steps"]["Values"])
         pt_offsets = read(g["Steps"]["PointOffsets"])
-        all_pts = read(g["Points"])
-        all_rho = read(g["PointData"]["Density"])
-        all_grp = read(g["PointData"]["GroupMarker"])
+        npts_per_step = haskey(g, "NumberOfPoints") ? read(g["NumberOfPoints"]) : nothing
+        pts_ds = g["Points"]
+        rho_ds = g["PointData"]["Density"]
+        grp_ds = g["PointData"]["GroupMarker"]
 
         n_steps = length(step_values)
-        n_total = size(all_pts, 2)
+        n_total = size(pts_ds, 2)
+        sizehint!(times, n_steps)
+        sizehint!(pressures, n_steps)
 
         for s in 1:n_steps
             i0 = Int(pt_offsets[s]) + 1
-            i1 = s < n_steps ? Int(pt_offsets[s + 1]) : n_total
+            i1 = if npts_per_step !== nothing
+                i0 + Int(npts_per_step[s]) - 1
+            else
+                s < n_steps ? Int(pt_offsets[s + 1]) : n_total
+            end
+
+            pts = pts_ds[:, i0:i1]
+            rhos = rho_ds[i0:i1]
+            grps = grp_ds[i0:i1]
 
             w_sum = 0.0
             p_sum = 0.0
-            @inbounds for i in i0:i1
-                all_grp[i] == 2 || continue
-                dx = Float64(all_pts[1, i]) - SENSOR_POS[1]
-                dy = Float64(all_pts[2, i]) - SENSOR_POS[2]
-                dz = Float64(all_pts[3, i]) - SENSOR_POS[3]
+            @inbounds for i in eachindex(rhos)
+                grps[i] == 2 || continue
+                dx = Float64(pts[1, i]) - SENSOR_POS[1]
+                dy = Float64(pts[2, i]) - SENSOR_POS[2]
+                dz = Float64(pts[3, i]) - SENSOR_POS[3]
                 r2 = dx * dx + dy * dy + dz * dz
                 r2 >= h2 && continue
                 w = wendland_c2_3d(sqrt(r2), h) * vol
-                rho = Float64(all_rho[i])
+                rho = Float64(rhos[i])
                 p = B * ((rho / rho0)^gamma - 1.0)
                 w_sum += w
                 p_sum += p * w
@@ -154,33 +246,64 @@ function extract_sensor_pressure(vtkhdf_path::String, h::Float64, dp::Float64, r
         end
     end
 
-    return DataFrame(time = times, pressure_pa = pressures)
+    return (time = times, pressure_pa = pressures)
+end
+
+function _find_experiment_source()
+    env_exp = strip(get(ENV, "SPH_EXP_DATA", ""))
+    if !isempty(env_exp)
+        isfile(env_exp) || error("SPH_EXP_DATA file not found: $env_exp")
+        return env_exp
+    end
+    for cand in (
+        joinpath(REFERENCE_DIR, "lateral_water_1x.txt"),
+        BUNDLED_EXP_CSV,
+    )
+        isfile(cand) && return cand
+    end
+    dsph_root = strip(get(ENV, "DUALSPHYSICS_ROOT", ""))
+    if !isempty(dsph_root)
+        cand = joinpath(dsph_root, "examples", "benchmarks", "01_Sloshing", "reference",
+                        "SPHERIC_TestCase10", "data_files", "lateral_water_1x.txt")
+        isfile(cand) && return cand
+    end
+    return nothing
 end
 
 function load_experiment_csv(out_path::String; dt_sample::Float64 = 0.005, t_max::Float64 = 8.30)
+    src = _find_experiment_source()
+    if src === nothing
+        @warn "SPHERIC Test 10 experimental pressure data not found; skipping experimental comparison."
+        return nothing
+    end
+
     times = Float64[]
     pressures = Float64[]
     next_t = 0.0
-    open(EXP_TXT, "r") do io
+    is_csv = endswith(lowercase(src), ".csv")
+
+    open(src, "r") do io
         for line in eachline(io)
             s = strip(line)
-            (isempty(s) || startswith(s, "#") || startswith(s, "Time")) && continue
-            parts = split(s)
+            (isempty(s) || startswith(s, "#") || startswith(s, "Time") || startswith(s, "time")) && continue
+            parts = is_csv ? split(s, ',') : split(s)
             length(parts) >= 2 || continue
-            t = tryparse(Float64, parts[1])
-            p_mbar = tryparse(Float64, parts[2])
-            (t === nothing || p_mbar === nothing) && continue
+            t = tryparse(Float64, strip(parts[1]))
+            p_raw = tryparse(Float64, strip(parts[2]))
+            (t === nothing || p_raw === nothing) && continue
             t > t_max + 1e-6 && break
             if t >= next_t - 1e-9
                 push!(times, t)
-                push!(pressures, p_mbar * 100.0)
+                push!(pressures, is_csv ? p_raw : p_raw * 100.0)
                 next_t = t + dt_sample
             end
         end
     end
-    df = DataFrame(time = times, pressure_pa = pressures)
-    CSV.write(out_path, df)
-    return df
+    isempty(times) && return nothing
+
+    tbl = (time = times, pressure_pa = pressures)
+    CSV.write(out_path, tbl)
+    return tbl
 end
 
 function load_dualsphysics_pressure(dsph_dir::String, out_path::String)
@@ -208,27 +331,95 @@ function load_dualsphysics_pressure(dsph_dir::String, out_path::String)
         end
     end
     isempty(times) && return nothing
-    df = DataFrame(time = times, pressure_pa = pressures)
-    CSV.write(out_path, df)
-    return df
+    tbl = (time = times, pressure_pa = pressures)
+    CSV.write(out_path, tbl)
+    return tbl
 end
 
 function find_default_dsph_dir(dp::Float64)
-    env_dir = get(ENV, "SPH_DUALSPHYSICS_DIR", "")
+    env_dir = strip(get(ENV, "SPH_DUALSPHYSICS_DIR", ""))
     !isempty(env_dir) && isdir(env_dir) && return env_dir
+    dsph_root = strip(get(ENV, "DUALSPHYSICS_ROOT", ""))
+    isempty(dsph_root) && return ""
+    slosh_root = joinpath(dsph_root, "examples", "benchmarks", "01_Sloshing")
     dp_tag4 = replace(@sprintf("%.4f", dp), "." => "")
     dp_tag3 = replace(@sprintf("%.3f", dp), "." => "")
     for candidate in (
-        joinpath("C:\\DualSPHysics_v6.0.0\\DualSPHysics_v6.0\\examples\\benchmarks\\01_Sloshing", "SloshingAcc_dp$(dp_tag3)_out"),
-        joinpath("C:\\DualSPHysics_v6.0.0\\DualSPHysics_v6.0\\examples\\benchmarks\\01_Sloshing", "SloshingAcc_dp$(dp_tag4)_out"),
-        "C:\\DualSPHysics_v6.0.0\\DualSPHysics_v6.0\\examples\\benchmarks\\01_Sloshing\\SloshingAcc_out",
+        joinpath(slosh_root, "SloshingAcc_dp$(dp_tag3)_out"),
+        joinpath(slosh_root, "SloshingAcc_dp$(dp_tag4)_out"),
+        joinpath(slosh_root, "SloshingAcc_out"),
     )
         isdir(candidate) && return candidate
     end
     return ""
 end
 
+function find_pvpython()
+    env_pv = strip(get(ENV, "SPH_PVPYTHON", ""))
+    if !isempty(env_pv)
+        isfile(env_pv) && return env_pv
+        @warn "SPH_PVPYTHON points to a missing file: $env_pv"
+    end
+    found = Sys.which("pvpython")
+    found !== nothing && return found
+    if Sys.iswindows()
+        bases = unique(filter(!isempty, [get(ENV, "ProgramFiles", ""), "C:\\Program Files"]))
+        for base in bases
+            isdir(base) || continue
+            entries = sort(filter(e -> startswith(e, "ParaView"), readdir(base)); rev = true)
+            for entry in entries
+                cand = joinpath(base, entry, "bin", "pvpython.exe")
+                isfile(cand) && return cand
+            end
+        end
+    elseif Sys.isapple()
+        if isdir("/Applications")
+            entries = sort(filter(e -> startswith(e, "ParaView") && endswith(e, ".app"), readdir("/Applications")); rev = true)
+            for entry in entries
+                cand = joinpath("/Applications", entry, "Contents", "bin", "pvpython")
+                isfile(cand) && return cand
+            end
+        end
+    else
+        for cand in ("/usr/bin/pvpython", "/usr/local/bin/pvpython")
+            isfile(cand) && return cand
+        end
+    end
+    return nothing
+end
+
+function series_rmse(t_a::AbstractVector{Float64}, y_a::AbstractVector{Float64},
+                     t_b::AbstractVector{Float64}, y_b::AbstractVector{Float64})
+    (isempty(t_a) || isempty(t_b)) && return (NaN, 0)
+    t_min = max(first(t_a), first(t_b))
+    t_max = min(last(t_a), last(t_b))
+    sq_sum = 0.0
+    n = 0
+    j = 1
+    nb = length(t_b)
+    @inbounds for i in eachindex(t_a, y_a)
+        t = t_a[i]
+        (t < t_min - 1e-9 || t > t_max + 1e-9) && continue
+        while j < nb && t_b[j + 1] < t
+            j += 1
+        end
+        yb = if j >= nb || t <= t_b[1]
+            y_b[clamp(j, 1, nb)]
+        else
+            dt = t_b[j + 1] - t_b[j]
+            frac = dt > 0.0 ? clamp((t - t_b[j]) / dt, 0.0, 1.0) : 0.0
+            y_b[j] + frac * (y_b[j + 1] - y_b[j])
+        end
+        d = y_a[i] - yb
+        sq_sum += d * d
+        n += 1
+    end
+    return n > 0 ? (sqrt(sq_sum / n), n) : (NaN, 0)
+end
+
 function main()
+    CUDA.functional() || error("Sloshing.jl requires a functional CUDA-capable NVIDIA GPU.")
+
     dp = parse(Float64, get(ENV, "SPH_DP", "0.010"))
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.30"))
     dt_out = 0.01
@@ -240,12 +431,16 @@ function main()
     h = 1.30 * sqrt(3.0) * dp
     alpha = parse(Float64, get(ENV, "SPH_ALPHA", string(1e-6 * 10.0 / (h * c0))))
 
-    use_cp = get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") == "1"
+    use_cp = _env_bool("SPH_CONSERVATIVE_PRESSURE", true)
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
-    cp_density = get(ENV, "SPH_CP_DENSITY", "0") == "1"
+    cp_density = _env_bool("SPH_CP_DENSITY", false)
+    use_divclean = _env_bool("SPH_DIVCLEAN", true)
+    skip_paraview = _env_bool("SPH_SKIP_PARAVIEW", false)
+
     dp_tag = replace(@sprintf("%.4f", dp), "." => "")
     run_suffix = use_cp ? (cp_density ? "_cp_rho" : "_cp") : ""
-    run_dir = joinpath(BENCHMARK_DIR, "runs", "dp_$(dp_tag)$(run_suffix)")
+    custom_out = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+    run_dir = isempty(custom_out) ? joinpath(BENCHMARK_DIR, "runs", "dp_$(dp_tag)$(run_suffix)") : abspath(custom_out)
     mkpath(run_dir)
 
     Dimensions = 3
@@ -295,18 +490,12 @@ function main()
     )
 
     SimulationGeometry = [FixedBoundary, Water]
-
-    ext_force = ExternalForce{Dimensions, FloatType}(
-        2,
-        ACC_CSV;
-        center = (0.0, 0.0, 0.0),
-        global_gravity = false,
-    )
+    ext_force = load_sloshing_external_force(FloatType, g)
 
     output_times = collect(dt_out:dt_out:duration)
+    isempty(output_times) && push!(output_times, duration)
 
     shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
-    use_divclean = get(ENV, "SPH_DIVCLEAN", "1") != "0"
 
     SimMetaData = SimulationMetaData{
         Dimensions,
@@ -337,8 +526,9 @@ function main()
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
 
-    @printf("Running SPHExampleGPU 3D Sloshing (dp=%.4f m, h=%.5f m, c0=%.2f m/s, alpha=%.5f, T=%.2f s)\n",
-            dp, h, c0, alpha, duration)
+    cp_desc = use_cp ? @sprintf("on (iters=%d, apply_to_density=%s)", cp_iters, cp_density) : "off"
+    @printf("Running SPHExampleGPU 3D Sloshing (dp=%.4f m, h=%.5f m, c0=%.2f m/s, alpha=%.5f, T=%.2f s, ConservativePressure=%s, DivClean=%s)\n",
+            dp, h, c0, alpha, duration, cp_desc, use_divclean ? "on" : "off")
     t_start = time()
     RunSimulation(
         SimGeometry = SimulationGeometry,
@@ -363,38 +553,49 @@ function main()
     CSV.write(sph_csv, df_sph)
 
     exp_csv = joinpath(run_dir, "pressure_exp.csv")
-    df_exp = load_experiment_csv(exp_csv; t_max = duration)
+    t_exp_max = isempty(df_sph.time) ? duration : max(duration, last(df_sph.time) + 0.01)
+    df_exp = load_experiment_csv(exp_csv; t_max = t_exp_max)
+    df_exp === nothing && isfile(exp_csv) && rm(exp_csv)
 
     dsph_dir = find_default_dsph_dir(dp)
     dsph_csv = joinpath(run_dir, "pressure_dualsphysics.csv")
     df_dsph = isempty(dsph_dir) ? nothing : load_dualsphysics_pressure(dsph_dir, dsph_csv)
+    df_dsph === nothing && isfile(dsph_csv) && rm(dsph_csv)
 
-    @printf("SPHExampleGPU Sensor 1 peak pressure: %.1f Pa (at t = %.2f s)\n",
-            maximum(df_sph.pressure_pa), df_sph.time[argmax(df_sph.pressure_pa)])
-    @printf("SPHERIC Test 10 Exp peak pressure:    %.1f Pa (at t = %.2f s)\n",
-            maximum(df_exp.pressure_pa), df_exp.time[argmax(df_exp.pressure_pa)])
-    if df_dsph !== nothing
+    if !isempty(df_sph.pressure_pa)
+        i_peak = argmax(df_sph.pressure_pa)
+        @printf("SPHExampleGPU Sensor 1 peak pressure: %.1f Pa (at t = %.2f s)\n",
+                df_sph.pressure_pa[i_peak], df_sph.time[i_peak])
+    end
+    if df_exp !== nothing && !isempty(df_exp.pressure_pa)
+        i_exp = argmax(df_exp.pressure_pa)
+        @printf("SPHERIC Test 10 Exp peak pressure:    %.1f Pa (at t = %.2f s)\n",
+                df_exp.pressure_pa[i_exp], df_exp.time[i_exp])
+        rmse_exp, n_exp = series_rmse(df_sph.time, df_sph.pressure_pa, df_exp.time, df_exp.pressure_pa)
+        if n_exp > 0
+            @printf("Sensor 1 RMSE (SPHExampleGPU vs SPHERIC Test 10 Exp, %d frames): %.1f Pa\n", n_exp, rmse_exp)
+        end
+    end
+    if df_dsph !== nothing && !isempty(df_dsph.pressure_pa)
+        i_dsph = argmax(df_dsph.pressure_pa)
         @printf("DualSPHysics v6.0 peak pressure:      %.1f Pa (at t = %.2f s)\n",
-                maximum(df_dsph.pressure_pa), df_dsph.time[argmax(df_dsph.pressure_pa)])
-        n_cmp = min(nrow(df_sph), nrow(df_dsph))
-        rmse = sqrt(sum((df_sph.pressure_pa[1:n_cmp] .- df_dsph.pressure_pa[1:n_cmp]).^2) / n_cmp)
-        @printf("Sensor 1 RMSE (SPHExampleGPU vs DualSPHysics v6.0, %d frames): %.1f Pa\n", n_cmp, rmse)
+                df_dsph.pressure_pa[i_dsph], df_dsph.time[i_dsph])
+        rmse_dsph, n_cmp = series_rmse(df_sph.time, df_sph.pressure_pa, df_dsph.time, df_dsph.pressure_pa)
+        if n_cmp > 0
+            @printf("Sensor 1 RMSE (SPHExampleGPU vs DualSPHysics v6.0, %d frames): %.1f Pa\n", n_cmp, rmse_dsph)
+        end
     end
 
-    if get(ENV, "SPH_SKIP_PARAVIEW", "0") != "1"
-        pvpython = Sys.which("pvpython")
-        if pvpython === nothing
-            for p in (
-                "C:\\Program Files\\ParaView 6.0.0\\bin\\pvpython.exe",
-                "C:\\Program Files\\ParaView 5.13.3\\bin\\pvpython.exe",
-            )
-                isfile(p) && (pvpython = p; break)
-            end
-        end
+    if !skip_paraview
+        pvpython = find_pvpython()
         if pvpython !== nothing
             cmd_args = [pvpython, "--force-offscreen-rendering", PARAVIEW_SCRIPT, run_dir]
             !isempty(dsph_dir) && push!(cmd_args, dsph_dir)
-            run(Cmd(cmd_args))
+            try
+                run(Cmd(cmd_args))
+            catch e
+                @warn "pvpython failed; skipping SloshingComparison.pvsm generation." exception = (e, catch_backtrace())
+            end
         else
             @warn "pvpython not found; skipping SloshingComparison.pvsm generation."
         end
