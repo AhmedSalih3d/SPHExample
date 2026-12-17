@@ -300,10 +300,13 @@ function run_wave_runup()
     SimulationGeometry = [FixedBoundary, PistonBoundary, Water]
     output_times = collect(dt_out:dt_out:T_end)
 
+    shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
+    use_divclean = get(ENV, "SPH_DIVCLEAN", "1") != "0"
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        NoShifting,
+        shift_mode,
         NoKernelOutput,
         NoMDBC,
         StoreLog,
@@ -317,6 +320,7 @@ function run_wave_runup()
         ExportGridCells = false,
         OpenLogFile = false,
         Periodicity = PeriodicBoundary{3, FloatType}(2; min = -domain_width_y / 2, max = domain_width_y / 2),
+        GPUPeriodicImages = false,
     )
 
     SimViscosity = LaminarSPS(ν = 1e-6)
@@ -340,6 +344,7 @@ function run_wave_runup()
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
         SimMotion = MotionSystem((motion,)),
+        SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU WaveRunup3D finished in %.2f s\n", elapsed)
