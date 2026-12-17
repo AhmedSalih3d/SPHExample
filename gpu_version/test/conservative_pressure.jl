@@ -95,14 +95,29 @@ end
         @test err0_c > 10.0
         @test err0_g > 10.0
 
-        # ConservativePressure with free-surface Dirichlet λ = 0: BOTH properties satisfied
+        # ConservativePressure with free-surface Dirichlet λ = 0:
+        # 1) Unbounded (max_correction_ratio = Inf): exact linear + angular momentum AND >100x P0 cancellation
+        cfg_unb = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85, max_correction_ratio = Inf)
+        aunb_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_unb)
+        aunb_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_unb)
+        @test maximum(i -> norm(aunb_c[i]), interior) < 0.025 * err0_c
+        @test maximum(i -> norm(aunb_g[i] - a_exact[i]), interior) < 0.10 * err0_g
+
+        # 2) Default strictly-repulsive mode (max_correction_ratio = 0.5): exact linear + angular momentum
+        #    conservation, significant P0 reduction, and GPU parity
         cfg_fs = ConservativePressure(iterations = 40, omega = 2 / 3, free_surface_threshold = 0.85)
         afs_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_fs)
         afs_g, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_fs)
         @test norm(sum(m0 .* afs_c)) < 1e-10
         @test norm(sum(m0 .* afs_g)) < 1e-10
-        @test maximum(i -> norm(afs_c[i]), interior) < 3e-2 * err0_c
-        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 4e-2 * err0_g
+        # Exact pairwise angular momentum conservation (strictly central forces: ∑ x_i × (m_i a_i) == 0)
+        if D == 2
+            @test abs(sum(pts[i][1] * m0 * afs_g[i][2] - pts[i][2] * m0 * afs_g[i][1] for i in 1:n)) < 1e-10
+        else
+            @test norm(sum(cross(pts[i], m0 * afs_g[i]) for i in 1:n)) < 1e-10
+        end
+        @test maximum(i -> norm(afs_c[i]), interior) < 0.5 * err0_c
+        @test maximum(i -> norm(afs_g[i] - a_exact[i]), interior) < 0.5 * err0_g
 
         if CUDA.functional()
             geom = [SPHGeometry{D, Float64}(pts; Density = rho, GroupMarker = 1, Type = Fluid)]

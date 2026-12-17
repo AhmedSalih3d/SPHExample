@@ -1,26 +1,26 @@
 """
     GPUConservativePressure
 
-Graph-Laplacian antisymmetric edge projection for pressure gradients that
-simultaneously preserves:
-1. Exact pairwise momentum conservation (`F_ij = -F_ji` to machine precision), and
-2. Exact zero-order constant-pressure cancellation (`p_i = p_j = c => F_i = 0`)
-   on arbitrarily disordered interior particle clouds.
+Strictly-central, gradient-weighted Graph-Laplacian edge projection for pressure
+gradients that simultaneously preserves:
+1. Exact pairwise linear momentum conservation (`F_ij = -F_ji` to machine precision),
+2. Exact pairwise angular momentum conservation (`x_ij × F_ij = 0`, strictly central),
+3. Strict radial repulsion (`1 + δ_ij >= 1 - β > 0`) for positive pressure, and
+4. Zero-order constant-pressure cancellation (`p_i = p_j = c => F_i -> 0`) on
+   arbitrarily disordered interior particle clouds.
 
 Given standard antisymmetric SPH directed areas `A_ij^SPH = V_i V_j ∇_i W_ij`
-(`A_ij = -A_ji`) and symmetric positive pair weights `w_ij = V_i V_j W_ij`,
-the minimum-norm projection onto `{A_ij = -A_ji, ∑_j A_ij = 0}` is:
+and gradient-matched pair weights `w_ij = |A_ij^SPH · e_ij|` (`e_ij = x_ij / r_ij`),
+the minimum-norm strictly-central projection onto `{A_ij = α_ij e_ij, ∑_j A_ij = 0}` is:
 
-    A_ij = A_ij^SPH - w_ij (λ_i - λ_j)
+    A_ij = [1 + clamp((λ_i - λ_j) · e_ij, -β, +β)] A_ij^SPH
 
-where the vector Lagrange multiplier `λ_i ∈ R^D` solves the sparse SPD graph
-Laplacian:
+where the vector Lagrange multiplier `λ_i ∈ R^D` solves the block-SPD tensor
+graph Laplacian:
 
-    ∑_j w_ij (λ_i - λ_j) = r_i ≡ ∑_j A_ij^SPH
+    ∑_j w_ij (e_ij e_ij^T) (λ_i - λ_j) = r_i ≡ ∑_j A_ij^SPH
 
-with Dirichlet `λ_i = 0` on free-surface particles (`∑_j V_j W_ij < threshold`).
-The resulting pressure force `F_i = -∑_j (p_i + p_j) A_ij` satisfies Newton's
-3rd law identically for every pair even after a single Jacobi iteration.
+with a smooth C¹ free-surface Dirichlet ramp `λ_i -> 0` below `free_surface_threshold`.
 """
 module GPUConservativePressure
 
@@ -70,18 +70,19 @@ ConservativePressure(; iterations::Integer = 8, omega::Real = 2 / 3,
                        max_correction_ratio::Real = 0.5) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold, max_correction_ratio)
 
-struct ConservativePressureWorkspace{D, T}
+struct ConservativePressureWorkspace{D, T, L}
     residual::CuVector{SVector{D, T}}
-    diag::CuVector{T}
+    dinv::CuVector{SMatrix{D, D, T, L}}
     lambda_a::CuVector{SVector{D, T}}
     lambda_b::CuVector{SVector{D, T}}
     active::CuVector{UInt8}
 end
 
 function ConservativePressureWorkspace{D, T}(n::Integer) where {D, T}
-    return ConservativePressureWorkspace{D, T}(
+    L = D * D
+    return ConservativePressureWorkspace{D, T, L}(
         CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(T, n),
+        CUDA.zeros(SMatrix{D, D, T, L}, n),
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(UInt8, n),
@@ -90,13 +91,34 @@ end
 
 const _CP_THREADS = 128
 
-# Compute r_i = ∑_j V_i V_j ∇_i W_ij, D_i = ∑_j V_i V_j W_ij, and interior mask.
-function _cp_residual_kernel!(residual, diag, active, Position, Density, CellStart, gridarg,
+@inline function _safe_sym_inv(M::SMatrix{2, 2, T, 4}) where {T}
+    trM = M[1, 1] + M[2, 2]
+    detM = M[1, 1] * M[2, 2] - M[1, 2] * M[2, 1]
+    if trM > zero(T) && detM > T(1e-12) * trM * trM
+        return true, inv(M)
+    end
+    return false, zero(SMatrix{2, 2, T, 4})
+end
+
+@inline function _safe_sym_inv(M::SMatrix{3, 3, T, 9}) where {T}
+    trM = M[1, 1] + M[2, 2] + M[3, 3]
+    detM = M[1, 1] * (M[2, 2] * M[3, 3] - M[2, 3] * M[3, 2]) -
+           M[1, 2] * (M[2, 1] * M[3, 3] - M[2, 3] * M[3, 1]) +
+           M[1, 3] * (M[2, 1] * M[3, 2] - M[2, 2] * M[3, 1])
+    if trM > zero(T) && detM > T(1e-12) * trM * trM * trM
+        return true, inv(M)
+    end
+    return false, zero(SMatrix{3, 3, T, 9})
+end
+
+# Compute r_i = ∑_j A_ij^SPH, block-diagonal D_i^{-1} = (∑_j w_ij e_ij e_ij^T)^{-1}, and smooth FS mask.
+function _cp_residual_kernel!(residual, dinv, active, Position, Density, CellStart, gridarg,
                               SimKernel, m₀::T, fs_thresh::T, n::Int32) where {T}
     i = thread_index()
     i > n && return nothing
     grid = load_grid(gridarg)
     D = length(eltype(Position))
+    L = D * D
     (; h⁻¹, H⁻¹, H²) = SimKernel
     R = Int32(reach(grid))
     nx = grid.dims[1]
@@ -108,7 +130,7 @@ function _cp_residual_kernel!(residual, diag, active, Position, Density, CellSta
         xi = Position[i]
         Vi = m₀ / Density[i]
         r_acc = zero(SVector{D, T})
-        d_acc = zero(T)
+        D_acc = zero(SMatrix{D, D, T, L})
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
         c = linear_cell(grid, cell_coords(xi, inv_s))
         for dz in dz_lo:dz_hi
@@ -124,12 +146,16 @@ function _cp_residual_kernel!(residual, diag, active, Position, Density, CellSta
                             d = sqrt(r2)
                             q = d * h⁻¹
                             Vj = m₀ / Density[j]
-                            w = Wᵢⱼ(SimKernel, q)
-                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                             ViVj = Vi * Vj
-                            r_acc += ViVj * g
-                            d_acc += ViVj * w
-                            w_sum += Vj * w
+                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            Asph = ViVj * g
+                            e = xij / d
+                            wij = abs(dot(Asph, e))
+                            r_acc += Asph
+                            D_acc += wij * (e * e')
+                            if fs_thresh > zero(T)
+                                w_sum += Vj * Wᵢⱼ(SimKernel, q)
+                            end
                         end
                     end
                     j += Int32(1)
@@ -137,8 +163,9 @@ function _cp_residual_kernel!(residual, diag, active, Position, Density, CellSta
             end
         end
         residual[i] = r_acc
-        diag[i] = d_acc
-        if d_acc <= zero(T)
+        ok, invD = _safe_sym_inv(D_acc)
+        dinv[i] = invD
+        if !ok
             active[i] = UInt8(0)
         elseif fs_thresh <= zero(T)
             active[i] = UInt8(255)
@@ -152,9 +179,9 @@ function _cp_residual_kernel!(residual, diag, active, Position, Density, CellSta
     return nothing
 end
 
-# One matrix-free damped Jacobi sweep:
-#   λ_i^{k+1} = s_i * ((1 - ω) λ_i^k + ω * (r_i + ∑_j w_ij λ_j^k) / D_i)
-function _cp_jacobi_kernel!(lambda_out, lambda_in, residual, diag, active, Position, Density,
+# One matrix-free block-Jacobi sweep:
+#   λ_i^{k+1} = s_i * ((1 - ω) λ_i^k + ω * D_i^{-1} (r_i + ∑_j w_ij (e_ij · λ_j^k) e_ij))
+function _cp_jacobi_kernel!(lambda_out, lambda_in, residual, dinv, active, Position, Density,
                             CellStart, gridarg, SimKernel, m₀::T, omega::T, n::Int32) where {T}
     i = thread_index()
     i > n && return nothing
@@ -191,22 +218,23 @@ function _cp_jacobi_kernel!(lambda_out, lambda_in, residual, diag, active, Posit
                             d = sqrt(r2)
                             q = d * h⁻¹
                             Vj = m₀ / Density[j]
-                            wij = (Vi * Vj) * Wᵢⱼ(SimKernel, q)
-                            rhs += wij * lambda_in[j]
+                            e = xij / d
+                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            wij = abs((Vi * Vj) * dot(g, e))
+                            rhs += (wij * dot(e, lambda_in[j])) * e
                         end
                     end
                     j += Int32(1)
                 end
             end
         end
-        lambda_out[i] = si * ((one(T) - omega) * lambda_in[i] + omega * (rhs / diag[i]))
+        lambda_out[i] = si * ((one(T) - omega) * lambda_in[i] + omega * (dinv[i] * rhs))
     end
     return nothing
 end
 
-# Evaluate conservative pressure acceleration:
-#   a_i = -(1 / m_i) ∑_j (p_i + p_j) (A_ij^SPH + φ_ij ΔA_ij)
-# with symmetric radial-positivity limiter φ_ij = min(1, β ‖A_ij^SPH‖ / ‖ΔA_ij‖).
+# Evaluate strictly-central conservative pressure acceleration:
+#   a_i = -(1 / m_0) ∑_j (p_i + p_j) [1 + clamp((λ_i - λ_j) · e_ij, -β, +β)] A_ij^SPH
 function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, CellStart, gridarg,
                            SimKernel, m₀::T, beta::T, n::Int32) where {T}
     i = thread_index()
@@ -240,20 +268,13 @@ function _cp_accel_kernel!(Acceleration, lambda, Position, Density, Pressure, Ce
                             d = sqrt(r2)
                             q = d * h⁻¹
                             Vj = m₀ / Density[j]
-                            ViVj = Vi * Vj
-                            w = Wᵢⱼ(SimKernel, q)
-                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            Asph = ViVj * g
-                            dA = -(ViVj * w) * (li - lambda[j])
+                            e = xij / d
+                            Asph = (Vi * Vj) * ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            delta = dot(li - lambda[j], e)
                             if isfinite(beta)
-                                g2 = dot(Asph, Asph)
-                                dA2 = dot(dA, dA)
-                                phi = (dA2 > (beta * beta) * g2) ? (beta * sqrt(g2 / dA2)) : one(T)
-                                Aij = Asph + phi * dA
-                            else
-                                Aij = Asph + dA
+                                delta = clamp(delta, -beta, beta)
                             end
-                            f_acc -= (pi + Pressure[j]) * Aij
+                            f_acc -= (pi + Pressure[j]) * ((one(T) + delta) * Asph)
                         end
                     end
                     j += Int32(1)
@@ -277,13 +298,13 @@ function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D
     n == 0 && return ws.lambda_a
     blocks = cld(Int(n), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks _cp_residual_kernel!(
-        ws.residual, ws.diag, ws.active, Position, Density, CellStart, grid,
+        ws.residual, ws.dinv, ws.active, Position, Density, CellStart, grid,
         SimKernel, T(m₀), T(cfg.free_surface_threshold), n)
     fill!(ws.lambda_a, zero(SVector{D, T}))
     src, dst = ws.lambda_a, ws.lambda_b
     for _ in 1:cfg.iterations
         @cuda threads=_CP_THREADS blocks=blocks _cp_jacobi_kernel!(
-            dst, src, ws.residual, ws.diag, ws.active, Position, Density,
+            dst, src, ws.residual, ws.dinv, ws.active, Position, Density,
             CellStart, grid, SimKernel, T(m₀), T(cfg.omega), n)
         src, dst = dst, src
     end
@@ -322,9 +343,10 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                                          pressures::AbstractVector{T},
                                          kernel, m₀::T, cfg::ConservativePressure) where {D, T}
     n = length(positions)
+    L = D * D
     (; h⁻¹, H²) = kernel
     r = zeros(SVector{D, T}, n)
-    diag = zeros(T, n)
+    dinv = zeros(SMatrix{D, D, T, L}, n)
     active = zeros(UInt8, n)
     fs_thresh = T(cfg.free_surface_threshold)
     beta = T(cfg.max_correction_ratio)
@@ -333,7 +355,7 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
         Vi = m₀ / densities[i]
         w_sum = Vi * Wᵢⱼ(kernel, zero(T))
         ri = zero(SVector{D, T})
-        di = zero(T)
+        Di = zero(SMatrix{D, D, T, L})
         for j in 1:n
             i == j && continue
             xij = positions[i] - positions[j]
@@ -343,16 +365,21 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                 q = d * h⁻¹
                 Vj = m₀ / densities[j]
                 ViVj = Vi * Vj
-                w = Wᵢⱼ(kernel, q)
                 g = ∇Wᵢⱼ(kernel, q, xij, d)
-                ri += ViVj * g
-                di += ViVj * w
-                w_sum += Vj * w
+                Asph = ViVj * g
+                e = xij / d
+                wij = abs(dot(Asph, e))
+                ri += Asph
+                Di += wij * (e * e')
+                if fs_thresh > zero(T)
+                    w_sum += Vj * Wᵢⱼ(kernel, q)
+                end
             end
         end
         r[i] = ri
-        diag[i] = di
-        if di <= zero(T)
+        ok, invD = _safe_sym_inv(Di)
+        dinv[i] = invD
+        if !ok
             active[i] = UInt8(0)
         elseif fs_thresh <= zero(T)
             active[i] = UInt8(255)
@@ -384,10 +411,13 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                     d = sqrt(r2)
                     q = d * h⁻¹
                     Vj = m₀ / densities[j]
-                    rhs += (Vi * Vj * Wᵢⱼ(kernel, q)) * lam[j]
+                    e = xij / d
+                    g = ∇Wᵢⱼ(kernel, q, xij, d)
+                    wij = abs((Vi * Vj) * dot(g, e))
+                    rhs += (wij * dot(e, lam[j])) * e
                 end
             end
-            lam_next[i] = si * ((one(T) - omega) * lam[i] + omega * (rhs / diag[i]))
+            lam_next[i] = si * ((one(T) - omega) * lam[i] + omega * (dinv[i] * rhs))
         end
         lam, lam_next = lam_next, lam
     end
@@ -404,20 +434,13 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                 d = sqrt(r2)
                 q = d * h⁻¹
                 Vj = m₀ / densities[j]
-                ViVj = Vi * Vj
-                w = Wᵢⱼ(kernel, q)
-                g = ∇Wᵢⱼ(kernel, q, xij, d)
-                Asph = ViVj * g
-                dA = -(ViVj * w) * (lam[i] - lam[j])
+                e = xij / d
+                Asph = (Vi * Vj) * ∇Wᵢⱼ(kernel, q, xij, d)
+                delta = dot(lam[i] - lam[j], e)
                 if isfinite(beta)
-                    g2 = dot(Asph, Asph)
-                    dA2 = dot(dA, dA)
-                    phi = (dA2 > (beta * beta) * g2) ? (beta * sqrt(g2 / dA2)) : one(T)
-                    Aij = Asph + phi * dA
-                else
-                    Aij = Asph + dA
+                    delta = clamp(delta, -beta, beta)
                 end
-                fi -= (pressures[i] + pressures[j]) * Aij
+                fi -= (pressures[i] + pressures[j]) * ((one(T) + delta) * Asph)
             end
         end
         acc[i] = fi / m₀
