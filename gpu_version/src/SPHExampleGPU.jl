@@ -38,6 +38,7 @@ module SPHExampleGPU
         "GPUCellGrid.jl",
         "GPUL2Policy.jl",
         "GPUKernels.jl",
+        "GPUConservativePressure.jl",
         "OpenBoundaries.jl",
         "GPUPPE.jl",
         "PrescribedRotation.jl",
@@ -106,6 +107,11 @@ module SPHExampleGPU
 
     using .GPUDivergenceCleaning
     export DivergenceCleaning
+
+    using .GPUConservativePressure
+    export GPUConservativePressure, ConservativePressure, ConservativePressureWorkspace,
+           solve_conservative_pressure_lambda!, launch_conservative_pressure_acceleration!,
+           conservative_pressure_reference
 
     using .PrescribedRotation
     export RotationMotion, rotation_state, rotation_position
