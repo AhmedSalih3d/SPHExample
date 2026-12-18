@@ -429,7 +429,8 @@ end
             SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu2, cl2, inv(kern32.H))
 
             cfg_base = ConservativePressure(iterations = 6, free_surface_threshold = 0.85,
-                                            apply_to_density = true, bulk_viscosity = 0.1)
+                                            apply_to_density = true, bulk_viscosity = 0.1,
+                                            tolerance = 0.0, mu_iterations = 6)
             st1 = ConservativePressureState(cfg_base, Val(D), Float32, n)
             st2 = ConservativePressureState(cfg_base, Val(D), Float32, n)
             a1 = CUDA.zeros(SVector{D, Float32}, n); dr1 = CUDA.zeros(Float32, n)
@@ -524,6 +525,45 @@ end
             amg64_h = Array(a64)
             @test all(p -> all(isfinite, p), amg64_h)
             @test norm(sum(amg64_h)) < 1e-11
+        end
+
+        # 6) Verify F32-fast default config and CUDA-graph-safe device solve_every = 2
+        cfg_def = ConservativePressure()
+        @test cfg_def.iterations == 4
+        @test cfg_def.predictor_iterations == 0
+        @test cfg_def.tolerance < 0
+        @test cfg_def.mu_iterations == -1
+
+        dx = 0.05
+        consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, c₀ = 20.0, γ = 7.0, g = 9.81, CFL = 0.2, δᵩ = 0.1)
+        kern = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.3 * sqrt(2.0) * dx))
+        wall_pts = [SVector((ix + 0.5)*dx, (iz + 0.5)*dx) for iz in -2:5 for ix in -2:9 if !(0 <= ix < 8 && 0 <= iz < 6)]
+        fluid_pts = [SVector((ix + 0.5)*dx, (iz + 0.5)*dx) for iz in 0:2 for ix in 0:7]
+        geom = [
+            SPHGeometry{2, Float32}(wall_pts; Density = fill(consts.ρ₀, length(wall_pts)), GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(fluid_pts; Density = hydrostatic_density(fluid_pts, consts; water_level = maximum(last, fluid_pts)), GroupMarker = 2, Type = Fluid),
+        ]
+        mktempdir() do out_dir
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_SE2", SaveLocation = out_dir, SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                GPUCacheInteractionFields = true)
+            ts = SymplecticTimeStepping(); meta.TimeSteppingMode = ts
+            logger = SimulationLogger(out_dir)
+            particles = AllocateDataStructures(geom, meta)
+            res = try
+                RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = consts, SimKernel = kern,
+                    SimLogger = logger, SimParticles = particles,
+                    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 1),
+                    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true),
+                    SimTimeStepping = ts,
+                    SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85, solve_every = 2))
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            @test res.configuration.execution.path == :cuda_graph
+            @test all(isfinite, particles.Density)
+            @test all(p -> all(isfinite, p), particles.Position)
         end
     end
 end

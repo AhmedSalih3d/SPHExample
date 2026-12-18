@@ -190,19 +190,21 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     swap; and full `R >= 2` spherical row clipping (`GPUSphericalRowClip` +
     `cell_overflow` z-slab bitmasks, **+7%–9% whole-solver** exact 3D speedup on
     `R=2, Rx=4` and **1.59× vs `R=1`**).
-  - *Opt-in algorithmic speedups (all preserve exact pairwise linear & angular
-    momentum conservation):*
-    - `tolerance = 1e-2` (default `0.0`): device-side CUDA-graph-safe adaptive
-      early-exit tested against the un-warm-started reference norm
-      `||r_target||_{D⁻¹}` (large speedups on converged/quasi-steady warm starts;
-      near-neutral on violently evolving free-surface dam breaks).
-    - `predictor_iterations = 0` (default `-1`) & `solve_every = M` (default `1`):
-      reuse cached `λ`/`μ` with fresh geometry and exact symmetric limiter on
-      predictor half-steps or intermediate steps (**1.56× whole-solver in 2D**,
-      **1.67×–1.79× whole-solver in 3D** on dam-break `RunSimulation`, **2.47× vs
-      `R=1`**).
-    - `mu_iterations` (default `-1`): decouple the better-conditioned `K = 1`
-      continuity iteration cap from `K = D` force sweeps.
+  - *Default `Float32`-optimized scheduling & opt-in modes (all preserve exact
+    pairwise linear & angular momentum conservation):*
+    - **`iterations = 4` (default), `predictor_iterations = 0` (default),
+      `tolerance = -1.0` (auto: `1e-2` in `Float32` solver calls, `0.0` in
+      `Float64` / standalone solves), and `mu_iterations = -1` (auto: `min(2, iterations)`
+      in `Float32` solver calls, `iterations` in `Float64`):** delivers **~2.5×
+      whole-solver `Float32` speedup** vs. fixed 8-sweep baseline (`< 0.04% dx`
+      RMS trajectory difference, `~0.014%` KE difference, `+1.4–2.6 Pa`
+      hydrostatic RMSE out of `122 Pa` CP gain over Sym SPH). Pass
+      `predictor_iterations = -1, tolerance = 0.0` to force fixed-sweep solves on
+      both half-steps.
+    - `solve_every = M` (default `1`): CUDA-graph-safe device-side multi-rate
+      scheduling (`step.i[I_ITER] % M == 0`), reusing cached `λ`/`μ` with fresh
+      geometry and exact symmetric limiter on intermediate steps (**2.3×–2.4×**
+      vs `k=8` at `M = 4`, matching raw Sym SPH speed on hydrostatic tanks).
     - `coarse_grid = true` (default `false`): CUDA-graph-safe 2-level
       cell-aggregate Galerkin coarse-grid warm-start (`A_c = Pᵀ A P` fused into
       `diag_init`, `Cj == Ci` skip, PTX `red.relaxed` assembly; pre-allocated on
@@ -210,7 +212,7 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
       at `k=2` vs `k=8`).
     - `mixed_precision = true` (default `false`): `Float32` defect-correction
       inner PCG for `Float64` simulations (**2.69×** speedup on 3D `Float64`
-      with `~4e-15` momentum conservation).
+      with identical 1st-order accuracy and `~4e-15` momentum conservation).
   - *Prototyped and rejected on RTX A1000 (`sm_86`, 1.5 MiB L2):* `PosV4` 16-byte
     packed pre-pass (`-29%` whole-solver in 2D due to 2× rejected-candidate
     bandwidth & 34→48 reg occupancy drop), ELLPACK edge cache (-25% to -27%, L2

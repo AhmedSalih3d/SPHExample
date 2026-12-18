@@ -22,13 +22,14 @@ where `w_ij = |V_i V_j ∇_i W_ij · e_ij|`, `lim_ij = β |p_i + p_j| w_ij`, and
 """
 module GPUConservativePressure
 
+using Adapt
 using CUDA
 using LinearAlgebra: dot
 using StaticArrays
 using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ, radial_gradient_factor, kernel_value_and_radial_factor, has_radial_gradient
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Frozen, Floating
-using ..GPUStepState: step_active
+using ..GPUStepState: step_active, I_ITER
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      local_coords, global_coords, cell_size, cell_anchor,
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
@@ -41,16 +42,16 @@ export ConservativePressure, ConservativePressureWorkspace, ConservativePressure
        conservative_pressure_reference
 
 """
-    ConservativePressure(; iterations = 8, omega = 2/3, free_surface_threshold = 0.0,
+    ConservativePressure(; iterations = 4, omega = 2/3, free_surface_threshold = 0.0,
                            max_correction_ratio = 0.5, apply_to_density = false,
-                           bulk_viscosity = 0.0, tolerance = 0.0,
-                           predictor_iterations = -1, solve_every = 1,
+                           bulk_viscosity = 0.0, tolerance = -1.0,
+                           predictor_iterations = 0, solve_every = 1,
                            mu_iterations = -1, coarse_grid = false,
                            mixed_precision = false)
 
 Configuration for strictly-central 1st-order conservative force projection.
 - `iterations`: Maximum number of matrix-free Block-PCG sweeps on the `D`-component
-  tensor Graph-Laplacian (`4` warm-started sweeps match `B_i^{-1}` interior
+  tensor Graph-Laplacian (default `4`: warm-started sweeps match `B_i^{-1}` interior
   smoothness while preserving exact linear and angular momentum).
 - `omega`: Retained for backward-compatible API signatures.
 - `free_surface_threshold`: Normalized kernel-sum threshold `∑_j V_j W_ij` below
@@ -68,20 +69,22 @@ Configuration for strictly-central 1st-order conservative force projection.
   adding zero-shear 1st-order acoustic divergence damping via
   `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)` (homogeneous Neumann at solid
   walls, `0` on free surfaces) projected through the strictly-central force solver.
-- `tolerance`: Optional relative `D^{-1}`-norm residual tolerance for device-side
-  adaptive early-exit (`0.0` disables early exit and always runs fixed sweeps).
-  Measured against the un-warm-started target norm `||r_target||_{D^{-1}}` so
-  well-warm-started steps can exit after 0–2 sweeps with zero host synchronization.
-- `predictor_iterations`: Number of PCG sweeps to run on symplectic predictor
-  half-steps (`-1` uses `iterations`; `0` reuses the cached `λ`/`μ` with fresh
-  geometry and exact symmetric limiter, preserving exact momentum conservation).
-- `solve_every`: Solve PCG every `M >= 1` solver calls; intermediate calls apply
-  the cached `λ`/`μ` with fresh geometry and limiter (exact momentum conservation).
-- `mu_iterations`: Optional iteration cap for the better-conditioned `K = 1`
-  continuity projection (`-1` matches `iterations`).
-- `coarse_grid`: When `true`, applies a cell-aggregate 2-level Galerkin coarse-grid
-  warm-start correction (`A_c = Pᵀ A P` solved on coarse grid cells) before fine
-  Block-PCG to accelerate low-frequency hydrostatic convergence on large domains.
+- `tolerance`: Relative `D^{-1}`-norm residual tolerance for device-side CUDA-graph-safe
+  adaptive early-exit (`< 0` auto-selects `1e-2` in `Float32` solver calls and `0.0` in
+  `Float64` / standalone solves; pass `0.0` explicitly to always run fixed sweeps).
+  Measured against the un-warm-started target norm `||r_target||_{D^{-1}}`.
+- `predictor_iterations`: Number of PCG sweeps on symplectic predictor half-steps
+  (default `0`: reuses the cached `λ`/`μ`/`active` from the previous corrector half-step
+  with fresh geometry and exact symmetric limiter, preserving exact momentum conservation
+  at ~1.5×–1.7× whole-solver speedup; pass `-1` to match `iterations`).
+- `solve_every`: Solve PCG every `M >= 1` solver steps (CUDA-graph-safe via device
+  `step.i[I_ITER] % M == 0`); intermediate steps apply the cached `λ`/`μ` with fresh
+  geometry and exact symmetric limiter.
+- `mu_iterations`: Iteration cap for the better-conditioned `K = 1` continuity
+  projection (`-1` auto-selects `min(2, iterations)` in `Float32` solver calls and
+  `iterations` in `Float64`).
+- `coarse_grid`: When `true`, applies a CUDA-graph-safe cell-aggregate 2-level Galerkin
+  coarse-grid warm-start (`A_c = Pᵀ A P` fused into `diag_init`) before fine Block-PCG.
 - `mixed_precision`: When `true` in `Float64` simulations, runs inner PCG sweeps in
   `Float32` while keeping RHS construction and pairwise force application in `Float64`.
 """
@@ -103,8 +106,8 @@ struct ConservativePressure{T <: AbstractFloat}
                                      max_correction_ratio::Real = T(0.5),
                                      apply_to_density::Bool = false,
                                      bulk_viscosity::Real = zero(T),
-                                     tolerance::Real = zero(T),
-                                     predictor_iterations::Integer = -1,
+                                     tolerance::Real = -one(T),
+                                     predictor_iterations::Integer = 0,
                                      solve_every::Integer = 1,
                                      mu_iterations::Integer = -1,
                                      coarse_grid::Bool = false,
@@ -114,7 +117,7 @@ struct ConservativePressure{T <: AbstractFloat}
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
         max_correction_ratio > 0 || throw(ArgumentError("ConservativePressure max_correction_ratio must be positive"))
         bulk_viscosity >= 0 || throw(ArgumentError("ConservativePressure bulk_viscosity must be nonnegative"))
-        tolerance >= 0 || throw(ArgumentError("ConservativePressure tolerance must be nonnegative"))
+        (tolerance >= 0 || tolerance == -1) || throw(ArgumentError("ConservativePressure tolerance must be >= 0 or -1 (auto)"))
         predictor_iterations >= -1 || throw(ArgumentError("ConservativePressure predictor_iterations must be >= -1"))
         solve_every >= 1 || throw(ArgumentError("ConservativePressure solve_every must be >= 1"))
         mu_iterations >= -1 || throw(ArgumentError("ConservativePressure mu_iterations must be >= -1"))
@@ -125,13 +128,13 @@ struct ConservativePressure{T <: AbstractFloat}
     end
 end
 
-ConservativePressure(; iterations::Integer = 8, omega::Real = 2 / 3,
+ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        free_surface_threshold::Real = 0.0,
                        max_correction_ratio::Real = 0.5,
                        apply_to_density::Bool = false,
                        bulk_viscosity::Real = 0.0,
-                       tolerance::Real = 0.0,
-                       predictor_iterations::Integer = -1,
+                       tolerance::Real = -1.0,
+                       predictor_iterations::Integer = 0,
                        solve_every::Integer = 1,
                        mu_iterations::Integer = -1,
                        coarse_grid::Bool = false,
@@ -609,6 +612,14 @@ end
 
 @inline _cp_step_active(::Nothing) = true
 @inline _cp_step_active(step) = step_active(step)
+
+struct _SolveStep{S}
+    step::S
+    every::Int32
+end
+Adapt.adapt_structure(to, s::_SolveStep) = _SolveStep(Adapt.adapt(to, s.step), s.every)
+@inline _cp_step_active(s::_SolveStep) =
+    step_active(s.step) && ((@inbounds s.step.i[I_ITER]) % s.every == Int32(0))
 
 # ---------------------------------------------------------------------------
 # Unified Setup, Block-PCG SpMV/Update, and Apply Kernels (K = D)
@@ -2185,7 +2196,8 @@ function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D
                                              CellStart, grid, SimKernel, m₀, cfg::ConservativePressure) where {D, T}
     n = Int32(length(Position))
     n == 0 && return ws.lambda
-    tol_sq = Float64(cfg.tolerance)^2
+    eff_tol = cfg.tolerance < zero(cfg.tolerance) ? 0.0 : Float64(cfg.tolerance)
+    tol_sq = eff_tol * eff_tol
     return _run_force_pcg!(ws, Position, Density, nothing, nothing, Pressure, nothing, CellStart, nothing, nothing, grid, nothing, SimKernel,
                            T(m₀), zero(T), one(T), one(T), zero(T), T(cfg.free_surface_threshold), zero(T),
                            cfg.iterations, cfg.mu_iterations, tol_sq, n, nothing, nothing,
@@ -2251,23 +2263,26 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     apply_rho = cfg.apply_to_density && dρdtI !== nothing && Velocity !== nothing && !isempty(ws.mu)
     use_bulk = cfg.bulk_viscosity > zero(T) && Velocity !== nothing && !isempty(ws.p_bulk)
 
-    # Determine effective iteration count (predictor_iterations & solve_every scheduling).
-    call_idx = ws.call_counter
-    ws.call_counter = call_idx + 1
+    # Determine effective iteration count (predictor_iterations & CUDA-graph-safe solve_every).
     eff_iters = if is_predictor && cfg.predictor_iterations >= 0
         cfg.predictor_iterations
-    elseif cfg.solve_every > 1 && (call_idx % cfg.solve_every) != 0
-        0
+    elseif step === nothing && cfg.solve_every > 1
+        call_idx = ws.call_counter
+        ws.call_counter = call_idx + 1
+        (call_idx % cfg.solve_every) == 0 ? cfg.iterations : 0
     else
         cfg.iterations
     end
 
     if eff_iters > 0
-        tol_sq = Float64(cfg.tolerance)^2
+        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        tol_sq = eff_tol * eff_tol
+        eff_mu = cfg.mu_iterations < 0 ? (T === Float32 ? min(2, eff_iters) : eff_iters) : cfg.mu_iterations
+        solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
         lam = _run_force_pcg!(ws, Position, Density, InvDensity, Velocity, Pressure, ParticleType, CellStart, WallCellStart, boundary_data,
                               grid, cell_overflow, SimKernel,
                               m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
-                              eff_iters, cfg.mu_iterations, tol_sq, n_active, free_surface_mask, step,
+                              eff_iters, eff_mu, tol_sq, n_active, free_surface_mask, solve_step,
                               part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), Val(true),
                               spherical_row_clip; fastmath = true, coarse_grid = cfg.coarse_grid,
                               mixed_precision = cfg.mixed_precision)
