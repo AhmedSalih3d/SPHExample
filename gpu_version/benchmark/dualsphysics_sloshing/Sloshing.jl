@@ -434,11 +434,12 @@ function main()
     use_cp = _env_bool("SPH_CONSERVATIVE_PRESSURE", true)
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
     cp_density = _env_bool("SPH_CP_DENSITY", false)
+    cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0"))
     use_divclean = _env_bool("SPH_DIVCLEAN", true)
     skip_paraview = _env_bool("SPH_SKIP_PARAVIEW", false)
 
     dp_tag = replace(@sprintf("%.4f", dp), "." => "")
-    run_suffix = use_cp ? (cp_density ? "_cp_rho" : "_cp") : ""
+    run_suffix = use_cp ? string(cp_density ? "_cp_rho" : "_cp", cp_bulk > 0 ? "_b$(replace(string(cp_bulk), "." => ""))" : "") : ""
     custom_out = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
     run_dir = isempty(custom_out) ? joinpath(BENCHMARK_DIR, "runs", "dp_$(dp_tag)$(run_suffix)") : abspath(custom_out)
     mkpath(run_dir)
@@ -526,7 +527,7 @@ function main()
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
 
-    cp_desc = use_cp ? @sprintf("on (iters=%d, apply_to_density=%s)", cp_iters, cp_density) : "off"
+    cp_desc = use_cp ? @sprintf("on (iters=%d, apply_to_density=%s, bulk_viscosity=%.3f)", cp_iters, cp_density, cp_bulk) : "off"
     @printf("Running SPHExampleGPU 3D Sloshing (dp=%.4f m, h=%.5f m, c0=%.2f m/s, alpha=%.5f, T=%.2f s, ConservativePressure=%s, DivClean=%s)\n",
             dp, h, c0, alpha, duration, cp_desc, use_divclean ? "on" : "off")
     t_start = time()
@@ -542,7 +543,7 @@ function main()
         SimTimeStepping = SimTimeStepping,
         SimExternalForces = ext_force,
         SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
-        SimConservativePressure = use_cp ? ConservativePressure(; iterations = cp_iters, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = cp_density) : nothing,
+        SimConservativePressure = use_cp ? ConservativePressure(; iterations = cp_iters, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = cp_density, bulk_viscosity = cp_bulk) : nothing,
     )
     elapsed = time() - t_start
     @printf("Simulation finished in %.2f s\n", elapsed)

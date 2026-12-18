@@ -144,6 +144,7 @@ RunSimulation(;
         free_surface_threshold = 0.85,
         max_correction_ratio = 0.5,
         apply_to_density = false,
+        bulk_viscosity = 0.0,
     ),
 )
 ```
@@ -162,22 +163,44 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   reaction `-ΔF_iw` is gathered onto each floating particle (supporting custom
   `InteractionMass`) so fluid + floating linear and angular momentum are jointly
   conserved to machine precision.
-- **Density rate (`apply_to_density`):** Defaults to `false` (preserving
-  energy-consistent continuity and wave-shape accuracy); setting
-  `apply_to_density = true` applies 1st-order `Bᵢ⁻¹` velocity divergence in the
-  interior, reducing violent 3D sloshing impact-pressure overshoot.
+- **Pairwise-conservative continuity (`apply_to_density`):** Defaults to
+  `false` (preserving energy-consistent continuity and thin-sheet wall-impact
+  accuracy). When `true`, fuses a pure-Neumann `K = 1` scalar Graph-Laplacian
+  into the same neighbor loops, projecting `q_i = s_i V_i (-tr(B_i⁻¹ ∇v_i) - (∇·v)_i^SPH)`
+  onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` with
+  exact discrete global volume conservation (`∑ (V_i/ρ_i) Δ(dρ_i/dt) == 0`).
+- **Zero-shear 1st-order bulk divergence damping (`bulk_viscosity`):** Optional
+  dimensionless `α_bulk >= 0` (default `0.0`; recommended `0.10–0.15` for
+  acoustic-spike damping). Evaluates `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)`
+  with homogeneous Neumann at solid walls and `0` on free surfaces, then projects
+  `-V_i B_i⁻¹ ∇p_bulk` through the same strictly-central solver. Produces
+  machine-zero extra force on linear incompressible shear (`< 1e-9`) and exact
+  linear + angular momentum conservation at `< 1%` marginal GPU cost.
 - **Validation (RTX A1000 Laptop GPU):**
   - **2D/3D disordered pressurized clouds (`P₀ = 50 kPa + G·x`):** `>10⁵×–6×10⁶×`
-    reduction in `P₀ + G` error with exact linear + angular momentum (`~1e-11`).
-  - **2D `03_WaveGeneration --quick` (40,495 particles, 60.8 s):** `0.00426 m/s`
-    interior velocity residual and `0.04996 kPa` pressure residual (`0.04825 kPa`
-    with `apply_to_density = true`), `0.0550 m` Stokes II phase-aligned RMSE
-    (45.5% better than DualSPHysics 6.0), `0.1099 m/s` floor RMS speed, in
-    `269.4 s` (`1.32×` faster than DualSPHysics 6.0).
-  - **3D `01_Sloshing` (SPHERIC Test 10, 57,728 particles, 8.30 s):** Sensor 1
-    RMSE vs experiment drops from `758.9 Pa` (DualSPHysics 6.0) and `717.5 Pa`
-    (`Sym SPH`) to `696.6 Pa` (`apply_to_density = false`) and `620.6 Pa`
-    (`apply_to_density = true`).
+    reduction in `P₀ + G` error with exact linear + angular momentum (`~1e-11`),
+    exact `K = 1` global volume conservation (`< 1e-12`), `< 1e-9` zero-shear
+    bulk invariance, and strictly dissipative acoustic standing-wave damping.
+  - **2D `03_WaveGeneration --quick` (40,495 particles, 60.8 s):**
+    - With `DivClean = on`: `0.00426 m/s` / `0.04996 kPa` (`apply_to_density = false`,
+      `269.4 s`, `0.0550 m` Stokes II aligned RMSE); `apply_to_density = true`
+      cuts volume drift `20×` (`-15.9 mm -> -0.81 mm`) and achieves `0.04649 kPa`
+      interior pressure residual.
+    - Standalone **`DivClean = off` with `bulk_viscosity = 0.15`**: sets
+      lowest interior velocity residual (`0.00383 m/s`, `-10%`), lowest floor
+      RMS (`0.1076 m/s`), `17%` lower `max|v|` (`1.682 m/s`), halves wave-height
+      overshoot (`3.052 m` vs exact `3.000 m`), and cuts vertical drift to
+      `-2.52 mm` (`-0.84 mm` volume drift) in `270.8 s` (`1.32×` faster than
+      DualSPHysics 6.0) with no `ψ` cleaning PDE.
+  - **3D `01_Sloshing` (SPHERIC Test 10, 57,728 particles, 8.30 s):**
+    - `Sym SPH + Ricci + DivClean`: peak `11,670 Pa`, RMSE `717.0 Pa` (DualSPHysics 6.0: `758.9 Pa`).
+    - `ConservativePressure + Ricci + DivClean`: peak `9,901 Pa`, RMSE `619.2 Pa`.
+    - `ConservativePressure + bulk_viscosity = 0.15 + Ricci` (`DivClean = off`):
+      peak `8,640 Pa`, RMSE `715.6 Pa` in `451 s` (`1.44×` faster than `DivClean = on`).
+    - **`ConservativePressure + bulk_viscosity = 0.15 + Ricci + DivClean`**:
+      cuts impact peak `-25%` vs `CP` / `-36%` vs `Sym SPH` to **`7,434 Pa`**
+      (`t = 2.42 s`, exp `3,478 Pa` @ `2.38 s`) and achieves **`613.5 Pa`**
+      Sensor 1 RMSE (`19.2%` better than DualSPHysics 6.0).
   - See [GPUConservativePressure.jl](src/GPUConservativePressure.jl) and
     [test/conservative_pressure.jl](test/conservative_pressure.jl).
 

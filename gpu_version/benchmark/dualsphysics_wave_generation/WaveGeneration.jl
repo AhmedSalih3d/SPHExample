@@ -316,13 +316,14 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         SimTimeStepping = SimTimeStepping,
         SimMotion = MotionSystem((motion,)),
         SimDamping = damping,
-        SimDivergenceCleaning = (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimDivergenceCleaning = ((CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) && get(ENV, "SPH_DIVCLEAN", "1") != "0") ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
         SimConservativePressure = CONSERVATIVE_PRESSURE ? ConservativePressure(;
             iterations = parse(Int, get(ENV, "SPH_CP_ITERS", "4")),
             omega = 2 / 3,
             free_surface_threshold = 0.85,
             max_correction_ratio = 0.5,
             apply_to_density = get(ENV, "SPH_CP_DENSITY", "0") == "1",
+            bulk_viscosity = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0")),
         ) : nothing,
         SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * (CONSERVATIVE_PRESSURE ? " (ConservativePressure)" : ""), open_browser = true) : nothing,
     )

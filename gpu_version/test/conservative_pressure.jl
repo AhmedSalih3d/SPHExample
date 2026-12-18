@@ -99,21 +99,28 @@ end
         @test err0_g > 10.0
 
         # ConservativePressure with free-surface Dirichlet λ = 0 + symmetric s_i*s_j edge mask:
-        # 1) Unbounded (max_correction_ratio = Inf, 40 Block-PCG sweeps): >1e5x-1e6x deep-interior
-        #    0th-order P0 AND 1st-order P0+G accuracy, plus exact 1st-order continuity when apply_to_density=true
-        J = D == 2 ? SMatrix{2, 2, Float64}(0.5, 2.0, -2.0, 1.0) :
-                     SMatrix{3, 3, Float64}(0.5, 1.0, -0.5, -1.0, 0.5, 0.3, 0.5, -0.3, 0.5)
-        vel = [J * pts[i] for i in 1:n]
-        drho_exact = [-rho[i] * tr(J) for i in 1:n]
+        # 1) Unbounded (max_correction_ratio = Inf, 40 Block-PCG sweeps): >1e4x-1e6x deep-interior
+        #    0th-order P0 AND 1st-order P0+G accuracy, plus K=1 pairwise-conservative 1st-order continuity
+        #    (exact global volume conservation + >25x shear divergence reduction)
+        J_shear = D == 2 ? SMatrix{2, 2, Float64}(1.0, 2.0, -1.0, -1.0) :
+                           SMatrix{3, 3, Float64}(1.0, 1.0, -0.5, -1.0, -0.5, 0.3, 0.5, -0.3, -0.5)
+        vel = [J_shear * pts[i] for i in 1:n]
         _, drho0, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, ConservativePressure(iterations = 0); velocities = vel)
-        err0_drho = maximum(i -> abs(drho0[i] - drho_exact[i]), interior)
+        err0_drho = maximum(i -> abs(drho0[i]), interior)
 
         cfg_unb = ConservativePressure(iterations = 40, free_surface_threshold = 0.85, max_correction_ratio = Inf, apply_to_density = true)
         aunb_c, _, _ = conservative_pressure_reference(pts, rho, p_const, kern, m0, cfg_unb)
         aunb_g, drho_unb, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_unb; velocities = vel)
         @test maximum(i -> norm(aunb_c[i]), interior) < 1e-4 * err0_c
         @test maximum(i -> norm(aunb_g[i] - a_exact[i]), interior) < 1e-4 * err0_g
-        @test maximum(i -> abs(drho_unb[i] - drho_exact[i]), interior) < 1e-10 * err0_drho
+        @test maximum(i -> abs(drho_unb[i]), interior) < 0.05 * err0_drho
+        vol_change_delta = sum((m0 / rho[i]^2) * (drho_unb[i] - drho0[i]) for i in 1:n)
+        @test abs(vol_change_delta) < 1e-12
+
+        # Zero-shear bulk divergence damping: exact machine-zero extra force on linear incompressible shear!
+        cfg_bulk = ConservativePressure(iterations = 40, free_surface_threshold = 0.85, max_correction_ratio = Inf, bulk_viscosity = 0.2)
+        abulk_g, _, _, _ = conservative_pressure_reference(pts, rho, p_comb, kern, m0, cfg_bulk; velocities = vel, c₀ = 50.0)
+        @test maximum(i -> norm(abulk_g[i] - aunb_g[i]), interior) < 1e-10
 
         # 2) Default strictly-repulsive mode (max_correction_ratio = 0.5): exact linear + angular momentum
         #    conservation, >1e5x P0 and P0+G accuracy (no interior clamping triggered), and full GPU parity
@@ -243,6 +250,73 @@ end
             SPHExampleGPU.GPUConservativePressure.reorder_conservative_pressure!(st, CuArray(perm))
             CUDA.synchronize()
             @test Array(st.ws.lambda) == lam_before[perm]
+
+            # 3) Fused K=1 pairwise-conservative continuity + zero-shear bulk divergence damping on GPU
+            cfg_db = ConservativePressure(iterations = 8, free_surface_threshold = 0.85,
+                                          max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15)
+            st_db = ConservativePressureState(cfg_db, Val(D), Float64, n)
+            # Compressible standing-wave velocity field on Fluid particles (0 on Floating)
+            k_wave = 2pi / (2 * half * dx)
+            vel_all = [typ_all[i] == Fluid ? SVector{D, Float64}(ntuple(d -> d == 1 ? sin(k_wave * pos_all[i][1]) : 0.0, D)) : zero(SVector{D, Float64}) for i in 1:n]
+            copyto!(gpu.Velocity, vel_all)
+            d_drho = CUDA.zeros(Float64, n)
+            fill!(d_acc, zero(SVector{D, Float64}))
+            launch_conservative_pressure_delta!(
+                st_db, d_acc, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid;
+                dρdtI = d_drho, Velocity = gpu.Velocity,
+                GroupMarker = gpu.GroupMarker, floating = floating)
+            CUDA.synchronize()
+            drho_gpu = Array(d_drho)
+            acc_db = Array(d_acc)
+            rho_all = Array(gpu.Density)
+            # Exact global volume conservation of K=1 continuity correction: ∑ (V_i / ρ_i) Δ(dρ_i/dt) == 0
+            @test maximum(abs, drho_gpu[fl_idx]) > 0.0
+            @test abs(sum((m0 / rho_all[i]^2) * drho_gpu[i] for i in fl_idx)) < 1e-12
+            # Exact fluid + floating linear AND angular momentum conservation WITH bulk_viscosity active!
+            @test norm(sum(m0 .* acc_db[fl_idx]) + sum(m_float .* acc_db[fb_idx])) < 1e-10
+            if D == 2
+                @test abs(sum(pos_all[i][1] * m0 * acc_db[i][2] - pos_all[i][2] * m0 * acc_db[i][1] for i in fl_idx) +
+                          sum(pos_all[w][1] * m_float * acc_db[w][2] - pos_all[w][2] * m_float * acc_db[w][1] for w in fb_idx)) < 1e-10
+            else
+                @test norm(sum(cross(pos_all[i], m0 * acc_db[i]) for i in fl_idx) +
+                           sum(cross(pos_all[w], m_float * acc_db[w]) for w in fb_idx)) < 1e-10
+            end
+            # Verify GPU zero-shear invariance: linear incompressible velocity produces < 1e-9 extra bulk force
+            # AND standing acoustic wave v_x = sin(k x) receives strictly dissipative (power < 0) bulk damping!
+            cfg_no_b = ConservativePressure(iterations = 12, free_surface_threshold = 0.85, max_correction_ratio = Inf, bulk_viscosity = 0.0)
+            cfg_hi_b = ConservativePressure(iterations = 12, free_surface_threshold = 0.85, max_correction_ratio = Inf, bulk_viscosity = 0.25)
+            st_nb = ConservativePressureState(cfg_no_b, Val(D), Float64, n)
+            st_hb = ConservativePressureState(cfg_hi_b, Val(D), Float64, n)
+            d_acc_nb = CUDA.zeros(SVector{D, Float64}, n)
+            d_acc_hb = CUDA.zeros(SVector{D, Float64}, n)
+            launch_conservative_pressure_delta!(st_nb, d_acc_nb, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid; Velocity = gpu.Velocity)
+            launch_conservative_pressure_delta!(st_hb, d_acc_hb, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid; Velocity = gpu.Velocity)
+            CUDA.synchronize()
+            bulk_delta = Array(d_acc_hb)[fl_idx] .- Array(d_acc_nb)[fl_idx]
+            @test sum(dot(vel_all[fl_idx[k]], bulk_delta[k]) for k in eachindex(fl_idx)) < -1e-2
+
+            J_sh = D == 2 ? SMatrix{2, 2, Float64}(1.0, 2.0, -1.0, -1.0) :
+                            SMatrix{3, 3, Float64}(1.0, 1.0, -0.5, -1.0, -0.5, 0.3, 0.5, -0.3, -0.5)
+            vel_sh = [J_sh * pos_all[i] for i in 1:n]
+            copyto!(gpu.Velocity, vel_sh)
+            fill!(d_acc_nb, zero(SVector{D, Float64})); fill!(d_acc_hb, zero(SVector{D, Float64}))
+            fill!(st_nb.ws.lambda, zero(SVector{D, Float64})); fill!(st_hb.ws.lambda, zero(SVector{D, Float64}))
+            launch_conservative_pressure_delta!(st_nb, d_acc_nb, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid; Velocity = gpu.Velocity)
+            launch_conservative_pressure_delta!(st_hb, d_acc_hb, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, cl.WallCellStart, cl.grid_dev, kern, consts, n_fluid; Velocity = gpu.Velocity)
+            CUDA.synchronize()
+            @test maximum(norm, Array(d_acc_hb)[fl_idx] .- Array(d_acc_nb)[fl_idx]) < 1e-9
+
+            # Verify reorder_conservative_pressure! also permutes ws.mu identically
+            mu_before = Array(st_db.ws.mu)
+            @test maximum(abs, mu_before) > 0.0
+            SPHExampleGPU.GPUConservativePressure.reorder_conservative_pressure!(st_db, CuArray(perm))
+            CUDA.synchronize()
+            @test Array(st_db.ws.mu) == mu_before[perm]
         end
     end
 end
