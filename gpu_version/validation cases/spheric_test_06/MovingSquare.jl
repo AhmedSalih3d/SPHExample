@@ -15,11 +15,15 @@ let
     Dimensions = 2
     FloatType = Float32
 
-    reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
-    dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
+    reynolds = parse(Int, get(ENV, "SPH_RE", "100"))           # Benchmark Reynolds number: 50, 100, or 150
+    dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
+    duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true" # Matrix-free GPU ISPH (PPE) vs WCSPH
+    use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") in ("1", "true")
+    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
+    cp_density = get(ENV, "SPH_CP_DENSITY", "0") in ("1", "true")
     boundary_mode = use_isph ? NoMDBC : UpdatedMDBC # NoMDBC for ISPH; NoMDBC/SimpleMDBC/DBCPlus/UpdatedMDBC for WCSPH
-    open_paraview = true      # Open particles + drag comparison charts in ParaView
+    open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     tank_size = SVector(10.0, 5.0)
@@ -107,6 +111,11 @@ let
             velocities = [SVector(u, 0.0) for u in motion_speeds]),
     )
 
+    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? (cp_density ? "_wcsph_cp_rho" : "_wcsph_cp") : "_wcsph"))
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
+    end
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -116,8 +125,8 @@ let
         StoreLog,
     }(
         SimulationName = "MovingSquare",
-        SaveLocation = joinpath(@__DIR__, "runs", "Re$(reynolds)_dx$(dx)"),
-        SimulationTime = 8.0,
+        SaveLocation = save_location,
+        SimulationTime = duration,
         OutputTimes = 0.02,
         OutputVariables = ["Density", "Pressure", "Velocity", "Type", "GroupMarker"],
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
@@ -125,7 +134,7 @@ let
         GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_paraview,
     )
 
     SimViscosity = Laminar(ν₀ = 1.0 / reynolds)
@@ -152,6 +161,12 @@ let
             SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
             SimMotion = SquareMotion,
+            SimConservativePressure = use_cp ? ConservativePressure(;
+                iterations = cp_iters,
+                free_surface_threshold = 0.0,
+                max_correction_ratio = 0.5,
+                apply_to_density = cp_density,
+            ) : nothing,
             SimLiveViewer = SimLiveViewer,
         )
     finally
