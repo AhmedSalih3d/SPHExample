@@ -4,6 +4,7 @@ output_symmetric/
 output_conservative/
 reference/
 full/
+target_stokes/
 __pycache__/
 *.vtkhdf
 *.pvsm

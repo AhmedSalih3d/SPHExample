@@ -20,9 +20,12 @@ CONSERVATIVE = "--conservative-pressure" in sys.argv
 if sum(bool(flag) for flag in (SYMMETRIC, CONSERVATIVE, "--corrected-pressure" in sys.argv)) > 1:
     raise ValueError("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
 CORRECTED = not SYMMETRIC and not CONSERVATIVE
-OUT = RUN / ("output_symmetric" if SYMMETRIC else ("output_conservative" if CONSERVATIVE else "output"))
+TARGET_STOKES = "--target-stokes-gauge" in sys.argv
+OUTPUT_ROOT = RUN / "target_stokes" if TARGET_STOKES else RUN
+OUT = OUTPUT_ROOT / ("output_symmetric" if SYMMETRIC else ("output_conservative" if CONSERVATIVE else "output"))
 REF = RUN / "reference"
-THEORY_ONLY = "--theory-only" in sys.argv or not (REF / "Run.out").is_file()
+# The original DualSPHysics run has a different piston command in targeting mode.
+THEORY_ONLY = TARGET_STOKES or "--theory-only" in sys.argv or not (REF / "Run.out").is_file()
 HDF = OUT / "WaveGeneration2D.vtkhdf"
 BLUE = [0.02, 0.43, 0.78]
 ORANGE = [0.89, 0.32, 0.08]
@@ -254,6 +257,8 @@ def panel(view, fluid, walls, velocity, title, detail, footer, accent):
 def main_theory_only():
     import numpy as np
     metrics = sph_only_metrics(CASE, OUT)
+    if TARGET_STOKES:
+        metrics["piston_target"] = "Stokes II at x=0 m (delayed piston)"
     layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else ("Conservative pressure (theory)" if CONSERVATIVE else "Regular waves (theory)"))
     layout.SplitVertical(0, 0.42)
     top, plot = CreateView("RenderView"), CreateView("XYChartView")
@@ -290,8 +295,10 @@ def main_theory_only():
         "sph_mean_elevation_m": m_s2["mean_elevation_m"],
     })
 
-    series(plot, "SPHExampleGPU", sph, BLUE)
-    series(plot, "Fenton 5th (Q=0)", fenton5_closed, GREEN)
+    sph_label = "SPHExampleGPU (delayed piston)" if TARGET_STOKES else "SPHExampleGPU"
+    fenton_label = "Fenton 5th (undelayed)" if TARGET_STOKES else "Fenton 5th (Q=0)"
+    series(plot, sph_label, sph, BLUE)
+    series(plot, fenton_label, fenton5_closed, GREEN)
     series(plot, "Stokes II (linear k)", stokes2, [0.36, 0.4, 0.49], True)
     experiment = ROOT / "experiment.csv"
     if experiment.exists():
@@ -322,8 +329,8 @@ def main_theory_only():
     metrics["sph_pressure_residual_kpa"] = rmse(res_p[res_win], 0)
 
     # Panel 1: Zoomed last 2 periods elevation vs Stokes II and Fenton 5th-order (Q=0)
-    series(views[0], "SPHExampleGPU", sph, BLUE, field="ZoomElevation")
-    series(views[0], "Fenton 5th (Q=0)", fenton5_closed, GREEN, field="ZoomElevation")
+    series(views[0], sph_label, sph, BLUE, field="ZoomElevation")
+    series(views[0], fenton_label, fenton5_closed, GREEN, field="ZoomElevation")
     series(views[0], "Stokes II", stokes2, [0.36, 0.4, 0.49], True, field="ZoomElevation")
     format_chart(views[0], f"Final two periods at x = 0 m   /   H = {m_s2['wave_height_m']:.3f} m", "Elevation (m)")
     views[0].BottomAxisRangeMinimum = CASE.end - 2 * CASE.period

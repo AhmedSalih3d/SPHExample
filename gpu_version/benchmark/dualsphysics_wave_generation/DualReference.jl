@@ -17,7 +17,8 @@ if count(identity, (SYMMETRIC_PRESSURE, CONSERVATIVE_PRESSURE, "--corrected-pres
     error("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
 end
 const CORRECTED_PRESSURE = !SYMMETRIC_PRESSURE && !CONSERVATIVE_PRESSURE
-const OUTPUT_DIR = joinpath(RUN_DIR,
+const TARGET_STOKES_GAUGE = "--target-stokes-gauge" in ARGS
+const OUTPUT_DIR = joinpath(TARGET_STOKES_GAUGE ? joinpath(RUN_DIR, "target_stokes") : RUN_DIR,
     SYMMETRIC_PRESSURE ? "output_symmetric" :
     (CONSERVATIVE_PRESSURE ? "output_conservative" : "output"))
 

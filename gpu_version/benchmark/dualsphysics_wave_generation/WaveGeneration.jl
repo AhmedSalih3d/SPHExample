@@ -9,6 +9,7 @@ using CSV
 using DataFrames
 using Printf
 include("DualReference.jl")
+include("GaugeTarget.jl")
 
 const CASE_DIR = @__DIR__
 
@@ -229,6 +230,9 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         verify_reference(case, T_end, dt_out)
         traj = reference_piston()
     end
+    if TARGET_STOKES_GAUGE
+        traj = target_stokes_gauge(traj, case)
+    end
     motion = PrescribedMotion(10; group_marker = 10, translation = traj)
 
     damping = DampingZone(
@@ -357,6 +361,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         SYMMETRIC_PRESSURE && push!(options, "--symmetric-pressure")
         CONSERVATIVE_PRESSURE && push!(options, "--conservative-pressure")
         theory_only && push!(options, "--theory-only")
+        TARGET_STOKES_GAUGE && push!(options, "--target-stokes-gauge")
         run(`pvpython --disable-registry $script $options`)
         state = joinpath(OUTPUT_DIR, "WaveGenerationComparison.pvsm")
         run(`paraview --state=$state`; wait = false)

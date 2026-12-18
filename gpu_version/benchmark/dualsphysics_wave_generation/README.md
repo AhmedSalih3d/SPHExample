@@ -87,6 +87,68 @@ interior velocity residual rose 39%. At 1.25 the raw RMSE fell 13.3%
 with a smaller increase in velocity residual. The default stays at 0.75
 because the best elevation fit trades off against interior flow smoothness.
 
+## Targeting the Stokes II phase at x = 0
+
+Use `--target-stokes-gauge` when the objective is to generate a particular
+wave at the gauge. Leave it off when validating propagation with identical
+piston motion in both solvers. The option delays the entire Julia piston
+trajectory, including the ramp, before the simulation starts. It keeps the
+theory, time origin, sample window and exported elevations unchanged.
+
+For gauge distance L from the piston, angular frequency ω, linear wavenumber
+k₂ and nonlinear wavenumber k₅, the desired phase is ωt − k₂L. The delayed
+carrier has phase ω(t − Δt) − k₅L. Equating them gives
+
+```text
+Δt = (k₂ − k₅)L / ω
+```
+
+`GaugeTarget.jl` solves the fixed-period, zero-discharge Fenton dispersion
+relation with the same coefficients as `wave_metrics.py`. For the full case,
+L = 179.164 m, k₂ = 0.0701825 rad/m and k₅ = 0.0696996 rad/m. This predicts
+Δt = 0.104661 s without fitting the simulated elevation. The delay targets
+one location. At another distance x from the piston the predicted residual
+phase is (k₂ − k₅)(x − L).
+
+Run from the repository root with an existing full reference. Use
+`--theory-only` in place of `--reuse-reference` for the analytical piston.
+Targeted output goes under `full/target_stokes/` (or `target_stokes/` for
+`--quick`). The plots show theory curves only alongside Julia results because
+the DualSPHysics piston follows the original schedule.
+
+```powershell
+julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/test_gauge_target.jl
+$env:SPH_WAVE_SHIFT_STRENGTH = "1.75"
+julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/WaveGeneration.jl --reuse-reference --target-stokes-gauge
+Remove-Item Env:SPH_WAVE_SHIFT_STRENGTH
+```
+
+### Full-case check with the recorded piston
+
+Both corrected-pressure runs used strength 1.75, 151,083 particles and 190 s.
+The only change to the input motion was the predicted delay. The table uses
+the original `Elevation_o2` reference at x = 0 and the same sampling conventions
+as the shifting comparison. No time shift was applied to the results.
+
+| Last ten periods | Original piston | Delayed piston |
+|---|---:|---:|
+| Stokes II RMSE (m) | 0.09992 | 0.03502 |
+| Fundamental phase lead (s) | 0.10809 | 0.00310 |
+| Mean cycle height (m) | 2.9691 | 2.9712 |
+| Second harmonic amplitude (m) | 0.11214 | 0.11175 |
+| Floor RMS speed (m/s) | 0.10955 | 0.10962 |
+
+The second harmonic still exceeds the 0.08128 m target. Its contribution to
+the remaining mean squared error is 44.2%, computed as twice the squared
+magnitude of the normalized error DFT at bin 20 divided by the mean square
+of the 200 endpoint-excluded samples.
+
+The improvement is local. Fitting forward and backward fundamental waves to
+16 gauges spaced 9 m apart from −135 to 0 m gave wavenumbers of 0.069730
+and 0.069732 rad/m, respectively. At −90 m the local Stokes II RMSE increased
+from 0.0540 to 0.0669 m (every other frame, 114 ≤ t < 190 s). This mode
+controls arrival phase at the target without correcting spatial dispersion.
+
 ## Timing and memory scope
 
 The Julia gauge reader opens each particle dataset once and passes the frame arrays
