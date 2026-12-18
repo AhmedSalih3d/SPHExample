@@ -50,7 +50,52 @@ Open `WaveGenerationComparison.pvsm` in the selected output folder. The state re
 
 **Wave diagnostics** shows the signed elevation difference, pressure at x = 0 m and z = −6 m, total fluid kinetic energy per metre of flume width, and RMS speed in the bottom 3 m between x = −140 m and the gauge. Pressure uses normalized, volume-weighted Wendland C2 interpolation of exported fluid pressures. Energy sums ½ m |v|² with particle mass per width ρ₀ dp². Pressure and energy errors pair corresponding output frames. All curves use fluid particles only.
 
+## Shifting strength and Stokes II accuracy
+
+Set `SPH_WAVE_SHIFT_STRENGTH` to a finite nonnegative value to override the
+0.75 default for corrected or conservative pressure. Symmetric pressure keeps
+its existing shifting mode. This example uses the full corrected-pressure case
+and replaces the usual `full/output` results. It requires a completed reference.
+
+```powershell
+$env:SPH_WAVE_SHIFT_STRENGTH = "1.75"
+julia --project=gpu_version gpu_version/benchmark/dualsphysics_wave_generation/WaveGeneration.jl --reuse-reference
+Remove-Item Env:SPH_WAVE_SHIFT_STRENGTH
+```
+
+Four full GPU trials and the saved 0.75 baseline used corrected pressure,
+151,083 particles, 190 s and the same reference piston. The logged numerical
+configurations differed only in shifting strength. Each row represents one run.
+
+| Strength | Stokes II RMSE (m) | Mean error (m) | Mean cycle height (m) | Interior velocity residual (m/s) | Interior pressure residual (kPa) | Floor RMS (m/s) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.10 | 0.11655 | +0.00905 | 2.9915 | 0.01494 | 0.12489 | 0.22294 |
+| 0.25 | 0.14169 | −0.09978 | 2.9696 | 0.00275 | 0.01539 | 0.11092 |
+| 0.75 | 0.11847 | −0.06566 | 2.9773 | 0.00281 | 0.01285 | 0.10985 |
+| 1.25 | 0.10269 | −0.02665 | 2.9795 | 0.00338 | 0.01287 | 0.10945 |
+| 1.75 | 0.09992 | −0.01185 | 2.9691 | 0.00391 | 0.01307 | 0.10955 |
+
+RMSE uses all 201 unadjusted theory samples from 114 to 190 s. Mean error
+and fundamental phase use the first 200 to avoid counting the endpoint twice.
+Cycle height averages ten peak-to-trough ranges at 40 samples per period.
+Interior columns report the RMS of `wave_metrics.residual_history` over the
+same window, sampled every fifth frame.
+
+At 1.75 the raw RMSE fell 15.7%, primarily through reduced mean error.
+The fundamental still led theory by 0.108 s (0.106 s at 0.75), and the
+interior velocity residual rose 39%. At 1.25 the raw RMSE fell 13.3%
+with a smaller increase in velocity residual. The default stays at 0.75
+because the best elevation fit trades off against interior flow smoothness.
+
 ## Timing and memory scope
+
+The Julia gauge reader opens each particle dataset once and passes the frame arrays
+to a specialized particle loop. On the same cached 1,001-frame full output,
+two warmed comparisons in opposite orders took 29.47 and 30.21 s with the old
+reader and 2.91 and 2.95 s with the new reader. Julia allocations per pass
+fell from 29.1 to 4.4 GB. These timings cover gauge extraction only. All
+timestamps and elevations matched the saved CSVs exactly for the full run
+and two 321-frame quick runs.
 
 The panels compare logged Julia `Simulation took` and DualSPHysics `Simulation Runtime`, including solver output and excluding external postprocessing. These are individual runs. Startup costs, adaptive steps, shifting implementations, precision and output formats differ. Both use symplectic stepping, Wendland C2, free-slip mDBC, laminar viscosity and Fourtakas diffusion.
 

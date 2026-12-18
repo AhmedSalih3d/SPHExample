@@ -106,6 +106,21 @@ function build_wave_generation_case(;
     )
 end
 
+# Specialize the particle loop on the concrete arrays returned by HDF5.
+function accumulate_gauge_weights!(weights, levels, points, types, densities, h, mass)
+    for i in eachindex(types)
+        types[i] == 1 || continue
+        x, z = points[1, i], points[2, i]
+        abs(x) < 2h && abs(z) < 6 + 2h || continue
+        factor = mass / densities[i] * 7 / (4pi * h^2)
+        for j in searchsortedfirst(levels, z - 2h):searchsortedlast(levels, z + 2h)
+            q = hypot(x, z - levels[j]) / h
+            q < 2 && (weights[j] += factor * (1 - q/2)^4 * (1 + 2q))
+        end
+    end
+    return nothing
+end
+
 # Follow MeasureTool's vertical line and 0.4 Wendland kernel-sum threshold.
 function extract_sph_elevation(path, case)
     h = case.h
@@ -117,22 +132,14 @@ function extract_sph_elevation(path, case)
         times = vec(read(root["Steps/Values"]))
         offsets = vec(read(root["Steps/PointOffsets"]))
         counts = vec(read(root["NumberOfPoints"]))
+        point_data = root["Points"]
+        type_data = root["PointData/Type"]
+        density_data = root["PointData/Density"]
         elevation = map(eachindex(times)) do step
             fill!(weights, 0)
             indices = (offsets[step] + 1):(offsets[step] + counts[step])
-            points = root["Points"][:, indices]
-            types = root["PointData/Type"][indices]
-            densities = root["PointData/Density"][indices]
-            for i in eachindex(types)
-                types[i] == 1 || continue
-                x, z = points[1, i], points[2, i]
-                abs(x) < 2h && abs(z) < 6 + 2h || continue
-                factor = mass / densities[i] * 7 / (4pi * h^2)
-                for j in searchsortedfirst(levels, z - 2h):searchsortedlast(levels, z + 2h)
-                    q = hypot(x, z - levels[j]) / h
-                    q < 2 && (weights[j] += factor * (1 - q/2)^4 * (1 + 2q))
-                end
-            end
+            accumulate_gauge_weights!(weights, levels, point_data[:, indices],
+                                      type_data[indices], density_data[indices], h, mass)
             j = findlast(>=(0.4), weights)
             (isnothing(j) || j == length(levels)) && error("Gauge outside range at frame $step")
             levels[j] + 0.01 * (weights[j] - 0.4) / (weights[j] - weights[j+1])
@@ -187,6 +194,16 @@ function reference_piston()
         velocities[i] = (-positions[i+2] + 8 * positions[i+1] - 8 * positions[i-1] + positions[i-2]) / (12 * dt)
     end
     return SampledTrajectory(times, positions; velocities = velocities)
+end
+
+function wave_shifting_mode()
+    if SYMMETRIC_PRESSURE
+        return ConsistentShifting
+    end
+    strength = parse(Float64, get(ENV, "SPH_WAVE_SHIFT_STRENGTH", "0.75"))
+    isfinite(strength) || throw(ArgumentError("SPH_WAVE_SHIFT_STRENGTH must be finite"))
+    return typeof(ConsistentShifting(0.5; strength, repulsion = 0.0, free_surface = true,
+                                     corrected_pressure = CORRECTED_PRESSURE, ale = :ricci))
 end
 
 function run_wave_generation(; visualize = true, reuse_reference = false, theory_only = THEORY_ONLY, open_live_viewer = "--live" in ARGS)
@@ -278,8 +295,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        CORRECTED_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = true, ale = :ricci)) :
-        (CONSERVATIVE_PRESSURE ? typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci)) : ConsistentShifting),
+        wave_shifting_mode(),
         NoKernelOutput,
         (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
         StoreLog,
