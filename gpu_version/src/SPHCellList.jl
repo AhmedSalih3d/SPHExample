@@ -1819,7 +1819,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
 
     reorder_cleaning!(divergence_cleaning,cl.Perm,gpu.Type)
-    reorder_conservative_pressure!(conservative_pressure, cl.Perm)
+    reorder_conservative_pressure!(conservative_pressure, cl.Perm, cl.grid)
     if support !== nothing && support.ShiftVelocity !== nothing
         n_sv = Int32(length(support.ShiftVelocity))
         if n_sv > Int32(0)
@@ -2435,7 +2435,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
             free_surface_mask = fs_mask, boundary_data = icfg.boundary_data,
-            dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, Pressure = icfg.pressure,
+            dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, Pressure = icfg.pressure, InvDensity = icfg.inverse_density,
             CellID = icfg.CellID, cell_overflow = icfg.cell_overflow, spherical_row_clip = icfg.spherical_row_clip,
             is_predictor = !cleaning_half,
             GroupMarker = gpu.GroupMarker, floating = floating, step = icfg.step)

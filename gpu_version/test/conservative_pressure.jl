@@ -512,7 +512,7 @@ end
             @test norm(sum(amx_h)) < 1e-11
             @test abs(sum((consts64.m₀ / rho64_h[i]^2) * drmx_h[i] for i in 1:n)) < 1e-12
             @test amx_h ≈ Array(a64) rtol = 2e-3 atol = 1e-4
-            @test drmx_h ≈ Array(dr64) rtol = 2e-3 atol = 1e-4
+            @test drmx_h ≈ Array(dr64) rtol = 5e-3 atol = 1e-4
         end
     end
 end

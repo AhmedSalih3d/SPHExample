@@ -177,40 +177,47 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   machine-zero extra force on linear incompressible shear (`< 1e-9`) and exact
   linear + angular momentum conservation at `< 1%` marginal GPU cost.
 - **GPU Performance Optimizations & Scheduling Options:**
-  - *Always-on exact optimizations:* Pre-packed 16-byte aligned `PosV4` neighbor
-    state (`(x, y, V, p)` in 2D `Float32`, `(x, y, z, V)` + cached `Pressure` in
-    3D `Float32`) eliminating per-neighbor divisions and 7th-power EOS calls across
-    all `iterations + 3` traversals; `CUDA.rsqrt` + direct scalar
-    `radial_gradient_factor` / `kernel_value_and_radial_factor`; compact symmetric
-    upper-triangular `dmat`/`dinv` (`SVector{3}`/`SVector{6}`, -25%/-33% VRAM &
-    bandwidth); `Val(HasOffsets)` specialization keeping 3D `rhs` under the 64-reg
-    Ampere occupancy cliff; single-barrier dual `Float64` reductions; zero-copy
-    `reorder_conservative_pressure!` buffer swap; and full `R >= 2` spherical row
-    clipping (`GPUSphericalRowClip` + `cell_overflow` z-slab bitmasks).
+  - *Always-on exact optimizations:* Direct reuse of `SPHCellList`'s cached
+    `InvDensity` and `Pressure` (`GPUCacheInteractionFields = true`) without
+    extra packing passes or memory bloat, eliminating per-neighbor divisions and
+    7th-power EOS calls while keeping rejected-candidate loads minimal (8 B in
+    2D, 12 B in 3D); `CUDA.rsqrt` + direct scalar `radial_gradient_factor` /
+    `kernel_value_and_radial_factor`; compact symmetric upper-triangular
+    `dmat`/`dinv` (`SVector{3}`/`SVector{6}`, -25%/-33% VRAM & bandwidth);
+    `Val(HasOffsets)` specialization keeping 3D `rhs` under the 64-reg Ampere
+    occupancy cliff; `Val(UseTol)` zero-overhead early-exit gating; single-barrier
+    dual `Float64` reductions; zero-copy `reorder_conservative_pressure!` buffer
+    swap; and full `R >= 2` spherical row clipping (`GPUSphericalRowClip` +
+    `cell_overflow` z-slab bitmasks, **+7%–9% whole-solver** exact 3D speedup on
+    `R=2, Rx=4` and **1.59× vs `R=1`**).
   - *Opt-in algorithmic speedups (all preserve exact pairwise linear & angular
     momentum conservation):*
     - `tolerance = 1e-2` (default `0.0`): device-side CUDA-graph-safe adaptive
       early-exit tested against the un-warm-started reference norm
-      `||r_target||_{D⁻¹}` (**2.1×–3.5×** speedup on converged warm starts).
+      `||r_target||_{D⁻¹}` (large speedups on converged/quasi-steady warm starts;
+      near-neutral on violently evolving free-surface dam breaks).
     - `predictor_iterations = 0` (default `-1`) & `solve_every = M` (default `1`):
       reuse cached `λ`/`μ` with fresh geometry and exact symmetric limiter on
-      predictor half-steps or intermediate steps (**4.2×–6.2×** combined with
-      `SphClip` + `tolerance`).
+      predictor half-steps or intermediate steps (**1.56× whole-solver in 2D**,
+      **1.67×–1.79× whole-solver in 3D** on dam-break `RunSimulation`, **2.47× vs
+      `R=1`**).
     - `mu_iterations` (default `-1`): decouple the better-conditioned `K = 1`
       continuity iteration cap from `K = D` force sweeps.
-    - `coarse_grid = true` (default `false`): 2-level cell-aggregate Galerkin
-      coarse-grid warm-start (`A_c = Pᵀ A P` fused into `diag_init`, `Cj == Ci`
-      skip, PTX `red.relaxed` assembly) to cut fine sweeps on large hydrostatic
-      domains.
+    - `coarse_grid = true` (default `false`): CUDA-graph-safe 2-level
+      cell-aggregate Galerkin coarse-grid warm-start (`A_c = Pᵀ A P` fused into
+      `diag_init`, `Cj == Ci` skip, PTX `red.relaxed` assembly; pre-allocated on
+      host during `reorder_conservative_pressure!`; **1.13× whole-solver in 2D**
+      at `k=2` vs `k=8`).
     - `mixed_precision = true` (default `false`): `Float32` defect-correction
       inner PCG for `Float64` simulations (**2.69×** speedup on 3D `Float64`
       with `~4e-15` momentum conservation).
-  - *Prototyped and rejected on RTX A1000 (`sm_86`, 1.5 MiB L2):* ELLPACK edge
-    cache (-25% to -27%, L2 spill to DRAM), half-stencil `red.relaxed` symmetric
-    SpMV (`P=4,K=8` and 1-thread: 0.65×–1.01× due to L2 atomic saturation vs.
-    lean gather+`SphClip`), Chronopoulos–Gear 1-sync PCG (0.93×–1.01×, delayed
-    early-exit), and warp-ballot `active_ids` compaction (0.96×–0.98×, breaks
-    inter-CTA cell-sorted L2 locality).
+  - *Prototyped and rejected on RTX A1000 (`sm_86`, 1.5 MiB L2):* `PosV4` 16-byte
+    packed pre-pass (`-29%` whole-solver in 2D due to 2× rejected-candidate
+    bandwidth & 34→48 reg occupancy drop), ELLPACK edge cache (-25% to -27%, L2
+    spill to DRAM), half-stencil `red.relaxed` symmetric SpMV (`P=4,K=8` and
+    1-thread: 0.65×–1.01× due to L2 atomic saturation), Chronopoulos–Gear 1-sync
+    PCG (0.93×–1.01×, delayed early-exit), and warp-ballot `active_ids`
+    compaction (0.96×–0.98×, breaks cell-sorted inter-CTA L2 locality).
 - **Validation (RTX A1000 Laptop GPU):**
   - **2D/3D disordered pressurized clouds (`P₀ = 50 kPa + G·x`):** `>10⁵×–6×10⁶×`
     reduction in `P₀ + G` error with exact linear + angular momentum (`~1e-11`),
