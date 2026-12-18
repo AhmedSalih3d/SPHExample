@@ -25,7 +25,7 @@ module GPUConservativePressure
 using CUDA
 using LinearAlgebra: dot
 using StaticArrays
-using ..SPHKernels: Wᵢⱼ, ∇Wᵢⱼ
+using ..SPHKernels: Wᵢⱼ, ∇Wᵢⱼ, radial_gradient_factor, kernel_value_and_radial_factor, has_radial_gradient
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Frozen, Floating
 using ..GPUStepState: step_active
@@ -80,36 +80,36 @@ ConservativePressure(; iterations::Integer = 8, omega::Real = 2 / 3,
                        apply_to_density::Bool = false) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold, max_correction_ratio, apply_to_density)
 
-struct ConservativePressureWorkspace{D, T, L}
+mutable struct ConservativePressureWorkspace{D, T, S}
     lambda::CuVector{SVector{D, T}}
     r::CuVector{SVector{D, T}}
     z::CuVector{SVector{D, T}}
     p::CuVector{SVector{D, T}}
     Ap::CuVector{SVector{D, T}}
-    dmat::CuVector{SMatrix{D, D, T, L}}
-    dinv::CuVector{SMatrix{D, D, T, L}}
+    dmat::CuVector{SVector{S, T}}
+    dinv::CuVector{SVector{S, T}}
     active::CuVector{UInt8}
     scalars::CuVector{Float64} # [rz_0, rz_1, pAp_0, pAp_1]
 end
 
 function ConservativePressureWorkspace{D, T}(n::Integer) where {D, T}
-    L = D * D
-    return ConservativePressureWorkspace{D, T, L}(
+    S = (D * (D + 1)) ÷ 2
+    return ConservativePressureWorkspace{D, T, S}(
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(SVector{D, T}, n),
         CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SMatrix{D, D, T, L}, n),
-        CUDA.zeros(SMatrix{D, D, T, L}, n),
+        CUDA.zeros(SVector{S, T}, n),
+        CUDA.zeros(SVector{S, T}, n),
         CUDA.zeros(UInt8, n),
         CUDA.zeros(Float64, 4),
     )
 end
 
-struct ConservativePressureState{D, T, L}
+struct ConservativePressureState{D, T, S}
     cfg::ConservativePressure{T}
-    ws::ConservativePressureWorkspace{D, T, L}
+    ws::ConservativePressureWorkspace{D, T, S}
 end
 
 ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer) where {D, T} = nothing
@@ -117,16 +117,35 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density)
     ws = ConservativePressureWorkspace{D, T}(n)
-    return ConservativePressureState{D, T, D * D}(cfg_t, ws)
+    S = (D * (D + 1)) ÷ 2
+    return ConservativePressureState{D, T, S}(cfg_t, ws)
 end
 
 const _CP_THREADS = 128
+const _CP_VEC_THREADS = 256
 
-# Closed-form regularized symmetric 2x2 / 3x3 inverse for D_i
+@inline _sym_mul(m::SVector{3, T}, v::SVector{2, T}) where {T} =
+    SVector{2, T}(m[1] * v[1] + m[2] * v[2], m[2] * v[1] + m[3] * v[2])
+
+@inline _sym_mul(m::SVector{6, T}, v::SVector{3, T}) where {T} =
+    SVector{3, T}(
+        m[1] * v[1] + m[2] * v[2] + m[3] * v[3],
+        m[2] * v[1] + m[4] * v[2] + m[5] * v[3],
+        m[3] * v[1] + m[5] * v[2] + m[6] * v[3],
+    )
+
+@inline function _cp_radial_w(SimKernel, q::T, xij::SVector{D, T}, d::T, inv_d::T) where {D, T}
+    if has_radial_gradient(SimKernel)
+        return abs(radial_gradient_factor(SimKernel, q, d)) * d
+    end
+    return abs(dot(∇Wᵢⱼ(SimKernel, q, xij, d), xij * inv_d))
+end
+
+# Closed-form regularized symmetric 2x2 / 3x3 inverse for D_i (compact upper-triangular storage)
 @inline function _reg_sym_inv(M::SMatrix{2, 2, T, 4}) where {T}
     trM = M[1, 1] + M[2, 2]
     if !(trM > zero(T))
-        return false, zero(SMatrix{2, 2, T, 4}), zero(SMatrix{2, 2, T, 4})
+        return false, zero(SVector{3, T}), zero(SVector{3, T})
     end
     reg = (T === Float32 ? T(1e-5) : T(1e-7)) * (trM * T(0.5))
     a11 = M[1, 1] + reg
@@ -135,18 +154,18 @@ const _CP_THREADS = 128
     detM = a11 * a22 - a12 * a12
     tol = (T === Float32 ? T(1e-5) : T(1e-11)) * trM * trM
     if !(detM > tol)
-        return false, zero(SMatrix{2, 2, T, 4}), zero(SMatrix{2, 2, T, 4})
+        return false, zero(SVector{3, T}), zero(SVector{3, T})
     end
     invdet = one(T) / detM
-    Dreg = SMatrix{2, 2, T, 4}(a11, a12, a12, a22)
-    Dinv = SMatrix{2, 2, T, 4}(a22 * invdet, -a12 * invdet, -a12 * invdet, a11 * invdet)
+    Dreg = SVector{3, T}(a11, a12, a22)
+    Dinv = SVector{3, T}(a22 * invdet, -a12 * invdet, a11 * invdet)
     return true, Dreg, Dinv
 end
 
 @inline function _reg_sym_inv(M::SMatrix{3, 3, T, 9}) where {T}
     trM = M[1, 1] + M[2, 2] + M[3, 3]
     if !(trM > zero(T))
-        return false, zero(SMatrix{3, 3, T, 9}), zero(SMatrix{3, 3, T, 9})
+        return false, zero(SVector{6, T}), zero(SVector{6, T})
     end
     reg = (T === Float32 ? T(1e-5) : T(1e-7)) * (trM * T(1 / 3))
     a11 = M[1, 1] + reg; a22 = M[2, 2] + reg; a33 = M[3, 3] + reg
@@ -162,13 +181,12 @@ end
     detM = a11 * c11 + a12 * c12 + a13 * c13
     tol = (T === Float32 ? T(1e-5) : T(1e-11)) * trM * trM * trM
     if !(detM > tol)
-        return false, zero(SMatrix{3, 3, T, 9}), zero(SMatrix{3, 3, T, 9})
+        return false, zero(SVector{6, T}), zero(SVector{6, T})
     end
     invdet = one(T) / detM
-    Dreg = SMatrix{3, 3, T, 9}(a11, a12, a13, a12, a22, a23, a13, a23, a33)
-    Dinv = SMatrix{3, 3, T, 9}(c11 * invdet, c12 * invdet, c13 * invdet,
-                               c12 * invdet, c22 * invdet, c23 * invdet,
-                               c13 * invdet, c23 * invdet, c33 * invdet)
+    Dreg = SVector{6, T}(a11, a12, a13, a22, a23, a33)
+    Dinv = SVector{6, T}(c11 * invdet, c12 * invdet, c13 * invdet,
+                         c22 * invdet, c23 * invdet, c33 * invdet)
     return true, Dreg, Dinv
 end
 
@@ -195,14 +213,14 @@ end
     return false, zero(SMatrix{3, 3, T, 9})
 end
 
-@inline function _block_atomic_add_f64!(buf, idx::Int32, val::Float64)
+@inline function _block_atomic_add_f64!(buf, idx::Int32, val::Float64, ::Val{NWarps} = Val(4)) where {NWarps}
     v = val
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(16))
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(8))
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(4))
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(2))
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(1))
-    smem = CUDA.CuStaticSharedArray(Float64, 4)
+    smem = CUDA.CuStaticSharedArray(Float64, NWarps)
     tid = threadIdx().x
     lane = (tid - Int32(1)) & Int32(31)
     warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
@@ -211,7 +229,10 @@ end
     end
     CUDA.sync_threads()
     if tid == Int32(1)
-        tot = @inbounds smem[1] + smem[2] + smem[3] + smem[4]
+        tot = 0.0
+        for w in 1:NWarps
+            tot += @inbounds smem[w]
+        end
         if tot != 0.0
             CUDA.atomic_add!(pointer(buf, idx), tot)
         end
@@ -221,19 +242,6 @@ end
 
 @inline _cp_step_active(::Nothing) = true
 @inline _cp_step_active(step) = step_active(step)
-
-function _cp_zero_scalars_kernel!(scalars, step)
-    _cp_step_active(step) || return nothing
-    if thread_index() == Int32(1)
-        @inbounds begin
-            scalars[1] = 0.0
-            scalars[2] = 0.0
-            scalars[3] = 0.0
-            scalars[4] = 0.0
-        end
-    end
-    return nothing
-end
 
 # ---------------------------------------------------------------------------
 # Unified Setup, Block-PCG SpMV/Update, and Apply Kernels (K = D)
@@ -250,9 +258,9 @@ reorder_conservative_pressure!(::Nothing, perm) = nothing
 function reorder_conservative_pressure!(st::ConservativePressureState, perm)
     n = Int32(length(st.ws.lambda))
     n <= Int32(0) && return nothing
-    @cuda threads=_CP_THREADS blocks=cld(Int(n), _CP_THREADS) _cp_reorder_lambda_kernel!(
+    @cuda threads=_CP_VEC_THREADS blocks=cld(Int(n), _CP_VEC_THREADS) _cp_reorder_lambda_kernel!(
         st.ws.p, st.ws.lambda, perm, n)
-    copyto!(st.ws.lambda, st.ws.p)
+    st.ws.lambda, st.ws.p = st.ws.p, st.ws.lambda
     return nothing
 end
 
@@ -291,7 +299,7 @@ end
 end
 
 # Pass 1: Compute active interior mask, r_i = s_i ε (M_w + ε I)^{-1} (F_i^corr - F_i^SPH), and optional 1st-order density rate.
-function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
+function _cp_rhs_mask_kernel!(lam_out, r_out, active, scalars, dρdtI, free_surface_mask,
                               Position, Density, Velocity, Pressure, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, SimKernel,
                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, n_active::Int32, step,
@@ -299,6 +307,14 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                               ::Val{WarmStart}) where {T, Partitioned, CheckTypes, HasPressure, ApplyDensity, WarmStart}
     _cp_step_active(step) || return nothing
     i = thread_index()
+    if i == Int32(1)
+        @inbounds begin
+            scalars[1] = 0.0
+            scalars[2] = 0.0
+            scalars[3] = 0.0
+            scalars[4] = 0.0
+        end
+    end
     i > n_active && return nothing
     D = length(eltype(Position))
     L = D * D
@@ -365,7 +381,14 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                             ρj = Density[j]
                             Vj = m₀ / ρj
                             pj = HasPressure ? Pressure[j] : EquationOfStateGamma7(ρj, c₀, ρ₀, ρ₀⁻¹, p_bg)
-                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            need_w = (fs_thresh > zero(T)) || !is_fluid_j
+                            if need_w && has_radial_gradient(SimKernel)
+                                wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                g = rf * xij
+                            else
+                                g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
+                            end
                             fsph -= (pi + pj) * ((Vi * Vj) * g)
                             gp_diff += (Vj * (pj - pi)) * g
                             Bi += -Vj * (xij * g')
@@ -374,8 +397,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                                 dri_sph += Vj * dot(vi - vj, g)
                                 J_raw += Vj * ((vj - vi) * g')
                             end
-                            need_w = (fs_thresh > zero(T)) || !is_fluid_j
-                            wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
                             if fs_thresh > zero(T)
                                 w_sum += Vj * wj
                             end
@@ -413,7 +434,13 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                             ρw = Density[widx]
                             Vw = m₀ / ρw
                             pw = EquationOfStateGamma7(ρw, c₀, ρ₀, ρ₀⁻¹, p_bg)
-                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            if has_radial_gradient(SimKernel)
+                                ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                g = rf * xij
+                            else
+                                g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                ww = Wᵢⱼ(SimKernel, q)
+                            end
                             fsph -= (pi + pw) * ((Vi * Vw) * g)
                             gp_diff += (Vw * (pw - pi)) * g
                             Bi += -Vw * (xij * g')
@@ -422,7 +449,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
                                 dri_sph += Vw * dot(vi - vw, g)
                                 J_raw += Vw * ((vw - vi) * g')
                             end
-                            ww = Wᵢⱼ(SimKernel, q)
                             if fs_thresh > zero(T)
                                 w_sum += Vw * ww
                             end
@@ -487,9 +513,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, active, dρdtI, free_surface_mask,
     return nothing
 end
 
-# Pass 2: Assemble block diagonal D_i with Neumann zero-flux on inactive free-surface fluid edges
-# and Dirichlet λ_wall = 0 on solid walls (when CheckTypes=true), or Dirichlet on inactive nodes (standalone).
-# When WarmStart=true, computes the warm-started initial residual r_0 = r_target - L λ_prev in the same pass.
+# Pass 2: Assemble compact symmetric block diagonal D_i and warm-started residual r_0.
 function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, active, scalars,
                                Position, Density, ParticleType, CellStart, WallCellStart, gridarg,
                                SimKernel, m₀::T, n_active::Int32, step,
@@ -499,11 +523,12 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
     i = thread_index()
     D = length(eltype(Position))
     L = D * D
+    S = (D * (D + 1)) ÷ 2
     rz_local = 0.0
     if i <= n_active
         @inbounds if active[i] == UInt8(0)
-            dmat_out[i] = zero(SMatrix{D, D, T, L})
-            dinv_out[i] = zero(SMatrix{D, D, T, L})
+            dmat_out[i] = zero(SVector{S, T})
+            dinv_out[i] = zero(SVector{S, T})
             z_out[i] = zero(SVector{D, T})
             p_out[i] = zero(SVector{D, T})
             if WarmStart
@@ -521,7 +546,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
             inv_s = bin_scale(grid, TP(H⁻¹))
             @inbounds begin
                 xi = Position[i]
-                Vi = m₀ / Density[i]
+                Vi_m0 = (m₀ / Density[i]) * m₀
                 Di = zero(SMatrix{D, D, T, L})
                 off_lam = zero(SVector{D, T})
                 c = linear_cell(grid, cell_coords(xi, inv_s))
@@ -542,13 +567,12 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
                                     r2 = dot(xij, xij)
                                     if r2 <= H² && r2 > zero(T)
                                         d = sqrt(r2)
+                                        inv_d = one(T) / d
                                         q = d * h⁻¹
-                                        Vj = m₀ / Density[j]
-                                        e = xij / d
-                                        wij = abs((Vi * Vj) * dot(∇Wᵢⱼ(SimKernel, q, xij, d), e))
-                                        Di += wij * (e * e')
+                                        cij = (Vi_m0 / Density[j]) * _cp_radial_w(SimKernel, q, xij, d, inv_d) * (inv_d * inv_d)
+                                        Di += cij * (xij * xij')
                                         if WarmStart && act_j
-                                            off_lam += (wij * dot(e, lam_io[j])) * e
+                                            off_lam += (cij * dot(xij, lam_io[j])) * xij
                                         end
                                     end
                                 end
@@ -563,11 +587,10 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     d = sqrt(r2)
+                                    inv_d = one(T) / d
                                     q = d * h⁻¹
-                                    Vw = m₀ / Density[widx]
-                                    e = xij / d
-                                    wij = abs((Vi * Vw) * dot(∇Wᵢⱼ(SimKernel, q, xij, d), e))
-                                    Di += wij * (e * e')
+                                    cij = (Vi_m0 / Density[widx]) * _cp_radial_w(SimKernel, q, xij, d, inv_d) * (inv_d * inv_d)
+                                    Di += cij * (xij * xij')
                                 end
                                 widx += Int32(1)
                             end
@@ -577,13 +600,13 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
                 okD, Dreg, Dinv = _reg_sym_inv(Di)
                 if okD
                     ri = if WarmStart
-                        r_new = r_io[i] - (Dreg * lam_io[i] - off_lam)
+                        r_new = r_io[i] - (_sym_mul(Dreg, lam_io[i]) - off_lam)
                         r_io[i] = r_new
                         r_new
                     else
                         r_io[i]
                     end
-                    zi = Dinv * ri
+                    zi = _sym_mul(Dinv, ri)
                     dmat_out[i] = Dreg
                     dinv_out[i] = Dinv
                     z_out[i] = zi
@@ -591,8 +614,8 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
                     rz_local = Float64(dot(ri, zi))
                 else
                     active[i] = UInt8(0)
-                    dmat_out[i] = zero(SMatrix{D, D, T, L})
-                    dinv_out[i] = zero(SMatrix{D, D, T, L})
+                    dmat_out[i] = zero(SVector{S, T})
+                    dinv_out[i] = zero(SVector{S, T})
                     z_out[i] = zero(SVector{D, T})
                     p_out[i] = zero(SVector{D, T})
                     if WarmStart
@@ -606,10 +629,11 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out, a
     return nothing
 end
 
-# Matrix-free Block-PCG SpMV: Ap_i = D_i p_i - ∑_{j active} w_ij (e_ij · p_j) e_ij
-function _cp_spmv_kernel!(Ap_out, p_in, dmat, active, scalars, Position, Density, ParticleType,
-                          CellStart, gridarg, SimKernel, m₀::T, n_active::Int32,
-                          cur::Int32, nxt::Int32, step, ::Val{Partitioned}, ::Val{CheckTypes}) where {T, Partitioned, CheckTypes}
+# Matrix-free Block-PCG SpMV (L2-resident): Ap_i = D_i p_i - ∑_{j active} c_ij (x_ij · p_j) x_ij
+function _cp_spmv_kernel!(Ap_out, p_in, dmat, active, scalars,
+                          Position, Density, ParticleType, CellStart, gridarg, SimKernel,
+                          m₀::T, n_active::Int32, cur::Int32, nxt::Int32, step,
+                          ::Val{Partitioned}, ::Val{CheckTypes}) where {T, Partitioned, CheckTypes}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -630,39 +654,36 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, active, scalars, Position, Density
             dz_lo = D == 3 ? -R : Int32(0)
             dz_hi = D == 3 ? R : Int32(0)
             inv_s = bin_scale(grid, TP(H⁻¹))
-            @inbounds begin
-                xi = Position[i]
-                Vi = m₀ / Density[i]
-                pi_vec = p_in[i]
-                accL = dmat[i] * pi_vec
-                c = linear_cell(grid, cell_coords(xi, inv_s))
-                for dz in dz_lo:dz_hi
-                    zoff = dz * ny
-                    for dy in -R:R
-                        jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
-                        j = jlo
-                        while j <= jhi
-                            if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
-                                if active[j] != UInt8(0)
-                                    xij = SVector{D, T}(xi - Position[j])
-                                    r2 = dot(xij, xij)
-                                    if r2 <= H² && r2 > zero(T)
-                                        d = sqrt(r2)
-                                        q = d * h⁻¹
-                                        Vj = m₀ / Density[j]
-                                        e = xij / d
-                                        wij = abs((Vi * Vj) * dot(∇Wᵢⱼ(SimKernel, q, xij, d), e))
-                                        accL -= (wij * dot(e, p_in[j])) * e
-                                    end
+            xi = Position[i]
+            Vi_m0 = (m₀ / Density[i]) * m₀
+            pi_vec = p_in[i]
+            accL = _sym_mul(dmat[i], pi_vec)
+            c = linear_cell(grid, cell_coords(xi, inv_s))
+            for dz in dz_lo:dz_hi
+                zoff = dz * ny
+                for dy in -R:R
+                    jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                            if active[j] != UInt8(0)
+                                xij = SVector{D, T}(xi - Position[j])
+                                r2 = dot(xij, xij)
+                                if r2 <= H² && r2 > zero(T)
+                                    d = sqrt(r2)
+                                    inv_d = one(T) / d
+                                    q = d * h⁻¹
+                                    cij = (Vi_m0 / Density[j]) * _cp_radial_w(SimKernel, q, xij, d, inv_d) * (inv_d * inv_d)
+                                    accL -= (cij * dot(xij, p_in[j])) * xij
                                 end
                             end
-                            j += Int32(1)
                         end
+                        j += Int32(1)
                     end
                 end
-                Ap_out[i] = accL
-                pAp_local = Float64(dot(pi_vec, accL))
             end
+            Ap_out[i] = accL
+            pAp_local = Float64(dot(pi_vec, accL))
         end
     end
     _block_atomic_add_f64!(scalars, Int32(3) + cur, pAp_local)
@@ -684,13 +705,13 @@ function _cp_update_kernel!(lam, r, z, p, Ap, dinv, active, scalars, n_active::I
             alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30) ? T(rz_cur / pAp_cur) : zero(T)
             lam[i] = lam[i] + alpha * p[i]
             ri_new = r[i] - alpha * Ap[i]
-            zi_new = dinv[i] * ri_new
+            zi_new = _sym_mul(dinv[i], ri_new)
             r[i] = ri_new
             z[i] = zi_new
             rz_local = Float64(dot(ri_new, zi_new))
         end
     end
-    _block_atomic_add_f64!(scalars, Int32(1) + nxt, rz_local)
+    _block_atomic_add_f64!(scalars, Int32(1) + nxt, rz_local, Val(8))
     return nothing
 end
 
@@ -815,11 +836,11 @@ function _cp_solver_apply_delta_kernel!(Acceleration, lam, active, Position, Den
                             r2 = dot(xij, xij)
                             if r2 <= H² && r2 > zero(T)
                                 d = sqrt(r2)
+                                inv_d = one(T) / d
                                 q = d * h⁻¹
                                 ρj = Density[j]
-                                Vj = m₀ / ρj
-                                e = xij / d
-                                wij = abs((Vi * Vj) * dot(∇Wᵢⱼ(SimKernel, q, xij, d), e))
+                                e = xij * inv_d
+                                wij = ((Vi * m₀) / ρj) * _cp_radial_w(SimKernel, q, xij, d, inv_d)
                                 lj = is_fluid_j ? lam[j] : zero(SVector{D, T})
                                 df_mag = wij * dot(li - lj, e)
                                 if isfinite(beta)
@@ -841,11 +862,11 @@ function _cp_solver_apply_delta_kernel!(Acceleration, lam, active, Position, Den
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
                             d = sqrt(r2)
+                            inv_d = one(T) / d
                             q = d * h⁻¹
                             ρw = Density[widx]
-                            Vw = m₀ / ρw
-                            e = xij / d
-                            wij = abs((Vi * Vw) * dot(∇Wᵢⱼ(SimKernel, q, xij, d), e))
+                            e = xij * inv_d
+                            wij = ((Vi * m₀) / ρw) * _cp_radial_w(SimKernel, q, xij, d, inv_d)
                             df_mag = wij * dot(li, e)
                             if isfinite(beta)
                                 pw = EquationOfStateGamma7(ρw, c₀, ρ₀, ρ₀⁻¹, p_bg)
@@ -908,11 +929,11 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active, Positio
                             r2 = dot(xjw, xjw)
                             if r2 <= H² && r2 > zero(T)
                                 d = sqrt(r2)
+                                inv_d = one(T) / d
                                 q = d * h⁻¹
                                 ρj = Density[j]
-                                Vj = m₀ / ρj
-                                e = xjw / d
-                                wij = abs((Vj * Vw) * dot(∇Wᵢⱼ(SimKernel, q, xjw, d), e))
+                                e = xjw * inv_d
+                                wij = ((Vw * m₀) / ρj) * _cp_radial_w(SimKernel, q, xjw, d, inv_d)
                                 df_mag = wij * dot(lam[j], e)
                                 if isfinite(beta)
                                     pj = EquationOfStateGamma7(ρj, c₀, ρ₀, ρ₀⁻¹, p_bg)
@@ -942,10 +963,10 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Dens
                          neumann_fs::Val{NeumannFS}, warm_start::Val{WarmStart};
                          fastmath::Bool = false) where {D, T, Partitioned, CheckTypes, HasPressure, ApplyDensity, NeumannFS, WarmStart}
     blocks = cld(Int(n_active), _CP_THREADS)
-    @cuda threads=1 blocks=1 _cp_zero_scalars_kernel!(ws.scalars, step)
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
     if fastmath
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_rhs_mask_kernel!(
-            ws.lambda, ws.r, ws.active, dρdtI, free_surface_mask,
+            ws.lambda, ws.r, ws.active, ws.scalars, dρdtI, free_surface_mask,
             Position, Density, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, n_active, step,
@@ -956,7 +977,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Dens
             m₀, n_active, step, part_val, check_types, neumann_fs, warm_start)
     else
         @cuda threads=_CP_THREADS blocks=blocks _cp_rhs_mask_kernel!(
-            ws.lambda, ws.r, ws.active, dρdtI, free_surface_mask,
+            ws.lambda, ws.r, ws.active, ws.scalars, dρdtI, free_surface_mask,
             Position, Density, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, n_active, step,
@@ -971,22 +992,24 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T}, Position, Dens
         nxt = Int32(k & 1)
         if fastmath
             @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_spmv_kernel!(
-                ws.Ap, ws.p, ws.dmat, ws.active, ws.scalars, Position, Density, ParticleType,
-                CellStart, grid, SimKernel, m₀, n_active, cur, nxt, step, part_val, check_types)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_update_kernel!(
+                ws.Ap, ws.p, ws.dmat, ws.active, ws.scalars,
+                Position, Density, ParticleType, CellStart, grid, SimKernel,
+                m₀, n_active, cur, nxt, step, part_val, check_types)
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv, ws.active, ws.scalars, n_active, cur, nxt, step, Val(T))
             if k < iterations
-                @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_p_update_kernel!(
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     ws.p, ws.z, ws.active, ws.scalars, n_active, cur, nxt, step, Val(T))
             end
         else
             @cuda threads=_CP_THREADS blocks=blocks _cp_spmv_kernel!(
-                ws.Ap, ws.p, ws.dmat, ws.active, ws.scalars, Position, Density, ParticleType,
-                CellStart, grid, SimKernel, m₀, n_active, cur, nxt, step, part_val, check_types)
-            @cuda threads=_CP_THREADS blocks=blocks _cp_update_kernel!(
+                ws.Ap, ws.p, ws.dmat, ws.active, ws.scalars,
+                Position, Density, ParticleType, CellStart, grid, SimKernel,
+                m₀, n_active, cur, nxt, step, part_val, check_types)
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv, ws.active, ws.scalars, n_active, cur, nxt, step, Val(T))
             if k < iterations
-                @cuda threads=_CP_THREADS blocks=blocks _cp_p_update_kernel!(
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_p_update_kernel!(
                     ws.p, ws.z, ws.active, ws.scalars, n_active, cur, nxt, step, Val(T))
             end
         end
@@ -1096,14 +1119,15 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                                          velocities = nothing) where {D, T}
     n = length(positions)
     L = D * D
+    S = (D * (D + 1)) ÷ 2
     (; h⁻¹, H²) = kernel
     r = zeros(SVector{D, T}, n)
     z = zeros(SVector{D, T}, n)
     p = zeros(SVector{D, T}, n)
     lam = zeros(SVector{D, T}, n)
     Ap = zeros(SVector{D, T}, n)
-    dmat = zeros(SMatrix{D, D, T, L}, n)
-    dinv = zeros(SMatrix{D, D, T, L}, n)
+    dmat = zeros(SVector{S, T}, n)
+    dinv = zeros(SVector{S, T}, n)
     F_sph = zeros(SVector{D, T}, n)
     drho = velocities === nothing ? nothing : zeros(T, n)
     active = falses(n)
@@ -1156,11 +1180,11 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
             t * t * (T(3) - T(2) * t)
         end
         okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
-        okD, Dreg, Dinv_i = okB ? _reg_sym_inv(Di) : (false, zero(SMatrix{D, D, T, L}), zero(SMatrix{D, D, T, L}))
+        okD, Dreg, Dinv_i = okB ? _reg_sym_inv(Di) : (false, zero(SVector{S, T}), zero(SVector{S, T}))
         if okD
             F_corr = -Vi * (Binv * gp_diff)
             ri = si * (F_corr - fsph)
-            zi = Dinv_i * ri
+            zi = _sym_mul(Dinv_i, ri)
             active[i] = true
             dmat[i] = Dreg
             dinv[i] = Dinv_i
@@ -1196,7 +1220,7 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                 continue
             end
             Vi = m₀ / densities[i]
-            accL = dmat[i] * p[i]
+            accL = _sym_mul(dmat[i], p[i])
             for j in 1:n
                 (i == j || !active[j]) && continue
                 xij = positions[i] - positions[j]
@@ -1219,7 +1243,7 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
             active[i] || continue
             lam[i] = lam[i] + alpha * p[i]
             ri_new = r[i] - alpha * Ap[i]
-            zi_new = dinv[i] * ri_new
+            zi_new = _sym_mul(dinv[i], ri_new)
             r[i] = ri_new
             z[i] = zi_new
             rz_nxt += Float64(dot(ri_new, zi_new))
