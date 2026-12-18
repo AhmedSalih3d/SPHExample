@@ -22,6 +22,10 @@ let
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") in ("1", "true")
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
     cp_density = get(ENV, "SPH_CP_DENSITY", "0") in ("1", "true")
+    bg_pressure = parse(Float64, get(ENV, "SPH_BG_PRESSURE", "0.0"))
+    use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
+        isempty(raw) ? (bg_pressure == 0.0) : (raw in ("1", "true"))
+    end
     boundary_mode = use_isph ? NoMDBC : UpdatedMDBC # NoMDBC for ISPH; NoMDBC/SimpleMDBC/DBCPlus/UpdatedMDBC for WCSPH
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
@@ -37,6 +41,7 @@ let
         c₀ = use_isph ? 10.0 : 160.0,
         δᵩ = 0.1,
         CFL = 0.2,
+        BackgroundPressure = bg_pressure,
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
@@ -131,7 +136,7 @@ let
         OutputVariables = ["Density", "Pressure", "Velocity", "Type", "GroupMarker"],
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
         GPUDoublePosition = false,
-        GPUTensileInstabilityControl = true,
+        GPUTensileInstabilityControl = use_tic,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = open_paraview,
