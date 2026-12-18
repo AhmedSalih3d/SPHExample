@@ -18,14 +18,22 @@ let
     reynolds = parse(Int, get(ENV, "SPH_RE", "100"))           # Benchmark Reynolds number: 50, 100, or 150
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
-    use_isph = get(ENV, "SPH_ISPH", "true") == "true" # Matrix-free GPU ISPH (PPE) vs WCSPH
-    use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") in ("1", "true")
+    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (PPE) vs WCSPH
+    use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
+    no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
+        isempty(raw) ? use_cp : (raw in ("1", "true"))
+    end
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
-    cp_density = get(ENV, "SPH_CP_DENSITY", "0") in ("1", "true")
+    cp_density = get(ENV, "SPH_CP_DENSITY", "1") in ("1", "true")
+    cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
+    cp_shift_pressure = parse(Float64, get(ENV, "SPH_CP_SHIFT_PRESSURE", no_shifting ? "3000.0" : "0.0"))
+    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "zero_work")))
+    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
+    cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
     use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
     bg_pressure = parse(Float64, get(ENV, "SPH_BG_PRESSURE", "0.0"))
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
-        isempty(raw) ? (bg_pressure == 0.0) : (raw in ("1", "true"))
+        isempty(raw) ? (bg_pressure == 0.0 && !(use_cp && no_shifting)) : (raw in ("1", "true"))
     end
     boundary_mode = use_isph ? NoMDBC : UpdatedMDBC # NoMDBC for ISPH; NoMDBC/SimpleMDBC/DBCPlus/UpdatedMDBC for WCSPH
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
@@ -39,7 +47,7 @@ let
         dx = dx,
         ρ₀ = 1000.0,
         g = 0.0,
-        c₀ = use_isph ? 10.0 : 160.0,
+        c₀ = use_isph ? 10.0 : 40.0,
         δᵩ = 0.1,
         CFL = 0.2,
         BackgroundPressure = bg_pressure,
@@ -117,15 +125,19 @@ let
             velocities = [SVector(u, 0.0) for u in motion_speeds]),
     )
 
-    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? (cp_density ? "_wcsph_cp_rho" : "_wcsph_cp") : "_wcsph"))
+    cp_tag = cp_density ? "_wcsph_cp_rho" : "_wcsph_cp"
+    shift_tag = no_shifting ? "_noshift_$(cp_shift_mode)" : ""
+    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag : "_wcsph"))
     save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
         isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
     end
 
+    shifting_mode = no_shifting ? NoShifting : typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.2, free_surface = false))
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.2, free_surface = false)),
+        shifting_mode,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -138,6 +150,7 @@ let
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
         GPUDoublePosition = false,
         GPUTensileInstabilityControl = use_tic,
+        GPUCacheInteractionFields = use_cp,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = open_paraview,
@@ -173,6 +186,11 @@ let
                 free_surface_threshold = 0.0,
                 max_correction_ratio = 0.5,
                 apply_to_density = cp_density,
+                bulk_viscosity = cp_bulk,
+                shifting_pressure = cp_shift_pressure,
+                shifting_mode = cp_shift_mode,
+                regularization = cp_reg,
+                regularization_radius = cp_reg_radius,
             ) : nothing,
             SimLiveViewer = SimLiveViewer,
         )
