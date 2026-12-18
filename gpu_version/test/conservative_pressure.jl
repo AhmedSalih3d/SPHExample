@@ -513,6 +513,17 @@ end
             @test abs(sum((consts64.m₀ / rho64_h[i]^2) * drmx_h[i] for i in 1:n)) < 1e-12
             @test amx_h ≈ Array(a64) rtol = 2e-3 atol = 1e-4
             @test drmx_h ≈ Array(dr64) rtol = 5e-3 atol = 1e-4
+
+            # 5) Float64 coarse_grid = true compiles and preserves exact Float64 momentum conservation
+            st_mg64 = ConservativePressureState(ConservativePressure(iterations = 4, free_surface_threshold = 0.85, coarse_grid = true), Val(D), Float64, n)
+            fill!(a64, zero(SVector{D, Float64}))
+            launch_conservative_pressure_delta!(st_mg64, a64, gpu64.Position, gpu64.Density, gpu64.Type,
+                cl64.CellStart, nothing, cl64.grid_dev, kern64, consts64, n;
+                cell_overflow = cl64.cell_overflow, spherical_row_clip = Val(true))
+            CUDA.synchronize()
+            amg64_h = Array(a64)
+            @test all(p -> all(isfinite, p), amg64_h)
+            @test norm(sum(amg64_h)) < 1e-11
         end
     end
 end

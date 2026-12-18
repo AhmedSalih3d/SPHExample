@@ -336,7 +336,7 @@ end
     return nothing
 end
 @inline function _cp_atomic_add_svec!(arr::CuDeviceArray{SVector{M, Float64}}, lin::Int32, v::SVector{M, Float64}) where {M}
-    base_ptr = Ptr{Float64}(pointer(arr, lin))
+    base_ptr = reinterpret(Core.LLVMPtr{Float64, 1}, pointer(arr, lin))
     for k in 1:M
         CUDA.atomic_add!(base_ptr + 8 * (k - 1), @inbounds v[k])
     end
