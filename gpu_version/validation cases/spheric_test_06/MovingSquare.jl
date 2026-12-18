@@ -28,6 +28,7 @@ let
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
     cp_shift_pressure = parse(Float64, get(ENV, "SPH_CP_SHIFT_PRESSURE", no_shifting ? "3000.0" : "0.0"))
     cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "zero_work")))
+    cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
     use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
@@ -189,6 +190,7 @@ let
                 bulk_viscosity = cp_bulk,
                 shifting_pressure = cp_shift_pressure,
                 shifting_mode = cp_shift_mode,
+                shifting_damping = cp_shift_damping,
                 regularization = cp_reg,
                 regularization_radius = cp_reg_radius,
             ) : nothing,

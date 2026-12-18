@@ -655,9 +655,9 @@ end
             end
             # 9) Momentum-equation tangential & potential shifting modes: exact fluid + floating
             #    linear & angular momentum conservation across all 5 shifting_mode variants.
-            for sm in (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential)
+            for (sm, sd) in ((:wall_tangential, 0.0), (:isobar_tangential, 0.0), (:zero_work, 0.0), (:zero_work, 0.5), (:isotropic, 0.0), (:kernel_potential, 0.0))
                 cfg_sm = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0,
-                                              shifting_pressure = 1000.0, shifting_mode = sm)
+                                              shifting_pressure = 1000.0, shifting_mode = sm, shifting_damping = sd)
                 st_sm = ConservativePressureState(cfg_sm, Val(D), Float64, n_u)
                 a_sm = CUDA.zeros(SVector{D, Float64}, n_u)
                 launch_conservative_pressure_delta!(st_sm, a_sm, gpu_d.Position, gpu_d.Density, gpu_d.Type,

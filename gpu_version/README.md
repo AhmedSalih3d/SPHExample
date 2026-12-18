@@ -212,15 +212,18 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   angular momentum `< 1e-10` and identically zero force on uniform lattices).
   Supports `:wall_tangential` (default), `:isobar_tangential` (`⊥ ∇p`),
   `:zero_work` (`⊥ v_i` gyroscopic cross-stream steering — identically zero work
-  on kinetic energy), `:isotropic`, and `:kernel_potential`. On SPHERIC Test 06
-  (`MovingSquare`, `Re = 100`, `dx = 0.05`, `8.0 s`, `RK4`, `NoShifting`),
-  `:zero_work` (`p_s = 3000 Pa`) + gentle sub-`dx` bumper (`regularization = 0.005`,
+  on kinetic energy, without wall-normal double-projection so `F_sh` stays active
+  around solid walls), `:isotropic`, `:kernel_potential`, plus optional
+  `shifting_damping >= 0` (zero-shear XSPH jitter relaxation). On SPHERIC Test 06
+  (`MovingSquare`, `Re = 100`, `8.0 s`, `RK4`, `NoShifting`), `:zero_work`
+  (`p_s = 3000 Pa`) + gentle sub-`dx` bumper (`regularization = 0.005`,
   `regularization_radius = 0.85`) closes the front stagnation rift and wake voids
-  completely (`voids = 0`, `r_min = 0.482 dx`, `std = 0.0686`), cuts total drag
-  RMSE `9.7×` vs unregularized `NoShifting` (`6.171 -> 0.635`), beats
-  `ConsistentShifting` on viscous drag (`0.058` vs `0.081`, tracking `0.165` vs
-  `0.169` exact at `t = 7–8 s`), and runs `42%` faster (`49.5 s` vs `85.4 s`)
-  with exact linear/angular momentum and volume conservation.
+  completely (`in_body = 0`, `voids = 0`, exact linear/angular momentum & volume):
+  at `L/dp = 20` (`dx = 0.05`, `49.5–69.3 s`), `Cd_p` RMSE = `0.540`, `Cd_v` RMSE
+  = `0.047` (1.7× better than `ConsistentShifting`'s `0.081`); at `L/dp = 40`
+  (`dx = 0.025`, `88,596` particles, `301 s`), `Cd_p` RMSE drops to **`0.3268`**,
+  `Cd_v` RMSE = **`0.0632`** (tracking the official FD reference from `t = 1..8 s`),
+  `Cd_tot` RMSE = **`0.3560`**, `in_body = 0`, `voids = 0`.
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for
