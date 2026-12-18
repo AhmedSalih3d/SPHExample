@@ -653,6 +653,27 @@ end
                     @test norm(sum(ms_e[k] * cross(x_eh[k], a_eh[k]) for k in 1:n_u)) < 1e-10
                 end
             end
+            # 9) Momentum-equation tangential & potential shifting modes: exact fluid + floating
+            #    linear & angular momentum conservation across all 5 shifting_mode variants.
+            for sm in (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential)
+                cfg_sm = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0,
+                                              shifting_pressure = 1000.0, shifting_mode = sm)
+                st_sm = ConservativePressureState(cfg_sm, Val(D), Float64, n_u)
+                a_sm = CUDA.zeros(SVector{D, Float64}, n_u)
+                launch_conservative_pressure_delta!(st_sm, a_sm, gpu_d.Position, gpu_d.Density, gpu_d.Type,
+                    cl_d.CellStart, nothing, cl_d.grid_dev, kern_u, consts_u, n_u;
+                    Velocity = gpu_d.Velocity, GroupMarker = gpu_d.GroupMarker, floating = fl_stub)
+                CUDA.synchronize()
+                a_sh = Array(a_sm); x_sh = Array(gpu_d.Position); t_sh = Array(gpu_d.Type)
+                ms_s = [t_sh[k] == Floating ? m_fl_d : consts_u.m₀ for k in 1:n_u]
+                @test maximum(norm, a_sh) > 0.0
+                @test norm(sum(ms_s[k] * a_sh[k] for k in 1:n_u)) < 1e-10
+                if D == 2
+                    @test abs(sum(ms_s[k] * (x_sh[k][1] * a_sh[k][2] - x_sh[k][2] * a_sh[k][1]) for k in 1:n_u)) < 1e-10
+                else
+                    @test norm(sum(ms_s[k] * cross(x_sh[k], a_sh[k]) for k in 1:n_u)) < 1e-10
+                end
+            end
         end
     end
 end

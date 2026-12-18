@@ -204,6 +204,23 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   energy (`-2.02%` vs `+8.28%`), and spacing uniformity (`r_min = 0.713 dx` vs `0.480 dx`)
   while conserving exact momentum; open free-surface wave propagation still requires
   `ConsistentShifting` for void-filling near air interfaces.
+- **Momentum-equation tangential shifting (`shifting_pressure`, `shifting_mode`):**
+  Optional particle-disorder shifting pressure `p_s >= 0` (in Pascals, default
+  `0.0`, independent of artificial `c_0`) driving smooth kernel-range shifting
+  `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij` directly inside the momentum equation
+  (usable with `NoShifting`, preserving exact 2D/3D fluid + floating linear and
+  angular momentum `< 1e-10` and identically zero force on uniform lattices).
+  Supports `:wall_tangential` (default), `:isobar_tangential` (`⊥ ∇p`),
+  `:zero_work` (`⊥ v_i` gyroscopic cross-stream steering — identically zero work
+  on kinetic energy), `:isotropic`, and `:kernel_potential`. On SPHERIC Test 06
+  (`MovingSquare`, `Re = 100`, `dx = 0.05`, `8.0 s`, `RK4`, `NoShifting`),
+  `:zero_work` (`p_s = 3000 Pa`) + gentle sub-`dx` bumper (`regularization = 0.005`,
+  `regularization_radius = 0.85`) closes the front stagnation rift and wake voids
+  completely (`voids = 0`, `r_min = 0.482 dx`, `std = 0.0686`), cuts total drag
+  RMSE `9.7×` vs unregularized `NoShifting` (`6.171 -> 0.635`), beats
+  `ConsistentShifting` on viscous drag (`0.058` vs `0.081`, tracking `0.165` vs
+  `0.169` exact at `t = 7–8 s`), and runs `42%` faster (`49.5 s` vs `85.4 s`)
+  with exact linear/angular momentum and volume conservation.
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for

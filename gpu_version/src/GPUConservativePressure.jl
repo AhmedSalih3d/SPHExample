@@ -107,8 +107,21 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   `V_i V_j u(1-u)²`, or `:linear25` for `V_i V_j u(1-u)^2.5`, where `u = r_ij / H`).
   Preserves exact pairwise linear and angular momentum while keeping the physical
   no-tension limiter anchored to `w_ij^SPH = V_i V_j |∇W_ij|`.
+- `shifting_pressure`: Optional momentum-equation particle shifting pressure `p_s >= 0`
+  (in Pascals, default `0.0`, independent of artificial `c_0`), driving smooth
+  kernel-range particle regularization `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij`
+  inside the momentum equation (usable with `NoShifting` while preserving exact
+  linear and angular momentum and zero force on uniform lattices).
+- `shifting_mode`: Projection mode for `shifting_pressure > 0`:
+  `:wall_tangential` (default: projects `F^shift` tangentially to solid walls via
+  `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
+  `:isobar_tangential` (also orthogonal to the 1st-order pressure gradient `∇p`),
+  `:zero_work` (also orthogonal to velocity `v_i`, doing zero kinetic-energy work),
+  `:isotropic` (unfiltered interior Graph-Laplacian projection), or
+  `:kernel_potential` (direct pairwise gradient `+2 p_s w_ij^SPH e_ij` of `p_s ∑ V_i V_j W_ij`).
 """
 const _CP_EDGE_WEIGHTS = (:kernel, :flat1, :flat2, :linear1, :linear2, :linear25)
+const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential)
 
 struct ConservativePressure{T <: AbstractFloat}
     iterations::Int
@@ -127,6 +140,8 @@ struct ConservativePressure{T <: AbstractFloat}
     regularization_radius::T
     regularization_damping::T
     edge_weight::Symbol
+    shifting_pressure::T
+    shifting_mode::Symbol
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
@@ -141,7 +156,9 @@ struct ConservativePressure{T <: AbstractFloat}
                                      regularization::Real = zero(T),
                                      regularization_radius::Real = T(1.05),
                                      regularization_damping::Real = zero(T),
-                                     edge_weight::Symbol = :kernel) where {T <: AbstractFloat}
+                                     edge_weight::Symbol = :kernel,
+                                     shifting_pressure::Real = zero(T),
+                                     shifting_mode::Symbol = :wall_tangential) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -155,11 +172,13 @@ struct ConservativePressure{T <: AbstractFloat}
         regularization_radius > 0 || throw(ArgumentError("ConservativePressure regularization_radius must be positive"))
         regularization_damping >= 0 || throw(ArgumentError("ConservativePressure regularization_damping must be nonnegative"))
         edge_weight in _CP_EDGE_WEIGHTS || throw(ArgumentError("ConservativePressure edge_weight must be one of $_CP_EDGE_WEIGHTS"))
+        shifting_pressure >= 0 || throw(ArgumentError("ConservativePressure shifting_pressure must be nonnegative"))
+        shifting_mode in _CP_SHIFT_MODES || throw(ArgumentError("ConservativePressure shifting_mode must be one of $_CP_SHIFT_MODES"))
         new{T}(Int(iterations), T(omega), T(free_surface_threshold), T(max_correction_ratio),
                apply_to_density, T(bulk_viscosity), T(tolerance),
                Int(predictor_iterations), Int(solve_every), Int(mu_iterations),
                coarse_grid, mixed_precision, T(regularization), T(regularization_radius),
-               T(regularization_damping), edge_weight)
+               T(regularization_damping), edge_weight, T(shifting_pressure), shifting_mode)
     end
 end
 
@@ -177,12 +196,14 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        regularization::Real = 0.0,
                        regularization_radius::Real = 1.05,
                        regularization_damping::Real = 0.0,
-                       edge_weight::Symbol = :kernel) =
+                       edge_weight::Symbol = :kernel,
+                       shifting_pressure::Real = 0.0,
+                       shifting_mode::Symbol = :wall_tangential) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
                                   max_correction_ratio, apply_to_density, bulk_viscosity,
                                   tolerance, predictor_iterations, solve_every, mu_iterations,
                                   coarse_grid, mixed_precision, regularization, regularization_radius,
-                                  regularization_damping, edge_weight)
+                                  regularization_damping, edge_weight, shifting_pressure, shifting_mode)
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -338,7 +359,7 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
                                     cfg.mu_iterations, cfg.coarse_grid, cfg.mixed_precision,
                                     cfg.regularization, cfg.regularization_radius, cfg.regularization_damping,
-                                    cfg.edge_weight)
+                                    cfg.edge_weight, cfg.shifting_pressure, cfg.shifting_mode)
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
@@ -776,11 +797,11 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                               active, scalars, free_surface_mask,
                               Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
-                              m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T,
+                              m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T, p_shift::T,
                               n_active::Int32, step,
                               ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{ApplyDensity},
                               ::Val{UseBulk}, ::Val{WarmStart}, ::Val{HasOffsets},
-                              ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, CheckTypes, ApplyDensity, UseBulk, WarmStart, HasOffsets, SphClip, FastMath}
+                              ::Val{SphClip}, ::Val{FastMath}, ::Val{ShiftMode}) where {T, Partitioned, CheckTypes, ApplyDensity, UseBulk, WarmStart, HasOffsets, SphClip, FastMath, ShiftMode}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -829,13 +850,15 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     need_vel = ApplyDensity || UseBulk
+    use_proj_shift = ShiftMode !== :none && ShiftMode !== :kernel_potential
     @inbounds begin
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
         pi = _cp_pressure(Pressure, Density, i, c₀, ρ₀, ρ₀⁻¹, p_bg)
-        vi = need_vel ? Velocity[i] : zero(SVector{D, T})
+        vi = (need_vel || (ShiftMode === :zero_work && Velocity !== nothing)) ? Velocity[i] : zero(SVector{D, T})
         fsph = zero(SVector{D, T})
         gp_diff = zero(SVector{D, T})
+        grad_C = zero(SVector{D, T})
         Bi = zero(SMatrix{D, D, T, L})
         Mw_acc = HasOffsets ? zero(SMatrix{D, D, T, L}) : nothing
         wall_dir = HasOffsets ? nothing : zero(SVector{D, T})
@@ -901,6 +924,9 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             end
                             fsph -= (pi + pj) * ((Vi * Vj) * g)
                             gp_diff += (Vj * (pj - pi)) * g
+                            if use_proj_shift
+                                grad_C += Vj * g
+                            end
                             Bi += -Vj * (xij * g')
                             if need_vel
                                 vj = Velocity[j]
@@ -955,6 +981,9 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             end
                             fsph -= (pi + pw) * ((Vi * Vw) * g)
                             gp_diff += (Vw * (pw - pi)) * g
+                            if use_proj_shift
+                                grad_C += Vw * g
+                            end
                             Bi += -Vw * (xij * g')
                             if need_vel
                                 vw = Velocity[widx]
@@ -1000,6 +1029,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
             F_corr = -Vi * (Binv * gp_diff)
             dF = F_corr - fsph
             wall_scale_mu = one(T)
+            Mw = zero(SMatrix{D, D, T, L})
             if has_wall
                 Mw = if HasOffsets
                     Mw_acc
@@ -1017,6 +1047,23 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     tr_Mw = D == 2 ? (Mw[1, 1] + Mw[2, 2]) : (Mw[1, 1] + Mw[2, 2] + Mw[3, 3])
                     wall_scale_mu = T(0.03) / (tr_Mw + T(0.03))
                 end
+            end
+            if use_proj_shift
+                F_sh = -(T(2) * p_shift * Vi) * grad_C
+                if ShiftMode !== :isotropic && has_wall
+                    F_sh = _wall_normal_filter(Mw, F_sh, T(0.03))
+                end
+                if ShiftMode === :isobar_tangential
+                    gp_corr = -(F_corr / Vi)
+                    eps_p = T(0.05) * p_shift * h⁻¹
+                    denom_p = dot(gp_corr, gp_corr) + eps_p * eps_p
+                    F_sh = F_sh - (dot(F_sh, gp_corr) / denom_p) * gp_corr
+                elseif ShiftMode === :zero_work
+                    v_ref2 = T(2.5e-3) * (p_shift * ρ₀⁻¹)
+                    denom_v = dot(vi, vi) + v_ref2
+                    F_sh = F_sh - (dot(F_sh, vi) / denom_v) * vi
+                end
+                dF = dF + F_sh
             end
             active[i] = UInt8(1)
             r_out[i] = si * dF
@@ -1901,10 +1948,11 @@ end
 function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
                                         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                         CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
-                                        m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T,
+                                        m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T, p_shift_lim::T, p_shift_pot::T,
                                         r0_sq::T, r0_inv::T, k_el::T, k_damp::T,
                                         n_active::Int32, step, ::Val{Partitioned}, ::Val{ApplyDensity},
-                                        ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight}) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight}
+                                        ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
+                                        ::Val{UsePot}) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -1987,8 +2035,12 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVj)
-                                        lim_over_d = beta * abs(pi + pj) * (cij_lim * d)
+                                        lim_over_d = beta * (abs(pi + pj) + T(2) * p_shift_lim) * (cij_lim * d)
                                         df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                    end
+                                    if UsePot
+                                        cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVj)
+                                        df_over_d += (T(2) * p_shift_pot) * (cij_pot * d)
                                     end
                                     if ApplyDensity && act_j
                                         dQ_acc += (cij * r2) * (mui - mu[j])
@@ -2022,8 +2074,12 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
                                 if isfinite(beta)
                                     pw = _cp_pressure(Pressure, Density, widx, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                     cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVw)
-                                    lim_over_d = beta * abs(pi + pw) * (cij_lim * d)
+                                    lim_over_d = beta * (abs(pi + pw) + T(2) * p_shift_lim) * (cij_lim * d)
                                     df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                end
+                                if UsePot
+                                    cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVw)
+                                    df_over_d += (T(2) * p_shift_pot) * (cij_pot * d)
                                 end
                             end
                             if UseReg && r2 < r0_sq
@@ -2052,10 +2108,11 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active,
                                               Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                               GroupMarker, floating_indices, floating_masses,
                                               CellStart, gridarg, cell_overflow, SimKernel,
-                                              m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T,
+                                              m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T, p_shift_lim::T, p_shift_pot::T,
                                               r0_sq::T, r0_inv::T, k_el::T, k_damp::T,
                                               n_floating::Int32, step, ::Val{Partitioned},
-                                              ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight}) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight}
+                                              ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
+                                              ::Val{UsePot}) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot}
     _cp_step_active(step) || return nothing
     k = thread_index()
     k > n_floating && return nothing
@@ -2127,8 +2184,12 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active,
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
-                                        lim_over_d = beta * abs(pj + pw) * (cij_lim * d)
+                                        lim_over_d = beta * (abs(pj + pw) + T(2) * p_shift_lim) * (cij_lim * d)
                                         df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                    end
+                                    if UsePot
+                                        cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
+                                        df_over_d += (T(2) * p_shift_pot) * (cij_pot * d)
                                     end
                                 end
                                 if UseReg && r2 < r0_sq
@@ -2163,18 +2224,28 @@ end
     return Val(:kernel)
 end
 
+@inline function _cp_shift_val(p_shift::T, mode::Symbol) where {T}
+    p_shift <= zero(T) && return Val(:none)
+    mode === :wall_tangential   && return Val(:wall_tangential)
+    mode === :isobar_tangential && return Val(:isobar_tangential)
+    mode === :zero_work         && return Val(:zero_work)
+    mode === :isotropic         && return Val(:isotropic)
+    mode === :kernel_potential  && return Val(:kernel_potential)
+    return Val(:none)
+end
+
 function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, Density, InvDensity, Velocity, Pressure,
                          ParticleType, CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-                         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T,
+                         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T, p_shift::T,
                          iterations::Int, mu_iterations::Int, tol_sq::Float64,
                          n_active::Int32, free_surface_mask, step,
                          part_val::Val{Partitioned}, check_types::Val{CheckTypes},
                          apply_density::Val{ApplyDensity},
                          use_bulk::Val{UseBulk}, neumann_fs::Val{NeumannFS}, warm_start::Val{WarmStart},
-                         sph_clip::Val{SphClip}, ew_val::Val{EdgeWeight};
+                         sph_clip::Val{SphClip}, ew_val::Val{EdgeWeight}, shift_val::Val{ShiftMode};
                          fastmath::Bool = false,
                          coarse_grid::Bool = false,
-                         mixed_precision::Bool = false) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight}
+                         mixed_precision::Bool = false) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight, ShiftMode}
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
     n_total = Int32(length(Position))
@@ -2203,8 +2274,8 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, n_active, step,
-            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val)
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, n_active, step,
+            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
             ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
@@ -2218,8 +2289,8 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, n_active, step,
-            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val)
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, n_active, step,
+            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
             ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
@@ -2349,9 +2420,9 @@ function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D
     tol_sq = eff_tol * eff_tol
     ew_val = _cp_ew_val(cfg.edge_weight)
     return _run_force_pcg!(ws, Position, Density, nothing, nothing, Pressure, nothing, CellStart, nothing, nothing, grid, nothing, SimKernel,
-                           T(m₀), zero(T), one(T), one(T), zero(T), T(cfg.free_surface_threshold), zero(T),
+                           T(m₀), zero(T), one(T), one(T), zero(T), T(cfg.free_surface_threshold), zero(T), zero(T),
                            cfg.iterations, cfg.mu_iterations, tol_sq, n, nothing, nothing,
-                           Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), ew_val;
+                           Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), ew_val, Val(:none);
                            fastmath = false, coarse_grid = cfg.coarse_grid, mixed_precision = cfg.mixed_precision)
 end
 
@@ -2400,7 +2471,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              GroupMarker = nothing, floating = nothing,
                                              step = nothing) where {D, T}
     (; cfg, ws) = state
-    cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && return nothing
+    cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && cfg.shifting_pressure <= zero(T) && return nothing
     partitioned = WallCellStart !== nothing && n_fluid !== nothing
     n_active = Int32(partitioned ? n_fluid : length(Position))
     n_active <= Int32(0) && return nothing
@@ -2425,6 +2496,11 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     end
 
     ew_val = _cp_ew_val(cfg.edge_weight)
+    p_shift = cfg.shifting_pressure
+    shift_val = _cp_shift_val(p_shift, cfg.shifting_mode)
+    use_pot = p_shift > zero(T) && cfg.shifting_mode === :kernel_potential
+    p_shift_lim = (p_shift > zero(T) && !use_pot) ? p_shift : zero(T)
+    p_shift_pot = use_pot ? p_shift : zero(T)
     if eff_iters > 0
         eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
         tol_sq = eff_tol * eff_tol
@@ -2432,10 +2508,10 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
         lam = _run_force_pcg!(ws, Position, Density, InvDensity, Velocity, Pressure, ParticleType, CellStart, WallCellStart, boundary_data,
                               grid, cell_overflow, SimKernel,
-                              m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
+                              m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift,
                               eff_iters, eff_mu, tol_sq, n_active, free_surface_mask, solve_step,
                               part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), Val(true),
-                              spherical_row_clip, ew_val; fastmath = true, coarse_grid = cfg.coarse_grid,
+                              spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
                               mixed_precision = cfg.mixed_precision)
     else
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
@@ -2452,8 +2528,9 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         Acceleration, dρdtI, lam, ws.mu, ws.active,
         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
         CellStart, WallCellStart, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
+        p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp,
-        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val)
+        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot))
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
@@ -2462,8 +2539,9 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 Acceleration, lam, ws.active, Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                 GroupMarker, floating.indices, floating.interaction_mass,
                 CellStart, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
+                p_shift_lim, p_shift_pot,
                 r0_sq, r0_inv, k_el, k_damp,
-                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val)
+                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot))
         end
     end
     return nothing
