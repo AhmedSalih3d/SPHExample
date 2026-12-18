@@ -104,6 +104,9 @@ let
     Tank = make_wall(walls, 1, Fixed)
     Water = SPHGeometry{Dimensions, FloatType}(fluid; Density = SimConstants.ρ₀, GroupMarker = 2, Type = Fluid)
     Square = make_wall(body, 3, Moving)
+    # The square translates without rotating. Keep its original x-fastest lattice before sorting.
+    square_offsets = boundary_mode === NoMDBC ? nothing :
+        reshape(copy(Square.Particles.GhostNormals), Tuple(body_cells))
     SimulationGeometry = [Tank, Water, Square]
 
     # Load the official SPHERIC Test 06 motion history and integrate velocity smoothly.
@@ -210,7 +213,8 @@ let
         BackgroundPressure = Float64(SimConstants.BackgroundPressure))
     k64 = SPHKernelInstance{Dimensions, Float64}(WendlandC2(); h = Float64(SimKernel.h))
     drag_rows = Base.invokelatest(drag_history, joinpath(SimMetaData.SaveLocation, "MovingSquare.vtkhdf"),
-        c64, k64, SimViscosity, Square.GroupMarker, body_size, dx, use_isph, boundary_mode)
+        c64, k64, SimViscosity, Square.GroupMarker, body_size, dx, use_isph, boundary_mode;
+        square_offsets)
     n = round(Int, body_size[1] / dx)
     re_tag = lpad(string(reynolds), 3, '0')
     CSV.write(joinpath(SimMetaData.SaveLocation, "Re$(re_tag)_n$(lpad(string(n), 3, '0')).csv"), drag_rows)

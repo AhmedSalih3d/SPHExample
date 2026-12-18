@@ -32,6 +32,14 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 grid covering the square and any mirrored ghost queries. It preserves the order
 of neighbors within each cell and evaluates the force terms in Float64.
 
+For mirrored viscosity, the driver saves the original ghost offsets in memory.
+Each frame maps the translating square's particles back to their lattice cells
+so Float32 rounding cannot turn diagonal offsets into single-face offsets.
+When replaying archived frames without that table, the measurement reconstructs
+offsets from integer cell distances. Both paths assume a complete, axis-aligned
+square with no rotation. Run `julia --project=../.. test_square_drag.jl` from
+this directory to check the mapping.
+
 ![Elapsed time for 11 frames of each force history](force_performance.png)
 
 The chart compares the force loop from `7e08a969` with the local grid on 11 evenly

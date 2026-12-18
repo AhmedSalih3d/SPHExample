@@ -1,7 +1,8 @@
 using SPHExampleGPU: SVector
 using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
-function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, use_isph, boundary_mode)
+function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, use_isph, boundary_mode;
+        square_offsets = nothing)
     mirror = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
     return h5open(path, "r") do file
         root = haskey(file, "VTKHDF/Particles") ? file["VTKHDF/Particles"] : file["VTKHDF"]
@@ -17,13 +18,29 @@ function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, u
             cols = offsets[frame] + 1 : offsets[frame] + counts[frame]
             square_drag_frame(times[frame], points[:, cols], velocity[:, cols], density[cols],
                 isnothing(pressure) ? nothing : pressure[cols], types[cols], markers[cols],
-                c64, k64, viscosity, marker, body_size, dx, use_isph, mirror)
+                c64, k64, viscosity, marker, body_size, dx, use_isph, mirror; square_offsets)
         end
     end
 end
 
+function square_ghost_offset(x, center, body_size, dx, square_offsets)
+    # Float32 translation can break equal-distance ties along the diagonals.
+    # Recover the cell identity, leaving the measured particle position untouched.
+    index = round.(Int, (x - center + body_size / 2) / dx .+ 0.5)
+    if square_offsets !== nothing
+        return SVector{2, Float64}(square_offsets[index[1], index[2]])
+    end
+    # Archived frames have no offset table. Count wall distances in half cells.
+    cells = round.(Int, body_size / dx)
+    steps = (2 * index .- 1) - cells
+    gaps = cells - abs.(steps)
+    offset = SVector{2, Float32}(ntuple(d -> gaps[d] == minimum(gaps) ?
+        (steps[d] >= 0 ? 1 : -1) * gaps[d] * dx : 0.0, 2))
+    return SVector{2, Float64}(offset)
+end
+
 function square_drag_frame(time, pos, vel, rho, prs, types, markers,
-        c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent)
+        c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent; square_offsets = nothing)
     point(a, i) = SVector{2, Float64}(a[1, i], a[2, i])
     cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
     body = findall(i -> markers[i] == marker && types[i] == Int(Moving), eachindex(types))
@@ -36,12 +53,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         center /= length(body)
     end
     bc_cur = center
-    function ghost_offset(x)
-        rel = x - bc_cur
-        gap = body_size / 2 - abs.(rel)
-        return SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-10) ?
-            2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
-    end
+    ghost_offset(x) = square_ghost_offset(x, bc_cur, body_size, dx, square_offsets)
 
     # Cover every 3x3 stencil, including the mirrored velocity queries.
     xmin, ymin = cell(point(pos, first(body)))
