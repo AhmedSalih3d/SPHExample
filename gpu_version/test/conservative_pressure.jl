@@ -400,4 +400,121 @@ end
     end
 end
 
+@testset "Performance modes: SphClip, adaptive early-exit, scheduling, coarse-grid, mixed-precision" begin
+    if CUDA.functional()
+        for D in (2, 3)
+            dx = 0.04
+            half = D == 2 ? 6 : 4
+            rng = Iterators.product(ntuple(_ -> -half:half, D)...)
+            pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
+                       SVector{D, Float64}(ntuple(d -> 0.08 * dx * sin(1.5 * sum(Tuple(idx)) + 2.1 * d), D))
+                       for idx in rng])
+            n = length(pts)
+            rho = [1000.0 + 15.0 * (pts[i][D] / (half * dx)) + 3.0 * sin(Float64(i)) for i in 1:n]
+            vel = [SVector{D, Float64}(ntuple(d -> d == 1 ? 0.2 * sin(2pi * pts[i][1] / (half * dx)) : 0.0, D)) for i in 1:n]
+
+            # 1) R=2, Rx=4 + spherical_row_clip parity against R=1 in Float32
+            kern32 = SPHKernelInstance{D, Float32}(WendlandC2(); h = Float32(1.4 * dx))
+            consts32 = SimulationConstants{Float32}(D; dx = Float32(dx), ρ₀ = 1000.0f0, c₀ = 20.0f0)
+            geom32 = [SPHGeometry{D, Float32}(SVector{D, Float32}.(pts); Density = Float32.(rho), GroupMarker = 1, Type = Fluid)]
+            meta32 = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CPPerf32", SaveLocation = tempdir())
+            gpu1 = upload_particles(AllocateDataStructures(geom32, meta32); position_type = Float32)
+            gpu2 = upload_particles(AllocateDataStructures(geom32, meta32); position_type = Float32)
+            copyto!(gpu1.Velocity, SVector{D, Float32}.(vel))
+            copyto!(gpu2.Velocity, SVector{D, Float32}.(vel))
+            cl1 = CellListWorkspace{D, Float32}(n; reach = 1, x_reach = 1)
+            cl2 = CellListWorkspace{D, Float32}(n; reach = 2, x_reach = 4)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu1, cl1, inv(kern32.H))
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu2, cl2, inv(kern32.H))
+
+            cfg_base = ConservativePressure(iterations = 6, free_surface_threshold = 0.85,
+                                            apply_to_density = true, bulk_viscosity = 0.1)
+            st1 = ConservativePressureState(cfg_base, Val(D), Float32, n)
+            st2 = ConservativePressureState(cfg_base, Val(D), Float32, n)
+            a1 = CUDA.zeros(SVector{D, Float32}, n); dr1 = CUDA.zeros(Float32, n)
+            a2 = CUDA.zeros(SVector{D, Float32}, n); dr2 = CUDA.zeros(Float32, n)
+            launch_conservative_pressure_delta!(st1, a1, gpu1.Position, gpu1.Density, gpu1.Type,
+                cl1.CellStart, nothing, cl1.grid_dev, kern32, consts32, n;
+                dρdtI = dr1, Velocity = gpu1.Velocity)
+            launch_conservative_pressure_delta!(st2, a2, gpu2.Position, gpu2.Density, gpu2.Type,
+                cl2.CellStart, nothing, cl2.grid_dev, kern32, consts32, n;
+                dρdtI = dr2, Velocity = gpu2.Velocity,
+                cell_overflow = cl2.cell_overflow, spherical_row_clip = Val(true))
+            CUDA.synchronize()
+            inv_p1 = invperm(Array(cl1.Perm))
+            inv_p2 = invperm(Array(cl2.Perm))
+            @test Array(a1)[inv_p1] ≈ Array(a2)[inv_p2] rtol = 1e-4 atol = 1e-4
+            @test Array(dr1)[inv_p1] ≈ Array(dr2)[inv_p2] rtol = 1e-4 atol = 1e-4
+
+            # 2) Adaptive early-exit (tolerance), predictor_iterations=0, solve_every=2, mu_iterations=2
+            cfg_sched = ConservativePressure(iterations = 8, free_surface_threshold = 0.85,
+                                             apply_to_density = true, tolerance = 1e-2,
+                                             predictor_iterations = 0, mu_iterations = 2)
+            st_s = ConservativePressureState(cfg_sched, Val(D), Float32, n)
+            # First corrector call solves & populates active + lambda + mu; subsequent predictor reuses
+            for step_k in 1:4
+                fill!(a2, zero(SVector{D, Float32})); fill!(dr2, 0.0f0)
+                launch_conservative_pressure_delta!(st_s, a2, gpu2.Position, gpu2.Density, gpu2.Type,
+                    cl2.CellStart, nothing, cl2.grid_dev, kern32, consts32, n;
+                    dρdtI = dr2, Velocity = gpu2.Velocity, is_predictor = iseven(step_k),
+                    cell_overflow = cl2.cell_overflow, spherical_row_clip = Val(true))
+            end
+            CUDA.synchronize()
+            a_s = Array(a2); dr_s = Array(dr2); rho_s = Array(gpu2.Density)
+            @test norm(sum(a_s)) / max(norm(a_s), 1.0f-30) < 1e-5
+            @test abs(sum((consts32.m₀ / rho_s[i]^2) * dr_s[i] for i in 1:n)) < 1e-5
+
+            # Reorder preserves active mask so reuse step remains momentum-conserving
+            perm = Int32.(reverse(1:n))
+            act_before = Array(st_s.ws.active)
+            SPHExampleGPU.GPUConservativePressure.reorder_conservative_pressure!(st_s, CuArray(perm))
+            CUDA.synchronize()
+            @test Array(st_s.ws.active) == act_before[perm]
+
+            # 3) 2-level cell-aggregate Galerkin coarse-grid warm-start (coarse_grid = true)
+            cfg_mg = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, coarse_grid = true)
+            st_mg = ConservativePressureState(cfg_mg, Val(D), Float32, n)
+            fill!(a2, zero(SVector{D, Float32}))
+            launch_conservative_pressure_delta!(st_mg, a2, gpu2.Position, gpu2.Density, gpu2.Type,
+                cl2.CellStart, nothing, cl2.grid_dev, kern32, consts32, n;
+                cell_overflow = cl2.cell_overflow, spherical_row_clip = Val(true))
+            CUDA.synchronize()
+            a_mg = Array(a2)
+            @test all(p -> all(isfinite, p), a_mg)
+            @test norm(sum(a_mg)) / max(norm(a_mg), 1.0f-30) < 1e-5
+
+            # 4) Mixed-precision Float32 inner PCG on Float64 simulation: exact Float64 momentum conservation
+            kern64 = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.4 * dx)
+            consts64 = SimulationConstants{Float64}(D; dx = dx, ρ₀ = 1000.0, c₀ = 20.0)
+            geom64 = [SPHGeometry{D, Float64}(pts; Density = rho, GroupMarker = 1, Type = Fluid)]
+            meta64 = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CPPerf64", SaveLocation = tempdir(), GPUDoublePosition = true)
+            gpu64 = upload_particles(AllocateDataStructures(geom64, meta64); position_type = Float64)
+            copyto!(gpu64.Velocity, vel)
+            cl64 = CellListWorkspace{D, Float64}(n; reach = 2, x_reach = 4)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu64, cl64, inv(kern64.H))
+
+            cfg_f64 = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true)
+            cfg_mix = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true, mixed_precision = true)
+            st64 = ConservativePressureState(cfg_f64, Val(D), Float64, n)
+            stmx = ConservativePressureState(cfg_mix, Val(D), Float64, n)
+            a64 = CUDA.zeros(SVector{D, Float64}, n); dr64 = CUDA.zeros(Float64, n)
+            amx = CUDA.zeros(SVector{D, Float64}, n); drmx = CUDA.zeros(Float64, n)
+            launch_conservative_pressure_delta!(st64, a64, gpu64.Position, gpu64.Density, gpu64.Type,
+                cl64.CellStart, nothing, cl64.grid_dev, kern64, consts64, n;
+                dρdtI = dr64, Velocity = gpu64.Velocity, cell_overflow = cl64.cell_overflow, spherical_row_clip = Val(true))
+            launch_conservative_pressure_delta!(stmx, amx, gpu64.Position, gpu64.Density, gpu64.Type,
+                cl64.CellStart, nothing, cl64.grid_dev, kern64, consts64, n;
+                dρdtI = drmx, Velocity = gpu64.Velocity, cell_overflow = cl64.cell_overflow, spherical_row_clip = Val(true))
+            CUDA.synchronize()
+            amx_h = Array(amx); drmx_h = Array(drmx); rho64_h = Array(gpu64.Density)
+            @test norm(sum(amx_h)) < 1e-11
+            @test abs(sum((consts64.m₀ / rho64_h[i]^2) * drmx_h[i] for i in 1:n)) < 1e-12
+            @test amx_h ≈ Array(a64) rtol = 2e-3 atol = 1e-4
+            @test drmx_h ≈ Array(dr64) rtol = 2e-3 atol = 1e-4
+        end
+    end
+end
+
 end
