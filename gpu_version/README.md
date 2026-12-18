@@ -175,7 +175,24 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   with homogeneous Neumann at solid walls and `0` on free surfaces, then projects
   `-V_i B_i⁻¹ ∇p_bulk` through the same strictly-central solver. Produces
   machine-zero extra force on linear incompressible shear (`< 1e-9`) and exact
-  linear + angular momentum conservation at `< 1%` marginal GPU cost.
+  linear + angular momentum conservation at `< 1%` marginal GPU cost. Note that
+  `bulk_viscosity` damps acoustic divergence (`∇·v ≠ 0`) rather than shifting
+  particles.
+- **Strictly-central short-range pair regularizer (`regularization`, `regularization_radius`,
+  `regularization_damping`):** Optional dimensionless Hamiltonian elastic bumper
+  (`regularization >= 0`, default `0.0`) active only for `r_ij < r_0 = regularization_radius * dx`
+  (default `1.05`; recommended `0.85–0.90` strictly below equilibrium lattice spacing to
+  avoid crystal jamming) with optional approaching-pair radial dashpot
+  (`regularization_damping >= 0`, default `0.0`). Applies `a_ij = (α_reg c_0² / r_0) ξ² e_ij`
+  (where `ξ = 1 - r_ij / r_0`) symmetrically across fluid–fluid, fluid–wall, and
+  fluid–floating pairs (zero force on uniform lattices with spacing `>= r_0`, zero overhead
+  via `Val(false)` when disabled, exact fluid + floating linear and angular momentum
+  conservation to `< 1e-10`). On closed/confined shear flows (2D Taylor–Green vortex,
+  `Re = 100`), `NoShifting` + `regularization = 0.05, regularization_radius = 0.85`
+  outperforms `ConsistentShifting` on velocity L2 error (`3.15%` vs `5.52%`), kinetic
+  energy (`-2.02%` vs `+8.28%`), and spacing uniformity (`r_min = 0.713 dx` vs `0.480 dx`)
+  while conserving exact momentum; open free-surface wave propagation still requires
+  `ConsistentShifting` for void-filling near air interfaces.
 - **GPU Performance Optimizations & Scheduling Options:**
   - *Always-on exact optimizations:* Direct reuse of `SPHCellList`'s cached
     `InvDensity` and `Pressure` (`GPUCacheInteractionFields = true`) without
@@ -225,23 +242,40 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     reduction in `P₀ + G` error with exact linear + angular momentum (`~1e-11`),
     exact `K = 1` global volume conservation (`< 1e-12`), `< 1e-9` zero-shear
     bulk invariance, and strictly dissipative acoustic standing-wave damping.
-  - **2D `03_WaveGeneration --quick` (40,495 particles, 60.8 s):**
+  - **2D `03_WaveGeneration --quick` (40,495 particles, 60.8 s, ~109k steps):**
     - With `DivClean = on`: `0.00426 m/s` / `0.04996 kPa` (`apply_to_density = false`,
       `269.4 s`, `0.0550 m` Stokes II aligned RMSE); `apply_to_density = true`
       cuts volume drift `20×` (`-15.9 mm -> -0.81 mm`) and achieves `0.04649 kPa`
       interior pressure residual.
-    - Standalone **`DivClean = off` with `bulk_viscosity = 0.15`**: sets
-      lowest interior velocity residual (`0.00383 m/s`, `-10%`), lowest floor
-      RMS (`0.1076 m/s`), `17%` lower `max|v|` (`1.682 m/s`), halves wave-height
-      overshoot (`3.052 m` vs exact `3.000 m`), and cuts vertical drift to
-      `-2.52 mm` (`-0.84 mm` volume drift) in `270.8 s` (`1.32×` faster than
-      DualSPHysics 6.0) with no `ψ` cleaning PDE.
+    - Standalone **`DivClean = off` with `bulk_viscosity = 0.15` (`WendlandC2`)**:
+      sets lowest interior velocity residual (`0.00383 m/s`), lowest floor RMS
+      (`0.1076 m/s`), and near-exact wave height (`H = 3.001–3.024 m` vs exact
+      `3.000 m`). With the `Float32`-optimized defaults (`iterations = 4, pred = 0,
+      tol = 1e-2`), solver time drops from `270.8 s` to **`178.1 s`** (`se = 1`,
+      `H = 3.001 m`, Stokes II RMSE `0.0754 m`), **`138.2 s`** (`se = 2, cache = off`,
+      `H = 2.988 m`, RMSE `0.0772 m`), **`128.6 s`** (`se = 2, cache = on`, `2.11×` vs
+      prior CP and `2.78×` vs DualSPHysics 6.0, `H = 3.024 m`, RMSE `0.0863 m`), and
+      **`119.1 s`** (`se = 4, cache = on`, `H = 2.944 m`), matching `SPHExampleGPU`'s
+      own Sym SPH (`119.85 s`, `H = 2.867 m`).
+    - *Kernel comparison (`WendlandC2` vs `WendlandCM04`, `60.8 s`, `se = 2, cache = on`):*
+      `WendlandC2` preserves full wave height (`H = 3.008 m`, RMSE `0.0800 m`,
+      `r_min = 0.423 dx`, `v_max = 1.53 m/s`), whereas `WendlandCM04`'s singular
+      near-origin gradient damps long-run inviscid waves by `-18.6%` (`H = 2.442 m`,
+      RMSE `0.2085 m`, `r_min = 0.144 dx`, `v_max = 3.45 m/s`).
   - **3D `01_Sloshing` (SPHERIC Test 10, 57,728 particles, 8.30 s):**
     - `Sym SPH + Ricci + DivClean`: peak `11,670 Pa`, RMSE `717.0 Pa` (DualSPHysics 6.0: `758.9 Pa`).
     - `ConservativePressure + Ricci + DivClean`: peak `9,901 Pa`, RMSE `619.2 Pa`.
-    - `ConservativePressure + bulk_viscosity = 0.15 + Ricci` (`DivClean = off`):
-      peak `8,640 Pa`, RMSE `715.6 Pa` in `451 s` (`1.44×` faster than `DivClean = on`).
-    - **`ConservativePressure + bulk_viscosity = 0.15 + Ricci + DivClean`**:
+    - `ConservativePressure + bulk_viscosity = 0.15 + Ricci` (`DivClean = off`,
+      `WendlandC2`): with `Float32`-optimized defaults drops from `451.8 s` to
+      **`347.9 s`** (`se = 1`, peak `8,927 Pa`, RMSE `789.8 Pa`) and **`311.5 s`**
+      (`se = 2, cache = on`, `1.45×` speedup, RMSE `783.6 Pa`).
+    - **`ConservativePressure + bulk_viscosity = 0.15 + Ricci` (`DivClean = off`,
+      `WendlandCM04`):** cuts impact peak to **`5,462.5 Pa`** (`t = 5.71 s`; exp
+      `3,478 Pa`) and achieves **`514.2 Pa`** Sensor 1 RMSE (`32.2%` lower than
+      DualSPHysics 6.0 and `16.2%` lower than `CP + bulk + DivClean`, in `397.5 s` /
+      `56,428` steps) because its steeper near-origin gradient damps high-frequency
+      acoustic impact spikes.
+    - **`ConservativePressure + bulk_viscosity = 0.15 + Ricci + DivClean` (`WendlandC2`)**:
       cuts impact peak `-25%` vs `CP` / `-36%` vs `Sym SPH` to **`7,434 Pa`**
       (`t = 2.42 s`, exp `3,478 Pa` @ `2.38 s`) and achieves **`613.5 Pa`**
       Sensor 1 RMSE (`19.2%` better than DualSPHysics 6.0).

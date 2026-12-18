@@ -565,6 +565,73 @@ end
             @test all(isfinite, particles.Density)
             @test all(p -> all(isfinite, p), particles.Position)
         end
+
+        # 7) Strictly-central short-range pair regularizer: exact fluid + floating linear & angular
+        #    momentum conservation, plus exact zero force on a uniform lattice with spacing >= r0.
+        for D in (2, 3)
+            dx_r = 0.05
+            half = D == 2 ? 4 : 3
+            pts_u = vec([SVector{D, Float64}(Tuple(idx)) * dx_r for idx in Iterators.product(ntuple(_ -> -half:half, D)...)])
+            n_u = length(pts_u)
+            consts_u = SimulationConstants{Float64}(D; dx = dx_r, ρ₀ = 1000.0, c₀ = 20.0)
+            kern_u = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.4 * dx_r)
+            geom_u = [SPHGeometry{D, Float64}(pts_u; Density = fill(1000.0, n_u), GroupMarker = 1, Type = Fluid)]
+            meta_u = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CPRegU", SaveLocation = tempdir(), GPUDoublePosition = true)
+            gpu_u = upload_particles(AllocateDataStructures(geom_u, meta_u); position_type = Float64)
+            cl_u = CellListWorkspace{D, Float64}(n_u)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_u, cl_u, inv(kern_u.H))
+            # r0 = 0.99 * dx_r => uniform lattice spacing dx_r > r0 produces identically zero regularizer force!
+            cfg_u0 = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0, regularization = 0.0)
+            cfg_ur = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0, regularization = 0.1, regularization_radius = 0.99)
+            st_u0 = ConservativePressureState(cfg_u0, Val(D), Float64, n_u)
+            st_ur = ConservativePressureState(cfg_ur, Val(D), Float64, n_u)
+            a_u0 = CUDA.zeros(SVector{D, Float64}, n_u); a_ur = CUDA.zeros(SVector{D, Float64}, n_u)
+            launch_conservative_pressure_delta!(st_u0, a_u0, gpu_u.Position, gpu_u.Density, gpu_u.Type,
+                cl_u.CellStart, nothing, cl_u.grid_dev, kern_u, consts_u, n_u; Velocity = gpu_u.Velocity)
+            launch_conservative_pressure_delta!(st_ur, a_ur, gpu_u.Position, gpu_u.Density, gpu_u.Type,
+                cl_u.CellStart, nothing, cl_u.grid_dev, kern_u, consts_u, n_u; Velocity = gpu_u.Velocity)
+            CUDA.synchronize()
+            @test Array(a_u0) == Array(a_ur)
+
+            # Disordered cloud with r0 = 1.10 * dx_r and nonzero velocities (both elastic & damped +
+            # fluid-floating reaction): regularizer activates AND preserves exact linear + angular momentum!
+            pts_d = [pts_u[k] + SVector{D, Float64}(ntuple(d -> 0.15 * dx_r * sin(1.9 * k + 2.7 * d), D)) for k in 1:n_u]
+            vel_d = [SVector{D, Float64}(ntuple(d -> 0.3 * cos(1.3 * k + 1.1 * d), D)) for k in 1:n_u]
+            fl_mask_d = [norm(pts_d[k]) < 1.1 * dx_r for k in 1:n_u]
+            pts_fl = pts_d[.!fl_mask_d]; vel_fl = vel_d[.!fl_mask_d]
+            pts_fb = pts_d[fl_mask_d];   vel_fb = vel_d[fl_mask_d]
+            geom_d = [
+                SPHGeometry{D, Float64}(pts_fl; Density = [1000.0 + 4.0 * sin(Float64(k)) for k in eachindex(pts_fl)], GroupMarker = 1, Type = Fluid),
+                SPHGeometry{D, Float64}(pts_fb; Density = [1000.0 + 3.0 * cos(Float64(k)) for k in eachindex(pts_fb)], GroupMarker = 2, Type = Floating),
+            ]
+            gpu_d = upload_particles(AllocateDataStructures(geom_d, meta_u); position_type = Float64)
+            copyto!(gpu_d.Velocity, vcat(vel_fl, vel_fb))
+            cl_d = CellListWorkspace{D, Float64}(n_u)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_d, cl_d, inv(kern_u.H))
+            fl_idx_d = CuArray(Int32.(findall(==(Floating), Array(gpu_d.Type))))
+            m_fl_d = consts_u.m₀ * 1.7
+            fl_stub = (active = true, indices = fl_idx_d, interaction_mass = CuArray(Float64[consts_u.m₀, m_fl_d]))
+            for rdamp in (0.0, 0.05)
+                cfg_dr = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0,
+                                              regularization = 0.1, regularization_radius = 1.10, regularization_damping = rdamp)
+                st_dr = ConservativePressureState(cfg_dr, Val(D), Float64, n_u)
+                a_dr = CUDA.zeros(SVector{D, Float64}, n_u)
+                launch_conservative_pressure_delta!(st_dr, a_dr, gpu_d.Position, gpu_d.Density, gpu_d.Type,
+                    cl_d.CellStart, nothing, cl_d.grid_dev, kern_u, consts_u, n_u;
+                    Velocity = gpu_d.Velocity, GroupMarker = gpu_d.GroupMarker, floating = fl_stub)
+                CUDA.synchronize()
+                a_dh = Array(a_dr); x_dh = Array(gpu_d.Position); t_dh = Array(gpu_d.Type)
+                ms_d = [t_dh[k] == Floating ? m_fl_d : consts_u.m₀ for k in 1:n_u]
+                @test maximum(norm, a_dh) > 0.0
+                @test norm(sum(ms_d[k] * a_dh[k] for k in 1:n_u)) < 1e-10
+                if D == 2
+                    @test abs(sum(ms_d[k] * (x_dh[k][1] * a_dh[k][2] - x_dh[k][2] * a_dh[k][1]) for k in 1:n_u)) < 1e-10
+                else
+                    @test norm(sum(ms_d[k] * cross(x_dh[k], a_dh[k]) for k in 1:n_u)) < 1e-10
+                end
+            end
+        end
     end
 end
 

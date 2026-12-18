@@ -47,7 +47,9 @@ export ConservativePressure, ConservativePressureWorkspace, ConservativePressure
                            bulk_viscosity = 0.0, tolerance = -1.0,
                            predictor_iterations = 0, solve_every = 1,
                            mu_iterations = -1, coarse_grid = false,
-                           mixed_precision = false)
+                           mixed_precision = false,
+                           regularization = 0.0, regularization_radius = 1.05,
+                           regularization_damping = 0.0)
 
 Configuration for strictly-central 1st-order conservative force projection.
 - `iterations`: Maximum number of matrix-free Block-PCG sweeps on the `D`-component
@@ -87,6 +89,17 @@ Configuration for strictly-central 1st-order conservative force projection.
   coarse-grid warm-start (`A_c = Pᵀ A P` fused into `diag_init`) before fine Block-PCG.
 - `mixed_precision`: When `true` in `Float64` simulations, runs inner PCG sweeps in
   `Float32` while keeping RHS construction and pairwise force application in `Float64`.
+- `regularization`: Optional dimensionless elastic stiffness `α_reg >= 0` (default `0.0`)
+  of a strictly-central short-range pair regularizer active only for `r_ij < r_0`
+  (`r_0 = regularization_radius * dx`), adding Hamiltonian elastic repulsion
+  `a_ij = (α_reg c_0² / r_0) ξ² e_ij` where `ξ = 1 - r_ij / r_0`. Preserves exact
+  pairwise linear and angular momentum and is identically zero on any uniform lattice
+  with spacing `>= r_0`.
+- `regularization_radius`: Cutoff ratio `r_0 / dx > 0` for the short-range regularizer
+  (default `1.05`).
+- `regularization_damping`: Optional dimensionless radial dashpot `α_damp >= 0`
+  (default `0.0`) adding `-(α_damp c_0 / r_0) ξ min(0, v_ij·e_ij) e_ij` for approaching
+  pairs with `r_ij < r_0` while preserving exact linear and angular momentum.
 """
 struct ConservativePressure{T <: AbstractFloat}
     iterations::Int
@@ -101,6 +114,9 @@ struct ConservativePressure{T <: AbstractFloat}
     mu_iterations::Int
     coarse_grid::Bool
     mixed_precision::Bool
+    regularization::T
+    regularization_radius::T
+    regularization_damping::T
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
@@ -111,7 +127,10 @@ struct ConservativePressure{T <: AbstractFloat}
                                      solve_every::Integer = 1,
                                      mu_iterations::Integer = -1,
                                      coarse_grid::Bool = false,
-                                     mixed_precision::Bool = false) where {T <: AbstractFloat}
+                                     mixed_precision::Bool = false,
+                                     regularization::Real = zero(T),
+                                     regularization_radius::Real = T(1.05),
+                                     regularization_damping::Real = zero(T)) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -121,10 +140,14 @@ struct ConservativePressure{T <: AbstractFloat}
         predictor_iterations >= -1 || throw(ArgumentError("ConservativePressure predictor_iterations must be >= -1"))
         solve_every >= 1 || throw(ArgumentError("ConservativePressure solve_every must be >= 1"))
         mu_iterations >= -1 || throw(ArgumentError("ConservativePressure mu_iterations must be >= -1"))
+        regularization >= 0 || throw(ArgumentError("ConservativePressure regularization must be nonnegative"))
+        regularization_radius > 0 || throw(ArgumentError("ConservativePressure regularization_radius must be positive"))
+        regularization_damping >= 0 || throw(ArgumentError("ConservativePressure regularization_damping must be nonnegative"))
         new{T}(Int(iterations), T(omega), T(free_surface_threshold), T(max_correction_ratio),
                apply_to_density, T(bulk_viscosity), T(tolerance),
                Int(predictor_iterations), Int(solve_every), Int(mu_iterations),
-               coarse_grid, mixed_precision)
+               coarse_grid, mixed_precision, T(regularization), T(regularization_radius),
+               T(regularization_damping))
     end
 end
 
@@ -138,11 +161,15 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        solve_every::Integer = 1,
                        mu_iterations::Integer = -1,
                        coarse_grid::Bool = false,
-                       mixed_precision::Bool = false) =
+                       mixed_precision::Bool = false,
+                       regularization::Real = 0.0,
+                       regularization_radius::Real = 1.05,
+                       regularization_damping::Real = 0.0) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
                                   max_correction_ratio, apply_to_density, bulk_viscosity,
                                   tolerance, predictor_iterations, solve_every, mu_iterations,
-                                  coarse_grid, mixed_precision)
+                                  coarse_grid, mixed_precision, regularization, regularization_radius,
+                                  regularization_damping)
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -296,7 +323,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
-                                    cfg.mu_iterations, cfg.coarse_grid, cfg.mixed_precision)
+                                    cfg.mu_iterations, cfg.coarse_grid, cfg.mixed_precision,
+                                    cfg.regularization, cfg.regularization_radius, cfg.regularization_damping)
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
@@ -1790,22 +1818,42 @@ function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressur
     return nothing
 end
 
+@inline function _cp_reg_force_over_d(xij::SVector{D, T}, d::T, inv_d::T,
+                                      vi, vj, r0_inv::T, k_el::T, k_damp::T) where {D, T}
+    xi = one(T) - d * r0_inv
+    f_mag = k_el * (xi * xi)
+    if k_damp > zero(T) && vi !== nothing && vj !== nothing
+        vn = dot(vi - vj, xij) * inv_d
+        if vn < zero(T)
+            f_mag -= k_damp * xi * vn
+        end
+    end
+    return f_mag * inv_d
+end
+
 # Solver additive delta kernel on top of standard symmetric SPH:
-#   Acceleration[i] += (1 / m_0) ∑_j clamp(w_ij ((λ_i - λ_j)·e_ij), -lim, lim) e_ij
+#   Acceleration[i] += (1 / m_0) ∑_j [clamp(w_ij ((λ_i - λ_j)·e_ij), -lim, lim) e_ij + F_ij^reg]
 #   and (when ApplyDensity=true) fused K=1 pairwise-conservative continuity correction:
 #   dρdtI[i]        += (ρ_i / V_i) ∑_{j active fluid} w_ij (μ_i - μ_j)
 # Free-surface fluid edges (!active[i] || !active[j]) carry zero flux (Neumann), while solid walls
 # carry λ_wall = 0 (Dirichlet) for momentum and zero flux (Neumann) for continuity.
+# When UseReg=true, the strictly-central short-range regularizer F_ij^reg (r_ij < r_0) acts on all
+# fluid-fluid and fluid-wall pairs (including free-surface particles) while conserving exact momentum.
 function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
-                                        Position, Density, InvDensity, Pressure, ParticleType,
+                                        Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                         CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
                                         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T,
+                                        r0_sq::T, r0_inv::T, k_el::T, k_damp::T,
                                         n_active::Int32, step, ::Val{Partitioned}, ::Val{ApplyDensity},
-                                        ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, ApplyDensity, SphClip, FastMath}
+                                        ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
-    @inbounds if active[i] == UInt8(0) || (!Partitioned && Int32(ParticleType[i]) != Int32(Fluid))
+    @inbounds if (!Partitioned && Int32(ParticleType[i]) != Int32(Fluid))
+        return nothing
+    end
+    @inbounds act_i = active[i] != UInt8(0)
+    if !UseReg && !act_i
         return nothing
     end
     grid = load_grid(gridarg)
@@ -1826,9 +1874,10 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
         Vi_m0 = Vi * m₀
-        pi = isfinite(beta) ? _cp_pressure(Pressure, Density, i, c₀, ρ₀, ρ₀⁻¹, p_bg) : zero(T)
-        li = lam[i]
-        mui = ApplyDensity ? mu[i] : zero(T)
+        pi = (act_i && isfinite(beta)) ? _cp_pressure(Pressure, Density, i, c₀, ρ₀, ρ₀⁻¹, p_bg) : zero(T)
+        vi = (UseReg && Velocity !== nothing) ? Velocity[i] : nothing
+        li = act_i ? lam[i] : zero(SVector{D, T})
+        mui = (ApplyDensity && act_i) ? mu[i] : zero(T)
         df_acc = zero(SVector{D, T})
         dQ_acc = zero(T)
         c = linear_cell(grid, cell_coords(xi, inv_s))
@@ -1862,25 +1911,33 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
                     if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
                         is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
                         act_j = is_fluid_j && active[j] != UInt8(0)
-                        if !is_fluid_j || act_j
+                        do_cp = act_i && (!is_fluid_j || act_j)
+                        if do_cp || UseReg
                             xij = SVector{D, T}(xi - Position[j])
                             r2 = dot(xij, xij)
-                            if r2 <= H² && r2 > zero(T)
+                            if r2 > zero(T) && ((do_cp && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                 d = r2 * inv_d
-                                q = d * h⁻¹
-                                cij = _cp_radial_c(SimKernel, q, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T))
-                                lj = is_fluid_j ? lam[j] : zero(SVector{D, T})
-                                df_over_d = cij * dot(li - lj, xij)
-                                if isfinite(beta)
-                                    pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
-                                    lim_over_d = beta * abs(pi + pj) * (cij * d)
-                                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                df_over_d = zero(T)
+                                if do_cp && r2 <= H²
+                                    q = d * h⁻¹
+                                    cij = _cp_radial_c(SimKernel, q, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T))
+                                    lj = is_fluid_j ? lam[j] : zero(SVector{D, T})
+                                    df_over_d = cij * dot(li - lj, xij)
+                                    if isfinite(beta)
+                                        pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                        lim_over_d = beta * abs(pi + pj) * (cij * d)
+                                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                    end
+                                    if ApplyDensity && act_j
+                                        dQ_acc += (cij * r2) * (mui - mu[j])
+                                    end
+                                end
+                                if UseReg && r2 < r0_sq
+                                    vj = Velocity !== nothing ? Velocity[j] : nothing
+                                    df_over_d += _cp_reg_force_over_d(xij, d, inv_d, vi, vj, r0_inv, k_el, k_damp)
                                 end
                                 df_acc += df_over_d * xij
-                                if ApplyDensity && act_j
-                                    dQ_acc += (cij * r2) * (mui - mu[j])
-                                end
                             end
                         end
                     end
@@ -1892,16 +1949,23 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
                     while widx <= whi
                         xij = SVector{D, T}(xi - Position[widx])
                         r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
+                        if r2 > zero(T) && ((act_i && r2 <= H²) || (UseReg && r2 < r0_sq))
                             inv_d = _cp_inv_d(r2, Val(FastMath))
                             d = r2 * inv_d
-                            q = d * h⁻¹
-                            cij = _cp_radial_c(SimKernel, q, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, widx, T))
-                            df_over_d = cij * dot(li, xij)
-                            if isfinite(beta)
-                                pw = _cp_pressure(Pressure, Density, widx, c₀, ρ₀, ρ₀⁻¹, p_bg)
-                                lim_over_d = beta * abs(pi + pw) * (cij * d)
-                                df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                            df_over_d = zero(T)
+                            if act_i && r2 <= H²
+                                q = d * h⁻¹
+                                cij = _cp_radial_c(SimKernel, q, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, widx, T))
+                                df_over_d = cij * dot(li, xij)
+                                if isfinite(beta)
+                                    pw = _cp_pressure(Pressure, Density, widx, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                    lim_over_d = beta * abs(pi + pw) * (cij * d)
+                                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                end
+                            end
+                            if UseReg && r2 < r0_sq
+                                vw = Velocity !== nothing ? Velocity[widx] : nothing
+                                df_over_d += _cp_reg_force_over_d(xij, d, inv_d, vi, vw, r0_inv, k_el, k_damp)
                             end
                             df_acc += df_over_d * xij
                         end
@@ -1911,7 +1975,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, active,
             end
         end
         Acceleration[i] += df_acc / m₀
-        if ApplyDensity
+        if ApplyDensity && act_i
             ρi = Density[i]
             dρdtI[i] += (ρi / Vi) * dQ_acc
         end
@@ -1922,12 +1986,13 @@ end
 # Pure-gather opposite reaction onto Floating particles so fluid + floating linear AND angular
 # momentum are conserved to machine precision (even with custom floating interaction_mass).
 function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active,
-                                              Position, Density, InvDensity, Pressure, ParticleType,
+                                              Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                               GroupMarker, floating_indices, floating_masses,
                                               CellStart, gridarg, cell_overflow, SimKernel,
                                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T,
+                                              r0_sq::T, r0_inv::T, k_el::T, k_damp::T,
                                               n_floating::Int32, step, ::Val{Partitioned},
-                                              ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, SphClip, FastMath}
+                                              ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}) where {T, Partitioned, SphClip, FastMath, UseReg}
     _cp_step_active(step) || return nothing
     k = thread_index()
     k > n_floating && return nothing
@@ -1953,6 +2018,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active,
         xw = Position[w]
         Vw_m0 = (m₀ * _cp_inv_rho(InvDensity, Density, w, T)) * m₀
         pw = isfinite(beta) ? _cp_pressure(Pressure, Density, w, c₀, ρ₀, ρ₀⁻¹, p_bg) : zero(T)
+        vw = (UseReg && Velocity !== nothing) ? Velocity[w] : nothing
         df_w = zero(SVector{D, T})
         c = linear_cell(grid, cell_coords(xw, inv_s))
         relw, lzw = use_clip ? _cp_pair_rel_and_lz(xw, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
@@ -1981,20 +2047,28 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, active,
                 j = jlo
                 while j <= jhi
                     if j != w && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
-                        if active[j] != UInt8(0)
+                        act_j = active[j] != UInt8(0)
+                        if act_j || UseReg
                             # Exact opposite of fluid j's fluid-wall term: x_jw = x_j - x_w
                             xjw = SVector{D, T}(Position[j] - xw)
                             r2 = dot(xjw, xjw)
-                            if r2 <= H² && r2 > zero(T)
+                            if r2 > zero(T) && ((act_j && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                 d = r2 * inv_d
-                                q = d * h⁻¹
-                                cij = _cp_radial_c(SimKernel, q, xjw, d, inv_d, Vw_m0 * _cp_inv_rho(InvDensity, Density, j, T))
-                                df_over_d = cij * dot(lam[j], xjw)
-                                if isfinite(beta)
-                                    pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
-                                    lim_over_d = beta * abs(pj + pw) * (cij * d)
-                                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                df_over_d = zero(T)
+                                if act_j && r2 <= H²
+                                    q = d * h⁻¹
+                                    cij = _cp_radial_c(SimKernel, q, xjw, d, inv_d, Vw_m0 * _cp_inv_rho(InvDensity, Density, j, T))
+                                    df_over_d = cij * dot(lam[j], xjw)
+                                    if isfinite(beta)
+                                        pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                        lim_over_d = beta * abs(pj + pw) * (cij * d)
+                                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                    end
+                                end
+                                if UseReg && r2 < r0_sq
+                                    vj = Velocity !== nothing ? Velocity[j] : nothing
+                                    df_over_d += _cp_reg_force_over_d(xjw, d, inv_d, vj, vw, r0_inv, k_el, k_damp)
                                 end
                                 df_w -= df_over_d * xjw
                             end
@@ -2250,7 +2324,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              GroupMarker = nothing, floating = nothing,
                                              step = nothing) where {D, T}
     (; cfg, ws) = state
-    cfg.iterations == 0 && return nothing
+    cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && return nothing
     partitioned = WallCellStart !== nothing && n_fluid !== nothing
     n_active = Int32(partitioned ? n_fluid : length(Position))
     n_active <= Int32(0) && return nothing
@@ -2290,21 +2364,29 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
         lam = ws.lambda
     end
+    use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
+    r0 = cfg.regularization_radius * T(SimConstants.dx)
+    r0_sq = use_reg ? (r0 * r0) : zero(T)
+    r0_inv = use_reg ? inv(r0) : zero(T)
+    k_el = use_reg ? (m₀ * cfg.regularization * (c₀ * c₀) * r0_inv) : zero(T)
+    k_damp = use_reg ? (m₀ * cfg.regularization_damping * c₀ * r0_inv) : zero(T)
     blocks = cld(Int(n_active), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_solver_apply_delta_kernel!(
         Acceleration, dρdtI, lam, ws.mu, ws.active,
-        Position, Density, InvDensity, Pressure, ParticleType,
+        Position, Density, InvDensity, Velocity, Pressure, ParticleType,
         CellStart, WallCellStart, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
-        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true))
+        r0_sq, r0_inv, k_el, k_damp,
+        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg))
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
             fl_blocks = cld(Int(n_fl), _CP_THREADS)
             @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=true _cp_solver_floating_reaction_kernel!(
-                Acceleration, lam, ws.active, Position, Density, InvDensity, Pressure, ParticleType,
+                Acceleration, lam, ws.active, Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                 GroupMarker, floating.indices, floating.interaction_mass,
                 CellStart, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
-                n_fl, step, part_val, spherical_row_clip, Val(true))
+                r0_sq, r0_inv, k_el, k_damp,
+                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg))
         end
     end
     return nothing
