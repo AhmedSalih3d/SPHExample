@@ -631,6 +631,27 @@ end
                     @test norm(sum(ms_d[k] * cross(x_dh[k], a_dh[k]) for k in 1:n_u)) < 1e-10
                 end
             end
+
+            # 8) Decoupled Graph-Laplacian edge weights: exact fluid + floating linear & angular momentum
+            #    conservation across :flat1, :flat2, :linear1, :linear2, :linear25.
+            for ew in (:flat1, :flat2, :linear1, :linear2, :linear25)
+                cfg_ew = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0, edge_weight = ew)
+                st_ew = ConservativePressureState(cfg_ew, Val(D), Float64, n_u)
+                a_ew = CUDA.zeros(SVector{D, Float64}, n_u)
+                launch_conservative_pressure_delta!(st_ew, a_ew, gpu_d.Position, gpu_d.Density, gpu_d.Type,
+                    cl_d.CellStart, nothing, cl_d.grid_dev, kern_u, consts_u, n_u;
+                    Velocity = gpu_d.Velocity, GroupMarker = gpu_d.GroupMarker, floating = fl_stub)
+                CUDA.synchronize()
+                a_eh = Array(a_ew); x_eh = Array(gpu_d.Position); t_eh = Array(gpu_d.Type)
+                ms_e = [t_eh[k] == Floating ? m_fl_d : consts_u.m₀ for k in 1:n_u]
+                @test maximum(norm, a_eh) > 0.0
+                @test norm(sum(ms_e[k] * a_eh[k] for k in 1:n_u)) < 1e-10
+                if D == 2
+                    @test abs(sum(ms_e[k] * (x_eh[k][1] * a_eh[k][2] - x_eh[k][2] * a_eh[k][1]) for k in 1:n_u)) < 1e-10
+                else
+                    @test norm(sum(ms_e[k] * cross(x_eh[k], a_eh[k]) for k in 1:n_u)) < 1e-10
+                end
+            end
         end
     end
 end

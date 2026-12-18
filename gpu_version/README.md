@@ -193,6 +193,23 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   energy (`-2.02%` vs `+8.28%`), and spacing uniformity (`r_min = 0.713 dx` vs `0.480 dx`)
   while conserving exact momentum; open free-surface wave propagation still requires
   `ConsistentShifting` for void-filling near air interfaces.
+- **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
+  positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
+  `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for
+  `u(1-u)`, `:linear2` for `u(1-u)²`, `:linear25` for `u(1-u)^2.5`, where `u = r_ij / H`),
+  while keeping the physical no-tension limiter anchored to `w_ij^SPH = V_i V_j |∇W_ij|`
+  and preserving exact fluid + floating linear and angular momentum (`< 1e-10`).
+  On `WendlandC2` benchmarks, `β = 1` (`:flat1`) over-clips outer edges (`~20%`
+  clipped, degrading 2D hydrostatic `p_RMSE` `6.26 -> 30.56 Pa`), whereas **`β = 2`
+  (`:flat2` and `:linear2`)** improves accuracy across all tested regimes:
+  - `:flat2` (`(1-u)²`): `-8.1%` 2D hydrostatic `p_RMSE` at `k = 4` (`5.75` vs `6.26 Pa`),
+    `-12% / -11%` 3D `Float64` pressurized-cloud error at `k = 4 / 8`, `+23%` better
+    `r_min` on `60.8 s` `WaveGeneration` (`0.520` vs `0.423 dx`, `H = 3.017 m`,
+    RMSE `0.0819 m`), and `-7.6%` 3D `01_Sloshing` Sensor 1 RMSE (`729.7` vs `789.8 Pa`).
+  - `:linear2` (`u(1-u)²`): `-41%` 2D hydrostatic `p_RMSE` at `k = 2` (`18.56` vs
+    `31.38 Pa`), lowest `60.8 s` `WaveGeneration` Stokes II RMSE (`0.0796 m`, `std = 0.0449`),
+    and `-7.7%` 3D `01_Sloshing` Sensor 1 RMSE (`728.8 Pa`, peak `8,772 Pa`) in `331.7 s`
+    (`-4.7%` faster than `:kernel`'s `347.9 s`).
 - **GPU Performance Optimizations & Scheduling Options:**
   - *Always-on exact optimizations:* Direct reuse of `SPHCellList`'s cached
     `InvDensity` and `Pressure` (`GPUCacheInteractionFields = true`) without
