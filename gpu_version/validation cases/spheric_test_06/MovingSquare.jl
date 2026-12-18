@@ -22,6 +22,7 @@ let
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0") in ("1", "true")
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
     cp_density = get(ENV, "SPH_CP_DENSITY", "0") in ("1", "true")
+    use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
     bg_pressure = parse(Float64, get(ENV, "SPH_BG_PRESSURE", "0.0"))
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
         isempty(raw) ? (bg_pressure == 0.0) : (raw in ("1", "true"))
@@ -166,6 +167,7 @@ let
             SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
             SimMotion = SquareMotion,
+            SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
             SimConservativePressure = use_cp ? ConservativePressure(;
                 iterations = cp_iters,
                 free_surface_threshold = 0.0,
