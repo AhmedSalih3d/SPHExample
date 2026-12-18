@@ -17,8 +17,14 @@ if count(identity, (SYMMETRIC_PRESSURE, CONSERVATIVE_PRESSURE, "--corrected-pres
     error("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
 end
 const CORRECTED_PRESSURE = !SYMMETRIC_PRESSURE && !CONSERVATIVE_PRESSURE
-const TARGET_STOKES_GAUGE = "--target-stokes-gauge" in ARGS
-const OUTPUT_DIR = joinpath(TARGET_STOKES_GAUGE ? joinpath(RUN_DIR, "target_stokes") : RUN_DIR,
+const TRIM_BOTH = "--trim-both" in ARGS
+const TRIM_PISTON = TRIM_BOTH || "--trim-harmonic" in ARGS
+TRIM_BOTH && "--trim-harmonic" in ARGS && error("Select a single piston trim")
+TRIM_PISTON && (QUICK || THEORY_ONLY || !CORRECTED_PRESSURE) &&
+    error("Piston trims are calibrated for the full corrected-pressure case with the recorded piston")
+const TARGET_STOKES_GAUGE = TRIM_PISTON || "--target-stokes-gauge" in ARGS
+const TARGET_FOLDER = TRIM_BOTH ? "harmonic_and_gain" : TRIM_PISTON ? "harmonic_only" : "target_stokes"
+const OUTPUT_DIR = joinpath(TARGET_STOKES_GAUGE ? joinpath(RUN_DIR, TARGET_FOLDER) : RUN_DIR,
     SYMMETRIC_PRESSURE ? "output_symmetric" :
     (CONSERVATIVE_PRESSURE ? "output_conservative" : "output"))
 

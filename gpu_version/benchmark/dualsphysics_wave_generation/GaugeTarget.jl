@@ -33,3 +33,23 @@ function target_stokes_gauge(traj::SampledTrajectory, case)
     velocities = traj.cubic ? vcat([zero(first(traj.velocities))], traj.velocities) : nothing
     return SampledTrajectory(times, values; velocities)
 end
+
+# Full recorded-piston case only. Coefficients are displacement increments in metres.
+function trim_piston(traj::SampledTrajectory, case; fundamental, second_sine, second_cosine)
+    omega = 2pi / case.wave_period
+    ramp_time = 2 * case.wave_period
+    positions = copy(traj.values)
+    velocities = copy(traj.velocities)
+    for (i, t) in enumerate(traj.times)
+        u = min(1.0, t / ramp_time)
+        ramp = (3u^2 - 8u + 6) * u^2
+        dr = 12u * (u - 1)^2 / ramp_time
+        s, c = sincos(omega * t)
+        s2, c2 = sincos(2omega * t)
+        x = fundamental * s + second_sine * s2 + second_cosine * c2
+        v = omega * (fundamental * c + 2 * second_sine * c2 - 2 * second_cosine * s2)
+        positions[i] += SVector(ramp * x, 0.0)
+        velocities[i] += SVector(ramp * v + dr * x, 0.0)
+    end
+    return SampledTrajectory(traj.times, positions; velocities)
+end

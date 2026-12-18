@@ -20,8 +20,15 @@ CONSERVATIVE = "--conservative-pressure" in sys.argv
 if sum(bool(flag) for flag in (SYMMETRIC, CONSERVATIVE, "--corrected-pressure" in sys.argv)) > 1:
     raise ValueError("Pass at most one of --symmetric-pressure, --conservative-pressure, or --corrected-pressure")
 CORRECTED = not SYMMETRIC and not CONSERVATIVE
-TARGET_STOKES = "--target-stokes-gauge" in sys.argv
-OUTPUT_ROOT = RUN / "target_stokes" if TARGET_STOKES else RUN
+TRIM_BOTH = "--trim-both" in sys.argv
+TRIM_PISTON = TRIM_BOTH or "--trim-harmonic" in sys.argv
+if TRIM_BOTH and "--trim-harmonic" in sys.argv:
+    raise ValueError("Select a single piston trim")
+if TRIM_PISTON and (CASE == QUICK or "--theory-only" in sys.argv or not CORRECTED):
+    raise ValueError("Piston trims require the full corrected-pressure case with the recorded piston")
+TARGET_STOKES = TRIM_PISTON or "--target-stokes-gauge" in sys.argv
+TARGET_FOLDER = "harmonic_and_gain" if TRIM_BOTH else "harmonic_only" if TRIM_PISTON else "target_stokes"
+OUTPUT_ROOT = RUN / TARGET_FOLDER if TARGET_STOKES else RUN
 OUT = OUTPUT_ROOT / ("output_symmetric" if SYMMETRIC else ("output_conservative" if CONSERVATIVE else "output"))
 REF = RUN / "reference"
 # The original DualSPHysics run has a different piston command in targeting mode.
@@ -259,6 +266,7 @@ def main_theory_only():
     metrics = sph_only_metrics(CASE, OUT)
     if TARGET_STOKES:
         metrics["piston_target"] = "Stokes II at x=0 m (delayed piston)"
+        metrics["piston_mode"] = TARGET_FOLDER
     layout = CreateLayout(name="Symmetric pressure" if SYMMETRIC else ("Conservative pressure (theory)" if CONSERVATIVE else "Regular waves (theory)"))
     layout.SplitVertical(0, 0.42)
     top, plot = CreateView("RenderView"), CreateView("XYChartView")
@@ -296,6 +304,8 @@ def main_theory_only():
     })
 
     sph_label = "SPHExampleGPU (delayed piston)" if TARGET_STOKES else "SPHExampleGPU"
+    if TRIM_PISTON:
+        sph_label = "SPHExampleGPU (both harmonics)" if TRIM_BOTH else "SPHExampleGPU (second harmonic)"
     fenton_label = "Fenton 5th (undelayed)" if TARGET_STOKES else "Fenton 5th (Q=0)"
     series(plot, sph_label, sph, BLUE)
     series(plot, fenton_label, fenton5_closed, GREEN)

@@ -149,6 +149,64 @@ and 0.069732 rad/m, respectively. At −90 m the local Stokes II RMSE increased
 from 0.0540 to 0.0669 m (every other frame, 114 ≤ t < 190 s). This mode
 controls arrival phase at the target without correcting spatial dispersion.
 
+### Separating second-harmonic components
+
+The full corrected-pressure case has two optional piston trims calibrated
+with shifting strength 1.75. Both include the delay above and use the recorded
+piston. They change the forcing. Use the original piston for solver validation.
+
+`spatial_wave.jl` samples the last ten periods every other frame, excluding
+the repeated endpoint. On 35 gauges from −153 to 0 m at 4.5 m spacing, it
+fits forward and backward waves to the complex fundamental. At twice the
+frequency it fits waves at ±2k and ±q, with k from the fundamental and q
+chosen by least squares over 0.24–0.31 rad/m. On the delayed baseline,
+q = 0.26644 rad/m. The forward component at 2k has amplitude 0.0801 m
+(Stokes II target 0.0813 m). The shorter component has amplitude 0.0367 m.
+This decomposition describes spatial variation and cannot identify its cause.
+
+For the convention η = Re(B exp(i(2ωt − qx))), B is the shorter forward
+component at the gauge. Back-propagate it to the piston, undo the command
+delay and assume a real elevation-to-displacement gain of two. This gives
+the approximate piston increment S + iC = −B exp(i(qL + 2ωΔt))/2.
+The estimated S and C are 0.01699 and 0.00696 m. The trials used
+
+```text
+δx(t) = ramp(t) [A sin(ωt) + 0.017 sin(2ωt) + 0.007 cos(2ωt)] m
+```
+
+`--trim-harmonic` sets A = 0. `--trim-both` adds A = 0.015 m to address
+the fundamental amplitude deficit. Both add the derivative of the ramped
+increment to the recorded knot velocities before delaying the motion.
+The two outputs are isolated from the original case and from each other.
+
+```powershell
+$bench = "gpu_version/benchmark/dualsphysics_wave_generation"
+$env:SPH_WAVE_SHIFT_STRENGTH = "1.75"
+julia --project=gpu_version "$bench/WaveGeneration.jl" --reuse-reference --trim-harmonic
+julia --project=gpu_version "$bench/WaveGeneration.jl" --reuse-reference --trim-both
+Remove-Item Env:SPH_WAVE_SHIFT_STRENGTH
+julia --project=gpu_version "$bench/spatial_wave.jl" "$bench/full/target_stokes/output/WaveGeneration2D.vtkhdf" "$bench/full/harmonic_only/output/WaveGeneration2D.vtkhdf" "$bench/full/harmonic_and_gain/output/WaveGeneration2D.vtkhdf"
+```
+
+The 30 check stations are interleaved with the fit stations, from −132.75
+to −2.25 m at 4.5 m spacing. Their pooled error uses the local Stokes II
+wave at the actual sample times. The last column compares the complex
+second-harmonic coefficients, so it includes both amplitude and phase error.
+
+| Piston | x = 0 RMSE (m) | Mean cycle height (m) | Check stations RMSE (m) | Second harmonic RMS error (m) |
+|---|---:|---:|---:|---:|
+| Delayed | 0.03502 | 2.9712 | 0.05678 | 0.03664 |
+| Delayed with harmonic trim | 0.04046 | 2.9580 | 0.06572 | 0.01337 |
+| Delayed with both trims | 0.01933 | 3.0196 | 0.04925 | 0.01566 |
+
+Both trims together reduced elevation RMSE at all 30 check stations in
+these runs. The largest sampled fluid speed rose from 2.83 to 3.37 m/s.
+Across 1,001 frames, 75 particle samples exceeded 2.5 m/s with both trims,
+compared with 3 for delay alone. All were within 0.9 m of the moving piston.
+No fluid centre crossed the piston face in the saved frames. Keep the
+unmodified benchmark for assessing boundary velocities. These results cover
+one run per setting at one resolution, period and wave height.
+
 ## Timing and memory scope
 
 The Julia gauge reader opens each particle dataset once and passes the frame arrays
