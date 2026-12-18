@@ -143,7 +143,7 @@ RunSimulation(;
         iterations = 4,
         free_surface_threshold = 0.85,
         max_correction_ratio = 0.5,
-        apply_to_density = false,
+        apply_to_density = true,
         bulk_viscosity = 0.0,
     ),
 )
@@ -163,12 +163,23 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   reaction `-ΔF_iw` is gathered onto each floating particle (supporting custom
   `InteractionMass`) so fluid + floating linear and angular momentum are jointly
   conserved to machine precision.
-- **Pairwise-conservative continuity (`apply_to_density`):** Defaults to
-  `false` (preserving energy-consistent continuity and thin-sheet wall-impact
-  accuracy). When `true`, fuses a pure-Neumann `K = 1` scalar Graph-Laplacian
-  into the same neighbor loops, projecting `q_i = s_i V_i (-tr(B_i⁻¹ ∇v_i) - (∇·v)_i^SPH)`
-  onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` with
-  exact discrete global volume conservation (`∑ (V_i/ρ_i) Δ(dρ_i/dt) == 0`).
+- **Pairwise-conservative 1st-order continuity (`apply_to_density`):** Defaults to
+  `true` so continuity matches momentum at 1st-order accuracy while conserving
+  exact discrete global fluid volume (`∑ (V_i/ρ_i) Δ(dρ_i/dt) == 0`). Fuses a
+  pure-Neumann `K = 1` scalar Graph-Laplacian (`mu_iterations = min(2, iterations)`
+  in `Float32`) into the same neighbor loops, projecting the wall-filtered
+  residual `q_i = s_i (ε / (tr(M_{w,i}) + ε)) V_i (-tr(B_i⁻¹ ∇v_i) - (∇·v)_i^SPH)`
+  onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)`. The
+  scalar wall filter `ε / (tr(M_{w,i}) + ε)` (`ε = 0.03`, exact `1.0` in the
+  interior) matches momentum's `_wall_normal_filter`, preventing free-slip wall
+  shear and violent thin-sheet wall impacts from smearing into the interior:
+  on 2D hydrostatic settling (`tol = 0`) it cuts `p_RMSE` by `-7%` to `-16%`
+  (`6.26 -> 5.26–5.81 Pa`), on `60.8 s` `WaveGeneration` it cuts Stokes II RMSE
+  by `-5.9%` (`0.0800 -> 0.0753 m`) and vertical drift `2*dy` by `-47%`
+  (`-11.09 -> -5.93 mm`), and on `8.30 s` 3D `01_Sloshing` (`DivClean = off`) it
+  cuts Sensor 1 RMSE by `-9.4%` (`789.8 -> 715.3 Pa`, beating DualSPHysics 6.0's
+  `758.9 Pa`) at `+1.0%` wall time (`351.4 s`, `2.5%` fewer steps). Pass
+  `apply_to_density = false` to revert to 0th-order symmetric SPH continuity.
 - **Zero-shear 1st-order bulk divergence damping (`bulk_viscosity`):** Optional
   dimensionless `α_bulk >= 0` (default `0.0`; recommended `0.10–0.15` for
   acoustic-spike damping). Evaluates `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)`

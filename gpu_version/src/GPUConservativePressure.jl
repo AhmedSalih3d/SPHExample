@@ -43,15 +43,15 @@ export ConservativePressure, ConservativePressureWorkspace, ConservativePressure
 
 """
     ConservativePressure(; iterations = 4, omega = 2/3, free_surface_threshold = 0.0,
-                           max_correction_ratio = 0.5, apply_to_density = false,
+                           max_correction_ratio = 0.5, apply_to_density = true,
                            bulk_viscosity = 0.0, tolerance = -1.0,
                            predictor_iterations = 0, solve_every = 1,
                            mu_iterations = -1, coarse_grid = false,
                            mixed_precision = false,
                            regularization = 0.0, regularization_radius = 1.05,
-                           regularization_damping = 0.0)
+                           regularization_damping = 0.0, edge_weight = :kernel)
 
-Configuration for strictly-central 1st-order conservative force projection.
+Configuration for strictly-central 1st-order conservative force and continuity projection.
 - `iterations`: Maximum number of matrix-free Block-PCG sweeps on the `D`-component
   tensor Graph-Laplacian (default `4`: warm-started sweeps match `B_i^{-1}` interior
   smoothness while preserving exact linear and angular momentum).
@@ -62,11 +62,12 @@ Configuration for strictly-central 1st-order conservative force projection.
 - `max_correction_ratio`: Pairwise-symmetric limiter `β > 0` (default `0.5`,
   `Inf` to disable) capping `|ΔF_ij| <= β |p_i + p_j| w_ij` so positive pressure
   never flips attractive while preserving exact linear and angular momentum.
-- `apply_to_density`: When `true`, projects the 1st-order continuity residual
-  `q_i = s_i V_i (-tr(B_i^{-1} ∇v_i) - (∇·v)_i^SPH)` onto pairwise-antisymmetric
-  volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` via a fused `K = 1` pure-Neumann
-  scalar Graph-Laplacian (exact global volume conservation `∑ ΔQ_i = 0` + 1st-order
-  incompressible shear accuracy).
+- `apply_to_density`: Defaults to `true`, projecting the wall-filtered 1st-order
+  continuity residual `q_i = s_i (ε / (tr(M_{w,i}) + ε)) V_i (-tr(B_i^{-1} ∇v_i) - (∇·v)_i^SPH)`
+  onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` via a
+  fused `K = 1` pure-Neumann scalar Graph-Laplacian (exact global volume conservation
+  `∑ ΔQ_i = 0` + 1st-order continuity consistent with 1st-order momentum). Pass
+  `false` to revert to 0th-order symmetric SPH continuity.
 - `bulk_viscosity`: Optional dimensionless coefficient `α_bulk >= 0` (default `0.0`)
   adding zero-shear 1st-order acoustic divergence damping via
   `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)` (homogeneous Neumann at solid
@@ -129,7 +130,7 @@ struct ConservativePressure{T <: AbstractFloat}
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
-                                     apply_to_density::Bool = false,
+                                     apply_to_density::Bool = true,
                                      bulk_viscosity::Real = zero(T),
                                      tolerance::Real = -one(T),
                                      predictor_iterations::Integer = 0,
@@ -165,7 +166,7 @@ end
 ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        free_surface_threshold::Real = 0.0,
                        max_correction_ratio::Real = 0.5,
-                       apply_to_density::Bool = false,
+                       apply_to_density::Bool = true,
                        bulk_viscosity::Real = 0.0,
                        tolerance::Real = -1.0,
                        predictor_iterations::Integer = 0,
@@ -235,7 +236,7 @@ struct MixedF32CPWorkspace{D, S}
     d_mu32::CuVector{Float32}
 end
 
-function MixedF32CPWorkspace{D, S}(n::Integer; apply_to_density::Bool = false) where {D, S}
+function MixedF32CPWorkspace{D, S}(n::Integer; apply_to_density::Bool = true) where {D, S}
     n_mu = apply_to_density ? n : 0
     return MixedF32CPWorkspace{D, S}(
         CuVector{SVector{D, Float32}}(undef, n),
@@ -292,7 +293,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
 end
 
 function ConservativePressureWorkspace{D, T}(n::Integer;
-                                             apply_to_density::Bool = false,
+                                             apply_to_density::Bool = true,
                                              bulk_viscosity::Bool = false,
                                              mixed_precision::Bool = false) where {D, T}
     S = (D * (D + 1)) ÷ 2
@@ -998,6 +999,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
         if okB
             F_corr = -Vi * (Binv * gp_diff)
             dF = F_corr - fsph
+            wall_scale_mu = one(T)
             if has_wall
                 Mw = if HasOffsets
                     Mw_acc
@@ -1011,6 +1013,10 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     end
                 end
                 dF = _wall_normal_filter(Mw, dF, T(0.03))
+                if ApplyDensity
+                    tr_Mw = D == 2 ? (Mw[1, 1] + Mw[2, 2]) : (Mw[1, 1] + Mw[2, 2] + Mw[3, 3])
+                    wall_scale_mu = T(0.03) / (tr_Mw + T(0.03))
+                end
             end
             active[i] = UInt8(1)
             r_out[i] = si * dF
@@ -1020,7 +1026,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     div_corr += Binv[d_idx, k_idx] * J_raw[k_idx, d_idx]
                 end
                 if ApplyDensity
-                    r_mu_out[i] = si * Vi * (-div_corr - dri_sph)
+                    r_mu_out[i] = (si * wall_scale_mu) * Vi * (-div_corr - dri_sph)
                 end
                 if UseBulk
                     p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr

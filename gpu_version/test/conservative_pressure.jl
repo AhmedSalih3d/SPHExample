@@ -527,9 +527,10 @@ end
             @test norm(sum(amg64_h)) < 1e-11
         end
 
-        # 6) Verify F32-fast default config and CUDA-graph-safe device solve_every = 2
+        # 6) Verify default config (F32-fast + 1st-order continuity) and CUDA-graph-safe device solve_every = 2
         cfg_def = ConservativePressure()
         @test cfg_def.iterations == 4
+        @test cfg_def.apply_to_density == true
         @test cfg_def.predictor_iterations == 0
         @test cfg_def.tolerance < 0
         @test cfg_def.mu_iterations == -1

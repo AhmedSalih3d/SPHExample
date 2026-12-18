@@ -433,7 +433,7 @@ function main()
 
     use_cp = _env_bool("SPH_CONSERVATIVE_PRESSURE", true)
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
-    cp_density = _env_bool("SPH_CP_DENSITY", false)
+    cp_density = _env_bool("SPH_CP_DENSITY", true)
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0"))
     use_divclean = _env_bool("SPH_DIVCLEAN", true)
     skip_paraview = _env_bool("SPH_SKIP_PARAVIEW", false)

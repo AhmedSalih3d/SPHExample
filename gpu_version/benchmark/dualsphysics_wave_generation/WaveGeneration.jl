@@ -322,7 +322,7 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
             omega = 2 / 3,
             free_surface_threshold = 0.85,
             max_correction_ratio = 0.5,
-            apply_to_density = get(ENV, "SPH_CP_DENSITY", "0") == "1",
+            apply_to_density = get(ENV, "SPH_CP_DENSITY", "1") != "0",
             bulk_viscosity = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0")),
         ) : nothing,
         SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * (CONSERVATIVE_PRESSURE ? " (ConservativePressure)" : ""), open_browser = true) : nothing,

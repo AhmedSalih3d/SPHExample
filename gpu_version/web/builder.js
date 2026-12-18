@@ -6918,7 +6918,7 @@
       $("inpConsPressFs").value = cp.freeSurfaceThreshold ?? 0.85;
       $("inpConsPressBeta").value = cp.maxCorrectionRatio ?? 0.5;
       $("inpConsPressBulk").value = cp.bulkViscosity ?? 0.0;
-      $("chkConsPressDensity").checked = Boolean(cp.applyToDensity ?? false);
+      $("chkConsPressDensity").checked = Boolean(cp.applyToDensity ?? true);
     }
     const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
     const isIsph = stepping === "ISPHTimeStepping";
@@ -7284,7 +7284,7 @@
     wire("selDivCleanGrad", (e) => { ensureDivClean().gradient = e.value; }, false);
     const ensureConsPress = () => {
       if (!state.spec.conservativePressure) {
-        state.spec.conservativePressure = { enabled: false, iterations: 4, freeSurfaceThreshold: 0.85, maxCorrectionRatio: 0.5, applyToDensity: false, bulkViscosity: 0.0 };
+        state.spec.conservativePressure = { enabled: false, iterations: 4, freeSurfaceThreshold: 0.85, maxCorrectionRatio: 0.5, applyToDensity: true, bulkViscosity: 0.0 };
       }
       return state.spec.conservativePressure;
     };

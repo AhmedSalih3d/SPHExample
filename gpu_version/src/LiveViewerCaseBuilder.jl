@@ -514,7 +514,7 @@ function _build_conservative_pressure(root, spec::AbstractDict)
     iters = max(0, _get_int(cp, "iterations", 4))
     fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
     beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
-    apply_rho = _get_bool(cp, "applyToDensity", false)
+    apply_rho = _get_bool(cp, "applyToDensity", true)
     bulk = max(0.0, _get_f64(cp, "bulkViscosity", 0.0))
     return root.GPUConservativePressure.ConservativePressure(;
         iterations = iters, free_surface_threshold = fs,
@@ -529,7 +529,7 @@ function _conservative_pressure_code(spec::AbstractDict)
     iters = max(0, _get_int(cp, "iterations", 4))
     fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
     beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
-    apply_rho = _get_bool(cp, "applyToDensity", false)
+    apply_rho = _get_bool(cp, "applyToDensity", true)
     bulk = max(0.0, _get_f64(cp, "bulkViscosity", 0.0))
     bulk_part = bulk > 0.0 ? ", bulk_viscosity = $(_fmt_num(bulk))" : ""
     return "ConservativePressure(; iterations = $(iters), free_surface_threshold = $(_fmt_num(fs)), max_correction_ratio = $(_fmt_num(beta)), apply_to_density = $(apply_rho)$(bulk_part))"
