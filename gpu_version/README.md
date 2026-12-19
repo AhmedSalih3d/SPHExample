@@ -224,6 +224,34 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   (`dx = 0.025`, `88,596` particles, `301 s`), `Cd_p` RMSE drops to **`0.3268`**,
   `Cd_v` RMSE = **`0.0632`** (tracking the official FD reference from `t = 1..8 s`),
   `Cd_tot` RMSE = **`0.3560`**, `in_body = 0`, `voids = 0`.
+- **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
+  Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
+  relaxation `ω_p ∈ [0, 1]`, default `0.0`; `pressure_projection_every >= 1`, default `1`;
+  `pressure_projection_iterations >= 0`, default `4`; `pressure_projection_coarse`,
+  default `true` for 1H cell-aggregate Galerkin MG `A_c = Pᵀ A P`;
+  `pressure_projection_screen > 0`, default `20.0` in units of `h` so `ℓ = screen * h`,
+  `τ = ℓ / c_0`, or `Inf` for unscreened pure Poisson). Solves
+  `(V_i / ℓ² + L) δp = -(m_0 / τ) tr(B_i⁻¹ ∇v_i)` (strictly SPD, no closed-tank nullspace,
+  eliminating the `1 / (k c_0 Δt)` low-wavenumber singularity and bounding
+  `|δp| <= 0.5 ρ_0 c_0 |u|` uniformly across all wavelengths), applies matched
+  1st-order homogeneous-Neumann velocity projection `Δv = -(ω_p τ / ρ) B_i⁻¹ ∇(δp)` and
+  volume-neutral density projection `Δρ = +ω_p (δp - ⟨δp⟩_V) / c_0²` (`∑ (m_0 / ρ_i²) Δρ_i = 0`
+  to `< 1e-11`), and executes cleanly inside CUDA graphs for both `RK4TimeStepping` and
+  `SymplecticTimeStepping`. On SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `8.0 s`,
+  `NoShifting`, `:zero_work`, `RK4`):
+  - `L/dp = 20` (`dx = 0.05`, `c_0 = 40`): cuts `Cd_p` RMSE **`-53.1%`** (`0.5962 -> 0.2794`),
+    steady fluctuation `std` **`-65.6%`** (`0.524 -> 0.180`), and tank-scale longitudinal
+    acoustic wave `pLR_std` **`4.1×`** (`338.8 -> 81.8 Pa`), `in_body = 0`.
+  - `L/dp = 20` (`dx = 0.05`, `c_0 = 160`): cuts `Cd_p` RMSE **`-63.7%`** (`1.9464 -> 0.7067`),
+    steady `std` **`-69.7%`** (`1.813 -> 0.549`), and `pLR_std` **`17.4×`** (`2154 -> 124.1 Pa`),
+    `in_body = 0`.
+  - `L/dp = 40` (`dx = 0.025`, `88,596` particles, `c_0 = 40`, `w = 0.25`, `screen = 40`,
+    `374 s`): cuts steady `[1.5, 7.5] s` `Cd_p` `std` **`2.7×`** (`0.25 -> 0.092`, steady
+    RMSE **`0.0988`**, **2.2× quieter** than Standard WCSPH's `0.203`), cuts `pLR_std`
+    **`4.3×`** (`265 -> 62.1 Pa`, matching incompressible ISPH's `59.8 Pa` within `2.3 Pa`),
+    cuts global pressure breathing `pG_std` **`33×`** (`712 -> 21.4 Pa`), and reduces full-range
+    `Cd_p` RMSE `0.3268 -> 0.2779` (`in_body = 0`, `voids = 0`). At `c_0 = 160`, `pLR_std`
+    drops `3×` to **`87.6 Pa`** (far-field `std = 4.2 Pa`) with `in_body = 0`, `voids = 0`.
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for

@@ -44,7 +44,8 @@ using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning,
     cleaning_fields, cleaning_configuration, reorder_cleaning!
 using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
-    launch_conservative_pressure_delta!, reorder_conservative_pressure!
+    launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
+    reorder_conservative_pressure!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
     validate_periodic_motion, validate_simple_mdbc_motion
@@ -2636,6 +2637,38 @@ boundaries. Without floating bodies, open boundaries, density observers or
 or commits it and selects the next timestep, in the same launch
 (`complete_final_step!`).
 """
+@inline function _cp_projection_active(@nospecialize(ctx))
+    cp = get(ctx, :conservative_pressure, nothing)
+    return cp !== nothing && cp.cfg.pressure_projection > zero(cp.cfg.pressure_projection)
+end
+
+function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rho)
+    cp = get(ctx, :conservative_pressure, nothing)
+    (cp === nothing || cp.cfg.pressure_projection <= zero(cp.cfg.pressure_projection)) && return nothing
+    (; gpu, cl, sup, SimKernel, SimConstants) = ctx
+    grid = cl.grid_dev
+    CellStart = cl.CellStart
+    WallCellStart = cl.WallCellStart
+    n_fluid = cl.n_fluid
+    cache_final = get(ctx, :cache_final_state, false)
+    fs_mask = (cp.cfg.free_surface_threshold > zero(cp.cfg.free_surface_threshold) && sup.FreeSurfaceMasks !== nothing) ?
+        sup.FreeSurfaceMasks[2] : nothing
+    floating = get(ctx, :floating, nothing)
+    launch_conservative_pressure_projection!(
+        cp, gpu.Position, gpu.Velocity, gpu.Density, gpu.Type,
+        CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
+        free_surface_mask = fs_mask,
+        InvDensity = cache_final ? sup.InvDensity : nothing,
+        Pressure = cache_final ? sup.Pressure : nothing,
+        vel_rho = vel_rho,
+        cell_overflow = get(ctx, :cell_overflow, nothing),
+        spherical_row_clip = get(ctx, :spherical_row_clip, Val(false)),
+        GroupMarker = gpu.GroupMarker,
+        floating = floating,
+        step = state)
+    return nothing
+end
+
 function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = true, finish_next::Bool = false)
     (; gpu, cl, sup, red, motion, state, SimKernel, SimConstants, FlagShift, UseMDBC, HourGlass) = ctx
     rk4 = ctx.rk4_state
@@ -2863,7 +2896,8 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     end
 
     density_observer = get(ctx, :density_observer, nothing)
-    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !timed
+    cp_proj = _cp_projection_active(ctx)
+    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_proj && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
@@ -2878,7 +2912,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             boundary_mode,
             ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals, boundary_slots = gpu.BoundarySlot,
             pos_cells = sup.PosCells, CellID = gpu.CellID, grid,
-            commit_step = red.nblocks == 1 && open_boundary === nothing,
+            commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_proj,
             next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
             next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
             diagnostics = get(ctx, :diagnostics, nothing), particle_ids = gpu.ID,
@@ -2886,6 +2920,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             vel_rho, cell_overflow, vel_rho_stage, shift_velocity = sup.ShiftVelocity,
             shift_velocity_in = sv_stage)
     end
+    cp_proj && enqueue_cp_projection!(ctx, state, vel_rho)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
     if floats
@@ -2900,7 +2935,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     launch_open_boundary_values!(open_boundary, gpu.Position, gpu.Velocity, gpu.Density,
         gpu.Type, gpu.GroupMarker, CellStart, grid, SimKernel, SimConstants, state)
 
-    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end
+    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector || cp_proj) && !fused_end
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
@@ -3105,7 +3140,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     # timestep when nothing else of the step follows it.
     open_boundary = get(ctx,:open_boundary,nothing)
     density_observer = get(ctx, :density_observer, nothing)
-    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !timed
+    cp_proj = _cp_projection_active(ctx)
+    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_proj && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
@@ -3120,7 +3156,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             sup.∇Cᵢ, sup.∇◌rᵢ, state, SimKernel, SimConstants, red, FlagShift;
             boundary_mode = get(ctx, :boundary_mode, SimpleMDBC()),
             ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals, boundary_slots = gpu.BoundarySlot,
-            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, commit_step = red.nblocks == 1 && open_boundary === nothing,
+            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_proj,
             inverse_density = sup.InvDensityₙ⁺,
             next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
             next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
@@ -3132,6 +3168,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             shift_velocity = sup.ShiftVelocity,
             shift_velocity_in = sup.ShiftVelocityₙ⁺)
     end
+    cp_proj && enqueue_cp_projection!(ctx, state, vel_rho)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
     # Rigid final placement reads neither time nor phase, so a one-block
@@ -3147,7 +3184,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     launch_open_boundary_events!(open_boundary,gpu,sup,cl,SimKernel,SimConstants,state)
     launch_open_boundary_values!(open_boundary,gpu.Position,gpu.Velocity,gpu.Density,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
-    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end
+    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector || cp_proj) && !fused_end
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,

@@ -18,7 +18,7 @@ let
     reynolds = parse(Int, get(ENV, "SPH_RE", "100"))           # Benchmark Reynolds number: 50, 100, or 150
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
-    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (PPE) vs WCSPH
+    use_isph = get(ENV, "SPH_ISPH", "false") == "true"         # Matrix-free GPU ISPH (PPE) vs WCSPH
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))
@@ -31,6 +31,14 @@ let
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
+    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "0.25"))
+    cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "1"))
+    cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
+    cp_ppe_coarse = get(ENV, "SPH_CP_PPE_COARSE", "1") in ("1", "true")
+    default_ppe_screen = round(2.83 / (2.0 * sqrt(2) * dx); digits = 1)
+    cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
+    c0_override = strip(get(ENV, "SPH_C0", ""))
+    c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 160.0) : parse(Float64, c0_override)
     use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
     bg_pressure = parse(Float64, get(ENV, "SPH_BG_PRESSURE", "0.0"))
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
@@ -48,7 +56,7 @@ let
         dx = dx,
         ρ₀ = 1000.0,
         g = 0.0,
-        c₀ = use_isph ? 10.0 : 40.0,
+        c₀ = c0_val,
         δᵩ = 0.1,
         CFL = 0.2,
         BackgroundPressure = bg_pressure,
@@ -131,7 +139,9 @@ let
 
     cp_tag = cp_density ? "_wcsph_cp_rho" : "_wcsph_cp"
     shift_tag = no_shifting ? "_noshift_$(cp_shift_mode)" : ""
-    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag : "_wcsph"))
+    ppe_tag = cp_ppe > 0.0 ? "_ppe" : ""
+    c0_tag = isempty(c0_override) ? "" : "_c$(round(Int, c0_val))"
+    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag * ppe_tag * c0_tag : "_wcsph" * c0_tag))
     save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
         isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
     end
@@ -196,6 +206,11 @@ let
                 shifting_damping = cp_shift_damping,
                 regularization = cp_reg,
                 regularization_radius = cp_reg_radius,
+                pressure_projection = cp_ppe,
+                pressure_projection_every = cp_ppe_every,
+                pressure_projection_iterations = cp_ppe_iters,
+                pressure_projection_coarse = cp_ppe_coarse,
+                pressure_projection_screen = cp_ppe_screen,
             ) : nothing,
             SimLiveViewer = SimLiveViewer,
         )

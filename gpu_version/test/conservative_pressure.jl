@@ -674,6 +674,76 @@ end
                     @test norm(sum(ms_s[k] * cross(x_sh[k], a_sh[k]) for k in 1:n_u)) < 1e-10
                 end
             end
+
+            # 10) ISPH-style weakly-compressible Helmholtz/Poisson pressure projection (K=1 + 1H coarse MG):
+            #     Verify both Helmholtz screening (default screen=20h) and pure Poisson (screen=Inf),
+            #     coarse=true/false convergence, strict standing-wave KE damping, and exact global volume conservation.
+            @test_throws ArgumentError ConservativePressure(pressure_projection = -0.1)
+            @test_throws ArgumentError ConservativePressure(pressure_projection = 1.5)
+            @test_throws ArgumentError ConservativePressure(pressure_projection_screen = 0.0)
+            x_ph = Array(gpu_d.Position); t_ph = Array(gpu_d.Type)
+            fl_p = findall(==(Fluid), t_ph)
+            kw_p = 2pi / (2 * half * dx_r)
+            vel_p0 = [t_ph[k] == Fluid ? SVector{D, Float64}(ntuple(d -> d == 1 ? 0.05 * sin(kw_p * x_ph[k][1]) : 0.0, D)) : zero(SVector{D, Float64}) for k in 1:n_u]
+            rho_p0 = Array(gpu_d.Density)
+            ke0 = sum(sum(abs2, vel_p0[k]) for k in fl_p)
+            max_drho_helm = 0.0
+            max_drho_pois = 0.0
+            for (use_c, scr) in ((true, 20.0), (false, 20.0), (true, Inf))
+                cfg_ppe = ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
+                                               pressure_projection = 0.5, pressure_projection_iterations = 8,
+                                               pressure_projection_coarse = use_c,
+                                               pressure_projection_screen = scr)
+                st_ppe = ConservativePressureState(cfg_ppe, Val(D), Float64, n_u)
+                vel_dev = CuArray(copy(vel_p0)); rho_dev = CuArray(copy(rho_p0))
+                SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_projection!(
+                    st_ppe, gpu_d.Position, vel_dev, rho_dev, gpu_d.Type,
+                    cl_d.CellStart, nothing, cl_d.grid_dev, kern_u, consts_u, n_u;
+                    dt = 1e-3)
+                CUDA.synchronize()
+                vel_p1 = Array(vel_dev); rho_p1 = Array(rho_dev)
+                dv_p = vel_p1 .- vel_p0; drho_p = rho_p1 .- rho_p0
+                @test maximum(norm, dv_p[fl_p]) > 0.0
+                @test maximum(abs, drho_p[fl_p]) > 0.0
+                @test sum(sum(abs2, vel_p1[k]) for k in fl_p) < ke0
+                # Exact discrete global fluid volume conservation: ∑ (m0 / ρ_0^2) δρ_i == 0!
+                @test abs(sum((consts_u.m₀ / rho_p0[k]^2) * drho_p[k] for k in fl_p)) < 1e-11
+                if use_c && isfinite(scr)
+                    max_drho_helm = maximum(abs, drho_p[fl_p])
+                elseif use_c && !isfinite(scr)
+                    max_drho_pois = maximum(abs, drho_p[fl_p])
+                end
+            end
+            # Helmholtz screening strictly bounds low-wavenumber δp/δρ amplification vs unscreened Poisson!
+            @test max_drho_helm < max_drho_pois
+        end
+
+        # 11) CUDA-graph RunSimulation integration for WCSPH-ISPH pressure_projection on Symplectic AND RK4!
+        for ts_mode in (SymplecticTimeStepping(), RK4TimeStepping())
+            mktempdir() do out_dir
+                meta_p = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "CP_PPE_GRAPH", SaveLocation = out_dir, SimulationTime = 0.01, OutputTimes = [0.01],
+                    VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                    GPUCacheInteractionFields = true)
+                meta_p.TimeSteppingMode = ts_mode
+                logger_p = SimulationLogger(out_dir)
+                particles_p = AllocateDataStructures(geom, meta_p)
+                res_p = try
+                    RunSimulation(SimGeometry = geom, SimMetaData = meta_p, SimConstants = consts, SimKernel = kern,
+                        SimLogger = logger_p, SimParticles = particles_p,
+                        SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 1),
+                        SimDensityDiffusion = FourtakasDensityDiffusion(; full = true),
+                        SimTimeStepping = ts_mode,
+                        SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
+                            pressure_projection = 0.25, pressure_projection_every = 2,
+                            pressure_projection_iterations = 4, pressure_projection_coarse = true))
+                finally
+                    isopen(logger_p.LoggerIo) && close(logger_p.LoggerIo)
+                end
+                @test res_p.configuration.execution.path == :cuda_graph
+                @test all(isfinite, particles_p.Density)
+                @test all(p -> all(isfinite, p), particles_p.Position)
+            end
         end
     end
 end
