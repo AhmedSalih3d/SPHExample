@@ -505,11 +505,13 @@ end
         sup6 = cell_list.GPUSupportArrays{2, Float64}(gpu6, meta6; kernel = kern6)
         cell_list.rebuild_cell_list!(gpu6, cl6, kern6.H⁻¹; boundary_mode = SalihBC(), support = sup6, kernel = kern6)
         step6 = SPHExampleGPU.GPUStepState.StepState{Float64}()
-        step6.f[SPHExampleGPU.GPUStepState.F_DT] = 1.0e-3
-        step6.f[SPHExampleGPU.GPUStepState.F_TIME] = 1.0e-3
+        CUDA.@allowscalar begin
+            step6.f[SPHExampleGPU.GPUStepState.F_DT] = 1.0e-3
+            step6.f[SPHExampleGPU.GPUStepState.F_TIME] = 1.0e-3
+        end
         # Tangential acceleration along +y: a_b = (0, 20.0), wall particles at j = 1..2 have n_hat ≈ (1, 0)
         mot_tang = (; active = true, has = CuArray([true, false]), velocity = CuArray([0.02, 0.0]),
-            start = CuArray([0.0, 0.0]), duration = CuArray([1.0, 0.0]),
+            start = CuArray([0.5e-3, 0.0]), duration = CuArray([1.0, 0.0]),
             direction = CuArray([SVector(0.0, 1.0), SVector(0.0, 0.0)]), move_particles = CuArray([true, false]))
         copyto!(gpu6.Velocity, [t == Moving ? SVector(0.0, 0.02) : SVector(0.0, 0.0) for t in Array(gpu6.Type)])
         SPHExampleGPU.GPUKernels.launch_salih_bc!(
@@ -525,7 +527,7 @@ end
         @test maximum(abs(prs6[gidx6[s]]) for s in flat_slots) < 1e-10
         # Normal acceleration along +x: a_b = (20.0, 0.0) pushing into fluid must produce positive inertial pressure
         mot_norm = (; active = true, has = CuArray([true, false]), velocity = CuArray([0.02, 0.0]),
-            start = CuArray([0.0, 0.0]), duration = CuArray([1.0, 0.0]),
+            start = CuArray([0.5e-3, 0.0]), duration = CuArray([1.0, 0.0]),
             direction = CuArray([SVector(1.0, 0.0), SVector(0.0, 0.0)]), move_particles = CuArray([true, false]))
         copyto!(gpu6.Velocity, [t == Moving ? SVector(0.02, 0.0) : SVector(0.0, 0.0) for t in Array(gpu6.Type)])
         SPHExampleGPU.GPUKernels.launch_salih_bc!(
