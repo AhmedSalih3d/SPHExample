@@ -199,14 +199,14 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         (; ρ₀, c₀, g, dx) = SimConstants
         gravity = ConstructGravitySVector(wall_velocity, -g)
         acceleration = if ptype == Moving
-            wall_acceleration(motion, groups, i, step, wall_velocity) +
+            SVector{D, T}(wall_acceleration(motion, groups, i, step, wall_velocity)) +
                 prescribed_wall_acceleration(prescribed_motion, groups === nothing ? Int32(0) : Int32(groups[i]), coefficient_slot, xi, zero(wall_velocity))
         elseif ptype == Floating
-            floating_wall_acceleration(floating_state, xi, i, step)
+            SVector{D, T}(floating_wall_acceleration(floating_state, xi, i, step))
         else
             zero(wall_velocity)
         end
-        g_minus_a = gravity - acceleration
+        g_minus_a = SVector{D, T}(gravity - acceleration)
 
         wsum, pnum, vnum, rnum, dmin = _salih_neighborhood(
             xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,

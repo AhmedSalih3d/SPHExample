@@ -5122,7 +5122,7 @@ function refresh_floating_ghosts_kernel!(ghosts,normals,owners,types,position,po
 end
 
 function launch_refresh_floating_ghosts!(gpu,pose,step)
-    isempty(gpu.GhostIndex) && return nothing
+    (isempty(gpu.GhostIndex) || isempty(gpu.GhostPoints) || isempty(gpu.GhostNormals)) && return nothing
     @cuda threads=128 blocks=cld(length(gpu.GhostIndex),128) refresh_floating_ghosts_kernel!(
         gpu.GhostPoints,gpu.GhostNormals,gpu.GhostIndex,gpu.Type,gpu.Position,pose,step,Val(gpu.BoundarySlot !== nothing))
     return nothing

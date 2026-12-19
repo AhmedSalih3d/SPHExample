@@ -421,4 +421,62 @@ end
             @test all(p -> all(isfinite, p), particles.Position)
         end
     end
+
+    # 4) Regression: GPUDoublePosition = true (Float64 positions, Float32 physics) + MotionDetails
+    mktempdir() do out_dir
+        lid_pts = [SVector((i + 0.5) * dx, (8 + j + 0.5) * dx) for j in 0:2, i in -3:12]
+        lid_motion = MotionDetails{2, Float32}(Velocity = 1.0f0, StartTime = 0.0f0, Duration = 1.0f0,
+            Direction = SVector(1.0f0, 0.0f0), MoveParticles = false)
+        geom_dp = [
+            SPHGeometry{2, Float32}(wall_pts; Density = rho0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(vec(lid_pts); Density = rho0, GroupMarker = 2, Type = Moving, Motion = lid_motion),
+            SPHGeometry{2, Float32}(fluid_pts; Density = rho0, GroupMarker = 3, Type = Fluid),
+        ]
+        meta_dp = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_DoublePos", SaveLocation = out_dir,
+            SimulationTime = 0.005, OutputTimes = [0.005],
+            GPUDoublePosition = true,
+            VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+        logger = SimulationLogger(out_dir)
+        parts_dp = AllocateDataStructures(geom_dp, meta_dp)
+        try
+            RunSimulation(SimGeometry = geom_dp, SimMetaData = meta_dp, SimConstants = consts, SimKernel = kern,
+                SimLogger = logger, SimParticles = parts_dp,
+                SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = LinearDensityDiffusion(),
+                SimTimeStepping = SymplecticTimeStepping())
+        finally
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        end
+        @test all(isfinite, parts_dp.Density)
+        @test all(p -> all(isfinite, p), parts_dp.Position)
+    end
+
+    # 5) Regression: Floating body under SalihBC with empty GhostPoints/GhostNormals
+    mktempdir() do out_dir
+        fl_body = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 5:7, i in 4:5]
+        fluid_nf = [p for p in fluid_pts if !(4 * dx <= p[1] <= 6 * dx && 5 * dx <= p[2] <= 8 * dx)]
+        floating = FloatingDetails{Float32}(RelativeWeight = 0.6f0, Center = (5.0f0 * dx, 6.5f0 * dx))
+        geom_fl = [
+            SPHGeometry{2, Float32}(wall_pts; Density = rho0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(fluid_nf; Density = rho0, GroupMarker = 2, Type = Fluid),
+            SPHGeometry{2, Float32}(vec(fl_body); Density = rho0, GroupMarker = 3, Type = Floating, Floating = floating),
+        ]
+        meta_fl = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_Floating", SaveLocation = out_dir,
+            SimulationTime = 0.005, OutputTimes = [0.005],
+            VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+        logger = SimulationLogger(out_dir)
+        parts_fl = AllocateDataStructures(geom_fl, meta_fl)
+        @test !hasproperty(parts_fl, :GhostPoints)
+        try
+            RunSimulation(SimGeometry = geom_fl, SimMetaData = meta_fl, SimConstants = consts, SimKernel = kern,
+                SimLogger = logger, SimParticles = parts_fl,
+                SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = LinearDensityDiffusion(),
+                SimTimeStepping = SymplecticTimeStepping())
+        finally
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        end
+        @test all(isfinite, parts_fl.Density)
+        @test all(p -> all(isfinite, p), parts_fl.Position)
+    end
 end
