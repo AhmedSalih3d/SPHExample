@@ -932,6 +932,43 @@ end
             @test all(isfinite, particles_vf.Density)
             @test all(p -> all(isfinite, p), particles_vf.Position)
         end
+
+        # 14) Dimensionless shifting_pressure_coeff: exact equivalence with shifting_pressure = C_s * ρ₀ * c₀²
+        @test_throws ArgumentError ConservativePressure(shifting_pressure_coeff = -0.001)
+        begin
+            dx_s = 0.1; h_s = 1.5 * dx_s
+            kern_s = SPHKernelInstance{2, Float64}(WendlandC2(); h = h_s)
+            pts_s = [SVector(i * dx_s + (i == 0 && j == 0 ? 0.15 * dx_s : 0.0), j * dx_s) for j in -3:3, i in -3:3]
+            n_s = length(pts_s)
+            Cs = 0.001875
+            for (rho_s, c0_s) in ((1000.0, 40.0), (1.2, 10.0))
+                consts_s = SimulationConstants{Float64}(2; dx = dx_s, ρ₀ = rho_s, g = 0.0, c₀ = c0_s, δᵩ = 0.0)
+                g_s = [SPHGeometry{2, Float64}(vec(pts_s); Density = rho_s, GroupMarker = 1, Type = Fluid)]
+                m_s = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "CP_SHIFT_COEFF", SaveLocation = mktempdir(), SimulationTime = 0.01, OutputTimes = [0.01],
+                    VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+                pa_s = AllocateDataStructures(g_s, m_s)
+                gpu_s = SPHExampleGPU.SPHCellList.upload_particles(pa_s, m_s)
+                cl_s = SPHExampleGPU.SPHCellList.CellListWorkspace{2, Float64}(n_s)
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_s, cl_s, kern_s.H⁻¹)
+                st_dim = ConservativePressureState(ConservativePressure(iterations = 4, tolerance = 0.0,
+                    shifting_pressure = Cs * rho_s * c0_s^2, shifting_mode = :isotropic), Val(2), Float64, n_s)
+                st_nd = ConservativePressureState(ConservativePressure(iterations = 4, tolerance = 0.0,
+                    shifting_pressure_coeff = Cs, shifting_mode = :isotropic), Val(2), Float64, n_s)
+                acc_dim = CUDA.zeros(SVector{2, Float64}, n_s)
+                acc_nd = CUDA.zeros(SVector{2, Float64}, n_s)
+                SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                    st_dim, acc_dim, gpu_s.Position, gpu_s.Density, gpu_s.Type,
+                    cl_s.CellStart, nothing, cl_s.grid_dev, kern_s, consts_s, n_s)
+                SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                    st_nd, acc_nd, gpu_s.Position, gpu_s.Density, gpu_s.Type,
+                    cl_s.CellStart, nothing, cl_s.grid_dev, kern_s, consts_s, n_s)
+                CUDA.synchronize()
+                a1 = Array(acc_dim); a2 = Array(acc_nd)
+                @test maximum(norm, a1) > 0.0
+                @test maximum(norm, a1 .- a2) < 1e-12 * maximum(norm, a1)
+            end
+        end
     end
 end
 

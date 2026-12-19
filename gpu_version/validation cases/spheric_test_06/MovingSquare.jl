@@ -26,7 +26,13 @@ let
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "3"))
     cp_density = get(ENV, "SPH_CP_DENSITY", "1") in ("1", "true")
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
-    cp_shift_pressure = parse(Float64, get(ENV, "SPH_CP_SHIFT_PRESSURE", no_shifting ? "3000.0" : "0.0"))
+    tank_size = SVector(10.0, 5.0)
+    body_center = SVector(1.5, 2.5)
+    body_size = SVector(1.0, 1.0)
+
+    cp_shift_pressure_raw = strip(get(ENV, "SPH_CP_SHIFT_PRESSURE", ""))
+    cp_shift_pressure = isempty(cp_shift_pressure_raw) ? 0.0 : parse(Float64, cp_shift_pressure_raw)
+    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", (no_shifting && isempty(cp_shift_pressure_raw)) ? "0.001875" : "0.0"))
     cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "zero_work")))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
@@ -36,7 +42,7 @@ let
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_ppe_coarse = get(ENV, "SPH_CP_PPE_COARSE", "1") in ("1", "true")
-    default_ppe_screen = round(2.83 / (2.0 * sqrt(2) * dx); digits = 1)
+    default_ppe_screen = round((tank_size[1] / π) / (2.0 * sqrt(2) * dx); digits = 1)
     cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
     c0_override = strip(get(ENV, "SPH_C0", ""))
     c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 40.0) : parse(Float64, c0_override)
@@ -64,14 +70,10 @@ let
     end
     salih_consistent_operators = boundary_mode === SalihBC &&
         get(ENV, "SPH_CP_SALIH_CONSISTENCY", "1") in ("1", "true")
-    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators && dx <= 0.025 ? "0.5" : "0.25"))
+    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators ? "0.5" : "0.25"))
     cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", salih_consistent_operators ? "0.10" : "0.0"))
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
-
-    tank_size = SVector(10.0, 5.0)
-    body_center = SVector(1.5, 2.5)
-    body_size = SVector(1.0, 1.0)
 
     SimConstants = SimulationConstants{FloatType}(Dimensions;
         dx = dx,
@@ -225,6 +227,7 @@ let
                 apply_to_density = cp_density,
                 bulk_viscosity = cp_bulk,
                 shifting_pressure = cp_shift_pressure,
+                shifting_pressure_coeff = cp_shift_coeff,
                 shifting_mode = cp_shift_mode,
                 shifting_damping = cp_shift_damping,
                 regularization = cp_reg,

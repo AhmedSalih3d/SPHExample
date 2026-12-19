@@ -113,6 +113,10 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   kernel-range particle regularization `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij`
   inside the momentum equation (usable with `NoShifting` while preserving exact
   linear and angular momentum and zero force on uniform lattices).
+- `shifting_pressure_coeff`: Dimensionless momentum-equation shifting pressure
+  coefficient `C_s >= 0` (default `0.0`), setting `p_s = C_s * ρ_0 * c_0²`
+  (additive with `shifting_pressure` if both are nonzero) for scale-invariant
+  particle regularization across arbitrary fluids, densities, and sound speeds.
 - `shifting_mode`: Projection mode for `shifting_pressure > 0`:
   `:wall_tangential` (default: projects `F^shift` tangentially to solid walls via
   `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
@@ -199,6 +203,7 @@ struct ConservativePressure{T <: AbstractFloat}
     conservative_viscosity::T
     salih_consistent_operators::Bool
     velocity_filter::T
+    shifting_pressure_coeff::T
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
@@ -224,7 +229,8 @@ struct ConservativePressure{T <: AbstractFloat}
                                      pressure_projection_screen::Real = T(20.0),
                                      conservative_viscosity::Real = zero(T),
                                      salih_consistent_operators::Bool = false,
-                                     velocity_filter::Real = zero(T)) where {T <: AbstractFloat}
+                                     velocity_filter::Real = zero(T),
+                                     shifting_pressure_coeff::Real = zero(T)) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -247,6 +253,7 @@ struct ConservativePressure{T <: AbstractFloat}
         pressure_projection_screen > 0 || throw(ArgumentError("ConservativePressure pressure_projection_screen must be positive"))
         0 <= conservative_viscosity <= 1 || throw(ArgumentError("ConservativePressure conservative_viscosity must lie in [0, 1]"))
         velocity_filter >= 0 || throw(ArgumentError("ConservativePressure velocity_filter must be nonnegative"))
+        shifting_pressure_coeff >= 0 || throw(ArgumentError("ConservativePressure shifting_pressure_coeff must be nonnegative"))
         new{T}(Int(iterations), T(omega), T(free_surface_threshold), T(max_correction_ratio),
                apply_to_density, T(bulk_viscosity), T(tolerance),
                Int(predictor_iterations), Int(solve_every), Int(mu_iterations),
@@ -255,7 +262,7 @@ struct ConservativePressure{T <: AbstractFloat}
                T(shifting_damping), T(pressure_projection), Int(pressure_projection_every),
                Int(pressure_projection_iterations), pressure_projection_coarse,
                T(pressure_projection_screen), T(conservative_viscosity), salih_consistent_operators,
-               T(velocity_filter))
+               T(velocity_filter), T(shifting_pressure_coeff))
     end
 end
 
@@ -284,7 +291,8 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        pressure_projection_screen::Real = 20.0,
                        conservative_viscosity::Real = 0.0,
                        salih_consistent_operators::Bool = false,
-                       velocity_filter::Real = 0.0) =
+                       velocity_filter::Real = 0.0,
+                       shifting_pressure_coeff::Real = 0.0) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
                                   max_correction_ratio, apply_to_density, bulk_viscosity,
                                   tolerance, predictor_iterations, solve_every, mu_iterations,
@@ -293,7 +301,7 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                                   shifting_damping, pressure_projection, pressure_projection_every,
                                   pressure_projection_iterations, pressure_projection_coarse,
                                   pressure_projection_screen, conservative_viscosity, salih_consistent_operators,
-                                  velocity_filter)
+                                  velocity_filter, shifting_pressure_coeff)
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -529,7 +537,7 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.pressure_projection_every, cfg.pressure_projection_iterations,
                                     cfg.pressure_projection_coarse, cfg.pressure_projection_screen,
                                     cfg.conservative_viscosity, cfg.salih_consistent_operators,
-                                    cfg.velocity_filter)
+                                    cfg.velocity_filter, cfg.shifting_pressure_coeff)
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
@@ -3036,7 +3044,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     nu0_t = T(nu0)
     use_visc = cfg.conservative_viscosity > zero(T) && nu0_t > zero(T) && Velocity !== nothing && !isempty(ws.tau)
     use_vfilt = cfg.velocity_filter > zero(T) && Velocity !== nothing && !isempty(ws.vel_grad)
-    cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && cfg.shifting_pressure <= zero(T) && !use_visc && !use_vfilt && return nothing
+    cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && cfg.shifting_pressure <= zero(T) && cfg.shifting_pressure_coeff <= zero(T) && !use_visc && !use_vfilt && return nothing
     partitioned = WallCellStart !== nothing && n_fluid !== nothing
     n_active = Int32(partitioned ? n_fluid : length(Position))
     n_active <= Int32(0) && return nothing
@@ -3061,7 +3069,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     end
 
     ew_val = _cp_ew_val(cfg.edge_weight)
-    p_shift = cfg.shifting_pressure
+    p_shift = cfg.shifting_pressure + cfg.shifting_pressure_coeff * ρ₀ * (c₀ * c₀)
     shift_val = _cp_shift_val(p_shift, cfg.shifting_mode)
     use_pot = p_shift > zero(T) && cfg.shifting_mode === :kernel_potential
     p_shift_lim = (p_shift > zero(T) && !use_pot) ? p_shift : zero(T)
