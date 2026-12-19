@@ -2682,6 +2682,7 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
         cp, gpu.Position, gpu.Velocity, gpu.Density, gpu.Type,
         CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
         free_surface_mask = fs_mask,
+        boundary_data = sup.boundary_data,
         InvDensity = cache_final ? sup.InvDensity : nothing,
         Pressure = cache_final ? sup.Pressure : nothing,
         vel_rho = vel_rho,

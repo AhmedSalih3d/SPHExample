@@ -2,7 +2,7 @@ using SPHExampleGPU: SVector
 using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
 function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, use_isph, boundary_mode;
-        square_offsets = nothing, conservative_viscosity = 0.0)
+        square_offsets = nothing, conservative_viscosity = 0.0, salih_consistent_operators = false)
     salih = !use_isph && boundary_mode === SPHExampleGPU.SalihBC
     mirror = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
     return h5open(path, "r") do file
@@ -20,7 +20,7 @@ function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, u
             square_drag_frame(times[frame], points[:, cols], velocity[:, cols], density[cols],
                 isnothing(pressure) ? nothing : pressure[cols], types[cols], markers[cols],
                 c64, k64, viscosity, marker, body_size, dx, use_isph, mirror;
-                square_offsets, salih_bc = salih, conservative_viscosity)
+                square_offsets, salih_bc = salih, conservative_viscosity, salih_consistent_operators)
         end
     end
 end
@@ -43,7 +43,8 @@ end
 
 function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent;
-        square_offsets = nothing, salih_bc = false, conservative_viscosity = 0.0)
+        square_offsets = nothing, salih_bc = false, conservative_viscosity = 0.0, salih_consistent_operators = false)
+    consistent_stress = salih_bc && salih_consistent_operators
     point(a, i) = SVector{2, Float64}(a[1, i], a[2, i])
     cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
     body = findall(i -> markers[i] == marker && types[i] == Int(Moving), eachindex(types))
@@ -89,8 +90,9 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
     tau_all = nothing
     if alpha_v > 0.0
         nu0 = hasproperty(viscosity, :ν₀) ? Float64(viscosity.ν₀) : 0.0
-        # Precompute SalihBC / mirrored wall viscous velocities for body particles so tau matches GPU J_visc!
+        # Reconstruct SalihBC wall velocities and normals for the stress assembly.
         wall_vvisc = Dict{Int, SVector{2, Float64}}()
+        wall_normals = consistent_stress ? Dict{Int, SVector{2, Float64}}() : nothing
         for bi in body
             xi_b = point(pos, bi); vi_b = point(vel, bi)
             vv_b = vi_b
@@ -109,6 +111,9 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                     vf_b = vn_b / ws_b; rb_b = rn_b / ws_b; rbn_b = sqrt(sum(abs2, rb_b))
                     if rbn_b > 1e-12
                         nh_b = rb_b / rbn_b
+                        if consistent_stress
+                            wall_normals[bi] = nh_b
+                        end
                         dw_b = max(0.5 * dx, dm_b - 0.5 * dx); yf_b = max(0.5 * dx, rbn_b - dw_b)
                         dv_b = vf_b - vi_b; dvt_b = dv_b - (dv_b[1]*nh_b[1] + dv_b[2]*nh_b[2]) * nh_b
                         vv_b = vi_b - min(1.0, dw_b / yf_b) * dvt_b
@@ -135,6 +140,11 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                         g = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, xjq)
                         vq = types[q_idx] == Int(Fluid) ? point(vel, q_idx) : get(wall_vvisc, q_idx, point(vel, q_idx))
                         dv = vq - vj
+                        if consistent_stress && ((types[j] == Int(Fluid)) != (types[q_idx] == Int(Fluid)))
+                            wall = types[j] == Int(Fluid) ? q_idx : j
+                            n = get(wall_normals, wall, zero(dv))
+                            dv -= sum(dv .* n) * n
+                        end
                         B11 -= Vq * xjq[1] * g[1]; B12 -= Vq * xjq[1] * g[2]
                         B21 -= Vq * xjq[2] * g[1]; B22 -= Vq * xjq[2] * g[2]
                         J11 += Vq * dv[1] * g[1]; J12 += Vq * dv[1] * g[2]
@@ -151,7 +161,13 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                     g21 = J21 * i11 + J22 * i21
                     g22 = J21 * i12 + J22 * i22
                     mu_j = Float64(rho[j]) * nu0
-                    s11 = 2.0 * mu_j * g11; s12 = mu_j * (g12 + g21); s22 = 2.0 * mu_j * g22
+                    s11 = 2.0 * mu_j * g11
+                    s12 = mu_j * (g12 + g21)
+                    s22 = 2.0 * mu_j * g22
+                    if consistent_stress
+                        s11 = mu_j * (g11 - g22)
+                        s22 = -s11
+                    end
                     # tau_tilde = S * Binv^T  (rows: [t11 t12; t21 t22])
                     t11 = s11 * i11 + s12 * i12
                     t12 = s11 * i21 + s12 * i22
@@ -261,6 +277,9 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                     ViVj = (c64.m₀ / Float64(rho[i])) * (c64.m₀ / Float64(rho[j]))
                     f_stress = ViVj * SVector((ti[1] + tj[1]) * grad[1] + (ti[2] + tj[2]) * grad[2],
                                               (ti[3] + tj[3]) * grad[1] + (ti[4] + tj[4]) * grad[2])
+                    if consistent_stress
+                        f_stress -= sum(f_stress .* n_hat_salih) * n_hat_salih
+                    end
                     vf += (1.0 - alpha_v) * (c64.m₀ * visc) + alpha_v * f_stress
                 else
                     vf += c64.m₀ * visc

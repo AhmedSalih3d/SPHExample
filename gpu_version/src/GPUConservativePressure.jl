@@ -126,12 +126,15 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   `F_i^damp = 2 ζ √(2 p_s / (ρ_0 h²)) m_0 (v̄_i - v_i)` into the strictly-central
   Graph-Laplacian to damp elastic shifting oscillations without adding shear viscosity.
 - `pressure_projection`: Optional ISPH-style weakly-compressible pressure projection
-  relaxation `ω_p ∈ [0, 1]` (default `0.0`, disabled). When `> 0`, runs a post-step
-  matrix-free scalar Morris–Cummins PPE (`L δp = -(m_0 / Δt) tr(B_i^{-1} ∇v_i)`,
-  homogeneous Neumann at solid walls, Dirichlet `0` on free surfaces) and updates
-  both velocity (strictly-central `Δv_ij`, conserving exact linear & angular momentum)
-  and density (`δρ_i = ω_p (δp_i - δp̄) / c_0²`, conserving exact global fluid volume),
-  damping trapped acoustic waves uniformly across all wavelengths at rate `√(1 - ω_p)`.
+  damping gain `ω_p >= 0` (default `0.0`, disabled). When `> 0`, runs a post-step
+  matrix-free scalar Morris–Cummins PPE with homogeneous Neumann conditions at solid
+  walls and Dirichlet `0` on free surfaces. It updates velocity using the renormalized
+  pressure-difference gradient and density using the volume-neutral (to first order)
+  pressure correction. For finite Helmholtz screening, the density gain is
+  `min(1, ω_p M Δt / τ)`. With `salih_consistent_operators = true`, SalihBC uses a velocity gain
+  `min(1, 2ω_p √(1 + ω_p/2) M Δt / τ)`, which gives damping ratio `ω_p/2`
+  for the screening-scale mode `kℓ = 1` in the unclipped linearized acoustic equations.
+  The original formulation uses the density gain for both corrections.
 - `pressure_projection_every`: Run the post-step PPE every `M >= 1` solver steps
   (default `1`, CUDA-graph-safe via device `step.i[I_ITER] % M == 0`).
 - `pressure_projection_iterations`: Number of fine scalar Jacobi-PCG sweeps per
@@ -146,11 +149,16 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   acoustic waves.
 - `conservative_viscosity`: Optional blend fraction `α_v ∈ [0, 1]` (default `0.0`)
   replacing `α_v` of the 0th-order Morris laminar viscosity with the 1st-order
-  `B_i⁻¹`-renormalized symmetric viscous stress tensor `τ_i = μ_i (G_i + G_iᵀ)`
+  adjoint viscous stress tensor `τ̃_i = μ_i (G_i + G_iᵀ) B_i⁻ᵀ`
   exchanged via exact momentum-conserving pairwise forces
-  `F_ij = V_i V_j (τ_i + τ_j) · ∇W_ij` (with `(1 - α_v)` Morris stabilization and
-  Neumann wall stress continuity `τ_w = τ_i`). Piggybacks on `_cp_rhs_mask_kernel!`
-  and `_cp_solver_apply_delta_kernel!` with zero extra kernel launches.
+  `F_ij = V_i V_j (τ̃_i + τ̃_j) · ∇W_ij` with `(1 - α_v)` Morris stabilization.
+  With `salih_consistent_operators = true`, SalihBC uses the deviatoric symmetric
+  strain and the same tangential projection for fluid-wall velocity differences and
+  their pairwise stress traction.
+- `salih_consistent_operators`: Optional SalihBC formulation (default `false`) using
+  individual wall normals for the pressure constraint, Neumann-consistent bulk and
+  Helmholtz pressure moments, deviatoric tangential viscous stress, and the normalized
+  Helmholtz velocity gain. It reuses the existing SalihBC wall-normal buffer.
 """
 const _CP_EDGE_WEIGHTS = (:kernel, :flat1, :flat2, :linear1, :linear2, :linear25)
 const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential)
@@ -181,6 +189,7 @@ struct ConservativePressure{T <: AbstractFloat}
     pressure_projection_coarse::Bool
     pressure_projection_screen::T
     conservative_viscosity::T
+    salih_consistent_operators::Bool
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
@@ -204,7 +213,8 @@ struct ConservativePressure{T <: AbstractFloat}
                                      pressure_projection_iterations::Integer = 4,
                                      pressure_projection_coarse::Bool = true,
                                      pressure_projection_screen::Real = T(20.0),
-                                     conservative_viscosity::Real = zero(T)) where {T <: AbstractFloat}
+                                     conservative_viscosity::Real = zero(T),
+                                     salih_consistent_operators::Bool = false) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -233,7 +243,7 @@ struct ConservativePressure{T <: AbstractFloat}
                T(regularization_damping), edge_weight, T(shifting_pressure), shifting_mode,
                T(shifting_damping), T(pressure_projection), Int(pressure_projection_every),
                Int(pressure_projection_iterations), pressure_projection_coarse,
-               T(pressure_projection_screen), T(conservative_viscosity))
+               T(pressure_projection_screen), T(conservative_viscosity), salih_consistent_operators)
     end
 end
 
@@ -260,7 +270,8 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        pressure_projection_iterations::Integer = 4,
                        pressure_projection_coarse::Bool = true,
                        pressure_projection_screen::Real = 20.0,
-                       conservative_viscosity::Real = 0.0) =
+                       conservative_viscosity::Real = 0.0,
+                       salih_consistent_operators::Bool = false) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
                                   max_correction_ratio, apply_to_density, bulk_viscosity,
                                   tolerance, predictor_iterations, solve_every, mu_iterations,
@@ -268,7 +279,7 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                                   regularization_damping, edge_weight, shifting_pressure, shifting_mode,
                                   shifting_damping, pressure_projection, pressure_projection_every,
                                   pressure_projection_iterations, pressure_projection_coarse,
-                                  pressure_projection_screen, conservative_viscosity)
+                                  pressure_projection_screen, conservative_viscosity, salih_consistent_operators)
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -498,7 +509,7 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.shifting_damping, cfg.pressure_projection,
                                     cfg.pressure_projection_every, cfg.pressure_projection_iterations,
                                     cfg.pressure_projection_coarse, cfg.pressure_projection_screen,
-                                    cfg.conservative_viscosity)
+                                    cfg.conservative_viscosity, cfg.salih_consistent_operators)
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
@@ -901,18 +912,26 @@ function reorder_conservative_pressure!(st::ConservativePressureState, perm, gri
     return nothing
 end
 
-@inline _cp_contact_offsets(::Nothing) = nothing
-@inline _cp_contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
+@inline _cp_wall_directions(data, ::Val{true}) = data.wall_normals
+@inline _cp_wall_directions(data, ::Val{false}) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
 @inline _cp_boundary_slots(::Nothing) = nothing
 @inline _cp_boundary_slots(data) = hasproperty(data, :slots) ? data.slots : nothing
 
-# Exact variational adjoint 1st-order viscous stress tensor:
-#   G_k = J_k * B_k^{-1},  tau_k = mu_k * (G_k + G_k^T) * B_k^{-T}
-# Guarantees exact pairwise linear momentum conservation (F_ij = -F_ji),
-# zero force on rigid-body rotation, and discrete negative-semidefinite energy dissipation (dE/dt <= 0).
-@inline function _cp_var_tau(Jv::SMatrix{D, D, T, L}, Binv::SMatrix{D, D, T, L}, mu_s::T) where {D, T, L}
+# Variational 1st-order viscous stress tensor, with an optional deviatoric
+# strain for SalihBC. Both forms use the adjoint of the corrected gradient.
+@inline function _cp_var_tau(Jv::SMatrix{D, D, T, L}, Binv::SMatrix{D, D, T, L}, mu_s::T,
+                             ::Val{Deviatoric} = Val(false)) where {D, T, L, Deviatoric}
     G = Jv * Binv
-    return (mu_s * (G + G')) * Binv'
+    strain = G + G'
+    if Deviatoric
+        # SalihBC separates shear stresses from the acoustic bulk pressure.
+        div = zero(T)
+        for d in 1:D
+            div += G[d, d]
+        end
+        strain -= ((T(2) / T(D)) * div) * one(G)
+    end
+    return (mu_s * strain) * Binv'
 end
 @inline _cp_wall_visc_vel(::Nothing, Velocity, j::Int32) = @inbounds Velocity[j]
 @inline function _cp_wall_visc_vel(boundary_data, Velocity, j::Int32)
@@ -934,8 +953,28 @@ end
     end
 end
 
-# Wall-normal filter: ε (M_w + ε I)^{-1} v — preserves symmetric SPH normal repulsion at walls
-# and corners while retaining 100% 1st-order accuracy tangentially and in the interior.
+# Homogeneous-Neumann pressure corrections have zero normal derivative at solid walls.
+# Only complete the normal moment with wall particles; the tangential gradient is
+# reconstructed from the fluid part of the support.
+@inline function _cp_neumann_wall_moment(boundary_data, w, xij, g, Vw)
+    if hasproperty(boundary_data, :wall_normals)
+        @inbounds begin
+            slots = boundary_data.slots
+            slot = slots === nothing ? w : slots[w]
+            if slot != Int32(0)
+                n = boundary_data.wall_normals[slot]
+                if dot(n, n) > zero(Vw)
+                    return -(Vw * dot(n, xij) * dot(n, g)) * (n * n')
+                end
+            end
+        end
+    end
+    return -Vw * (xij * g')
+end
+
+# Wall-normal filter: ε (M_w + ε I)^{-1} v preserves symmetric SPH normal
+# repulsion. At a flat wall the tangent is unaffected, while separate normal
+# directions in M_w constrain corrections at corners.
 @inline function _wall_normal_filter(Mw::SMatrix{2, 2, T, 4}, v::SVector{2, T}, eps::T) where {T}
     a11 = Mw[1, 1] + eps
     a22 = Mw[2, 2] + eps
@@ -972,8 +1011,8 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T, p_shift::T, shift_damp::T,
                               n_active::Int32, step,
                               ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{ApplyDensity},
-                              ::Val{UseBulk}, ::Val{WarmStart}, ::Val{HasOffsets},
-                              ::Val{SphClip}, ::Val{FastMath}, ::Val{ShiftMode}) where {T, Partitioned, CheckTypes, ApplyDensity, UseBulk, WarmStart, HasOffsets, SphClip, FastMath, ShiftMode}
+                              ::Val{UseBulk}, ::Val{WarmStart}, ::Val{HasDirections}, ::Val{ConsistentWall},
+                              ::Val{SphClip}, ::Val{FastMath}, ::Val{ShiftMode}) where {T, Partitioned, CheckTypes, ApplyDensity, UseBulk, WarmStart, HasDirections, ConsistentWall, SphClip, FastMath, ShiftMode}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -1034,9 +1073,14 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
         grad_C = zero(SVector{D, T})
         v_diff_sum = zero(SVector{D, T})
         Bi = zero(SMatrix{D, D, T, L})
-        Mw_acc = HasOffsets ? zero(SMatrix{D, D, T, L}) : nothing
-        wall_dir = HasOffsets ? nothing : zero(SVector{D, T})
-        w_wall_sum = HasOffsets ? nothing : zero(T)
+        # The bulk-pressure gradient omits wall pressure differences. Complete
+        # only its normal moment at SalihBC walls, keeping Bi intact for the
+        # momentum and continuity gradients.
+        neumann_bulk = UseBulk && ConsistentWall
+        B_bulk_deficit = neumann_bulk ? zero(Bi) : nothing
+        Mw_acc = HasDirections ? zero(SMatrix{D, D, T, L}) : nothing
+        wall_dir = HasDirections ? nothing : zero(SVector{D, T})
+        w_wall_sum = HasDirections ? nothing : zero(T)
         J_raw = (ApplyDensity || UseBulk) ? zero(SMatrix{D, D, T, L}) : nothing
         dri_sph = zero(T)
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
@@ -1044,8 +1088,8 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
         relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
         rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (CheckTypes && Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        offsets = (CheckTypes && HasOffsets) ? _cp_contact_offsets(boundary_data) : nothing
-        slots = (CheckTypes && HasOffsets) ? _cp_boundary_slots(boundary_data) : nothing
+        wall_directions = (CheckTypes && HasDirections) ? _cp_wall_directions(boundary_data, Val(ConsistentWall)) : nothing
+        slots = (CheckTypes && HasDirections) ? _cp_boundary_slots(boundary_data) : nothing
         near_fs = false
         has_wall = false
         for dz in dz_lo:dz_hi
@@ -1102,6 +1146,9 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 grad_C += Vj * g
                             end
                             Bi += -Vj * (xij * g')
+                            if neumann_bulk && !is_fluid_j
+                                B_bulk_deficit += -Vj * (xij * g') - _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
+                            end
                             if need_vel
                                 vj = Velocity[j]
                                 if ApplyDensity
@@ -1119,15 +1166,18 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             end
                             if !is_fluid_j
                                 has_wall = true
-                                if HasOffsets
+                                if HasDirections
                                     slot_j = slots === nothing ? j : slots[j]
-                                    if slot_j != Int32(0)
-                                        off_j = offsets[slot_j]
-                                        off_sq = dot(off_j, off_j)
-                                        if off_sq > zero(T)
-                                            nw = off_j * _cp_inv_d(off_sq, Val(FastMath))
-                                            Mw_acc += (Vj * wj) * (nw * nw')
-                                        end
+                                    direction_j = slot_j == Int32(0) ? zero(xij) : wall_directions[slot_j]
+                                    direction_sq = dot(direction_j, direction_j)
+                                    if direction_sq > zero(T)
+                                        nw = direction_j * _cp_inv_d(direction_sq, Val(FastMath))
+                                        Mw_acc += (Vj * wj) * (nw * nw')
+                                    elseif ConsistentWall
+                                        # A symmetric or dry wall neighborhood may not
+                                        # provide a centroid normal. Use the pair direction.
+                                        nw = xij * inv_d
+                                        Mw_acc += (Vj * wj) * (nw * nw')
                                     end
                                 else
                                     wall_dir += Vj * g
@@ -1164,6 +1214,9 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 grad_C += Vw * g
                             end
                             Bi += -Vw * (xij * g')
+                            if neumann_bulk
+                                B_bulk_deficit += -Vw * (xij * g') - _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw)
+                            end
                             if need_vel
                                 vw = Velocity[widx]
                                 if ApplyDensity
@@ -1179,15 +1232,16 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             if fs_thresh > zero(T) || use_sdamp
                                 w_sum += Vw * ww
                             end
-                            if HasOffsets
+                            if HasDirections
                                 slot_w = slots === nothing ? widx : slots[widx]
-                                if slot_w != Int32(0)
-                                    off_w = offsets[slot_w]
-                                    off_sq = dot(off_w, off_w)
-                                    if off_sq > zero(T)
-                                        nw = off_w * _cp_inv_d(off_sq, Val(FastMath))
-                                        Mw_acc += (Vw * ww) * (nw * nw')
-                                    end
+                                direction_w = slot_w == Int32(0) ? zero(xij) : wall_directions[slot_w]
+                                direction_sq = dot(direction_w, direction_w)
+                                if direction_sq > zero(T)
+                                    nw = direction_w * _cp_inv_d(direction_sq, Val(FastMath))
+                                    Mw_acc += (Vw * ww) * (nw * nw')
+                                elseif ConsistentWall
+                                    nw = xij * inv_d
+                                    Mw_acc += (Vw * ww) * (nw * nw')
                                 end
                             else
                                 wall_dir += Vw * g
@@ -1215,7 +1269,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
             wall_scale_mu = one(T)
             Mw = zero(SMatrix{D, D, T, L})
             if has_wall
-                Mw = if HasOffsets
+                Mw = if HasDirections
                     Mw_acc
                 else
                     wd2 = dot(wall_dir, wall_dir)
@@ -1267,7 +1321,12 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                 end
                 if UseBulk
                     p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr
-                    binv_out[i] = si * Binv
+                    if neumann_bulk && has_wall
+                        ok_bulk, Binv_bulk = _safe_B_inv(Bi - B_bulk_deficit)
+                        binv_out[i] = si * (ok_bulk ? Binv_bulk : Binv)
+                    else
+                        binv_out[i] = si * Binv
+                    end
                 end
             end
         else
@@ -2133,14 +2192,16 @@ end
 #   dρdtI[i]        += (ρ_i / V_i) ∑_{j active fluid} w_ij (μ_i - μ_j)
 # Free-surface fluid edges (!active[i] || !active[j]) carry zero flux (Neumann), while solid walls
 # carry λ_wall = 0 (Dirichlet) for momentum and zero flux (Neumann) for continuity.
-# Variational adjoint 1st-order viscous stress tensor over ALL non-frozen particles (fluid + wall):
-#   G_k = (sum_j V_j (v_j - v_k) grad W_kj^T) B_k^{-1},  tau_k = mu_k (G_k + G_k^T) B_k^{-T}
-# Including active wall particles ensures exact discrete adjointness (dE_k/dt <= 0) at solid walls
-# and full 100% wall shear stress transfer while conserving exact pairwise linear momentum (F_ij = -F_ji).
+# Variational adjoint stress on fluid and wall particles. Consistent SalihBC uses the
+# tangential part of the fluid-wall velocity differences and a trace-free
+# strain. Its force kernel applies the same tangent projection to the pair
+# traction. The adjoint identity holds for the extended velocity field at
+# fixed geometry, and the pair forces are antisymmetric.
 function _cp_visc_tau_kernel!(tau_out, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                               m₀::T, nu0::T, fs_thresh::T, n_total::Int32, step,
-                              ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, SphClip, FastMath}
+                              ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath},
+                              ::Val{ConsistentWall}) where {T, Partitioned, SphClip, FastMath, ConsistentWall}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_total && return nothing
@@ -2228,7 +2289,11 @@ function _cp_visc_tau_kernel!(tau_out, free_surface_mask, Position, Density, Inv
                             end
                             Bi += -Vj * (xij * g')
                             vj = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
-                            Jv += Vj * ((vj - vi) * g')
+                            dv = vj - vi
+                            if ConsistentWall && is_fluid_i != is_fluid_j
+                                dv = _cp_wall_tang_dv(boundary_data, dv, is_fluid_i ? j : i)
+                            end
+                            Jv += Vj * (dv * g')
                         end
                     end
                     j += Int32(1)
@@ -2259,7 +2324,11 @@ function _cp_visc_tau_kernel!(tau_out, free_surface_mask, Position, Density, Inv
                                 end
                                 Bi += -Vw * (xij * g')
                                 vw = _cp_wall_visc_vel(boundary_data, Velocity, widx)
-                                Jv += Vw * ((vw - vi) * g')
+                                dv = vw - vi
+                                if ConsistentWall && is_fluid_i
+                                    dv = _cp_wall_tang_dv(boundary_data, dv, widx)
+                                end
+                                Jv += Vw * (dv * g')
                             end
                         end
                         widx += Int32(1)
@@ -2281,7 +2350,8 @@ function _cp_visc_tau_kernel!(tau_out, free_surface_mask, Position, Density, Inv
             end
         end
         okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
-        tau_out[i] = okB ? _cp_var_tau(Jv, Binv, si * Density[i] * nu0) : zero(SMatrix{D, D, T, L})
+        tau_out[i] = okB ? _cp_var_tau(Jv, Binv, si * Density[i] * nu0, Val(ConsistentWall)) :
+            zero(SMatrix{D, D, T, L})
     end
     return nothing
 end
@@ -2295,7 +2365,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, acti
                                         r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T,
                                         n_active::Int32, step, ::Val{Partitioned}, ::Val{ApplyDensity},
                                         ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
-                                        ::Val{UsePot}, ::Val{UseVisc}) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc}
+                                        ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall}) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -2393,6 +2463,11 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, acti
                                     if UseVisc
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                         f_stress = ViVj * ((tau_i + tau[j]) * g)
+                                        # Apply the same tangent projector as in the
+                                        # strain assembly to keep the discrete adjoint.
+                                        if ConsistentWall && !is_fluid_j
+                                            f_stress = _cp_wall_tang_dv(boundary_data, f_stress, j)
+                                        end
                                         vj_v = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
                                         dv_mor = is_fluid_j ? (vi - vj_v) : _cp_wall_tang_dv(boundary_data, vi - vj_v, j)
                                         mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[j]))
@@ -2437,6 +2512,9 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, acti
                                 if UseVisc
                                     g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                     f_stress = ViVw * ((tau_i + tau[widx]) * g)
+                                    if ConsistentWall
+                                        f_stress = _cp_wall_tang_dv(boundary_data, f_stress, widx)
+                                    end
                                     vw_v = _cp_wall_visc_vel(boundary_data, Velocity, widx)
                                     dv_mor = _cp_wall_tang_dv(boundary_data, vi - vw_v, widx)
                                     mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[widx]))
@@ -2472,7 +2550,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                               r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T,
                                               n_floating::Int32, step, ::Val{Partitioned},
                                               ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
-                                              ::Val{UsePot}, ::Val{UseVisc}) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc}
+                                              ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall}) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall}
     _cp_step_active(step) || return nothing
     k = thread_index()
     k > n_floating && return nothing
@@ -2557,6 +2635,9 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                     if UseVisc
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xjw) : ∇Wᵢⱼ(SimKernel, q, xjw, d)
                                         f_stress = VwVj * ((tau[j] + tau_w) * g)
+                                        if ConsistentWall
+                                            f_stress = _cp_wall_tang_dv(boundary_data, f_stress, w)
+                                        end
                                         dv_mor = _cp_wall_tang_dv(boundary_data, Velocity[j] - vw_v, w)
                                         mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xjw, g)) / ((r2 + η²) * (Density[j] + ρw))
                                         df_w -= alpha_v * (f_stress - mor_fac * dv_mor)
@@ -2615,12 +2696,12 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                          sph_clip::Val{SphClip}, ew_val::Val{EdgeWeight}, shift_val::Val{ShiftMode};
                          fastmath::Bool = false,
                          coarse_grid::Bool = false,
-                         mixed_precision::Bool = false) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight, ShiftMode}
+                         mixed_precision::Bool = false, consistent_wall::Val = Val(false)) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight, ShiftMode}
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
     n_total = Int32(length(Position))
     pack_blocks = cld(Int(n_total), _CP_VEC_THREADS)
-    has_offsets = Val(CheckTypes && _cp_contact_offsets(boundary_data) !== nothing)
+    has_directions = Val(CheckTypes && _cp_wall_directions(boundary_data, consistent_wall) !== nothing)
     fm_val = Val(fastmath)
     use_tol = Val(tol_sq > 0.0)
     use_coarse = coarse_grid && _cp_is_dense_cellgrid(grid) && iterations > 0
@@ -2645,7 +2726,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step,
-            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val, shift_val)
+            part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
             ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
@@ -2660,7 +2741,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step,
-            part_val, check_types, apply_density, use_bulk, warm_start, has_offsets, sph_clip, fm_val, shift_val)
+            part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
             ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
@@ -2842,6 +2923,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              nu0::Real = zero(T),
                                              step = nothing) where {D, T}
     (; cfg, ws) = state
+    consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     nu0_t = T(nu0)
     use_visc = cfg.conservative_viscosity > zero(T) && nu0_t > zero(T) && Velocity !== nothing && !isempty(ws.tau)
     cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) && cfg.shifting_pressure <= zero(T) && !use_visc && return nothing
@@ -2885,7 +2967,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                               eff_iters, eff_mu, tol_sq, n_active, free_surface_mask, solve_step,
                               part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), Val(true),
                               spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
-                              mixed_precision = cfg.mixed_precision)
+                              mixed_precision = cfg.mixed_precision, consistent_wall)
     else
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
         lam = ws.lambda
@@ -2898,7 +2980,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         @cuda threads=_CP_THREADS blocks=blocks_v fastmath=true _cp_visc_tau_kernel!(
             ws.tau, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, nu0_t, cfg.free_surface_threshold, n_total, step, part_val, spherical_row_clip, Val(true))
+            m₀, nu0_t, cfg.free_surface_threshold, n_total, step, part_val, spherical_row_clip, Val(true), consistent_wall)
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
     r0 = cfg.regularization_radius * T(SimConstants.dx)
@@ -2914,7 +2996,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
-        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc))
+        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
@@ -2925,7 +3007,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 CellStart, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
                 p_shift_lim, p_shift_pot,
                 r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
-                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc))
+                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
         end
     end
     return nothing
@@ -3601,16 +3683,29 @@ function _cp_ppe_mean_kernel!(dp, Density, InvDensity, active, scalars, n_active
     return nothing
 end
 
+@inline function _cp_helmholtz_gains(omega::T, step_ratio::T, ::Val{Critical}) where {T, Critical}
+    density_gain = min(one(T), omega * step_ratio)
+    if Critical
+        # In the linearized acoustic equations at k*ell = 1, the density
+        # feedback raises the squared frequency by (1 + omega/2). Normalize
+        # the velocity damping so the modal damping ratio is omega/2.
+        velocity_gain = min(one(T), T(2) * omega * sqrt(one(T) + omega / T(2)) * step_ratio)
+        return density_gain, velocity_gain
+    end
+    return density_gain, density_gain
+end
+
 # Exact ISPH 1st-order renormalized difference velocity projection:
 #   Δv_i = -ω (Δt / ρ_i) B_i^{-1} ∑_{j ∈ Fluid} V_j (δp_j - δp_i) ∇_i W_ij
-# Homogeneous Neumann δp_w = δp_i at solid/moving walls makes wall terms identically zero
-# (zero negative-pressure wall suction and zero tensile clumping where δp < 0), while matching
-# the exact 1st-order divergence tr(B_i^{-1} ∇v_i) used in the PPE RHS.
+# Homogeneous Neumann δp_w = δp_i at solid/moving walls removes wall terms from
+# the pressure-difference gradient. With consistent SalihBC, complete the corresponding
+# normal moment so an affine tangential pressure correction remains consistent.
 function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                                Position, Density, InvDensity, ParticleType,
-                               CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
+                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                                m₀::T, c₀::T, ρ₀::T, omega::T, tau_fixed::T, dt_scale::T, dt_fb::T, n_active::Int32, step,
-                               ::Val{Partitioned}, ::Val{PureNeumann}, ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, PureNeumann, SphClip, FastMath}
+                               ::Val{Partitioned}, ::Val{PureNeumann}, ::Val{SphClip}, ::Val{FastMath},
+                               ::Val{ConsistentWall}) where {T, Partitioned, PureNeumann, SphClip, FastMath, ConsistentWall}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -3637,9 +3732,15 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
         dt_step = dt_scale * _cp_step_dt(step, dt_fb)
         use_helm = tau_fixed > zero(T)
         dt = use_helm ? tau_fixed : dt_step
-        # Scale Helmholtz relaxation by M*dt / tau so damping ratio zeta ~ omega / 2
-        # is independent of dt, M, c_0, and dx (zero startup over-damping!).
-        omega_eff = use_helm ? min(one(T), omega * (dt_step / tau_fixed)) : min(one(T), omega)
+        # Retain the existing density feedback and use the normalized
+        # velocity gain for SalihBC. Unscreened Poisson uses the same gain
+        # for both fields as before.
+        density_gain, velocity_gain = if use_helm
+            _cp_helmholtz_gains(omega, dt_step / tau_fixed, Val(ConsistentWall))
+        else
+            gain = min(one(T), omega)
+            gain, gain
+        end
         dp_mean = (PureNeumann && scalars[8] > 0.0) ? T(scalars[7] / scalars[8]) : zero(T)
         dpi = dp[i] - dp_mean
         xi = Position[i]
@@ -3679,11 +3780,15 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                             q = d * h⁻¹
                             Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
                             g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            Bi += -Vj * (xij * g')
                             is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
                             if is_fluid_j
+                                Bi += -Vj * (xij * g')
                                 dpj = active[j] != UInt8(0) ? (dp[j] - dp_mean) : zero(T)
                                 gp_diff += (Vj * (dpj - dpi)) * g
+                            elseif ConsistentWall
+                                Bi += _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
+                            else
+                                Bi += -Vj * (xij * g')
                             end
                         end
                     end
@@ -3701,7 +3806,8 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                             q = d * h⁻¹
                             Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
                             g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            Bi += -Vw * (xij * g')
+                            Bi += ConsistentWall ? _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw) :
+                                -Vw * (xij * g')
                         end
                         widx += Int32(1)
                     end
@@ -3710,7 +3816,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
         end
         okB, Binv = _safe_B_inv(Bi)
         grad_dp = okB ? (Binv * gp_diff) : gp_diff
-        dv = -(omega_eff * dt * inv_ρi) * grad_dp
+        dv = -(velocity_gain * dt * inv_ρi) * grad_dp
         dv_max = T(0.05) * c₀
         dv2 = dot(dv, dv)
         if dv2 > dv_max * dv_max
@@ -3718,7 +3824,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
         end
         Velocity[i] = Velocity[i] + dv
         max_drho = T(0.05) * ρ₀
-        drho_out[i] = clamp(omega_eff * dpi / (c₀ * c₀), -max_drho, max_drho)
+        drho_out[i] = clamp(density_gain * dpi / (c₀ * c₀), -max_drho, max_drho)
     end
     return nothing
 end
@@ -3830,22 +3936,26 @@ end
 """
     launch_conservative_pressure_projection!(state, Position, Velocity, Density, ParticleType,
                                              CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
-                                             free_surface_mask = nothing, InvDensity = nothing, Pressure = nothing,
+                                             free_surface_mask = nothing, boundary_data = nothing,
+                                             InvDensity = nothing, Pressure = nothing,
                                              vel_rho = nothing, cell_overflow = nothing,
                                              spherical_row_clip = Val(false), GroupMarker = nothing,
                                              floating = nothing, step = nothing, dt = 0.0)
 
 Run the optional ISPH-style weakly-compressible post-step scalar pressure projection
 (`pressure_projection > 0`). Solves the Morris–Cummins scalar PPE for `δp` from
-`tr(B_i^{-1} ∇v_i)` (with optional 2-level cell-aggregate Galerkin coarse grid to damp
-tank-scale acoustic waves), updates fluid (and floating) velocities via strictly-central
-pairwise forces (exact linear and angular momentum), and updates fluid densities via
-`δρ = ω (δp - δp̄) / c₀²` (exact global fluid volume conservation).
+`tr(B_i^{-1} ∇v_i)` with optional 2-level cell-aggregate Galerkin coarse grid to damp
+tank-scale acoustic waves. It updates fluid velocities with a renormalized
+pressure-difference gradient and updates densities using the mean-subtracted
+pressure correction in closed domains. With `salih_consistent_operators = true`, the normal part of the
+wall moment completes the homogeneous-Neumann pressure gradient, and the
+Helmholtz velocity gain accounts for the density feedback.
 """
 function launch_conservative_pressure_projection!(state::ConservativePressureState{D, T},
                                                   Position, Velocity, Density, ParticleType,
                                                   CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
                                                   free_surface_mask = nothing,
+                                                  boundary_data = nothing,
                                                   InvDensity = nothing,
                                                   Pressure = nothing,
                                                   vel_rho = nothing,
@@ -3856,6 +3966,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
                                                   step = nothing,
                                                   dt::Real = 0.0) where {D, T}
     (; cfg, ws) = state
+    consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     omega = cfg.pressure_projection
     (omega <= zero(T) || ws.ppe === nothing) && return nothing
     ppe = ws.ppe
@@ -3975,8 +4086,8 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
 
     @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_apply_kernel!(
         Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
-        Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, part_val, Val(pure_neumann), spherical_row_clip, fm_val)
+        Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
+        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, part_val, Val(pure_neumann), spherical_row_clip, fm_val, consistent_wall)
 
     @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_commit_density_kernel!(
         Density, InvDensity, Pressure, vel_rho, Velocity, ppe.Ap, ppe.active,

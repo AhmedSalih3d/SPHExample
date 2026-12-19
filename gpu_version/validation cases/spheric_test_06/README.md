@@ -23,7 +23,10 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
-- `boundary_mode`: `NoMDBC` (default), `SimpleMDBC`, or `UpdatedMDBC`.
+- `SPH_BOUNDARY_MODE`: `SalihBC` (default for WCSPH), `NoMDBC` (default for ISPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
+- `SPH_CP_SALIH_CONSISTENCY`: enable the consistent SalihBC pressure and shear operators (default `1` for SalihBC; set `0` for the previous formulation).
+- `SPH_CP_VISC`: conservative viscous stress blend. The example uses `0.5` for the consistent SalihBC formulation at `dx <= 0.025`, and `0.25` at coarser spacing or with the previous formulation.
+- `SPH_C0`: sound-speed override in m/s. Set it to `40` to reproduce the Re = 100 SalihBC formulation comparisons.
 - `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official finite-difference reference curves. Set to `false` for headless runs.
 
 ## Force post-processing
@@ -31,6 +34,17 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 [`square_drag.jl`](square_drag.jl) reads the saved particle fields and builds a local
 grid covering the square and any mirrored ghost queries. It preserves the order
 of neighbors within each cell and evaluates the force terms in Float64.
+
+For SalihBC with the consistent operators enabled, the reconstruction uses the same
+deviatoric stress and fluid-wall tangent projection as the force kernel. The
+driver passes `salih_consistent_operators` to the reconstruction. When replaying
+saved results, set this keyword to the formulation used by the simulation
+(the default `false` reproduces the previous stress reconstruction). The
+reported pressure drag is the pressure contribution reconstructed from the
+saved particle fields, and the viscous drag includes the selected laminar
+stress blend. The artificial regularization, graph-Laplacian pressure correction
+and Helmholtz projection contribute to the particle evolution and are excluded
+from these drag reconstructions.
 
 For mirrored viscosity, the driver saves the original ghost offsets in memory.
 Each frame maps the translating square's particles back to their lattice cells
