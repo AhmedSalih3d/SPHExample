@@ -326,31 +326,34 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   The tensor moments, deviatoric shear stress and corrected gain use the existing
   compact wall normals and require no additional particle buffers.
 - **Compact 4th-order conservative high-pass velocity filter (`velocity_filter`):**
-  Optional dimensionless hyperviscosity gain `α_hp >= 0` (default `0.0`, `"0.035"` in
+  Optional dimensionless hyperviscosity gain `α_hp >= 0` (default `0.0`, `"0.10"` in
   `MovingSquare.jl`, diffusivity `ν_hp = α_hp c_0 h`) that eliminates particle-scale
   velocity jitter, leading-corner spikes, and elastic shifting wall-bouncing without
-  adding `O(h²)` artificial shear viscosity. Reusing the unprojected 1st-order velocity
-  gradient `G_k = J_k B_k⁻¹` computed in `_cp_visc_tau_kernel!` (which also early-exits
-  inactive deep wall layers via `boundary_data.active[slot]`), it exchanges compact
-  (`r < h`, weight `(1 - q)²`) strictly antisymmetric fluid–fluid pair forces
-  `F_ij^hp = (4 m_0² ν_hp (1 - q)² (x_ij · ∇_i W_ij)) / ((r_ij² + η²)(ρ_i + ρ_j)) * [(v_i - v_j) - ½(G_i + G_j) x_ij]`.
+  adding `O(h²)` artificial shear viscosity or damping thin separation shear layers.
+  In `_cp_visc_tau_kernel!` (which also early-exits inactive deep wall layers via
+  `boundary_data.active[slot]`), it computes an unprojected compactly weighted 1st-order
+  velocity gradient `G_c = J_c B_c⁻¹` within `r_g = min(H, 2.85 dx)` (weight `(1 - d/r_g)²`,
+  scale-invariant trace conditioning `_safe_B_inv_scaled`), then exchanges compact
+  (`r < r_hp = min(h, 1.8 dx)`, weight `(1 - d/r_hp)²`) strictly antisymmetric fluid–fluid
+  pair forces `F_ij^hp = (4 m_0² ν_hp (1 - d/r_hp)² (x_ij · ∇_i W_ij)) / ((r_ij² + η²)(ρ_i + ρ_j)) * [(v_i - v_j) - ½(G_c,i + G_c,j) x_ij]`.
   This vanishes identically on uniform flow, linear shear, rigid-body rotation, **and**
   quadratic Poiseuille flow (`< 1e-12`), conserves fluid linear momentum to `< 1e-10`,
-  has strictly negative disordered-cloud eigenvalues, and skips `75%` of outer pairs in 2D
-  (`87.5%` in 3D). On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `8.0 s`,
-  `Symplectic`, `NoShifting`, `SalihBC`, `salih_consistent_operators = true`,
-  `cp_visc = 0.5`, `velocity_filter = 0.035`, `regularization_damping = 0.25`, `M = 4`,
-  `iterations = 3`):
-  - **Speed:** **`208 s`** (`8.87 ms/step`, **`9.99 M particle-steps/s`** — `2×` faster
+  has strictly negative disordered-cloud eigenvalues (`max Re(eig) <= 1e-15`), cuts
+  thin-shear-layer (`λ = 0.25 m`) attenuation `5.3×` vs `r < h` wide `G` (eliminating
+  separation-bubble damping on `t = 1.2–2.5 s`), and skips `~90%` of outer pairs in 2D.
+  On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `8.0 s`, `Symplectic`,
+  `NoShifting`, `SalihBC`, `salih_consistent_operators = true`, `cp_visc = 0.5`,
+  `velocity_filter = 0.10`, `regularization_damping = 0.25`, `M = 4`, `iterations = 3`):
+  - **Speed:** **`207 s`** (`8.83 ms/step`, **`10.04 M particle-steps/s`** — `2×` faster
     than RK4 `403 s` and `-9%` faster than `228 s` baseline).
-  - **Drag accuracy:** `Cd_p` RMSE = **`0.2094`** (steady **`0.1151`**), `Cd_v` RMSE =
-    **`0.0242`** (steady **`0.0186`**, `t = 0.70 s` **`0.793` vs FD `0.788`**, max `0.801`),
-    `Cd_tot` RMSE = **`0.2100`**, `in_body = 0`, `voids = 0`.
-  - **Velocity smoothness:** cuts `t = 4 s` near-square jitter `-37%` (`0.140 -> 0.088`),
-    top/bottom wall-normal jitter `-55%` (`0.088 -> 0.040`), `max|v| = 1.576` (matching
-    `ISPH_40`'s `1.556`), `-1.0 m` wake centerline jet **`+1.487` vs `ISPH_40`'s `+1.492`**
-    (`0.3%` match!), `t = 8 s` wake jitter **`0.0265`** (cleaner than `ISPH_40`'s `0.0271`),
-    and improves `t = 8 s` wake symmetry **`14.8×`** (`0.0439 -> 0.0030`).
+  - **Drag accuracy:** `Cd_p` RMSE = **`0.2104`** (steady **`0.1279`**), `Cd_v` RMSE =
+    **`0.0151`** (**`-80.5%`** vs Standard WCSPH's `0.0773`; steady **`0.0134`**,
+    `t = 0.70 s` `0.802` vs FD `0.788`, `t = 1.0 s` `0.538/0.536`, `t = 1.4 s` `0.356/0.345`,
+    `t = 1.6 s` `0.315/0.301`, `t = 4.0 s` `0.199/0.188`), `Cd_tot` RMSE = **`0.2092`**,
+    `in_body = 0`, `voids = 0`.
+  - **Velocity smoothness:** cuts `t = 8 s` near-square jitter `-38%` (`0.157 -> 0.098`),
+    `t = 8 s` wake jitter **`0.0270`** (cleaner than `ISPH_40`'s `0.0271`), `t = 8 s`
+    top/bottom wall-normal max `2.9×` lower (`0.263 -> 0.090`), and `pG = 72.6 Pa`.
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for

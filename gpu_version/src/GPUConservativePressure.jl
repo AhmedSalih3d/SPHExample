@@ -808,6 +808,30 @@ end
     return false, zero(SMatrix{3, 3, T, 9})
 end
 
+# Scale-invariant conditioning check for compactly weighted gradient moment matrices B_c.
+@inline function _safe_B_inv_scaled(B::SMatrix{2, 2, T, 4}) where {T}
+    trB = B[1, 1] + B[2, 2]
+    detB = B[1, 1] * B[2, 2] - B[1, 2] * B[2, 1]
+    if trB > T(1e-6) && detB > T(0.0625) * (trB * trB)
+        invdet = one(T) / detB
+        return true, SMatrix{2, 2, T, 4}(B[2, 2] * invdet, -B[2, 1] * invdet, -B[1, 2] * invdet, B[1, 1] * invdet)
+    end
+    return false, zero(SMatrix{2, 2, T, 4})
+end
+
+@inline function _safe_B_inv_scaled(B::SMatrix{3, 3, T, 9}) where {T}
+    trB = B[1, 1] + B[2, 2] + B[3, 3]
+    c11 = B[2, 2] * B[3, 3] - B[2, 3] * B[3, 2]
+    c12 = B[2, 3] * B[3, 1] - B[2, 1] * B[3, 3]
+    c13 = B[2, 1] * B[3, 2] - B[2, 2] * B[3, 1]
+    detB = B[1, 1] * c11 + B[1, 2] * c12 + B[1, 3] * c13
+    s = trB / T(3)
+    if s > T(1e-6) && detB > T(0.15) * (s * s * s)
+        return true, inv(B)
+    end
+    return false, zero(SMatrix{3, 3, T, 9})
+end
+
 @inline function _block_atomic_add_f64!(buf, idx::Int32, val::Float64, ::Val{NWarps} = Val(4)) where {NWarps}
     v = val
     v += CUDA.shfl_down_sync(0xffffffff, v, Int32(16))
@@ -2223,7 +2247,7 @@ end
 # fixed geometry, and the pair forces are antisymmetric.
 function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
-                              m₀::T, nu0::T, fs_thresh::T, n_total::Int32, step,
+                              m₀::T, nu0::T, fs_thresh::T, r_g_inv::T, n_total::Int32, step,
                               ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath},
                               ::Val{ConsistentWall}, ::Val{UseVisc} = Val(true),
                               ::Val{UseVelFilter} = Val(false)) where {T, Partitioned, SphClip, FastMath, ConsistentWall, UseVisc, UseVelFilter}
@@ -2281,8 +2305,11 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
         vi = is_fluid_i ? Velocity[i] : _cp_wall_visc_vel(boundary_data, Velocity, i)
         Bi = zero(SMatrix{D, D, T, L})
         Jv = zero(SMatrix{D, D, T, L})
-        track_full_grad = UseVelFilter && ConsistentWall
-        Jv_full = track_full_grad ? zero(SMatrix{D, D, T, L}) : nothing
+        # Compactly weighted unprojected velocity gradient (radius r_g = min(H, 2.85*dx))
+        # for the 4th-order high-pass filter so thin shear layers and separation bubbles
+        # (lambda ~ 0.25m) are resolved accurately even when H >> 3*dx.
+        Bi_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
+        Jv_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
         w_sum = need_w ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
         near_fs = false
         c = linear_cell(grid, cell_coords(xi, inv_s))
@@ -2336,8 +2363,14 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                             Bi += -Vj * (xij * g')
                             vj = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
                             dv_full = vj - vi
-                            if track_full_grad
-                                Jv_full += Vj * (dv_full * g')
+                            if UseVelFilter
+                                u_g = d * r_g_inv
+                                if u_g < one(T)
+                                    w_g = one(T) - u_g
+                                    gc = (w_g * w_g) * g
+                                    Bi_c += -Vj * (xij * gc')
+                                    Jv_c += Vj * (dv_full * gc')
+                                end
                             end
                             dv = (ConsistentWall && is_fluid_i != is_fluid_j) ?
                                 _cp_wall_tang_dv(boundary_data, dv_full, is_fluid_i ? j : i) : dv_full
@@ -2373,8 +2406,14 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                 Bi += -Vw * (xij * g')
                                 vw = _cp_wall_visc_vel(boundary_data, Velocity, widx)
                                 dv_full = vw - vi
-                                if track_full_grad
-                                    Jv_full += Vw * (dv_full * g')
+                                if UseVelFilter
+                                    u_g = d * r_g_inv
+                                    if u_g < one(T)
+                                        w_g = one(T) - u_g
+                                        gc = (w_g * w_g) * g
+                                        Bi_c += -Vw * (xij * gc')
+                                        Jv_c += Vw * (dv_full * gc')
+                                    end
                                 end
                                 dv = (ConsistentWall && is_fluid_i) ?
                                     _cp_wall_tang_dv(boundary_data, dv_full, widx) : dv_full
@@ -2400,19 +2439,17 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
             end
         end
         okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
-        if okB
-            if UseVisc
-                G_visc = Jv * Binv
-                tau_out[i] = _cp_var_tau_from_G(G_visc, Binv, si * Density[i] * nu0, Val(ConsistentWall))
-                if UseVelFilter
-                    vel_grad_out[i] = si * (track_full_grad ? (Jv_full * Binv) : G_visc)
-                end
-            elseif UseVelFilter
-                vel_grad_out[i] = si * ((track_full_grad ? Jv_full : Jv) * Binv)
+        if UseVisc
+            tau_out[i] = okB ? _cp_var_tau(Jv, Binv, si * Density[i] * nu0, Val(ConsistentWall)) :
+                zero(SMatrix{D, D, T, L})
+        end
+        if UseVelFilter
+            if si > zero(T)
+                okBc, Binv_c = _safe_B_inv_scaled(Bi_c)
+                vel_grad_out[i] = okBc ? (si * (Jv_c * Binv_c)) : (okB ? (si * (Jv * Binv)) : zero(SMatrix{D, D, T, L}))
+            else
+                vel_grad_out[i] = zero(SMatrix{D, D, T, L})
             end
-        else
-            UseVisc && (tau_out[i] = zero(SMatrix{D, D, T, L}))
-            UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
         end
     end
     return nothing
@@ -2424,7 +2461,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                         CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                                         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T, p_shift_lim::T, p_shift_pot::T,
-                                        r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T, nu_hp::T,
+                                        r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T, nu_hp::T, r_hp_inv::T,
                                         n_active::Int32, step, ::Val{Partitioned}, ::Val{ApplyDensity},
                                         ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
                                         ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall},
@@ -2524,7 +2561,8 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                     if ApplyDensity && act_j
                                         dQ_acc += (cij * r2) * (mui - mu[j])
                                     end
-                                    if UseVisc || (UseVelFilter && is_fluid_j && q < one(T))
+                                    u_hp = UseVelFilter ? (d * r_hp_inv) : one(T)
+                                    if UseVisc || (UseVelFilter && is_fluid_j && u_hp < one(T))
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                         m_base = (T(4) * m₀ * m₀ * dot(xij, g)) / ((r2 + η²) * (ρi + Density[j]))
                                         if UseVisc
@@ -2538,8 +2576,8 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                             dv_mor = is_fluid_j ? (vi - vj_v) : _cp_wall_tang_dv(boundary_data, vi - vj_v, j)
                                             df_acc += alpha_v * (f_stress - (m_base * nu0) * dv_mor)
                                         end
-                                        if UseVelFilter && is_fluid_j && q < one(T)
-                                            w_hp = one(T) - q
+                                        if UseVelFilter && is_fluid_j && u_hp < one(T)
+                                            w_hp = one(T) - u_hp
                                             eij = (vi - Velocity[j]) - T(0.5) * ((G_i + vel_grad[j]) * xij)
                                             df_acc += (m_base * nu_hp * (w_hp * w_hp)) * eij
                                         end
@@ -3044,15 +3082,17 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
         lam = ws.lambda
     end
+    r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
+    r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     if use_visc || use_vfilt
-        # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or 1st-order velocity
-        # gradient G_k (for 4th-order high-pass velocity filter) in a single pass per stage.
+        # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or compact 1st-order velocity
+        # gradient G_c (for 4th-order high-pass velocity filter) in a single pass per stage.
         n_v = use_visc ? Int32(length(Position)) : n_active
         blocks_v = cld(Int(n_v), _CP_THREADS)
         @cuda threads=_CP_THREADS blocks=blocks_v fastmath=true _cp_visc_tau_kernel!(
             ws.tau, ws.vel_grad, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, nu0_t, cfg.free_surface_threshold, n_v, step, part_val, spherical_row_clip, Val(true),
+            m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step, part_val, spherical_row_clip, Val(true),
             consistent_wall, Val(use_visc), Val(use_vfilt))
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
@@ -3069,7 +3109,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
         CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         p_shift_lim, p_shift_pot,
-        r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp,
+        r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
         n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt))
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))

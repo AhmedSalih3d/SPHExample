@@ -26,7 +26,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_BOUNDARY_MODE`: `SalihBC` (default for WCSPH), `NoMDBC` (default for ISPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
 - `SPH_CP_SALIH_CONSISTENCY`: enable the consistent SalihBC pressure and shear operators (default `1` for SalihBC; set `0` for the previous formulation).
 - `SPH_CP_VISC`: conservative viscous stress blend. The example uses `0.5` for the consistent SalihBC formulation at `dx <= 0.025`, and `0.25` at coarser spacing or with the previous formulation.
-- `SPH_CP_VEL_FILTER`: compact (`r < h`) 4th-order conservative high-pass velocity filter gain (default `0.035` with consistent SalihBC; `0.0` otherwise) that suppresses particle-scale velocity jitter while preserving linear/quadratic shear and wake flow.
+- `SPH_CP_VEL_FILTER`: compact (`r < min(h, 1.8 dx)` with compact `r_g = min(H, 2.85 dx)` gradient) 4th-order conservative high-pass velocity filter gain (default `0.10` with consistent SalihBC; `0.0` otherwise) that suppresses particle-scale velocity jitter while preserving linear/quadratic shear, thin separation bubbles, and wake flow.
 - `SPH_CP_REG_DAMP`: radial dashpot damping on the short-range pair regularizer (default `0.25` with `NoShifting`).
 - `SPH_CP_ITERS` / `SPH_CP_PPE_EVERY`: CP Block-PCG iterations (default `3`) and Helmholtz PPE cadence `M` (default `4`).
 - `SPH_C0`: sound-speed override in m/s. Set it to `40` to reproduce the Re = 100 SalihBC formulation comparisons.

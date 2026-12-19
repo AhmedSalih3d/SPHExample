@@ -65,7 +65,7 @@ let
     salih_consistent_operators = boundary_mode === SalihBC &&
         get(ENV, "SPH_CP_SALIH_CONSISTENCY", "1") in ("1", "true")
     cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators && dx <= 0.025 ? "0.5" : "0.25"))
-    cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", salih_consistent_operators ? "0.035" : "0.0"))
+    cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", salih_consistent_operators ? "0.10" : "0.0"))
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
