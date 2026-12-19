@@ -479,4 +479,61 @@ end
         @test all(isfinite, parts_fl.Density)
         @test all(p -> all(isfinite, p), parts_fl.Position)
     end
+
+    # 6) Normal-only wall acceleration: tangential wall acceleration adds zero spurious pressure,
+    #    while normal wall acceleration produces exact inertial pressure gradient.
+    begin
+        dx6 = 0.05; rho6 = 1000.0; c6 = 40.0
+        consts6 = SimulationConstants{Float64}(2; dx = dx6, ρ₀ = rho6, g = 0.0, c₀ = c6, δᵩ = 0.1, CFL = 0.2)
+        kern6 = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx6)
+        # Asymmetric fluid patch on x > 0 (y in [0, 4*dx]) beside a vertical moving wall at x < 0
+        # so an interior wall particle near y = 3.5*dx has asymmetric y neighbors (y_b - y_j != 0)
+        # and outward normal n_hat along +x.
+        w6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:5, i in -3:-1]
+        f6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:3, i in 0:5]
+        geom6 = [
+            SPHGeometry{2, Float64}(vec(w6); Density = rho6, GroupMarker = 1, Type = Moving),
+            SPHGeometry{2, Float64}(vec(f6); Density = rho6, GroupMarker = 2, Type = Fluid),
+        ]
+        meta6 = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_NormalAcc", SaveLocation = mktempdir(),
+            VisualizeInParaview = false, OpenLogFile = false, GPUCacheInteractionFields = true)
+        parts6 = AllocateDataStructures(geom6, meta6)
+        cell_list = SPHExampleGPU.SPHCellList
+        gpu6 = cell_list.upload_particles(parts6, meta6)
+        cl6 = cell_list.CellListWorkspace{2, Float64}(length(parts6))
+        sup6 = cell_list.GPUSupportArrays{2, Float64}(gpu6, meta6; kernel = kern6)
+        cell_list.rebuild_cell_list!(gpu6, cl6, kern6.H⁻¹; boundary_mode = SalihBC(), support = sup6, kernel = kern6)
+        step6 = SPHExampleGPU.GPUStepState.StepState{Float64}()
+        step6.f[SPHExampleGPU.GPUStepState.F_DT] = 1.0e-3
+        step6.f[SPHExampleGPU.GPUStepState.F_TIME] = 1.0e-3
+        # Tangential acceleration along +y: a_b = (0, 20.0), wall particles at j = 1..2 have n_hat ≈ (1, 0)
+        mot_tang = (; active = true, has = CuArray([true, false]), velocity = CuArray([0.02, 0.0]),
+            start = CuArray([0.0, 0.0]), duration = CuArray([1.0, 0.0]),
+            direction = CuArray([SVector(0.0, 1.0), SVector(0.0, 0.0)]), move_particles = CuArray([true, false]))
+        copyto!(gpu6.Velocity, [t == Moving ? SVector(0.0, 0.02) : SVector(0.0, 0.0) for t in Array(gpu6.Type)])
+        SPHExampleGPU.GPUKernels.launch_salih_bc!(
+            gpu6.Density, gpu6.Position, gpu6.Velocity, gpu6.GhostIndex, gpu6.Type, cl6.CellStart,
+            cell_list.kernel_grid(cl6), step6, kern6, consts6, sup6.boundary_data;
+            motion = mot_tang, groups = gpu6.GroupMarker, inverse_density = sup6.InvDensity, pressure = sup6.Pressure)
+        CUDA.synchronize()
+        pos6 = Array(gpu6.Position); prs6 = Array(sup6.Pressure); gidx6 = Array(gpu6.GhostIndex)
+        n6 = Array(sup6.boundary_data.wall_normals); act6 = Array(sup6.boundary_data.active)
+        # Interior vertical-wall particles (|n_y| < 1e-12) must have exact zero pressure under purely tangential acceleration
+        flat_slots = [s for s in eachindex(gidx6) if act6[s] && abs(n6[s][2]) < 1e-12]
+        @test !isempty(flat_slots)
+        @test maximum(abs(prs6[gidx6[s]]) for s in flat_slots) < 1e-10
+        # Normal acceleration along +x: a_b = (20.0, 0.0) pushing into fluid must produce positive inertial pressure
+        mot_norm = (; active = true, has = CuArray([true, false]), velocity = CuArray([0.02, 0.0]),
+            start = CuArray([0.0, 0.0]), duration = CuArray([1.0, 0.0]),
+            direction = CuArray([SVector(1.0, 0.0), SVector(0.0, 0.0)]), move_particles = CuArray([true, false]))
+        copyto!(gpu6.Velocity, [t == Moving ? SVector(0.02, 0.0) : SVector(0.0, 0.0) for t in Array(gpu6.Type)])
+        SPHExampleGPU.GPUKernels.launch_salih_bc!(
+            gpu6.Density, gpu6.Position, gpu6.Velocity, gpu6.GhostIndex, gpu6.Type, cl6.CellStart,
+            cell_list.kernel_grid(cl6), step6, kern6, consts6, sup6.boundary_data;
+            motion = mot_norm, groups = gpu6.GroupMarker, inverse_density = sup6.InvDensity, pressure = sup6.Pressure)
+        CUDA.synchronize()
+        prs6_n = Array(sup6.Pressure)
+        @test all(prs6_n[gidx6[s]] > 100.0 for s in flat_slots)
+    end
 end

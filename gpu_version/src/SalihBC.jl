@@ -2,8 +2,8 @@
 # boundary condition requiring ZERO GhostPoints and ZERO GhostNormals.
 #
 # For every wall particle b (Fixed, Moving, or Floating), in one fluid-neighbor pass:
-#   1. Hydrostatic + inertial pressure balance (Adami et al. 2012, convex & corner-safe):
-#        p_b = sum_{j in F} [p_j + rho_j (g - a_b) . (x_b - x_j)] W_bj / sum_{j in F} W_bj
+#   1. Hydrostatic + normal-inertial pressure balance (convex & corner-safe):
+#        p_b = sum_{j in F} [p_j + rho_j (g - (a_b . n_hat) n_hat) . (x_b - x_j)] W_bj / sum_{j in F} W_bj
 #   2. Smooth geometry-free outward normal from the fluid centroid:
 #        r_bf = sum_{j in F} (x_j - x_b) W_bj / sum_{j in F} W_bj,  n_hat = r_bf / |r_bf|
 #   3. Exact layer-by-layer depth reconstruction without precomputed normals:
@@ -12,25 +12,26 @@
 #        v_b^visc = v_surf - beta_b * ((v_f_avg - v_surf) - ((v_f_avg - v_surf) . n_hat) n_hat)
 #   4. Physical kinematic wall velocity v_wall is preserved for continuity & ConservativePressure.
 
-@inline function _salih_pair_accum(wsum::T, pnum::T, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
+@inline function _salih_pair_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                    xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T,
-                                   g_minus_a::SVector{D, T}, SimKernel, c₀::T, ρ₀::T) where {D, T}
+                                   SimKernel, c₀::T, ρ₀::T) where {D, T}
     d = sqrt(d2)
     q = d * SimKernel.h⁻¹
     w = Wᵢⱼ(SimKernel, q)
     pj = EquationOfStateGamma7(ρj, c₀, ρ₀)
     wsum += w
-    pnum += w * (pj + ρj * dot(g_minus_a, xij))
+    pnum += w * pj
+    mnum += (w * ρj) * xij
     vnum += w * vj
     rnum += w * (-xij)
     dmin = min(dmin, d)
-    return wsum, pnum, vnum, rnum, dmin
+    return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
-@inline function _salih_range_accum(wsum::T, pnum::T, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
+@inline function _salih_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                     jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
                                     Density, Velocity, ParticleType, vel_rho,
-                                    g_minus_a::SVector{D, T}, SimKernel, c₀::T, ρ₀::T,
+                                    SimKernel, c₀::T, ρ₀::T,
                                     ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
     H² = SimKernel.H²
     j = jlo
@@ -47,19 +48,19 @@ end
                     vj = Velocity[j]
                     ρj = Density[j]
                 end
-                wsum, pnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, vnum, rnum, dmin, xij, d2, vj, ρj, g_minus_a, SimKernel, c₀, ρ₀)
+                wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, c₀, ρ₀)
             end
         end
         j += Int32(1)
     end
-    return wsum, pnum, vnum, rnum, dmin
+    return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
-@inline function _salih_periodic_range_accum(wsum::T, pnum::T, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
+@inline function _salih_periodic_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                              jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
                                              row, Density, Velocity, ParticleType, vel_rho,
-                                             g_minus_a::SVector{D, T}, SimKernel, c₀::T, ρ₀::T,
+                                             SimKernel, c₀::T, ρ₀::T,
                                              ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
     H² = SimKernel.H²
     shift = SVector{D, TP}(row.shift)
@@ -78,18 +79,18 @@ end
                     vj = Velocity[j]
                     ρj = Density[j]
                 end
-                wsum, pnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, vnum, rnum, dmin, xij, d2, vj, ρj, g_minus_a, SimKernel, c₀, ρ₀)
+                wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, c₀, ρ₀)
             end
         end
         j += Int32(1)
     end
-    return wsum, pnum, vnum, rnum, dmin
+    return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     g_minus_a::SVector{D, T}, SimKernel, c₀::T, ρ₀::T,
+                                     SimKernel, c₀::T, ρ₀::T,
                                      ::Nothing, periodic_bounds, ::Val{FluidOnly},
                                      cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
     H = SimKernel.H
@@ -119,6 +120,7 @@ end
 
     wsum = zero(T)
     pnum = zero(T)
+    mnum = zero(SVector{D, T})
     vnum = zero(SVector{D, T})
     rnum = zero(SVector{D, T})
     dmin = H
@@ -142,19 +144,19 @@ end
                 jlo, jhi = row_range(grid, CellStart, c, rowoff)
             end
             if jlo <= jhi
-                wsum, pnum, vnum, rnum, dmin = _salih_range_accum(
-                    wsum, pnum, vnum, rnum, dmin, jlo, jhi, xi, Position,
+                wsum, pnum, mnum, vnum, rnum, dmin = _salih_range_accum(
+                    wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position,
                     Density, Velocity, ParticleType, vel_rho,
-                    g_minus_a, SimKernel, c₀, ρ₀, Val(FluidOnly))
+                    SimKernel, c₀, ρ₀, Val(FluidOnly))
             end
         end
     end
-    return wsum, pnum, vnum, rnum, dmin
+    return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid::CellGrid{D}, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     g_minus_a::SVector{D, T}, SimKernel, c₀::T, ρ₀::T,
+                                     SimKernel, c₀::T, ρ₀::T,
                                      periodicity::PeriodicBoundary, periodic_bounds, ::Val{FluidOnly},
                                      cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
     H = SimKernel.H
@@ -164,19 +166,20 @@ end
         neighbor_rows(periodicity, grid, Int32(0), s, xi, periodic_bounds)
     wsum = zero(T)
     pnum = zero(T)
+    mnum = zero(SVector{D, T})
     vnum = zero(SVector{D, T})
     rnum = zero(SVector{D, T})
     dmin = H
     for row in rows
         jlo, jhi = periodic_row_range(grid, CellStart, row)
         if jlo <= jhi
-            wsum, pnum, vnum, rnum, dmin = _salih_periodic_range_accum(
-                wsum, pnum, vnum, rnum, dmin, jlo, jhi, xi, Position, row,
+            wsum, pnum, mnum, vnum, rnum, dmin = _salih_periodic_range_accum(
+                wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position, row,
                 Density, Velocity, ParticleType, vel_rho,
-                g_minus_a, SimKernel, c₀, ρ₀, Val(FluidOnly))
+                SimKernel, c₀, ρ₀, Val(FluidOnly))
         end
     end
-    return wsum, pnum, vnum, rnum, dmin
+    return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
 function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVector{D, TP}},
@@ -206,11 +209,9 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         else
             zero(wall_velocity)
         end
-        g_minus_a = SVector{D, T}(gravity - acceleration)
-
-        wsum, pnum, vnum, rnum, dmin = _salih_neighborhood(
+        wsum, pnum, mnum, vnum, rnum, dmin = _salih_neighborhood(
             xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,
-            g_minus_a, SimKernel, c₀, ρ₀, periodicity, periodic_bounds, Val(FluidOnly),
+            SimKernel, c₀, ρ₀, periodicity, periodic_bounds, Val(FluidOnly),
             cell_overflow, Val(SphClip))
 
         active = isfinite(wsum) && wsum > zero(T)
@@ -223,9 +224,6 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         n_hat = zero(wall_velocity)
         if active
             inv_w = inv(wsum)
-            p_raw = pnum * inv_w
-            ρ_wall, p_wall = inverse_equation_of_state_gamma7_clamped(p_raw, c₀, ρ₀)
-
             vf_avg = vnum * inv_w
             rbf = rnum * inv_w
             rbf_n = norm(rbf)
@@ -244,6 +242,11 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
                 dv_t = dv - dot(dv, n_hat) * n_hat
                 v_visc = surface_velocity - beta * dv_t
             end
+            # Impermeability constrains only the normal wall acceleration (a_b . n_hat) n_hat;
+            # full gravity g acts on the fluid in all directions (exact hydrostatics).
+            g_eff = SVector{D, T}(gravity - dot(acceleration, n_hat) * n_hat)
+            p_raw = (pnum + dot(g_eff, mnum)) * inv_w
+            ρ_wall, p_wall = inverse_equation_of_state_gamma7_clamped(p_raw, c₀, ρ₀)
         end
 
         Density[i] = ρ_wall
