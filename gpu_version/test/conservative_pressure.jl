@@ -679,7 +679,7 @@ end
             #     Verify both Helmholtz screening (default screen=20h) and pure Poisson (screen=Inf),
             #     coarse=true/false convergence, strict standing-wave KE damping, and exact global volume conservation.
             @test_throws ArgumentError ConservativePressure(pressure_projection = -0.1)
-            @test_throws ArgumentError ConservativePressure(pressure_projection = 1.5)
+            @test_throws ArgumentError ConservativePressure(pressure_projection_every = 0)
             @test_throws ArgumentError ConservativePressure(pressure_projection_screen = 0.0)
             x_ph = Array(gpu_d.Position); t_ph = Array(gpu_d.Type)
             fl_p = findall(==(Fluid), t_ph)
@@ -744,6 +744,101 @@ end
                 @test all(isfinite, particles_p.Density)
                 @test all(p -> all(isfinite, p), particles_p.Position)
             end
+        end
+
+        # 12) 1st-order B_i^-1 Conservative Viscous Stress Tensor (conservative_viscosity):
+        #     Verify parameter validation, exact 2D/3D fluid linear momentum conservation on a shear flow,
+        #     and RK4 CUDA-graph execution with Laminar viscosity and SalihBC.
+        @test_throws ArgumentError ConservativePressure(conservative_viscosity = -0.1)
+        @test_throws ArgumentError ConservativePressure(conservative_viscosity = 1.5)
+        for D in (2, 3)
+            dx_v = 0.1; h_v = 1.5 * dx_v; half_v = D == 2 ? 4 : 3
+            kern_v = SPHKernelInstance{D, Float64}(WendlandC2(); h = h_v)
+            consts_v = SimulationConstants{Float64}(D; dx = dx_v, ρ₀ = 1000.0, g = 0.0, c₀ = 20.0, δᵩ = 0.1)
+            pts_v = SVector{D, Float64}[]
+            vel_v = SVector{D, Float64}[]
+            if D == 2
+                for j in -half_v:half_v, i in -half_v:half_v
+                    p = SVector(i * dx_v, j * dx_v)
+                    push!(pts_v, p)
+                    push!(vel_v, SVector(sin(3.0 * p[2]) + 0.2 * p[1], -0.2 * p[2]))
+                end
+            else
+                for k in -half_v:half_v, j in -half_v:half_v, i in -half_v:half_v
+                    p = SVector(i * dx_v, j * dx_v, k * dx_v)
+                    push!(pts_v, p)
+                    push!(vel_v, SVector(sin(3.0 * p[2]), 0.3 * p[3], -0.3 * p[1]))
+                end
+            end
+            n_v = length(pts_v)
+            g_v = [SPHGeometry{D, Float64}(Particles = particle_struct_array(pts_v, 1000.0; Velocity = vel_v), GroupMarker = 1, Type = Fluid)]
+            m_v = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_CVISC_$D", SaveLocation = mktempdir(), SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+            pa_v = AllocateDataStructures(g_v, m_v)
+            gpu_v = SPHExampleGPU.SPHCellList.upload_particles(pa_v, m_v)
+            cl_v = SPHExampleGPU.SPHCellList.CellListWorkspace{D, Float64}(n_v)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_v, cl_v, kern_v.H⁻¹)
+            cfg_v = ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
+                                         conservative_viscosity = 0.5)
+            st_v = ConservativePressureState(cfg_v, Val(D), Float64, n_v)
+            acc_v = CUDA.zeros(SVector{D, Float64}, n_v)
+            dr_v = CUDA.zeros(Float64, n_v)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_v, acc_v, gpu_v.Position, gpu_v.Density, gpu_v.Type,
+                cl_v.CellStart, nothing, cl_v.grid_dev, kern_v, consts_v, n_v;
+                dρdtI = dr_v, Velocity = gpu_v.Velocity, nu0 = 0.01)
+            CUDA.synchronize()
+            acc_h = Array(acc_v)
+            @test maximum(norm, acc_h) > 0.0
+            # Exact discrete fluid linear momentum conservation (∑ m_0 a_i == 0)!
+            @test norm(sum(acc_h)) < 1e-10
+            # Exact variational energy dissipation: pure f_stress (alpha_v=1: a_morris + a_delta) satisfies ∑ v_i · a_i <= 0!
+            cfg_v1 = ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
+                                          conservative_viscosity = 1.0)
+            st_v1 = ConservativePressureState(cfg_v1, Val(D), Float64, n_v)
+            acc_v1 = CUDA.zeros(SVector{D, Float64}, n_v)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_v1, acc_v1, gpu_v.Position, gpu_v.Density, gpu_v.Type,
+                cl_v.CellStart, nothing, cl_v.grid_dev, kern_v, consts_v, n_v;
+                dρdtI = dr_v, Velocity = gpu_v.Velocity, nu0 = 0.01)
+            CUDA.synchronize()
+            pos_h = Array(gpu_v.Position); vel_h = Array(gpu_v.Velocity); acc1_h = Array(acc_v1)
+            # Reconstruct Morris acceleration so a_morris + acc1_h == pure variational stress acceleration
+            mor_h = zeros(SVector{D, Float64}, n_v)
+            for ii in 1:n_v, jj in 1:n_v
+                ii == jj && continue
+                xij = pos_h[ii] - pos_h[jj]; r2 = dot(xij, xij)
+                r2 <= kern_v.H² && r2 > 0.0 || continue
+                d = sqrt(r2); g = ∇Wᵢⱼ(kern_v, d * kern_v.h⁻¹, xij)
+                mor_h[ii] += ((4.0 * consts_v.m₀ * 0.01 * dot(xij, g)) / ((r2 + kern_v.η²) * 2000.0)) * (vel_h[ii] - vel_h[jj])
+            end
+            a_var = mor_h .+ acc1_h
+            @test norm(sum(a_var)) < 1e-10
+            @test sum(dot(vel_h[ii], a_var[ii]) for ii in 1:n_v) <= 1e-12
+        end
+        mktempdir() do out_dir
+            meta_cv = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_CVISC_GRAPH", SaveLocation = out_dir, SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                GPUCacheInteractionFields = true)
+            meta_cv.TimeSteppingMode = RK4TimeStepping()
+            logger_cv = SimulationLogger(out_dir)
+            particles_cv = AllocateDataStructures(geom, meta_cv)
+            res_cv = try
+                RunSimulation(SimGeometry = geom, SimMetaData = meta_cv, SimConstants = consts, SimKernel = kern,
+                    SimLogger = logger_cv, SimParticles = particles_cv,
+                    SimViscosity = Laminar(ν₀ = 0.01),
+                    SimDensityDiffusion = AntuonoDensityDiffusion(),
+                    SimTimeStepping = RK4TimeStepping(),
+                    SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
+                        conservative_viscosity = 0.5, pressure_projection = 2.0, pressure_projection_every = 2))
+            finally
+                isopen(logger_cv.LoggerIo) && close(logger_cv.LoggerIo)
+            end
+            @test res_cv.configuration.execution.path == :cuda_graph
+            @test all(isfinite, particles_cv.Density)
+            @test all(p -> all(isfinite, p), particles_cv.Position)
         end
     end
 end

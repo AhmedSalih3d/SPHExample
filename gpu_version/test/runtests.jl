@@ -21,6 +21,7 @@ include(joinpath(@__DIR__, "floating_mdbc.jl"))
 include(joinpath(@__DIR__, "floating_updated_mdbc.jl"))
 include(joinpath(@__DIR__, "no_penetration.jl"))
 include(joinpath(@__DIR__, "dbc_plus.jl"))
+include(joinpath(@__DIR__, "salih_bc.jl"))
 
 include(joinpath(@__DIR__, "measurements.jl"))
 measurement_output_tests(SPHExampleGPU)

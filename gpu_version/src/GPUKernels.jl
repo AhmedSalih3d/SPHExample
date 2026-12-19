@@ -77,7 +77,7 @@ using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!
 using ..GPUDivergenceCleaning: cleaning_psi, cleaning_acceleration, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
     cleaning_rk4_stage!, cleaning_rk4_final!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
-using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
+using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, SalihBC, ClonedPressureBoundary, DualSPHysicsSymplectic,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface,
     shifting_ale, shifting_ricci, corrected_pressure_enabled
 
@@ -5122,6 +5122,7 @@ end
 
 #---------------------------------------------------------------
 include("UpdatedMDBC.jl")
+include("SalihBC.jl")
 
 # Half step (symplectic predictor) fused with density limiting, motion, and the
 # cell relative form of the half step position when the positions are of a

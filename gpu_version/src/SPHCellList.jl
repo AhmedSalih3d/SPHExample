@@ -362,7 +362,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
                           reconstruct_density::Bool = false,
-                          boundary_only::Bool = false, pack_vel_rho::Bool = false,
+                          boundary_only::Bool = false, salih_bc::Bool = false, pack_vel_rho::Bool = false,
                           pack_vel_rho_p::Bool = false,
                           pack_position::Bool = false,
                           pack_cell_id::Bool = false,
@@ -427,23 +427,29 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
     I = compact_ids ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
     G = compact_group_markers ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
     has_host_ghosts = hasproperty(SimParticles, :GhostPoints) && hasproperty(SimParticles, :GhostNormals)
-    owners = ghost_data && has_host_ghosts ? findall(!iszero, SimParticles.GhostPoints) : Int[]
+    owners = if salih_bc
+        findall(is_pressure_boundary, SimParticles.Type)
+    elseif ghost_data && has_host_ghosts
+        findall(!iszero, SimParticles.GhostPoints)
+    else
+        Int[]
+    end
     GhostIndex = CuArray(Int32.(owners))
-    compact_ghosts = ghost_data && boundary_only
+    compact_ghosts = (ghost_data && boundary_only) || salih_bc
     slots = compact_ghosts ? zeros(Int32, n) : nothing
     if compact_ghosts
         slots[owners] = Int32.(eachindex(owners))
     end
     BoundarySlot = compact_ghosts ? CuArray(slots) : nothing
     selected = compact_ghosts ? owners : eachindex(SimParticles)
-    GhostPoints = if !ghost_data
+    GhostPoints = if !ghost_data || salih_bc
         CuVector{SVector{D, TP}}(undef, 0)
     elseif has_host_ghosts
         _upload_shifted(SVector{D, TP}, SimParticles.GhostPoints[selected], pos_origin; skip_zero = !compact_ghosts)
     else
         CUDA.zeros(SVector{D, TP}, length(selected))
     end
-    GhostNormals = if !ghost_data
+    GhostNormals = if !ghost_data || salih_bc
         CuVector{SVector{D, T}}(undef, 0)
     elseif has_host_ghosts
         CuArray(SimParticles.GhostNormals[selected])
@@ -510,9 +516,10 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
     pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
-        ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact,
+        ghost_data = (!compact && B !== SalihBC) || (B !== NoMDBC && B !== SalihBC), reconstruct_fields = compact,
         reconstruct_density = is_isph,
         boundary_only = compact,
+        salih_bc = B === SalihBC,
         pack_vel_rho, pack_vel_rho_p, pack_position,
         pack_cell_id = compact && position_float_type(meta) !== T && !is_isph,
         origin = pos_origin)
@@ -2146,8 +2153,8 @@ function rk4_final_outputs(@nospecialize(ctx), rk4; zero_wall_partials::Bool = t
         groups = gpu.GroupMarker,
         has_floating = Val(has_floating),
         has_moving = Val(has_moving),
-        ghost_points = has_moving ? gpu.GhostPoints : nothing,
-        ghost_normals = has_moving ? gpu.GhostNormals : nothing,
+        ghost_points = (has_moving && !isempty(gpu.GhostPoints)) ? gpu.GhostPoints : nothing,
+        ghost_normals = (has_moving && !isempty(gpu.GhostNormals)) ? gpu.GhostNormals : nothing,
         boundary_slots = has_moving ? gpu.BoundarySlot : nothing,
         store_rate = Val(false),
         zero_wall_partials = Val(zero_wall_partials),
@@ -2179,8 +2186,8 @@ function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
         damping = get(ctx, :damping, ()),
         has_floating = Val(has_floating),
         has_moving = Val(has_moving),
-        ghost_points = has_moving ? gpu.GhostPoints : nothing,
-        ghost_normals = has_moving ? gpu.GhostNormals : nothing,
+        ghost_points = (has_moving && !isempty(gpu.GhostPoints)) ? gpu.GhostPoints : nothing,
+        ghost_normals = (has_moving && !isempty(gpu.GhostNormals)) ? gpu.GhostNormals : nothing,
         boundary_slots = has_moving ? gpu.BoundarySlot : nothing,
         store_rate = Val(SingleNeighbor),
         zero_wall_partials = Val(zero_wall_partials),
@@ -2432,6 +2439,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         # just written by _launch_interactions_impl!) so Layers 1..3 inside the 2h free-surface
         # zone stay strictly undisturbed Sym SPH.
         fs_mask = icfg.free_surface_masks === nothing ? nothing : icfg.free_surface_masks[2]
+        nu0_cp = hasproperty(icfg.SimViscosity, :ν₀) ? icfg.SimViscosity.ν₀ : 0.0
         launch_conservative_pressure_delta!(
             cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
@@ -2439,7 +2447,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, Pressure = icfg.pressure, InvDensity = icfg.inverse_density,
             CellID = icfg.CellID, cell_overflow = icfg.cell_overflow, spherical_row_clip = icfg.spherical_row_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
-            GroupMarker = gpu.GroupMarker, floating = floating, step = icfg.step)
+            GroupMarker = gpu.GroupMarker, floating = floating, nu0 = nu0_cp, step = icfg.step)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2516,7 +2524,18 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
     wall_dispatch = get(ctx, :wall_dispatch, nothing)
-    if boundary_mode isa ClonedPressureBoundary
+    if boundary_mode isa SalihBC
+        GPUKernels.launch_salih_bc!(density, position, velocity,
+            gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
+            step, SimKernel, SimConstants, sup.boundary_data; threads,
+            motion = get(ctx, :motion, nothing), groups = gpu.GroupMarker,
+            prescribed_motion = get(ctx, :rotation, nothing), prepared,
+            coefficient_slot, fraction,
+            inverse_density = inv_density, pressure = pressure_cache,
+            periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
+            floating_state = floating_mdbc_state(ctx, half; fraction),
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip)
+    elseif boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes, pos_cells = pairs,
@@ -2910,7 +2929,9 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             position_stage, velocity_stage, density_stage,
             gpu.Type, gpu.GroupMarker, motion, sup.∇Cᵢ, sup.∇◌rᵢ, state, SimKernel, SimConstants, red, FlagShift;
             boundary_mode,
-            ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals, boundary_slots = gpu.BoundarySlot,
+            ghost_points = isempty(gpu.GhostPoints) ? nothing : gpu.GhostPoints,
+            ghost_normals = isempty(gpu.GhostNormals) ? nothing : gpu.GhostNormals,
+            boundary_slots = gpu.BoundarySlot,
             pos_cells = sup.PosCells, CellID = gpu.CellID, grid,
             commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_proj,
             next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
@@ -3155,7 +3176,9 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             sup.dρdtI, density_half, position_half, velocity_half, gpu.Type,
             sup.∇Cᵢ, sup.∇◌rᵢ, state, SimKernel, SimConstants, red, FlagShift;
             boundary_mode = get(ctx, :boundary_mode, SimpleMDBC()),
-            ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals, boundary_slots = gpu.BoundarySlot,
+            ghost_points = isempty(gpu.GhostPoints) ? nothing : gpu.GhostPoints,
+            ghost_normals = isempty(gpu.GhostNormals) ? nothing : gpu.GhostNormals,
+            boundary_slots = gpu.BoundarySlot,
             pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_proj,
             inverse_density = sup.InvDensityₙ⁺,
             next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
@@ -3963,7 +3986,7 @@ end
         require_particle_field(gpu, :Kernel)
         require_particle_field(gpu, :KernelGradient)
     end
-    if UseMDBC
+    if UseMDBC && BMode !== SalihBC
         require_particle_field(gpu, :GhostPoints)
         require_particle_field(gpu, :GhostNormals)
     end
@@ -4926,7 +4949,7 @@ end
         Symbol[] : required_particle_fields(SimMeasurements)
     download_fields = Tuple(device_fields_for(vcat(Symbol.(output_vars), measurement_raw)))
 
-    if BMode !== NoMDBC
+    if BMode !== NoMDBC && BMode !== SalihBC
         if ParticleNormalsPath === nothing
             all(geom -> !is_pressure_boundary(geom.Type) ||
                 (hasproperty(geom.Particles, :GhostPoints) &&
@@ -4960,8 +4983,8 @@ end
 
     if BMode <: ClonedPressureBoundary
         if any(==(Floating), SimParticles.Type)
-            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC, FreeSlipMDBCNoPenetration) ||
-                throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC or FreeSlipMDBC mode"))
+            BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC, FreeSlipMDBCNoPenetration, SalihBC) ||
+                throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC, FreeSlipMDBC, or SalihBC mode"))
             SimRigidBodyDynamics === nothing && SimMetaData.Periodicity === nothing ||
                 throw(ArgumentError("Floating cloned-pressure boundaries currently require nonperiodic ordinary rigid bodies"))
             supports_constraints(c) = c === nothing || !c.active ||
@@ -4971,12 +4994,14 @@ end
                 supports_constraints(g.Floating.Constraints), SimGeometry) ||
                 throw(ArgumentError("Floating cloned-pressure boundaries support free bodies or planar heave-only locks"))
         end
-        for i in eachindex(SimParticles.Type)
-            is_pressure_boundary(SimParticles.Type[i]) || continue
-            normal = SimParticles.GhostNormals[i]
-            ghost = SimParticles.GhostPoints[i]
-            all(isfinite, normal) && norm(normal) > zero(FloatType) && all(isfinite, ghost) && !iszero(ghost) ||
-                error("$(BMode) requires a finite nonzero normal and ghost point for every wall particle (particle $i).")
+        if BMode !== SalihBC
+            for i in eachindex(SimParticles.Type)
+                is_pressure_boundary(SimParticles.Type[i]) || continue
+                normal = SimParticles.GhostNormals[i]
+                ghost = SimParticles.GhostPoints[i]
+                all(isfinite, normal) && norm(normal) > zero(FloatType) && all(isfinite, ghost) && !iszero(ghost) ||
+                    error("$(BMode) requires a finite nonzero normal and ghost point for every wall particle (particle $i).")
+            end
         end
     end
 
@@ -5151,7 +5176,7 @@ end
         # Split hybrid GhostQueryCache: compact boundary slots keep permanent
         # slot numbers across rebuilds, so Fixed ghosts use the lean 68-reg cached
         # kernel while Moving/Floating ghosts run in a tiny separate dynamic pass.
-        ghost_cache = if BMode !== NoMDBC &&
+        ghost_cache = if BMode !== NoMDBC && BMode !== SalihBC &&
                 SimMetaData.Periodicity === nothing &&
                 open_boundary === nothing && !isempty(gpu.GhostIndex) &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&

@@ -31,12 +31,13 @@ let
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
-    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "0.25"))
+    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "2.0"))
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "2"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_ppe_coarse = get(ENV, "SPH_CP_PPE_COARSE", "1") in ("1", "true")
     default_ppe_screen = round(2.83 / (2.0 * sqrt(2) * dx); digits = 1)
     cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
+    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", "0.25"))
     c0_override = strip(get(ENV, "SPH_C0", ""))
     c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 40.0) : parse(Float64, c0_override)
     use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
@@ -44,7 +45,23 @@ let
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
         isempty(raw) ? (bg_pressure == 0.0 && !(use_cp && no_shifting)) : (raw in ("1", "true"))
     end
-    boundary_mode = use_isph ? NoMDBC : UpdatedMDBC # NoMDBC for ISPH; NoMDBC/SimpleMDBC/DBCPlus/UpdatedMDBC for WCSPH
+    boundary_mode = let raw = strip(get(ENV, "SPH_BOUNDARY_MODE", ""))
+        if isempty(raw)
+            use_isph ? NoMDBC : SalihBC
+        elseif raw == "SalihBC"
+            SalihBC
+        elseif raw == "UpdatedMDBC"
+            UpdatedMDBC
+        elseif raw == "NoMDBC"
+            NoMDBC
+        elseif raw == "DBCPlus"
+            DBCPlus
+        elseif raw == "SimpleMDBC"
+            SimpleMDBC
+        else
+            throw(ArgumentError("Unsupported SPH_BOUNDARY_MODE=$(raw)"))
+        end
+    end
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
@@ -88,7 +105,7 @@ let
     end
 
     function make_wall(points, marker, type)
-        boundary_mode === NoMDBC && return SPHGeometry{Dimensions, FloatType}(points;
+        (boundary_mode === NoMDBC || boundary_mode === SalihBC) && return SPHGeometry{Dimensions, FloatType}(points;
             Density = SimConstants.ρ₀, GroupMarker = marker, Type = type)
         offsets = map(points) do p
             if type == Fixed
@@ -113,7 +130,7 @@ let
     Water = SPHGeometry{Dimensions, FloatType}(fluid; Density = SimConstants.ρ₀, GroupMarker = 2, Type = Fluid)
     Square = make_wall(body, 3, Moving)
     # The square translates without rotating. Keep its original x-fastest lattice before sorting.
-    square_offsets = boundary_mode === NoMDBC ? nothing :
+    square_offsets = (boundary_mode === NoMDBC || boundary_mode === SalihBC) ? nothing :
         reshape(copy(Square.Particles.GhostNormals), Tuple(body_cells))
     SimulationGeometry = [Tank, Water, Square]
 
@@ -139,9 +156,11 @@ let
 
     cp_tag = cp_density ? "_wcsph_cp_rho" : "_wcsph_cp"
     shift_tag = no_shifting ? "_noshift_$(cp_shift_mode)" : ""
+    bc_tag = boundary_mode === SalihBC ? "_salihbc" : ""
     ppe_tag = cp_ppe > 0.0 ? "_ppe" : ""
+    visc_tag = cp_visc > 0.0 ? "_cvisc" : ""
     c0_tag = isempty(c0_override) ? "" : "_c$(round(Int, c0_val))"
-    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag * ppe_tag * c0_tag : "_wcsph" * c0_tag))
+    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag * bc_tag * ppe_tag * visc_tag * c0_tag : "_wcsph" * bc_tag * c0_tag))
     save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
         isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
     end
@@ -211,6 +230,7 @@ let
                 pressure_projection_iterations = cp_ppe_iters,
                 pressure_projection_coarse = cp_ppe_coarse,
                 pressure_projection_screen = cp_ppe_screen,
+                conservative_viscosity = cp_visc,
             ) : nothing,
             SimLiveViewer = SimLiveViewer,
         )
@@ -229,7 +249,7 @@ let
     k64 = SPHKernelInstance{Dimensions, Float64}(WendlandC2(); h = Float64(SimKernel.h))
     drag_rows = Base.invokelatest(drag_history, joinpath(SimMetaData.SaveLocation, "MovingSquare.vtkhdf"),
         c64, k64, SimViscosity, Square.GroupMarker, body_size, dx, use_isph, boundary_mode;
-        square_offsets)
+        square_offsets, conservative_viscosity = use_cp ? cp_visc : 0.0)
     n = round(Int, body_size[1] / dx)
     re_tag = lpad(string(reynolds), 3, '0')
     CSV.write(joinpath(SimMetaData.SaveLocation, "Re$(re_tag)_n$(lpad(string(n), 3, '0')).csv"), drag_rows)

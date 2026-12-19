@@ -226,7 +226,9 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   `Cd_tot` RMSE = **`0.3560`**, `in_body = 0`, `voids = 0`.
 - **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
   Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
-  relaxation `ω_p ∈ [0, 1]`, default `0.0`; `pressure_projection_every >= 1`, default `1`;
+  damping gain `ω_p >= 0`, default `0.0`, scaled by `ω_eff = min(1, ω_p * M Δt / τ)` so the
+  tank acoustic damping ratio is scale-invariant `ζ ≈ ω_p / 2` with `ω_p = 2.0` giving
+  critical damping `ζ ≈ 1.0`; `pressure_projection_every >= 1`, default `1`;
   `pressure_projection_iterations >= 0`, default `4`; `pressure_projection_coarse`,
   default `true` for 1H cell-aggregate Galerkin MG `A_c = Pᵀ A P`;
   `pressure_projection_screen > 0`, default `20.0` in units of `h` so `ℓ = screen * h`,
@@ -252,6 +254,46 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     cuts global pressure breathing `pG_std` **`33×`** (`712 -> 21.4 Pa`), and reduces full-range
     `Cd_p` RMSE `0.3268 -> 0.2779` (`in_body = 0`, `voids = 0`). At `c_0 = 160`, `pLR_std`
     drops `3×` to **`87.6 Pa`** (far-field `std = 4.2 Pa`) with `in_body = 0`, `voids = 0`.
+- **Geometry-free layer-resolved boundary condition (`SalihBC`):**
+  First-class `ClonedPressureBoundary` mode requiring **zero precomputed `GhostPoints`
+  and zero `GhostNormals`** (`SalihBC` in `SimulationMetaData`). In a single fluid-neighbor
+  pass per wall particle (`Fixed`, `Moving`, or `Floating`, 2D/3D, CUDA-graph-safe),
+  it reconstructs wall pressure via convex hydrostatic/inertial balance
+  `p_b = ∑ [p_j + ρ_j (g - a_b) · (x_b - x_j)] W_bj / ∑ W_bj`, derives a smooth outward
+  normal `n_hat = r_bf / |r_bf|` from the fluid centroid (eliminating discontinuous 90°
+  corner jumps), and applies bounded per-layer linear no-slip extrapolation
+  `v_b^visc = v_surf - min(1, d_w / y_f) (v_f - v_surf)_t` with
+  `d_w = max(0.5 dx, min |x_j - x_b| - 0.5 dx)` and `y_f = max(0.5 dx, |r_bf| - d_w)`.
+  On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `c_0 = 40`, `NoShifting`,
+  `:zero_work`, critically damped Helmholtz PPE `w = 2.0, M = 2`), `SalihBC` beats Standard
+  WCSPH across every accuracy & quality metric: full `Cd_p` RMSE = **`0.1976`** (`-15.0%` vs
+  Standard WCSPH's `0.2323`, `-28.9%` vs `UpdatedMDBC`'s `0.2779`), steady `[1.5, 7.5] s`
+  `Cd_p` RMSE = **`0.126`** (`bias = -0.039`, `std = 0.120`), full `Cd_v` RMSE = **`0.0564`**
+  (`-24.6%` vs Standard WCSPH's `0.0748`), full `Cd_tot` RMSE = **`0.2281`**, `pLR_std = 64.1 Pa`
+  (`3.9×` quieter than Standard WCSPH), `pG_std = 24.0 Pa`, `in_body = 0`, `voids = 0` in
+  **`330 s`** (`-11.8%` faster than `UpdatedMDBC`, zero ghost-buffer VRAM). See
+  [SalihBC.jl](src/SalihBC.jl) and [test/salih_bc.jl](test/salih_bc.jl).
+- **Variational 1st-order `B_k⁻¹` conservative viscous stress tensor (`conservative_viscosity`):**
+  Optional blend weight `α_v ∈ [0, 1]` (default `0.0`, `"0.25"` in `MovingSquare.jl`)
+  replacing `α_v` of Morris laminar viscosity with the exact variational adjoint 1st-order
+  stress tensor computed on **both fluid and active wall particles**:
+  `G_k = (∑_j V_j (v_j - v_k) ∇_k W_kjᵀ) B_k⁻¹`, `τ̃_k = μ_k (G_k + G_kᵀ) B_k⁻ᵀ`, exchanging
+  strictly symmetric pairwise forces `F_ij = V_i V_j (τ̃_i + τ̃_j) · ∇_i W_ij` blended with
+  `(1 - α_v)` Morris stabilization. The right `B_k⁻ᵀ` adjoint factor and fluid+wall symmetry
+  guarantee exact discrete linear momentum conservation (`F_ij = -F_ji` to `< 1e-10`, including
+  fluid–floating reaction transfer), zero force on rigid-body rotation, and discrete
+  negative-semidefinite energy dissipation (`dE_k/dt = -∑_k 2 μ_k V_k ||S_k||_F² <= 0` on any
+  disordered particle cloud, eliminating wall anti-diffusion eigenvalues). On SPHERIC Test 06
+  (`MovingSquare`, `Re = 100`, `8.0 s`, `SalihBC`, `CritPPE w = 2.0, M = 2`, `α_v = 0.25`):
+  - `L/dp = 20` (`dx = 0.05`): cuts `Cd_v` RMSE **`-43.7%`** (`0.0323 -> 0.0182`, beating
+    `ISPH_20`'s `0.0200`) and steady `Cd_v` RMSE **`-44.4%`** (`0.0171 -> 0.0095`, beating
+    `ISPH_20`'s `0.0124`) with `in_body = 0`.
+  - `L/dp = 40` (`dx = 0.025`, `88,596` pts, `401 s`): cuts `Cd_v` RMSE **`-26.1%`**
+    (`0.0583 -> 0.0431`, **`-44.2%`** vs Standard WCSPH's `0.0773`), steady `Cd_v` RMSE
+    **`-37.4%`** (`0.0329 -> 0.0206`), peak `Cd_v` (`1.041 -> 0.994`), and total drag RMSE
+    to **`0.2166`** (vs `0.2269` without `cvisc`, `0.2649` Standard WCSPH), while keeping
+    `Cd_p = 0.1956`, smoothing pressure (`pG: 113.9 -> 104.0 Pa`), and preserving
+    `in_body = 0`, `voids = 0`.
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for

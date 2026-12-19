@@ -6,7 +6,7 @@ using TimerOutputs
 
 export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShifting, ConsistentShifting,
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
-       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, FreeSlipMDBCNoPenetration, ClonedPressureBoundary,
+       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, FreeSlipMDBCNoPenetration, SalihBC, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
        TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic, ISPHTimeStepping,
        OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
@@ -186,6 +186,21 @@ pressure, the wall-normal pressure force transitions toward the symmetric
 force as wall support increases. Tangential motion remains free slip.
 """
 struct FreeSlipMDBCNoPenetration <: ClonedPressureBoundary end
+
+"""
+    SalihBC
+
+Geometry-free, layer-resolved cloned-pressure and depth-ratio no-slip boundary
+condition requiring **no** precomputed `GhostPoints` or `GhostNormals`.
+Reconstructs wall pressure from fluid neighbors via hydrostatic/inertial balance
+(`p_b = sum [p_j + rho_j (g - a_b) . (x_b - x_j)] W_bj / sum W_bj`), derives a
+smooth outward normal `n_hat = r_bf / |r_bf|` from the kernel-weighted fluid
+centroid (avoiding discontinuous 90° corner jumps), and applies bounded per-layer
+linear no-slip extrapolation `v_b^visc = v_surf - min(1, d_w / y_f) (v_f - v_surf)_t`
+with `d_w = max(0.5 dx, min |x_j - x_b| - 0.5 dx)` and `y_f = max(0.5 dx, |r_bf| - d_w)`.
+Works identically in 2D and 3D for `Fixed`, `Moving`, and `Floating` walls.
+"""
+struct SalihBC <: ClonedPressureBoundary end
 
 const WallContactMDBC = Union{UpdatedMDBCNoPenetration,FreeSlipMDBCNoPenetration}
 
@@ -851,7 +866,7 @@ function resolve_output_variables!(SimMetaData::SimulationMetaData{D, T, SMode, 
     for name in unique(requested)
         if name in ("Kernel", "KernelGradient") && KMode !== StoreKernelOutput
             @warn "Output variable `$name` is only computed with the `StoreKernelOutput` kernel mode and is not written."
-        elseif name in ("GhostPoints", "GhostNormals") && BMode === NoMDBC
+        elseif name in ("GhostPoints", "GhostNormals") && (BMode === NoMDBC || BMode === SalihBC)
             @warn "Output variable `$name` only exists with an mDBC boundary mode and is not written."
         else
             push!(keep, name)

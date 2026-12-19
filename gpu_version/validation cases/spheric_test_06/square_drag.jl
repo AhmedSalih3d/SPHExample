@@ -2,7 +2,8 @@ using SPHExampleGPU: SVector
 using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
 function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, use_isph, boundary_mode;
-        square_offsets = nothing)
+        square_offsets = nothing, conservative_viscosity = 0.0)
+    salih = !use_isph && boundary_mode === SPHExampleGPU.SalihBC
     mirror = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
     return h5open(path, "r") do file
         root = haskey(file, "VTKHDF/Particles") ? file["VTKHDF/Particles"] : file["VTKHDF"]
@@ -18,7 +19,8 @@ function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, u
             cols = offsets[frame] + 1 : offsets[frame] + counts[frame]
             square_drag_frame(times[frame], points[:, cols], velocity[:, cols], density[cols],
                 isnothing(pressure) ? nothing : pressure[cols], types[cols], markers[cols],
-                c64, k64, viscosity, marker, body_size, dx, use_isph, mirror; square_offsets)
+                c64, k64, viscosity, marker, body_size, dx, use_isph, mirror;
+                square_offsets, salih_bc = salih, conservative_viscosity)
         end
     end
 end
@@ -40,7 +42,8 @@ function square_ghost_offset(x, center, body_size, dx, square_offsets)
 end
 
 function square_drag_frame(time, pos, vel, rho, prs, types, markers,
-        c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent; square_offsets = nothing)
+        c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent;
+        square_offsets = nothing, salih_bc = false, conservative_viscosity = 0.0)
     point(a, i) = SVector{2, Float64}(a[1, i], a[2, i])
     cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
     body = findall(i -> markers[i] == marker && types[i] == Int(Moving), eachindex(types))
@@ -65,17 +68,99 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         xmin, xmax = min(xmin, ix, gx), max(xmax, ix, gx)
         ymin, ymax = min(ymin, iy, gy), max(ymax, iy, gy)
     end
-    xmin -= 1
-    ymin -= 1
-    xmax += 1
-    ymax += 1
+    alpha_v = Float64(conservative_viscosity)
+    pad = alpha_v > 0.0 ? 2 : 1
+    xmin -= pad
+    ymin -= pad
+    xmax += pad
+    ymax += pad
     cells = [Int[] for _ in xmin:xmax, _ in ymin:ymax]
+    all_cells = alpha_v > 0.0 ? [Int[] for _ in xmin:xmax, _ in ymin:ymax] : nothing
     # Keep file order within each cell to preserve the Float64 reduction order.
     for j in eachindex(types)
-        types[j] == Int(Fluid) || continue
         cx, cy = cell(point(pos, j))
         xmin <= cx <= xmax && ymin <= cy <= ymax || continue
+        if all_cells !== nothing
+            push!(all_cells[cx - xmin + 1, cy - ymin + 1], j)
+        end
+        types[j] == Int(Fluid) || continue
         push!(cells[cx - xmin + 1, cy - ymin + 1], j)
+    end
+    tau_all = nothing
+    if alpha_v > 0.0
+        nu0 = hasproperty(viscosity, :ν₀) ? Float64(viscosity.ν₀) : 0.0
+        # Precompute SalihBC / mirrored wall viscous velocities for body particles so tau matches GPU J_visc!
+        wall_vvisc = Dict{Int, SVector{2, Float64}}()
+        for bi in body
+            xi_b = point(pos, bi); vi_b = point(vel, bi)
+            vv_b = vi_b
+            if salih_bc
+                ibx, iby = cell(xi_b)
+                ws_b = 0.0; vn_b = zero(SVector{2, Float64}); rn_b = zero(SVector{2, Float64}); dm_b = k64.H
+                for cy in (iby - 1):(iby + 1), cx in (ibx - 1):(ibx + 1)
+                    for fj in cells[cx - xmin + 1, cy - ymin + 1]
+                        xij_b = xi_b - point(pos, fj); d2_b = sum(abs2, xij_b)
+                        0 < d2_b < k64.H² || continue
+                        d_b = sqrt(d2_b); w_b = Wᵢⱼ(k64, d_b * k64.h⁻¹)
+                        ws_b += w_b; vn_b += w_b * point(vel, fj); rn_b += w_b * (-xij_b); dm_b = min(dm_b, d_b)
+                    end
+                end
+                if ws_b > 0.0
+                    vf_b = vn_b / ws_b; rb_b = rn_b / ws_b; rbn_b = sqrt(sum(abs2, rb_b))
+                    if rbn_b > 1e-12
+                        nh_b = rb_b / rbn_b
+                        dw_b = max(0.5 * dx, dm_b - 0.5 * dx); yf_b = max(0.5 * dx, rbn_b - dw_b)
+                        dv_b = vf_b - vi_b; dvt_b = dv_b - (dv_b[1]*nh_b[1] + dv_b[2]*nh_b[2]) * nh_b
+                        vv_b = vi_b - min(1.0, dw_b / yf_b) * dvt_b
+                    end
+                end
+            end
+            wall_vvisc[bi] = vv_b
+        end
+        # Variational adjoint stress tensor tau_k = mu_k * (G_k + G_k^T) * B_k^{-T} for fluid + wall particles
+        tau_all = Dict{Int, NTuple{4, Float64}}()
+        for gy_c in (ymin + 1):(ymax - 1), gx_c in (xmin + 1):(xmax - 1)
+            for j in all_cells[gx_c - xmin + 1, gy_c - ymin + 1]
+                xj = point(pos, j)
+                vj = types[j] == Int(Fluid) ? point(vel, j) : get(wall_vvisc, j, point(vel, j))
+                B11 = 0.0; B12 = 0.0; B21 = 0.0; B22 = 0.0
+                J11 = 0.0; J12 = 0.0; J21 = 0.0; J22 = 0.0
+                for cy in (gy_c - 1):(gy_c + 1), cx in (gx_c - 1):(gx_c + 1)
+                    for q_idx in all_cells[cx - xmin + 1, cy - ymin + 1]
+                        q_idx == j && continue
+                        xjq = xj - point(pos, q_idx)
+                        d2 = sum(abs2, xjq)
+                        0 < d2 < k64.H² || continue
+                        Vq = c64.m₀ / Float64(rho[q_idx])
+                        g = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, xjq)
+                        vq = types[q_idx] == Int(Fluid) ? point(vel, q_idx) : get(wall_vvisc, q_idx, point(vel, q_idx))
+                        dv = vq - vj
+                        B11 -= Vq * xjq[1] * g[1]; B12 -= Vq * xjq[1] * g[2]
+                        B21 -= Vq * xjq[2] * g[1]; B22 -= Vq * xjq[2] * g[2]
+                        J11 += Vq * dv[1] * g[1]; J12 += Vq * dv[1] * g[2]
+                        J21 += Vq * dv[2] * g[1]; J22 += Vq * dv[2] * g[2]
+                    end
+                end
+                trB = B11 + B22
+                detB = B11 * B22 - B12 * B21
+                if trB > 1.0 && detB > 0.25
+                    invdet = 1.0 / detB
+                    i11 = B22 * invdet; i12 = -B12 * invdet; i21 = -B21 * invdet; i22 = B11 * invdet
+                    g11 = J11 * i11 + J12 * i21
+                    g12 = J11 * i12 + J12 * i22
+                    g21 = J21 * i11 + J22 * i21
+                    g22 = J21 * i12 + J22 * i22
+                    mu_j = Float64(rho[j]) * nu0
+                    s11 = 2.0 * mu_j * g11; s12 = mu_j * (g12 + g21); s22 = 2.0 * mu_j * g22
+                    # tau_tilde = S * Binv^T  (rows: [t11 t12; t21 t22])
+                    t11 = s11 * i11 + s12 * i12
+                    t12 = s11 * i21 + s12 * i22
+                    t21 = s12 * i11 + s22 * i12
+                    t22 = s12 * i21 + s22 * i22
+                    tau_all[j] = (t11, t12, t21, t22)
+                end
+            end
+        end
     end
     pf = zero(SVector{2, Float64})
     vf = zero(pf)
@@ -83,7 +168,40 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         ix, iy = cell(point(pos, i))
         pi = prs !== nothing ? Float64(prs[i]) : EquationOfStateGamma7(Float64(rho[i]), c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
         v_visc_i = point(vel, i)
-        if mirror_tangent
+        if salih_bc
+            xi = point(pos, i)
+            wsum = 0.0
+            vnum = zero(SVector{2, Float64})
+            rnum = zero(SVector{2, Float64})
+            dmin = k64.H
+            for cy in iy-1:iy+1, cx in ix-1:ix+1
+                for j in cells[cx - xmin + 1, cy - ymin + 1]
+                    xij = xi - point(pos, j)
+                    d2 = sum(abs2, xij)
+                    0 < d2 < k64.H² || continue
+                    d = sqrt(d2)
+                    w = Wᵢⱼ(k64, d * k64.h⁻¹)
+                    wsum += w
+                    vnum += w * point(vel, j)
+                    rnum += w * (-xij)
+                    dmin = min(dmin, d)
+                end
+            end
+            if wsum > 0.0
+                vf_avg = vnum / wsum
+                rbf = rnum / wsum
+                rbf_n = sqrt(sum(abs2, rbf))
+                if rbf_n > 1e-12
+                    n_hat = rbf / rbf_n
+                    dw = max(0.5 * dx, dmin - 0.5 * dx)
+                    yf_bar = max(0.5 * dx, rbf_n - dw)
+                    beta = min(1.0, dw / yf_bar)
+                    dv = vf_avg - v_visc_i
+                    dv_t = dv - (dv[1] * n_hat[1] + dv[2] * n_hat[2]) * n_hat
+                    v_visc_i = v_visc_i - beta * dv_t
+                end
+            end
+        elseif mirror_tangent
             off = ghost_offset(point(pos, i))
             off_n = sqrt(sum(abs2, off))
             if off_n > 1e-12
@@ -131,7 +249,16 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 pf += -c64.m₀^2 * p_pair / (Float64(rho[i]) * Float64(rho[j])) * grad
                 visc, _ = compute_viscosity(viscosity, k64, c64, nothing, sep,
                     v_visc_i - point(vel, j), grad, d2, Float64(rho[i]), Float64(rho[j]), inv(Float64(rho[i])), inv(Float64(rho[j])), 1, 2)
-                vf += c64.m₀ * visc
+                if alpha_v > 0.0 && tau_all !== nothing
+                    ti = get(tau_all, i, (0.0, 0.0, 0.0, 0.0))
+                    tj = get(tau_all, j, (0.0, 0.0, 0.0, 0.0))
+                    ViVj = (c64.m₀ / Float64(rho[i])) * (c64.m₀ / Float64(rho[j]))
+                    f_stress = ViVj * SVector((ti[1] + tj[1]) * grad[1] + (ti[2] + tj[2]) * grad[2],
+                                              (ti[3] + tj[3]) * grad[1] + (ti[4] + tj[4]) * grad[2])
+                    vf += (1.0 - alpha_v) * (c64.m₀ * visc) + alpha_v * f_stress
+                else
+                    vf += c64.m₀ * visc
+                end
             end
         end
     end
