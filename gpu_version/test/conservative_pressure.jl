@@ -840,6 +840,98 @@ end
             @test all(isfinite, particles_cv.Density)
             @test all(p -> all(isfinite, p), particles_cv.Position)
         end
+
+        # 13) Compact 4th-order conservative high-pass velocity filter (velocity_filter):
+        #     Verify parameter validation, exact 2D/3D linear momentum conservation, exact zero on
+        #     quadratic Poiseuille flow vs strong damping on Nyquist checkerboard, and Symplectic
+        #     CUDA-graph integration with SalihBC + salih_consistent_operators + regularization_damping.
+        @test_throws ArgumentError ConservativePressure(velocity_filter = -0.01)
+        for D in (2, 3)
+            dx_f = 0.1; h_f = 1.8 * dx_f; half_f = D == 2 ? 6 : 3
+            kern_f = SPHKernelInstance{D, Float64}(WendlandC2(); h = h_f)
+            consts_f = SimulationConstants{Float64}(D; dx = dx_f, ρ₀ = 1000.0, g = 0.0, c₀ = 20.0, δᵩ = 0.0)
+            pts_f = SVector{D, Float64}[]
+            vel_pois = SVector{D, Float64}[]
+            vel_nyq = SVector{D, Float64}[]
+            if D == 2
+                for j in -half_f:half_f, i in -half_f:half_f
+                    p = SVector(i * dx_f, j * dx_f)
+                    push!(pts_f, p)
+                    push!(vel_pois, SVector(-p[2]^2, 0.0))
+                    push!(vel_nyq, SVector(Float64((-1)^(i + j)), 0.0))
+                end
+            else
+                for k in -half_f:half_f, j in -half_f:half_f, i in -half_f:half_f
+                    p = SVector(i * dx_f, j * dx_f, k * dx_f)
+                    push!(pts_f, p)
+                    push!(vel_pois, SVector(-p[2]^2, 0.0, 0.0))
+                    push!(vel_nyq, SVector(Float64((-1)^(i + j + k)), 0.0, 0.0))
+                end
+            end
+            n_f = length(pts_f)
+            g_f = [SPHGeometry{D, Float64}(Particles = particle_struct_array(pts_f, 1000.0; Velocity = vel_pois), GroupMarker = 1, Type = Fluid)]
+            m_f = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_VFILT_$D", SaveLocation = mktempdir(), SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+            pa_f = AllocateDataStructures(g_f, m_f)
+            gpu_f = SPHExampleGPU.SPHCellList.upload_particles(pa_f, m_f)
+            cl_f = SPHExampleGPU.SPHCellList.CellListWorkspace{D, Float64}(n_f)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_f, cl_f, kern_f.H⁻¹)
+            cfg_f = ConservativePressure(iterations = 2, free_surface_threshold = 0.0, tolerance = 0.0,
+                                         velocity_filter = 0.05)
+            st_f = ConservativePressureState(cfg_f, Val(D), Float64, n_f)
+            acc_f = CUDA.zeros(SVector{D, Float64}, n_f)
+            dr_f = CUDA.zeros(Float64, n_f)
+            # (a) Quadratic Poiseuille flow: exact momentum conservation & exact zero at interior center!
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_f, acc_f, gpu_f.Position, gpu_f.Density, gpu_f.Type,
+                cl_f.CellStart, nothing, cl_f.grid_dev, kern_f, consts_f, n_f;
+                dρdtI = dr_f, Velocity = gpu_f.Velocity, nu0 = 0.01)
+            CUDA.synchronize()
+            pos_fh = Array(gpu_f.Position); acc_pois = Array(acc_f)
+            @test norm(sum(acc_pois)) < 1e-10
+            c_idx = argmin([norm(p) for p in pos_fh])
+            if D == 2
+                @test norm(acc_pois[c_idx]) < 1e-12
+            end
+            # (b) Nyquist checkerboard: strong negative damping at center & exact momentum conservation!
+            copyto!(gpu_f.Velocity, vel_nyq[Array(cl_f.Perm)])
+            fill!(acc_f, zero(SVector{D, Float64}))
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_f, acc_f, gpu_f.Position, gpu_f.Density, gpu_f.Type,
+                cl_f.CellStart, nothing, cl_f.grid_dev, kern_f, consts_f, n_f;
+                dρdtI = dr_f, Velocity = gpu_f.Velocity, nu0 = 0.01)
+            CUDA.synchronize()
+            acc_nyq = Array(acc_f)
+            @test norm(sum(acc_nyq)) < 1e-10
+            vel_nyq_c = Array(gpu_f.Velocity)[c_idx]
+            @test dot(vel_nyq_c, acc_nyq[c_idx]) < -1.0
+        end
+        mktempdir() do out_dir
+            meta_vf = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                SimulationName = "CP_VFILT_GRAPH", SaveLocation = out_dir, SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                GPUCacheInteractionFields = true)
+            meta_vf.TimeSteppingMode = SymplecticTimeStepping()
+            logger_vf = SimulationLogger(out_dir)
+            particles_vf = AllocateDataStructures(geom, meta_vf)
+            res_vf = try
+                RunSimulation(SimGeometry = geom, SimMetaData = meta_vf, SimConstants = consts, SimKernel = kern,
+                    SimLogger = logger_vf, SimParticles = particles_vf,
+                    SimViscosity = Laminar(ν₀ = 0.01),
+                    SimDensityDiffusion = AntuonoDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping(),
+                    SimConservativePressure = ConservativePressure(; iterations = 3, free_surface_threshold = 0.85,
+                        regularization = 0.005, regularization_damping = 0.25, regularization_radius = 0.85,
+                        conservative_viscosity = 0.5, salih_consistent_operators = true,
+                        velocity_filter = 0.035, pressure_projection = 2.0, pressure_projection_every = 4))
+            finally
+                isopen(logger_vf.LoggerIo) && close(logger_vf.LoggerIo)
+            end
+            @test res_vf.configuration.execution.path == :cuda_graph
+            @test all(isfinite, particles_vf.Density)
+            @test all(p -> all(isfinite, p), particles_vf.Position)
+        end
     end
 end
 

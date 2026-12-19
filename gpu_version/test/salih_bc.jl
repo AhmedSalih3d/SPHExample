@@ -4,6 +4,131 @@ using StaticArrays
 using LinearAlgebra
 using SPHExampleGPU
 
+@testset "SalihBC tangential pressure projection at a flat wall" begin
+    for D in (2, 3), partitioned in (false, true)
+        dx = 0.05
+        rho0 = 1000.0
+        consts = SimulationConstants{Float64}(D; dx, ρ₀ = rho0, c₀ = 40.0, g = 0.0)
+        kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
+        wall_pts = SVector{D, Float64}[]
+        fluid_pts = SVector{D, Float64}[]
+        ranges = ntuple(d -> d == D ? (-3:8) : (0:15), D)
+        for index in Iterators.product(ranges...)
+            x = SVector{D, Float64}(index) * dx .+ dx / 2
+            push!(index[D] < 0 ? wall_pts : fluid_pts, x)
+        end
+        geom = [
+            SPHGeometry{D, Float64}(wall_pts; Density = rho0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{D, Float64}(fluid_pts; Density = rho0, GroupMarker = 2, Type = Fluid),
+        ]
+        meta = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_Neumann", SaveLocation = mktempdir(),
+            VisualizeInParaview = false, OpenLogFile = false, GPUCacheInteractionFields = true)
+        particles = AllocateDataStructures(geom, meta)
+        cell_list = SPHExampleGPU.SPHCellList
+        cp = SPHExampleGPU.GPUConservativePressure
+        gpu = cell_list.upload_particles(particles, meta)
+        cl = cell_list.CellListWorkspace{D, Float64}(length(particles); partitioned)
+        sup = cell_list.GPUSupportArrays{D, Float64}(gpu, meta; kernel = kern)
+        cell_list.rebuild_cell_list!(gpu, cl, kern.H⁻¹; boundary_mode = SalihBC(), support = sup, kernel = kern)
+        grid = cell_list.kernel_grid(cl)
+        step = SPHExampleGPU.GPUStepState.StepState{Float64}()
+        SPHExampleGPU.GPUKernels.launch_salih_bc!(
+            gpu.Density, gpu.Position, gpu.Velocity, gpu.GhostIndex, gpu.Type, cl.CellStart,
+            grid, step, kern, consts, sup.boundary_data; fluid_only = Val(partitioned))
+        CUDA.synchronize()
+
+        positions = Array(gpu.Position)
+        types = Array(gpu.Type)
+        gradient = 2000.0
+        dt = 0.001
+        omega = 0.5
+        dp = CuArray([types[i] == Fluid ? gradient * positions[i][1] : 0.0 for i in eachindex(types)])
+        active = CuArray(UInt8.(types .== Fluid))
+        n = Int32(partitioned ? length(fluid_pts) : length(particles))
+        drho = CUDA.zeros(Float64, n)
+        scalars = CUDA.zeros(Float64, 8)
+        velocity = CUDA.zeros(SVector{D, Float64}, length(particles))
+        interior = findall(i -> types[i] == Fluid && positions[i][D] < dx &&
+            all(2 * kern.H < positions[i][d] < 16 * dx - 2 * kern.H for d in 1:(D - 1)), eachindex(types))
+        @test !isempty(interior)
+        expected = SVector{D, Float64}(ntuple(d -> d == 1 ? -omega * dt * gradient / rho0 : 0.0, D))
+        for boundary_data in (nothing, sup.boundary_data)
+            fill!(velocity, zero(eltype(velocity)))
+            CUDA.@cuda threads=128 blocks=cld(n, 128) cp._cp_ppe_apply_kernel!(
+                velocity, drho, dp, active, scalars, gpu.Position, gpu.Density, nothing, gpu.Type,
+                cl.CellStart, cl.WallCellStart, boundary_data, grid, nothing, kern,
+                consts.m₀, consts.c₀, consts.ρ₀, omega, 0.0, 1.0, dt, n, nothing,
+                Val(partitioned), Val(false), Val(false), Val(false), Val(boundary_data !== nothing))
+            measured = Array(velocity)
+            error = maximum(norm(measured[i] - expected) for i in interior)
+            if boundary_data === nothing
+                @test error > 0.1 * norm(expected)
+            else
+                @test error < 1e-10
+            end
+        end
+
+        # The bulk pressure has the same homogeneous-Neumann wall condition.
+        # Its saved inverse moment must also recover an affine tangential field.
+        cfg = ConservativePressure(; iterations = 1, apply_to_density = false,
+            bulk_viscosity = 0.15, conservative_viscosity = 0.5, salih_consistent_operators = true)
+        state = cp.ConservativePressureState(cfg, Val(D), Float64, length(particles))
+        fill!(velocity, zero(eltype(velocity)))
+        cp.launch_conservative_pressure_delta!(
+            state, velocity, gpu.Position, gpu.Density, gpu.Type, cl.CellStart, cl.WallCellStart,
+            grid, kern, consts, partitioned ? length(fluid_pts) : nothing;
+            boundary_data = sup.boundary_data, Velocity = gpu.Velocity, nu0 = 0.01)
+        bulk_inverse = Array(state.ws.binv)
+        tangential_gradient = SVector{D, Float64}(ntuple(d -> d == 1 ? gradient : 0.0, D))
+        max_error = 0.0
+        for i in interior
+            pressure_difference = zero(tangential_gradient)
+            for j in eachindex(types)
+                types[j] == Fluid || continue
+                xij = positions[i] - positions[j]
+                r2 = dot(xij, xij)
+                0 < r2 <= kern.H² || continue
+                d = sqrt(r2)
+                pressure_difference += -(consts.m₀ / rho0) * dot(tangential_gradient, xij) *
+                    ∇Wᵢⱼ(kern, d * kern.h⁻¹, xij, d)
+            end
+            max_error = max(max_error, norm(bulk_inverse[i] * pressure_difference - tangential_gradient))
+        end
+        # The production pressure solve uses fast math for its neighbor sums.
+        @test max_error / gradient < 2e-6
+        @test all(iszero, Array(state.ws.tau))
+    end
+end
+
+@testset "SalihBC deviatoric stress" begin
+    cp = SPHExampleGPU.GPUConservativePressure
+    @test !ConservativePressure().salih_consistent_operators
+    for D in (2, 3), T in (Float32, Float64)
+        unit_matrix = one(SMatrix{D, D, T, D * D})
+        expansion = T(0.3) * unit_matrix
+        @test norm(cp._cp_var_tau(expansion, unit_matrix, T(2), Val(true))) <= 8 * eps(T)
+        @test norm(cp._cp_var_tau(expansion, unit_matrix, T(2))) > T(0.1)
+        shear = SMatrix{D, D, T, D * D}(ntuple(i -> i == D + 1 ? T(0.8) : zero(T), D * D))
+        @test cp._cp_var_tau(shear, unit_matrix, T(2), Val(true)) ==
+            cp._cp_var_tau(shear, unit_matrix, T(2))
+        rotation = shear - shear'
+        @test iszero(cp._cp_var_tau(rotation, unit_matrix, T(2), Val(true)))
+    end
+end
+
+@testset "SalihBC linearized Helmholtz damping gain" begin
+    cp = SPHExampleGPU.GPUConservativePressure
+    for T in (Float32, Float64), omega in (T(0.5), T(2))
+        step_ratio = T(0.002)
+        density, velocity = cp._cp_helmholtz_gains(omega, step_ratio, Val(true))
+        damping_ratio = (velocity / step_ratio) / (T(4) * sqrt(one(T) + density / (T(2) * step_ratio)))
+        @test damping_ratio ≈ omega / T(2)
+        @test cp._cp_helmholtz_gains(omega, step_ratio, Val(false)) == (density, density)
+        @test all(x -> zero(T) <= x <= one(T), cp._cp_helmholtz_gains(omega, T(10), Val(true)))
+    end
+end
+
 @testset "SalihBC geometry-free cloned-pressure and depth-ratio no-slip boundary" begin
     @test SalihBC <: SPHExampleGPU.SimulationMetaDataConfiguration.ClonedPressureBoundary
 
@@ -204,6 +329,25 @@ using SPHExampleGPU
         # zero pressure gradient + zero tangential shear => zero normal viscous acceleration!
         int_fl_a = [norm(acc_n[i]) for i in eachindex(typ_n) if typ_n[i] == Fluid && 0.35 < pos_n[i][1] < 0.45 && pos_n[i][2] < 2.5 * dx]
         @test !isempty(int_fl_a) && maximum(int_fl_a) < 1e-12
+
+        # Replacing all of Morris viscosity must also leave a pure wall-normal
+        # velocity difference force-free on the flat wall.
+        cp = SPHExampleGPU.GPUConservativePressure
+        cfg = ConservativePressure(; iterations = 4, apply_to_density = false, conservative_viscosity = 1.0,
+            salih_consistent_operators = true)
+        state = cp.ConservativePressureState(cfg, Val(2), Float64, length(pa_n))
+        floating = (; active = true, indices = gpu_n.GhostIndex, interaction_mass = nothing)
+        grid = SPHExampleGPU.SPHCellList.kernel_grid(cl_n)
+        cp.launch_conservative_pressure_delta!(
+            state, gpu_n.Acceleration, gpu_n.Position, gpu_n.Density, gpu_n.Type, cl_n.CellStart,
+            nothing, grid, kern, consts, nothing;
+            boundary_data = sup_n.boundary_data, Velocity = gpu_n.Velocity, nu0 = 0.05,
+            GroupMarker = gpu_n.GroupMarker, floating)
+        corrected = Array(gpu_n.Acceleration)
+        @test maximum(norm, (corrected[i] for i in eachindex(typ_n) if
+            typ_n[i] == Fluid && 0.35 < pos_n[i][1] < 0.45 && pos_n[i][2] < 2.5 * dx)) < 1e-10
+        @test norm(sum(corrected)) < 1e-10
+
         # Exact fluid + floating total linear momentum conservation on oblique shear + normal flow!
         vel_ob = [typ_n[i] == Fluid ? SVector(0.8 * pos_n[i][2] + 0.3, 0.5) : SVector(0.0, 0.0) for i in eachindex(typ_n)]
         copyto!(gpu_n.Velocity, vel_ob)
@@ -222,6 +366,14 @@ using SPHExampleGPU
         acc_ob = Array(gpu_n.Acceleration)
         @test maximum(norm, acc_ob) > 0.1
         @test norm(sum(acc_ob)) < 1e-10
+        cp.launch_conservative_pressure_delta!(
+            state, gpu_n.Acceleration, gpu_n.Position, gpu_n.Density, gpu_n.Type, cl_n.CellStart,
+            nothing, grid, kern, consts, nothing;
+            boundary_data = sup_n.boundary_data, Velocity = gpu_n.Velocity, nu0 = 0.05,
+            GroupMarker = gpu_n.GroupMarker, floating)
+        stress_acc = Array(gpu_n.Acceleration)
+        @test maximum(norm, stress_acc) > 0.1
+        @test norm(sum(stress_acc)) < 1e-10
     end
 
     # 3) Full CUDA-graph RunSimulation integration on Symplectic AND RK4 with ConservativePressure + Helmholtz PPE
@@ -258,6 +410,7 @@ using SPHExampleGPU
                     SimDensityDiffusion = AntuonoDensityDiffusion(),
                     SimTimeStepping = ts_mode,
                     SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
+                        bulk_viscosity = 0.15, conservative_viscosity = 0.5, salih_consistent_operators = true,
                         pressure_projection = 0.25, pressure_projection_every = 2,
                         pressure_projection_iterations = 4, pressure_projection_coarse = true))
             finally

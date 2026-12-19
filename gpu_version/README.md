@@ -226,9 +226,8 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   `Cd_tot` RMSE = **`0.3560`**, `in_body = 0`, `voids = 0`.
 - **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
   Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
-  damping gain `ω_p >= 0`, default `0.0`, scaled by `ω_eff = min(1, ω_p * M Δt / τ)` so the
-  tank acoustic damping ratio is scale-invariant `ζ ≈ ω_p / 2` with `ω_p = 2.0` giving
-  critical damping `ζ ≈ 1.0`; `pressure_projection_every >= 1`, default `1`;
+  damping gain `ω_p >= 0`, default `0.0`; density relaxation
+  `ω_ρ = min(1, ω_p * M Δt / τ)`; `pressure_projection_every >= 1`, default `1`;
   `pressure_projection_iterations >= 0`, default `4`; `pressure_projection_coarse`,
   default `true` for 1H cell-aggregate Galerkin MG `A_c = Pᵀ A P`;
   `pressure_projection_screen > 0`, default `20.0` in units of `h` so `ℓ = screen * h`,
@@ -236,9 +235,9 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   `(V_i / ℓ² + L) δp = -(m_0 / τ) tr(B_i⁻¹ ∇v_i)` (strictly SPD, no closed-tank nullspace,
   eliminating the `1 / (k c_0 Δt)` low-wavenumber singularity and bounding
   `|δp| <= 0.5 ρ_0 c_0 |u|` uniformly across all wavelengths), applies matched
-  1st-order homogeneous-Neumann velocity projection `Δv = -(ω_p τ / ρ) B_i⁻¹ ∇(δp)` and
-  volume-neutral density projection `Δρ = +ω_p (δp - ⟨δp⟩_V) / c_0²` (`∑ (m_0 / ρ_i²) Δρ_i = 0`
-  to `< 1e-11`), and executes cleanly inside CUDA graphs for both `RK4TimeStepping` and
+  1st-order homogeneous-Neumann velocity projection `Δv = -(ω_u τ / ρ) B_i⁻¹ ∇(δp)` and
+  volume-neutral density projection `Δρ = +ω_ρ (δp - ⟨δp⟩_{V/ρ}) / c_0²` (`∑ (m_0 / ρ_i²) Δρ_i = 0`
+  to first order), and executes cleanly inside CUDA graphs for both `RK4TimeStepping` and
   `SymplecticTimeStepping`. On SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `8.0 s`,
   `NoShifting`, `:zero_work`, `RK4`):
   - `L/dp = 20` (`dx = 0.05`, `c_0 = 40`): cuts `Cd_p` RMSE **`-53.1%`** (`0.5962 -> 0.2794`),
@@ -278,21 +277,21 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   **`330 s`** (`-11.8%` faster than `UpdatedMDBC`, zero ghost-buffer VRAM). See
   [SalihBC.jl](src/SalihBC.jl) and [test/salih_bc.jl](test/salih_bc.jl).
 - **Variational 1st-order `B_k⁻¹` conservative viscous stress tensor (`conservative_viscosity`):**
-  Optional blend weight `α_v ∈ [0, 1]` (default `0.0`, `"0.25"` in `MovingSquare.jl`)
+  Optional blend weight `α_v ∈ [0, 1]` (default `0.0`, `0.5` for the fine-resolution consistent SalihBC in `MovingSquare.jl`)
   replacing `α_v` of Morris laminar viscosity with the exact variational adjoint 1st-order
   stress tensor computed on **both fluid and active wall particles**:
   `G_k = (∑_j V_j (v_j - v_k) ∇_k W_kjᵀ) B_k⁻¹`, `τ̃_k = μ_k (G_k + G_kᵀ) B_k⁻ᵀ`, exchanging
   strictly symmetric pairwise forces `F_ij = V_i V_j (τ̃_i + τ̃_j) · ∇_i W_ij` blended with
   `(1 - α_v)` Morris stabilization. The right `B_k⁻ᵀ` adjoint factor and fluid+wall symmetry
-  guarantee exact discrete linear momentum conservation (`F_ij = -F_ji` to `< 1e-10`, including
-  fluid–floating reaction transfer), zero force on rigid-body rotation, and discrete
-  negative-semidefinite energy dissipation (`dE_k/dt = -∑_k 2 μ_k V_k ||S_k||_F² <= 0` on any
-  disordered particle cloud, eliminating wall anti-diffusion eigenvalues). On SPHERIC Test 06
-  (`MovingSquare`, `Re = 100`, `8.0 s`, `SalihBC`, `CritPPE w = 2.0, M = 2`, `α_v = 0.25`):
+  give antisymmetric pair forces (including fluid–floating reaction transfer) and the
+  discrete dissipative adjoint identity `dE_k/dt = -∑_k 2 μ_k V_k ||S_k||_F² <= 0`
+  for independent extended velocities at fixed geometry. This stress vanishes on an
+  affine rigid-body rotation in the fluid interior. The original formulation was tested
+  on SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `8.0 s`, `SalihBC`, `PPE w = 2.0, M = 2`, `α_v = 0.25`):
   - `L/dp = 20` (`dx = 0.05`): cuts `Cd_v` RMSE **`-43.7%`** (`0.0323 -> 0.0182`, beating
     `ISPH_20`'s `0.0200`) and steady `Cd_v` RMSE **`-44.4%`** (`0.0171 -> 0.0095`, beating
     `ISPH_20`'s `0.0124`) with `in_body = 0`.
-  - `L/dp = 40` (`dx = 0.025`, `88,596` pts, `403 s`, with `SalihBC` tangential-only wall
+  - `L/dp = 40` (`dx = 0.025`, `88,596` pts, `403 s`, with the original `SalihBC` tangential-only wall
     laminar viscosity): cuts full `Cd_v` RMSE to **`0.0345`** (**`-55.4%`** vs Standard
     WCSPH's `0.0773`, **`-40.8%`** vs `α_v = 0`'s `0.0583`), cuts steady `[2, 8] s` `Cd_v`
     RMSE to **`0.0097`** (beating Standard WCSPH's `0.0109`; matching FD within `1–2%` from
@@ -300,6 +299,58 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     `0.169/0.173` at `6 s`), lowers peak `Cd_v` (`1.041 -> 0.960`, `0.923` at `t = 0.70 s`
     matching DualSPHysics `n=80`'s `0.915`), and reduces total drag RMSE to **`0.2142`**
     (`Cd_p = 0.1961`, steady `0.1304`, `in_body = 0`, `voids = 0`).
+- **Consistent pressure and shear gradients at SalihBC walls (`salih_consistent_operators`):**
+  Set `salih_consistent_operators = true` in `ConservativePressure` to enable this
+  formulation. The library default is `false` so existing simulations and archived
+  force reconstructions retain their original numerical operators. The conservative pressure
+  solver uses the individual `wall_normals` to form its wall-normal moment tensor
+  `M_w = ∑ V_w W_iw n_w n_wᵀ`. This retains separate normal directions at corners.
+  The bulk-pressure and Helmholtz pressure-difference gradients omit wall pressure
+  differences under the homogeneous-Neumann condition. Their renormalization matrices
+  consequently retain the fluid moment and complete only the normal wall moment,
+  `B_N = B_F + ∑ P_n B_iw P_n`, where `P_n = n_w n_wᵀ` and
+  `B_iw = -V_w x_iw ∇_i W_iwᵀ`. For an affine pressure correction tangent to a flat
+  wall, `B_N⁻¹ B_F ∇δp = ∇δp`. The physical pressure and continuity moments retain
+  their full fluid-plus-wall support.
+
+  SalihBC also uses the trace-free symmetric strain
+  `G + Gᵀ - (2/D) tr(G) I` in the conservative viscous stress. Both the strain assembly
+  and its pair force apply the same tangential projector `P_t = I - n_w n_wᵀ` on
+  fluid-wall edges. This removes spurious normal viscous traction at the wall and
+  leaves equal-and-opposite pair forces, including floating-body reactions.
+
+  For the screened Helmholtz PPE, the SalihBC velocity gain is
+  `ω_u = min(1, 2 ω_p √(1 + ω_p/2) M Δt / τ)`. The density feedback increases the
+  squared acoustic frequency at `kℓ = 1` by `1 + ω_p/2`. Accounting for that feedback
+  yields `ζ = ω_p/2` at this screening-scale mode in the unclipped linearized equations.
+  The tensor moments, deviatoric shear stress and corrected gain use the existing
+  compact wall normals and require no additional particle buffers.
+- **Compact 4th-order conservative high-pass velocity filter (`velocity_filter`):**
+  Optional dimensionless hyperviscosity gain `α_hp >= 0` (default `0.0`, `"0.035"` in
+  `MovingSquare.jl`, diffusivity `ν_hp = α_hp c_0 h`) that eliminates particle-scale
+  velocity jitter, leading-corner spikes, and elastic shifting wall-bouncing without
+  adding `O(h²)` artificial shear viscosity. Reusing the unprojected 1st-order velocity
+  gradient `G_k = J_k B_k⁻¹` computed in `_cp_visc_tau_kernel!` (which also early-exits
+  inactive deep wall layers via `boundary_data.active[slot]`), it exchanges compact
+  (`r < h`, weight `(1 - q)²`) strictly antisymmetric fluid–fluid pair forces
+  `F_ij^hp = (4 m_0² ν_hp (1 - q)² (x_ij · ∇_i W_ij)) / ((r_ij² + η²)(ρ_i + ρ_j)) * [(v_i - v_j) - ½(G_i + G_j) x_ij]`.
+  This vanishes identically on uniform flow, linear shear, rigid-body rotation, **and**
+  quadratic Poiseuille flow (`< 1e-12`), conserves fluid linear momentum to `< 1e-10`,
+  has strictly negative disordered-cloud eigenvalues, and skips `75%` of outer pairs in 2D
+  (`87.5%` in 3D). On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `8.0 s`,
+  `Symplectic`, `NoShifting`, `SalihBC`, `salih_consistent_operators = true`,
+  `cp_visc = 0.5`, `velocity_filter = 0.035`, `regularization_damping = 0.25`, `M = 4`,
+  `iterations = 3`):
+  - **Speed:** **`208 s`** (`8.87 ms/step`, **`9.99 M particle-steps/s`** — `2×` faster
+    than RK4 `403 s` and `-9%` faster than `228 s` baseline).
+  - **Drag accuracy:** `Cd_p` RMSE = **`0.2094`** (steady **`0.1151`**), `Cd_v` RMSE =
+    **`0.0242`** (steady **`0.0186`**, `t = 0.70 s` **`0.793` vs FD `0.788`**, max `0.801`),
+    `Cd_tot` RMSE = **`0.2100`**, `in_body = 0`, `voids = 0`.
+  - **Velocity smoothness:** cuts `t = 4 s` near-square jitter `-37%` (`0.140 -> 0.088`),
+    top/bottom wall-normal jitter `-55%` (`0.088 -> 0.040`), `max|v| = 1.576` (matching
+    `ISPH_40`'s `1.556`), `-1.0 m` wake centerline jet **`+1.487` vs `ISPH_40`'s `+1.492`**
+    (`0.3%` match!), `t = 8 s` wake jitter **`0.0265`** (cleaner than `ISPH_40`'s `0.0271`),
+    and improves `t = 8 s` wake symmetry **`14.8×`** (`0.0439 -> 0.0030`).
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for
