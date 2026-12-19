@@ -922,6 +922,17 @@ end
         return slot == Int32(0) ? Velocity[j] : boundary_data.tangent_velocity[slot]
     end
 end
+@inline _cp_wall_tang_dv(::Nothing, dv, w::Int32) = dv
+@inline function _cp_wall_tang_dv(boundary_data, dv, w::Int32)
+    hasproperty(boundary_data, :wall_normals) || return dv
+    @inbounds begin
+        slots = boundary_data.slots
+        slot = slots === nothing ? w : slots[w]
+        slot == Int32(0) && return dv
+        n̂ = boundary_data.wall_normals[slot]
+        return dv - dot(dv, n̂) * n̂
+    end
+end
 
 # Wall-normal filter: ε (M_w + ε I)^{-1} v — preserves symmetric SPH normal repulsion at walls
 # and corners while retaining 100% 1st-order accuracy tangentially and in the interior.
@@ -2383,8 +2394,9 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, acti
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                         f_stress = ViVj * ((tau_i + tau[j]) * g)
                                         vj_v = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
+                                        dv_mor = is_fluid_j ? (vi - vj_v) : _cp_wall_tang_dv(boundary_data, vi - vj_v, j)
                                         mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[j]))
-                                        df_acc += alpha_v * (f_stress - mor_fac * (vi - vj_v))
+                                        df_acc += alpha_v * (f_stress - mor_fac * dv_mor)
                                     end
                                 end
                                 if UseReg && r2 < r0_sq
@@ -2426,8 +2438,9 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, acti
                                     g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                     f_stress = ViVw * ((tau_i + tau[widx]) * g)
                                     vw_v = _cp_wall_visc_vel(boundary_data, Velocity, widx)
+                                    dv_mor = _cp_wall_tang_dv(boundary_data, vi - vw_v, widx)
                                     mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[widx]))
-                                    df_acc += alpha_v * (f_stress - mor_fac * (vi - vw_v))
+                                    df_acc += alpha_v * (f_stress - mor_fac * dv_mor)
                                 end
                             end
                             if UseReg && r2 < r0_sq
@@ -2544,8 +2557,9 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                     if UseVisc
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xjw) : ∇Wᵢⱼ(SimKernel, q, xjw, d)
                                         f_stress = VwVj * ((tau[j] + tau_w) * g)
+                                        dv_mor = _cp_wall_tang_dv(boundary_data, Velocity[j] - vw_v, w)
                                         mor_fac = (T(4) * m₀ * m₀ * nu0 * dot(xjw, g)) / ((r2 + η²) * (Density[j] + ρw))
-                                        df_w -= alpha_v * (f_stress - mor_fac * (Velocity[j] - vw_v))
+                                        df_w -= alpha_v * (f_stress - mor_fac * dv_mor)
                                     end
                                 end
                                 if UseReg && r2 < r0_sq

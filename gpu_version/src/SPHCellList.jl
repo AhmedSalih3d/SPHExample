@@ -1253,7 +1253,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
+    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; salih_bc::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
     rk4::Bool; isph::Bool
     reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
@@ -1270,6 +1270,7 @@ end
 function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated_mdbc::Bool = false,
                               no_penetration::Bool = false,
                               free_slip_contact::Bool = false,
+                              salih_bc::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               non_ale_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
@@ -1297,7 +1298,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
-    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact
+    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact; cfg.salih_bc = salih_bc
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting; cfg.non_ale_shifting = non_ale_shifting
     cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
@@ -1317,7 +1318,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
+    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, salih_bc, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
        reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1377,6 +1378,10 @@ end
         updated_mdbc || throw(ArgumentError("Normal contact requires UpdatedMDBC state"))
         boundary_data = merge(boundary_data, (; contact_offsets = CUDA.zeros(SVector{D,T}, boundary_count)))
         free_slip_contact && (boundary_data = merge(boundary_data, (; free_slip_contact = Val(true))))
+    end
+    if salih_bc
+        updated_mdbc || throw(ArgumentError("SalihBC wall normals require cloned-pressure boundary state"))
+        boundary_data = merge(boundary_data, (; wall_normals = CUDA.zeros(SVector{D, T}, boundary_count)))
     end
     inverse_density = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
     pressure = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
@@ -1457,7 +1462,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        free_slip_contact = B === FreeSlipMDBCNoPenetration,
+        free_slip_contact = B === FreeSlipMDBCNoPenetration, salih_bc = B === SalihBC,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -1538,7 +1543,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
     return GPUSupportArrays{D, T}(n; position_type = position_float_type(meta),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        free_slip_contact = B === FreeSlipMDBCNoPenetration,
+        free_slip_contact = B === FreeSlipMDBCNoPenetration, salih_bc = B === SalihBC,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,

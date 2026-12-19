@@ -220,6 +220,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         ρ_wall = ρ₀
         p_wall = zero(T)
         v_visc = wall_velocity
+        n_hat = zero(wall_velocity)
         if active
             inv_w = inv(wsum)
             p_raw = pnum * inv_w
@@ -253,6 +254,9 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
         data.velocity[state_slot] = wall_velocity
         data.tangent_velocity[state_slot] = v_visc
+        if hasproperty(data, :wall_normals)
+            data.wall_normals[state_slot] = n_hat
+        end
     end
     return nothing
 end

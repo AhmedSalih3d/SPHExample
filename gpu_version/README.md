@@ -261,9 +261,13 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   it reconstructs wall pressure via convex hydrostatic/inertial balance
   `p_b = ∑ [p_j + ρ_j (g - a_b) · (x_b - x_j)] W_bj / ∑ W_bj`, derives a smooth outward
   normal `n_hat = r_bf / |r_bf|` from the fluid centroid (eliminating discontinuous 90°
-  corner jumps), and applies bounded per-layer linear no-slip extrapolation
+  corner jumps), applies bounded per-layer linear no-slip extrapolation
   `v_b^visc = v_surf - min(1, d_w / y_f) (v_f - v_surf)_t` with
-  `d_w = max(0.5 dx, min |x_j - x_b| - 0.5 dx)` and `y_f = max(0.5 dx, |r_bf| - d_w)`.
+  `d_w = max(0.5 dx, min |x_j - x_b| - 0.5 dx)` and `y_f = max(0.5 dx, |r_bf| - d_w)`,
+  and stores `wall_normals` to project fluid–wall `Laminar`/`LaminarSPS` velocity
+  differences onto the wall tangent plane (`Δv_t = Δv - (Δv · n_hat) n_hat`, enforcing
+  the exact incompressible no-slip identity `∂v_n/∂n ≡ 0` while preserving exact pair
+  antisymmetry `F_iw = -F_wi` and energy dissipation `-||Δv_t||² <= 0`).
   On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `c_0 = 40`, `NoShifting`,
   `:zero_work`, critically damped Helmholtz PPE `w = 2.0, M = 2`), `SalihBC` beats Standard
   WCSPH across every accuracy & quality metric: full `Cd_p` RMSE = **`0.1976`** (`-15.0%` vs
@@ -288,12 +292,14 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   - `L/dp = 20` (`dx = 0.05`): cuts `Cd_v` RMSE **`-43.7%`** (`0.0323 -> 0.0182`, beating
     `ISPH_20`'s `0.0200`) and steady `Cd_v` RMSE **`-44.4%`** (`0.0171 -> 0.0095`, beating
     `ISPH_20`'s `0.0124`) with `in_body = 0`.
-  - `L/dp = 40` (`dx = 0.025`, `88,596` pts, `401 s`): cuts `Cd_v` RMSE **`-26.1%`**
-    (`0.0583 -> 0.0431`, **`-44.2%`** vs Standard WCSPH's `0.0773`), steady `Cd_v` RMSE
-    **`-37.4%`** (`0.0329 -> 0.0206`), peak `Cd_v` (`1.041 -> 0.994`), and total drag RMSE
-    to **`0.2166`** (vs `0.2269` without `cvisc`, `0.2649` Standard WCSPH), while keeping
-    `Cd_p = 0.1956`, smoothing pressure (`pG: 113.9 -> 104.0 Pa`), and preserving
-    `in_body = 0`, `voids = 0`.
+  - `L/dp = 40` (`dx = 0.025`, `88,596` pts, `403 s`, with `SalihBC` tangential-only wall
+    laminar viscosity): cuts full `Cd_v` RMSE to **`0.0345`** (**`-55.4%`** vs Standard
+    WCSPH's `0.0773`, **`-40.8%`** vs `α_v = 0`'s `0.0583`), cuts steady `[2, 8] s` `Cd_v`
+    RMSE to **`0.0097`** (beating Standard WCSPH's `0.0109`; matching FD within `1–2%` from
+    `t = 1..8 s`: `0.530/0.536` at `1 s`, `0.256/0.253` at `2 s`, `0.190/0.188` at `4 s`,
+    `0.169/0.173` at `6 s`), lowers peak `Cd_v` (`1.041 -> 0.960`, `0.923` at `t = 0.70 s`
+    matching DualSPHysics `n=80`'s `0.915`), and reduces total drag RMSE to **`0.2142`**
+    (`Cd_p = 0.1961`, steady `0.1304`, `in_body = 0`, `voids = 0`).
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for

@@ -168,6 +168,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         ix, iy = cell(point(pos, i))
         pi = prs !== nothing ? Float64(prs[i]) : EquationOfStateGamma7(Float64(rho[i]), c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
         v_visc_i = point(vel, i)
+        n_hat_salih = zero(SVector{2, Float64})
         if salih_bc
             xi = point(pos, i)
             wsum = 0.0
@@ -193,6 +194,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 rbf_n = sqrt(sum(abs2, rbf))
                 if rbf_n > 1e-12
                     n_hat = rbf / rbf_n
+                    n_hat_salih = n_hat
                     dw = max(0.5 * dx, dmin - 0.5 * dx)
                     yf_bar = max(0.5 * dx, rbf_n - dw)
                     beta = min(1.0, dw / yf_bar)
@@ -247,8 +249,12 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 pj = prs !== nothing ? Float64(prs[j]) : EquationOfStateGamma7(Float64(rho[j]), c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
                 p_pair = use_isph ? (2.0 * pj) : (pi + pj)
                 pf += -c64.m₀^2 * p_pair / (Float64(rho[i]) * Float64(rho[j])) * grad
+                dv_visc = v_visc_i - point(vel, j)
+                if salih_bc && (viscosity isa Laminar || viscosity isa LaminarSPS)
+                    dv_visc = dv_visc - (dv_visc[1] * n_hat_salih[1] + dv_visc[2] * n_hat_salih[2]) * n_hat_salih
+                end
                 visc, _ = compute_viscosity(viscosity, k64, c64, nothing, sep,
-                    v_visc_i - point(vel, j), grad, d2, Float64(rho[i]), Float64(rho[j]), inv(Float64(rho[i])), inv(Float64(rho[j])), 1, 2)
+                    dv_visc, grad, d2, Float64(rho[i]), Float64(rho[j]), inv(Float64(rho[i])), inv(Float64(rho[j])), 1, 2)
                 if alpha_v > 0.0 && tau_all !== nothing
                     ti = get(tau_all, i, (0.0, 0.0, 0.0, 0.0))
                     tj = get(tau_all, j, (0.0, 0.0, 0.0, 0.0))

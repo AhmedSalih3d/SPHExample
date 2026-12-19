@@ -46,6 +46,20 @@ end
 @inline boundary_viscous_velocity(data, velocity, types, i, slot) = @inbounds is_pressure_boundary(types[i]) ?
     (slot == 0 ? zero(eltype(velocity)) : data.tangent_velocity[slot]) : velocity[i]
 
+# Project fluid-wall laminar viscous velocity differences onto the wall tangent plane
+# (since ∂v_n/∂n ≡ 0 at an impermeable no-slip wall in incompressible flow).
+# Preserves exact pair antisymmetry (F_ij = -F_ji) and energy dissipation (-||dv_t||^2 <= 0);
+# compiles to a no-op for boundary modes without `wall_normals`.
+@inline project_wall_viscous_velocity(::Any, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j) = dv
+@inline function project_wall_viscous_velocity(data::NamedTuple, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j)
+    hasproperty(data, :wall_normals) || return dv
+    wall_i == wall_j && return dv
+    w_slot = wall_i ? slot_i : slot_j
+    w_slot == 0 && return dv
+    n̂ = @inbounds data.wall_normals[w_slot]
+    return dv - dot(dv, n̂) * n̂
+end
+
 @inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
 @inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
 
