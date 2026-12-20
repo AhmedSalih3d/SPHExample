@@ -1722,6 +1722,114 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             bot_mid = [k for k in eachindex(htype) if htype[k] == Fluid && 2 * dx <= hpos[k][1] <= 4 * dx && 2 * dx <= hpos[k][2] <= 4 * dx && hpos[k][3] < 2 * dx]
             @test !isempty(bot_mid) && all(k -> hfs[k] == UInt8(0), bot_mid)
         end
+
+        # 3. Exact parity between fused (GeoFS Step 1 + RHS + Step 2 finalize + prepare/coarse_id)
+        #    and unfused kernels across 2D/3D with & without renormalization, plus isolated droplet
+        let
+            P = SPHExampleGPU.GPUPPE
+            for (D, T) in ((2, Float32), (2, Float64), (3, Float32))
+                dx = T(0.05)
+                h = T(1.5) * dx
+                kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+                consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+                m0 = T(consts.m₀); rho0 = T(consts.ρ₀); dt = T(0.005)
+                pos = SVector{D, T}[]; vel = SVector{D, T}[]; pt = ParticleType[]
+                if D == 2
+                    nx, ny = 10, 8
+                    for j in -2:(ny - 1), i in -2:(nx + 1)
+                        p = SVector{2, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx)
+                        is_fl = (0 <= i < nx) && (0 <= j < ny)
+                        push!(pos, p)
+                        push!(vel, is_fl ? SVector{2, T}(T(0.02) * sin(p[1]), -T(0.03) * cos(p[2])) : zero(SVector{2, T}))
+                        push!(pt, is_fl ? Fluid : Fixed)
+                    end
+                    push!(pos, SVector{2, T}(T(5.0) * dx, T(ny + 5) * dx))
+                    push!(vel, zero(SVector{2, T}))
+                    push!(pt, Fluid)
+                else
+                    nx, ny, nz = 6, 6, 6
+                    for k in -2:(nz - 1), j in -2:(ny + 1), i in -2:(nx + 1)
+                        p = SVector{3, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx, (k + T(0.5)) * dx)
+                        is_fl = (0 <= i < nx) && (0 <= j < ny) && (0 <= k < nz)
+                        push!(pos, p)
+                        push!(pt, is_fl ? Fluid : Fixed)
+                        push!(vel, is_fl ? SVector{3, T}(T(0.02) * sin(p[1]), T(0.01) * cos(p[2]), -T(0.03)) : zero(SVector{3, T}))
+                    end
+                    push!(pos, SVector{3, T}(T(3.0) * dx, T(3.0) * dx, T(nz + 4) * dx))
+                    push!(vel, zero(SVector{3, T}))
+                    push!(pt, Fluid)
+                end
+                n = length(pos)
+                cl = CellListWorkspace{D, T}(n; reach = (D == 3 ? 2 : 1), x_reach = (D == 3 ? 4 : 1), partitioned = true)
+                d_pos0 = CuArray(pos); d_vel0 = CuArray(vel); d_pt0 = CuArray(pt)
+                d_pos = similar(d_pos0); d_vel = similar(d_vel0); d_pt = similar(d_pt0)
+                d_cid = CUDA.zeros(Int32, n)
+                update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0, cl.CellIDScratch),
+                    (d_pos, d_vel, d_pt, d_cid); particle_types = d_pt0)
+                nf = Int(only(Array(cl.n_fluid_dev)))
+                fb = max(1, cld(nf, 128)); ab = cld(n, 128)
+                clip = Val(D == 3)
+                cmeta = P._compute_coarse_meta(cl.grid, T, 0, nothing, kernel.H)
+                for renorm in (false, true)
+                    ws_ref = PPEWorkspace{T}(n); d_ref = CUDA.zeros(T, n); p_ref = CUDA.zeros(T, n)
+                    ws_fus = PPEWorkspace{T}(n); d_fus = CUDA.zeros(T, n); p_fus = CUDA.zeros(T, n)
+                    mg_ref = P._ensure_mg_workspace!(ws_ref, Val(D), n, Int(cmeta.ncoarse))
+                    mg_fus = P._ensure_mg_workspace!(ws_fus, Val(D), n, Int(cmeta.ncoarse))
+                    @cuda threads=1 blocks=1 P._store_mg_meta_kernel!(mg_ref.meta_dev, cmeta)
+                    @cuda threads=1 blocks=1 P._store_mg_meta_kernel!(mg_fus.meta_dev, cmeta)
+
+                    @cuda threads=1 blocks=1 P.ppe_reset_state_kernel!(ws_ref.pcg_scalars, ws_ref.pcg_flags, 1e-8, 1e-6, Int32(100))
+                    P.launch_ppe_geometric_free_surface!(ws_ref, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, m0, rho0;
+                        WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = d_cid,
+                        n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, sph_clip = (D == 3), fastmath = false, threads = 128)
+                    P.launch_ppe_rhs!(ws_ref, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, m0, rho0, dt;
+                        Density = d_ref, free_surface = true, precomputed_fs = true, density_invariant = true,
+                        update_density = true, kernel_gradient_renormalization = renorm, g = T(9.81),
+                        WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = d_cid,
+                        n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, sph_clip = (D == 3), fastmath = false,
+                        accumulate_stats = true, threads = 128)
+                    @cuda threads=128 blocks=ab P.ppe_prepare_kernel!(
+                        p_ref, ws_ref.b, ws_ref.diag, ws_ref.inv_diag, ws_ref.free_surface, d_pt, nothing,
+                        cl.n_fluid_dev, nothing, T(1e-6), ws_ref.pcg_scalars, ws_ref.pcg_flags,
+                    )
+                    @cuda threads=128 blocks=fb P.mg_assign_coarse_id_kernel!(
+                        mg_ref.coarse_id, mg_ref.meta_dev, ws_ref.free_surface, d_pos, d_pt, nothing,
+                        d_cid, cl.n_fluid_dev, cl.grid_dev, kernel.H⁻¹, nothing, ws_ref.pcg_flags, Val(true),
+                    )
+
+                    @cuda threads=1 blocks=1 P.ppe_reset_state_kernel!(ws_fus.pcg_scalars, ws_fus.pcg_flags, 1e-8, 1e-6, Int32(100))
+                    P.launch_ppe_rhs!(ws_fus, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, m0, rho0, dt;
+                        Density = d_fus, free_surface = true, precomputed_fs = false, density_invariant = true,
+                        update_density = true, kernel_gradient_renormalization = renorm, g = T(9.81),
+                        WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = d_cid,
+                        n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, sph_clip = (D == 3), fastmath = false,
+                        accumulate_stats = true, geo_fs = true, lambda_low = 0.20, lambda_high = 0.75, threads = 128)
+                    @cuda always_inline=true fastmath=false threads=128 blocks=fb P.ppe_geometric_fs_step2_kernel!(
+                        ws_fus.free_surface, ws_fus.fs_normal, d_pos, d_pt,
+                        cl.CellStart, cl.WallCellStart, cl.WallRowMask, d_cid, cl.n_fluid_dev, cl.grid_dev,
+                        kernel, nothing, clip, ws_fus.b, ws_fus.diag, ws_fus.pcg_scalars, ws_fus.pcg_flags,
+                    )
+                    @cuda threads=128 blocks=ab P.ppe_prepare_kernel!(
+                        p_fus, ws_fus.b, ws_fus.diag, ws_fus.inv_diag, ws_fus.free_surface, d_pt, nothing,
+                        cl.n_fluid_dev, nothing, T(1e-6), ws_fus.pcg_scalars, ws_fus.pcg_flags,
+                        mg_fus.coarse_id, mg_fus.meta_dev, d_pos, d_cid, cl.grid_dev, kernel.H⁻¹,
+                    )
+
+                    @test Array(ws_fus.free_surface) == Array(ws_ref.free_surface)
+                    @test Array(mg_fus.coarse_id)[1:nf] == Array(mg_ref.coarse_id)[1:nf]
+                    @test Array(ws_fus.pcg_flags) == Array(ws_ref.pcg_flags)
+                    rtol_cmp = T === Float32 ? 1f-5 : 1e-12
+                    @test isapprox(Array(ws_fus.lambda_min), Array(ws_ref.lambda_min); rtol = rtol_cmp, atol = rtol_cmp)
+                    @test isapprox(Array(ws_fus.b), Array(ws_ref.b); rtol = rtol_cmp, atol = rtol_cmp)
+                    @test isapprox(Array(ws_fus.diag), Array(ws_ref.diag); rtol = rtol_cmp, atol = rtol_cmp)
+                    @test isapprox(Array(ws_fus.inv_diag), Array(ws_ref.inv_diag); rtol = rtol_cmp, atol = rtol_cmp)
+                    @test isapprox(Array(d_fus), Array(d_ref); rtol = rtol_cmp, atol = rtol_cmp)
+                    sc_ref = Array(ws_ref.pcg_scalars); sc_fus = Array(ws_fus.pcg_scalars)
+                    @test isapprox(sc_fus[P.SC_SUM], sc_ref[P.SC_SUM]; rtol = 1e-5, atol = 1e-5)
+                    @test isapprox(sc_fus[P.SC_B2], sc_ref[P.SC_B2]; rtol = 1e-5, atol = 1e-5)
+                end
+            end
+        end
     end
 
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
@@ -2905,6 +3013,40 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         w_idx = findall(==(Fixed), r_vk.final_state.particles.Type)
         @test any(a -> norm(a) > 0.0, r_vk.final_state.particles.Acceleration[w_idx])
         @test all(a -> all(isfinite, a), r_vk.final_state.particles.Acceleration[w_idx])
+
+        # Incremental solve skips fill!(ws.Ad, 0): poisoned NaN in ws.Ad must not leak into r_0 or solution
+        let
+            P = SPHExampleGPU.GPUPPE
+            kernel_vk = SPHKernelInstance{2, Float64}(WendlandC2(); h = h)
+            consts_vk = SimulationConstants{Float64}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+            pos_v = [SVector{2, Float64}(p[1], p[2]) for p in vcat(fluid, walls)]
+            vel_v = [k <= length(fluid) ? SVector{2, Float64}(0.05 * sin(pos_v[k][1]), -0.05 * cos(pos_v[k][2])) : zero(SVector{2, Float64}) for k in eachindex(pos_v)]
+            pt_v = [k <= length(fluid) ? Fluid : Fixed for k in eachindex(pos_v)]
+            n_v = length(pos_v)
+            cl_v = CellListWorkspace{2, Float64}(n_v; partitioned = true)
+            d_p0 = CuArray(pos_v); d_v0 = CuArray(vel_v); d_t0 = CuArray(pt_v)
+            d_p1 = similar(d_p0); d_v1 = similar(d_v0); d_t1 = similar(d_t0); d_cid = CUDA.zeros(Int32, n_v)
+            update_cell_list!(cl_v, d_p0, kernel_vk.H⁻¹, (d_p0, d_v0, d_t0, cl_v.CellIDScratch),
+                (d_p1, d_v1, d_t1, d_cid); particle_types = d_t0)
+            nf_v = Int(only(Array(cl_v.n_fluid_dev)))
+            for prec in (:jacobi, :chebyshev, :multigrid)
+                ws_v = PPEWorkspace{Float64}(n_v)
+                fill!(ws_v.Ad, NaN)
+                dp_v = CUDA.zeros(Float64, n_v)
+                it_v, res_v = solve_ppe!(
+                    dp_v, ws_v, d_p1, d_v1, d_t1, cl_v.CellStart, cl_v.grid_dev,
+                    kernel_vk, consts_vk, 0.002;
+                    rtol = 1e-6, maxiter = 200, free_surface = true,
+                    free_surface_detection = :geometric, incremental = true,
+                    preconditioner = prec, WallCellStart = cl_v.WallCellStart,
+                    WallRowMask = cl_v.WallRowMask, CellID = d_cid,
+                    n_fluid_dev = cl_v.n_fluid_dev, n_fluid = nf_v, host_grid = cl_v.grid,
+                )
+                @test it_v > 0 && res_v <= 1e-6
+                @test all(isfinite, Array(dp_v))
+                @test all(isfinite, Array(ws_v.r))
+            end
+        end
     end
 
     @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin

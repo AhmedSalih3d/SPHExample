@@ -617,19 +617,14 @@ function _solve_vr_isph_domain_ppe!(
         k, neg2_vol0, local_limits, d.fine, ws.pcg_scalars, ws.pcg_flags, part_val,
     )
 
-    # 2. Prepare (Neumann mean-shift if zero Dirichlet nodes, ‖b‖², mask Pressure, inv_diag)
-    @cuda threads=thr blocks=all_blocks GPUPPE.ppe_prepare_kernel!(
-        vd.pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, p.Type, nothing,
-        nf_dev, nothing, T(scheme.gauge), ws.pcg_scalars, ws.pcg_flags,
-    )
-
-    # 3. Preconditioner setup
+    # Preconditioner metadata setup (before prepare so :multigrid coarse IDs fuse into ppe_prepare_kernel!)
     cheb_degree = 4
     cheb_alpha = T(0.05)
     cheb_beta = T(2.0)
     mg = nothing
     mg_single_block = false
     mg_blocks = 0
+    c_init_blocks = 0
     eff_mg_iters = D == 2 ? 16 : 10
     mg_alpha = D == 2 ? T(0.02) : T(0.04)
     mg_beta = T(2.0)
@@ -645,13 +640,27 @@ function _solve_vr_isph_domain_ppe!(
         mg_single_block = ncoarse <= sb_limit
         mg_blocks = mg_single_block ? 1 : cld(mg.capacity, 128)
         c_init_blocks = cld(ncoarse, 128)
+    end
+
+    # 2. Prepare (Neumann mean-shift if zero Dirichlet nodes, ‖b‖², mask Pressure, inv_diag, fused MG coarse_id)
+    if mg !== nothing
+        TP = eltype(eltype(p.Position))
+        @cuda threads=thr blocks=all_blocks GPUPPE.ppe_prepare_kernel!(
+            vd.pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, p.Type, nothing,
+            nf_dev, nothing, T(scheme.gauge), ws.pcg_scalars, ws.pcg_flags,
+            mg.coarse_id, mg.meta_dev, p.Position, p.CellID, c.grid_dev, TP(k.H⁻¹),
+        )
+    else
+        @cuda threads=thr blocks=all_blocks GPUPPE.ppe_prepare_kernel!(
+            vd.pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, p.Type, nothing,
+            nf_dev, nothing, T(scheme.gauge), ws.pcg_scalars, ws.pcg_flags,
+        )
+    end
+
+    # 3. Multigrid coarse operator assembly (coarse_id already assigned in ppe_prepare_kernel!)
+    if mg !== nothing
         @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_matrix_kernel!(
             mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
-        )
-        TP = eltype(eltype(p.Position))
-        @cuda threads=thr blocks=fblocks GPUPPE.mg_assign_coarse_id_kernel!(
-            mg.coarse_id, mg.meta_dev, ws.free_surface, p.Position, p.Type, nothing,
-            p.CellID, nf_dev, c.grid_dev, TP(k.H⁻¹), nothing, ws.pcg_flags, part_val,
         )
         @cuda always_inline=always_inline fastmath=fm threads=thr blocks=fblocks GPUPPE.ppe_coarse_assemble_kernel!(
             mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
