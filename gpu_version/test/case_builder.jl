@@ -40,6 +40,156 @@ end
         viewer.builder_setup_json = CB._encode_json(spec)
         @test CB.parse_json(_http_call("GET", url; viewer, headers).body) == CB.parse_json(CB._encode_json(spec))
     end
+
+    @testset "Geometry sampling cache hit and invalidation" begin
+        spec = Dict{String, Any}(
+            "simulationName" => "CacheTest",
+            "dimensions" => 2,
+            "floatType" => "Float32",
+            "dx" => 0.1,
+            "boundaryMode" => "NoMDBC",
+            "constants" => Dict{String, Any}("rho0" => 1000.0, "c0" => 25.0, "g" => 9.81),
+            "shapes" => Any[
+                Dict{String, Any}("id" => "s1", "name" => "Wall", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.4, "height" => 0.2),
+                Dict{String, Any}("id" => "s2", "name" => "Water", "type" => "Fluid", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 0.1, "y" => 0.1, "width" => 0.4, "height" => 0.3),
+            ],
+        )
+        d1 = CB.discretize_builder_case(spec)
+
+        # Physics/boundary/name change reuses sampled geometry while recomputing derived fields & ghosts
+        spec_phys = deepcopy(spec)
+        spec_phys["boundaryMode"] = "SimpleMDBC"
+        spec_phys["constants"]["c0"] = 45.0
+        spec_phys["shapes"][2]["name"] = "WaterRenamed"
+        d2 = CB.discretize_builder_case(spec_phys)
+        @test d2["totalParticles"] == d1["totalParticles"]
+        @test d2["particles"]["x"] == d1["particles"]["x"]
+        @test d2["particles"]["y"] == d1["particles"]["y"]
+        @test d2["regionSummaries"][2]["name"] == "WaterRenamed"
+        @test length(d2["ghosts"]["px"]) > 0 && isempty(d1["ghosts"]["px"])
+
+        # Reordering overlapping regions changes particle ownership -> must invalidate cache
+        spec_reordered = deepcopy(spec)
+        spec_reordered["shapes"] = Any[spec_reordered["shapes"][2], spec_reordered["shapes"][1]]
+        d3 = CB.discretize_builder_case(spec_reordered)
+        @test d3["typeCounts"]["Fluid"] != d1["typeCounts"]["Fluid"]
+
+        # Changing type alters default includeSurface (Fluid=false vs Fixed=true) -> must invalidate cache
+        spec_type = deepcopy(spec)
+        spec_type["shapes"][2]["type"] = "Fixed"
+        d4 = CB.discretize_builder_case(spec_type)
+        @test d4["totalParticles"] != d1["totalParticles"]
+
+        # Replacing STL content at the same path must invalidate cache
+        stl_a = """
+solid unit_box
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0 0.2 0
+      vertex 0.2 0.2 0
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0.2 0
+      vertex 0.2 0 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0.2
+      vertex 0.2 0.2 0.2
+      vertex 0 0.2 0.2
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0.2
+      vertex 0.2 0 0.2
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0 0
+      vertex 0.2 0 0.2
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0 0.2
+      vertex 0 0 0.2
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 0.2 0
+      vertex 0.2 0.2 0.2
+      vertex 0.2 0.2 0
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 0.2 0
+      vertex 0 0.2 0.2
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 0.2
+      vertex 0 0.2 0.2
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0.2 0.2
+      vertex 0 0.2 0
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 0.2 0 0
+      vertex 0.2 0.2 0.2
+      vertex 0.2 0 0.2
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 0.2 0 0
+      vertex 0.2 0.2 0
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+endsolid unit_box
+"""
+        stl_tmp = tempname() * ".stl"
+        try
+            write(stl_tmp, stl_a)
+            stl_spec = Dict{String, Any}(
+                "dimensions" => 3, "dx" => 0.1, "boundaryMode" => "NoMDBC",
+                "shapes" => Any[Dict{String, Any}(
+                    "id" => "st1", "name" => "Box", "type" => "Fixed", "kind" => "stl",
+                    "path" => stl_tmp, "checkClosed" => true,
+                )],
+            )
+            r1 = CB.discretize_builder_case(stl_spec)
+            # Same byte length, different geometry (0.2 -> 0.4) at identical path
+            write(stl_tmp, replace(stl_a, "0.2" => "0.4"))
+            r2 = CB.discretize_builder_case(stl_spec)
+            @test r2["totalParticles"] > r1["totalParticles"]
+        finally
+            isfile(stl_tmp) && rm(stl_tmp; force = true)
+        end
+    end
     @testset "Reynolds number viscosity option" begin
         base_spec = deepcopy(first(CB.builder_templates())["spec"])
         base_spec["viscosity"] = Dict{String, Any}(

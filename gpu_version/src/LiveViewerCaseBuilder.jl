@@ -9,6 +9,7 @@ module CaseBuilder
 Base.Experimental.@optlevel 1
 
 using Base64
+using SHA
 using Sockets
 using Printf
 using Dates
@@ -1186,6 +1187,108 @@ function _estimate_vram_bytes(total_n::Int, bound_n::Int, dims::Int, ::Type{T},
     return bytes
 end
 
+const _SAMPLE_CACHE_LOCK = ReentrantLock()
+const _SAMPLE_CACHE_MAX_ENTRIES = 4
+const _SAMPLE_CACHE_MAX_BYTES = 64 * 1024 * 1024 # 64 MiB
+
+struct _SampleCacheEntry
+    key::String
+    geoms::Vector{Any}
+    positions::Vector{Any}
+    warnings::Vector{String}
+    lattice_estimate::Int64
+    preview_skipped::Bool
+    bytes::Int
+end
+
+const _SAMPLE_CACHE = _SampleCacheEntry[]
+
+function _shape_sampling_fingerprint(io::IO, sd::AbstractDict, dims::Int, inc_surf::Bool,
+                                     offset::Float64, sampling::Symbol, layers, stl_cfg)
+    kind = lowercase(_get_str(sd, "kind", ""))
+    print(io, "|k=", kind, ";s=", inc_surf, ";o=", offset, ";m=", sampling, ";l=", layers, ";c=", stl_cfg)
+    if kind == "stl"
+        path = strip(_get_str(sd, "path", ""))
+        ap = isempty(path) ? "" : abspath(path)
+        sig = if !isempty(ap) && isfile(ap)
+            st = stat(ap)
+            if st.size <= 32 * 1024 * 1024
+                bytes2hex(open(sha1, ap))
+            else
+                "$(st.size):$(st.mtime)"
+            end
+        else
+            "missing"
+        end
+        print(io, ";p=", ap, ";h=", sig,
+              ";sc=", _get_f64(sd, "scale", 1.0),
+              ";t=", _get_f64(sd, "tx", 0.0), ",", _get_f64(sd, "ty", 0.0), ",", _get_f64(sd, "tz", 0.0),
+              ";r=", _get_f64(sd, "rx", 0.0), ",", _get_f64(sd, "ry", 0.0), ",", _get_f64(sd, "rz", 0.0),
+              ";cc=", _get_bool(sd, "checkClosed", true))
+        return nothing
+    elseif kind == "rectangle"
+        print(io, ";x=", _get_f64(sd, "x", 0.0), ";y=", _get_f64(sd, "y", 0.0),
+              ";w=", _get_f64(sd, "width", 0.0), ";h=", _get_f64(sd, "height", 0.0),
+              ";a=", _get_f64(sd, "angle", 0.0), ";ce=", _get_bool(sd, "centered", false))
+    elseif kind == "circle"
+        segs = haskey(sd, "segments") && sd["segments"] !== nothing ?
+               _get_int(sd, "segments", 48) : _get_int(sd, "n", 48)
+        print(io, ";cx=", _get_f64(sd, "cx", 0.0), ";cy=", _get_f64(sd, "cy", 0.0),
+              ";r=", _get_f64(sd, "radius", 0.0), ";n=", segs)
+    elseif kind == "regular_polygon"
+        print(io, ";cx=", _get_f64(sd, "cx", 0.0), ";cy=", _get_f64(sd, "cy", 0.0),
+              ";r=", _get_f64(sd, "radius", 0.0), ";si=", _get_int(sd, "sides", 6),
+              ";a=", _get_f64(sd, "angle", 0.0))
+    elseif kind == "polygon"
+        print(io, ";v=", _encode_json(get(sd, "vertices", Any[])),
+              ";ho=", _encode_json(get(sd, "holes", Any[])))
+    elseif kind == "polyline"
+        closed = _get_bool(sd, "closed", false)
+        side_str = _get_str(sd, "side", closed ? "outward" : "right")
+        print(io, ";pt=", _encode_json(get(sd, "points", Any[])),
+              ";th=", _get_f64(sd, "thickness", 0.04),
+              ";cl=", closed, ";sd=", lowercase(strip(side_str)))
+    else
+        # Unknown kind: bypass cache safely by letting build_shape_from_spec validate/throw
+        print(io, ";raw=", _encode_json(sd))
+    end
+    if dims == 3
+        print(io, ";z0=", _get_f64(sd, "zMin", 0.0), ";z1=", _get_f64(sd, "zMax", 0.4))
+    end
+    return nothing
+end
+
+function _sample_cache_get(key::String)
+    lock(_SAMPLE_CACHE_LOCK) do
+        for idx in length(_SAMPLE_CACHE):-1:1
+            e = _SAMPLE_CACHE[idx]
+            if e.key == key
+                if idx != length(_SAMPLE_CACHE)
+                    deleteat!(_SAMPLE_CACHE, idx)
+                    push!(_SAMPLE_CACHE, e)
+                end
+                return e
+            end
+        end
+        return nothing
+    end
+end
+
+function _sample_cache_put!(entry::_SampleCacheEntry)
+    ccall(:jl_generating_output, Cint, ()) != 0 && return nothing
+    entry.bytes > _SAMPLE_CACHE_MAX_BYTES && return nothing
+    lock(_SAMPLE_CACHE_LOCK) do
+        filter!(e -> e.key != entry.key, _SAMPLE_CACHE)
+        push!(_SAMPLE_CACHE, entry)
+        total = sum(e -> e.bytes, _SAMPLE_CACHE; init = 0)
+        while length(_SAMPLE_CACHE) > 1 && (length(_SAMPLE_CACHE) > _SAMPLE_CACHE_MAX_ENTRIES || total > _SAMPLE_CACHE_MAX_BYTES)
+            old = popfirst!(_SAMPLE_CACHE)
+            total -= old.bytes
+        end
+    end
+    return nothing
+end
+
 function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool = true)
     root = _sph_root()
     PG = root.ParticleGenerator
@@ -1199,26 +1302,34 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
     raw_shapes isa AbstractVector || throw(ArgumentError("'shapes' must be an array"))
 
     shapes_specs = Dict{String, Any}[]
-    geoms = Any[]
-    regions = PG.ParticleRegion[]
+    names_list = String[]
+    ptypes_list = Any[]
+    inc_surfs = Bool[]
+    offsets = Float64[]
+    samplings = Symbol[]
+    layers_list = Any[]
+    nmodes_list = Symbol[]
     packed_stl = Dict{Int, NamedTuple{(:layers, :iterations), Tuple{Union{Nothing, Int}, Int}}}()
     warnings = String[]
+    key_io = IOBuffer()
+    print(key_io, "d=", dims, ";dx=", dx, ";b=", enforce_preview_budget)
 
     for (idx, s) in enumerate(raw_shapes)
         s isa AbstractDict || throw(ArgumentError("Shape #$idx must be an object"))
         sd = Dict{String, Any}(string(k) => v for (k, v) in s)
         name = _get_str(sd, "name", "Region_$idx")
         ptype = _parse_particle_type(root, _get_str(sd, "type", "Fixed"))
-        geom = build_shape_from_spec(sd, dims)
         inc_surf = _get_bool(sd, "includeSurface", ptype != SG.Fluid)
         offset = _get_f64(sd, "offset", 0.0)
         kind = lowercase(_get_str(sd, "kind", ""))
         samp_str = lowercase(_get_str(sd, "sampling", "lattice"))
+        stl_cfg = nothing
         if kind == "stl" && (samp_str == "packed" || samp_str == "solid")
             layers_raw = get(sd, "layers", nothing)
             stl_layers = (layers_raw === nothing || layers_raw == "") ? nothing : max(1, _int(layers_raw, 1))
             stl_iters = max(0, _get_int(sd, "iterations", 30))
-            packed_stl[idx] = (; layers = stl_layers, iterations = stl_iters)
+            stl_cfg = (; layers = stl_layers, iterations = stl_iters)
+            packed_stl[idx] = stl_cfg
             sampling = :lattice
             layers = nothing
         else
@@ -1231,28 +1342,62 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
             layers = (sampling === :conforming && layers_raw !== nothing) ? _int(layers_raw, 1) : nothing
         end
         nmode = _parse_normal_mode(sd)
+        _shape_sampling_fingerprint(key_io, sd, dims, inc_surf, offset, sampling, layers, stl_cfg)
         push!(shapes_specs, sd)
-        push!(geoms, geom)
-        push!(regions, PG.ParticleRegion(name, geom, ptype;
-            include_surface = inc_surf, offset = offset, sampling = sampling,
-            layers = layers, normal_mode = nmode))
+        push!(names_list, name)
+        push!(ptypes_list, ptype)
+        push!(inc_surfs, inc_surf)
+        push!(offsets, offset)
+        push!(samplings, sampling)
+        push!(layers_list, layers)
+        push!(nmodes_list, nmode)
     end
 
-    if isempty(regions)
-        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings,
-                  lattice_estimate = Int64(0), preview_skipped = false)
+    if isempty(shapes_specs)
+        return (; dims, dx, shapes_specs, geoms = Any[], regions = PG.ParticleRegion[],
+                  sampled = Any[], warnings, lattice_estimate = Int64(0), preview_skipped = false)
     end
 
+    cache_key = String(take!(key_io))
+    cached = _sample_cache_get(cache_key)
+    if cached !== nothing
+        regions = PG.ParticleRegion[
+            PG.ParticleRegion(names_list[i], cached.geoms[i], ptypes_list[i];
+                include_surface = inc_surfs[i], offset = offsets[i],
+                sampling = samplings[i], layers = layers_list[i], normal_mode = nmodes_list[i])
+            for i in eachindex(shapes_specs)
+        ]
+        sampled = cached.preview_skipped ? Any[] : Any[
+            (; name = names_list[i], type = ptypes_list[i], positions = cached.positions[i])
+            for i in eachindex(shapes_specs)
+        ]
+        merged_warnings = vcat(warnings, cached.warnings)
+        return (; dims, dx, shapes_specs, geoms = cached.geoms, regions, sampled,
+                  warnings = merged_warnings, lattice_estimate = cached.lattice_estimate,
+                  preview_skipped = cached.preview_skipped)
+    end
+
+    geoms = Any[build_shape_from_spec(sd, dims) for sd in shapes_specs]
+    regions = PG.ParticleRegion[
+        PG.ParticleRegion(names_list[i], geoms[i], ptypes_list[i];
+            include_surface = inc_surfs[i], offset = offsets[i],
+            sampling = samplings[i], layers = layers_list[i], normal_mode = nmodes_list[i])
+        for i in eachindex(shapes_specs)
+    ]
+
+    sample_warnings = String[]
     lattice_est = _estimate_lattice_count(PG, regions, dx, dims)
     if enforce_preview_budget && lattice_est > MAX_PREVIEW_LATTICE_NODES
-        push!(warnings,
+        push!(sample_warnings,
             "Live preview skipped: estimated lattice has $(lattice_est) nodes (preview limit $(MAX_PREVIEW_LATTICE_NODES)). " *
             "dx = $(dx) is preserved for script export and simulation runs."
         )
-        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings,
+        _sample_cache_put!(_SampleCacheEntry(cache_key, geoms, Any[], sample_warnings, lattice_est, true, 0))
+        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[],
+                  warnings = vcat(warnings, sample_warnings),
                   lattice_estimate = lattice_est, preview_skipped = true)
     elseif lattice_est > 500_000
-        push!(warnings, "Large lattice (~$(lattice_est) nodes); preview striding active.")
+        push!(sample_warnings, "Large lattice (~$(lattice_est) nodes); preview striding active.")
     end
 
     if isempty(packed_stl)
@@ -1271,7 +1416,11 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
             sampled[idx] = (; name = reg.name, type = reg.type, positions = res_solid.positions)
         end
     end
-    return (; dims, dx, shapes_specs, geoms, regions, sampled, warnings,
+    pos_list = Any[reg.positions for reg in sampled]
+    est_bytes = sum(p -> length(p) * sizeof(eltype(p)), pos_list; init = 0)
+    _sample_cache_put!(_SampleCacheEntry(cache_key, geoms, pos_list, sample_warnings, lattice_est, false, est_bytes))
+    return (; dims, dx, shapes_specs, geoms, regions, sampled,
+              warnings = vcat(warnings, sample_warnings),
               lattice_estimate = lattice_est, preview_skipped = false)
 end
 
@@ -5106,7 +5255,8 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
         end
     catch err
         msg = sprint(showerror, err)
-        _send_json(sock, "400 Bad Request", Dict{String, Any}("error" => msg))
+        status = err isa ArgumentError ? "400 Bad Request" : "500 Internal Server Error"
+        _send_json(sock, status, Dict{String, Any}("error" => msg))
     end
     return true
 end

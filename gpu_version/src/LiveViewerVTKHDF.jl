@@ -5,6 +5,7 @@ const MAX_VTKHDF_UPLOAD_BYTES = Int64(4) * 1024 * 1024 * 1024 # 4 GiB
 const VTKHDF_UPLOAD_CHUNK     = 65536
 const VTKHDF_LIST_MAX_FILES   = 200
 const VTKHDF_LIST_MAX_DEPTH   = 4
+const MAX_VTKHDF_CACHE_BYTES  = 64 * 1024 * 1024 # 64 MiB per session LRU frame cache
 const GPU_VERSION_ROOT        = normpath(joinpath(@__DIR__, ".."))
 
 mutable struct VTKHDFSession <: AbstractVTKHDFSession
@@ -44,9 +45,19 @@ mutable struct VTKHDFSession <: AbstractVTKHDFSession
     sim_init::Any
     measurement_history::Any
     floating_frames::Any
+    cache_lock::ReentrantLock
+    frame_cache::Dict{Tuple{Int, Int}, Vector{UInt8}}
+    cache_order::Vector{Tuple{Int, Int}}
+    cache_bytes::Int
+    active_seeks::Threads.Atomic{Int}
 end
 
 function _close_vtkhdf_session!(sess::VTKHDFSession)
+    lock(sess.cache_lock) do
+        empty!(sess.frame_cache)
+        empty!(sess.cache_order)
+        sess.cache_bytes = 0
+    end
     lock(sess.lock) do
         try
             isopen(sess.file) && close(sess.file)
@@ -913,8 +924,10 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             else
                 raw_offsets = haskey(steps, "PointOffsets") ? Int64.(read(steps["PointOffsets"])) : zeros(Int64, frame_count)
                 raw_counts = haskey(pgrp, "NumberOfPoints") ? Int64.(read(pgrp["NumberOfPoints"])) : fill(Int64(size(pgrp["Points"], 2)), frame_count)
-                point_offsets = length(raw_offsets) >= frame_count ? raw_offsets[1:frame_count] : vcat(raw_offsets, fill(last(raw_offsets), frame_count - length(raw_offsets)))
-                point_counts = length(raw_counts) >= frame_count ? raw_counts[1:frame_count] : vcat(raw_counts, fill(last(raw_counts), frame_count - length(raw_counts)))
+                fallback_offset = isempty(raw_offsets) ? Int64(0) : last(raw_offsets)
+                fallback_count = isempty(raw_counts) ? Int64(size(pgrp["Points"], 2)) : last(raw_counts)
+                point_offsets = length(raw_offsets) >= frame_count ? raw_offsets[1:frame_count] : vcat(raw_offsets, fill(fallback_offset, frame_count - length(raw_offsets)))
+                point_counts = length(raw_counts) >= frame_count ? raw_counts[1:frame_count] : vcat(raw_counts, fill(fallback_count, frame_count - length(raw_counts)))
             end
         else
             frame_count = 1
@@ -1203,6 +1216,11 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             sim_init,
             meas.history,
             flt.frames,
+            ReentrantLock(),
+            Dict{Tuple{Int, Int}, Vector{UInt8}}(),
+            Tuple{Int, Int}[],
+            0,
+            Threads.Atomic{Int}(0),
         )
     catch
         try
@@ -1533,6 +1551,43 @@ function _handle_vtkhdf_list!(v::LiveViewer, sock::TCPSocket)
     return nothing
 end
 
+function _get_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particles::Int; cache::Bool = true)::Vector{UInt8}
+    key = (frame0, max_particles)
+    cached = lock(sess.cache_lock) do
+        buf = get(sess.frame_cache, key, nothing)
+        if buf !== nothing
+            pos = findfirst(==(key), sess.cache_order)
+            if pos !== nothing && pos != length(sess.cache_order)
+                deleteat!(sess.cache_order, pos)
+                push!(sess.cache_order, key)
+            end
+        end
+        buf
+    end
+    cached !== nothing && return cached
+
+    bin = _pack_vtkhdf_frame_binary(sess, frame0, max_particles)
+    nb = sizeof(bin)
+    if cache && nb > 0 && nb <= (MAX_VTKHDF_CACHE_BYTES ÷ 2)
+        lock(sess.cache_lock) do
+            if haskey(sess.frame_cache, key)
+                sess.cache_bytes -= sizeof(sess.frame_cache[key])
+                pos = findfirst(==(key), sess.cache_order)
+                pos === nothing || deleteat!(sess.cache_order, pos)
+            end
+            while !isempty(sess.cache_order) && (sess.cache_bytes + nb > MAX_VTKHDF_CACHE_BYTES)
+                oldest = popfirst!(sess.cache_order)
+                old_buf = pop!(sess.frame_cache, oldest, nothing)
+                old_buf === nothing || (sess.cache_bytes -= sizeof(old_buf))
+            end
+            sess.frame_cache[key] = bin
+            push!(sess.cache_order, key)
+            sess.cache_bytes += nb
+        end
+    end
+    return bin
+end
+
 function _handle_vtkhdf_frame!(v::LiveViewer, target::String, sock::TCPSocket)
     q = _parse_query(target)
     sid = get(q, "id", "")
@@ -1552,11 +1607,14 @@ function _handle_vtkhdf_frame!(v::LiveViewer, target::String, sock::TCPSocket)
     max_p = something(tryparse(Int, maxp_str), 0)
     max_p < 0 && (max_p = 0)
 
+    Threads.atomic_add!(sess.active_seeks, 1)
     try
-        bin = _pack_vtkhdf_frame_binary(sess, frame0, max_p)
+        bin = _get_vtkhdf_frame_binary(sess, frame0, max_p; cache = true)
         _http_response(sock, "200 OK", "application/octet-stream", bin)
     catch e
         _http_json_error(sock, "500 Internal Server Error", "Failed to read VTKHDF frame: " * sprint(showerror, e))
+    finally
+        Threads.atomic_sub!(sess.active_seeks, 1)
     end
     return nothing
 end
@@ -1593,7 +1651,13 @@ function _handle_vtkhdf_stream!(v::LiveViewer, target::String, sock::TCPSocket)
     len_buf = Vector{UInt8}(undef, 4)
     try
         for frame0 in start_f:end_f
-            bin = _pack_vtkhdf_frame_binary(sess, frame0, max_p)
+            isopen(sock) || break
+            # Let interactive single-frame seeks run ahead of background preload streaming.
+            while sess.active_seeks[] > 0 && isopen(sock)
+                sleep(0.002)
+            end
+            isopen(sock) || break
+            bin = _get_vtkhdf_frame_binary(sess, frame0, max_p; cache = false)
             len_u32 = htol(UInt32(length(bin)))
             GC.@preserve len_buf begin
                 unsafe_store!(Ptr{UInt32}(pointer(len_buf)), len_u32)

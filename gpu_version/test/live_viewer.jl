@@ -1533,6 +1533,15 @@ end
                 port = live_viewer_stats(v).port
                 r_idx = _http_get("127.0.0.1", port, "/index.html")
                 @test occursin("200 OK", r_idx.status)
+                @test haskey(r_idx.headers, "etag")
+                r_head = _http_request("127.0.0.1", port, "HEAD", "/index.html")
+                @test occursin("200 OK", r_head.status)
+                @test isempty(r_head.body)
+                @test parse(Int, r_head.headers["content-length"]) == length(r_idx.body)
+                r_304 = _http_request("127.0.0.1", port, "GET", "/index.html";
+                    extra_headers = ["If-None-Match" => r_idx.headers["etag"]])
+                @test occursin("304 Not Modified", r_304.status)
+                @test isempty(r_304.body)
                 idx_html = String(r_idx.body)
                 @test occursin("id=\"btnCompare\"", idx_html)
                 @test occursin("id=\"compareBar\"", idx_html)
@@ -1558,6 +1567,12 @@ end
                 fa = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_a)&frame=0")
                 fb = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_b)&frame=0")
                 @test occursin("200 OK", fa.status)
+                # Second request hits server-side VTKHDF LRU frame cache with identical payload
+                fa2 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_a)&frame=0")
+                @test occursin("200 OK", fa2.status)
+                @test fa2.body == fa.body
+                sess_a = v.vtkhdf_sessions[sid_a]
+                @test !isempty(sess_a.frame_cache) && sess_a.cache_bytes > 0
                 @test occursin("200 OK", fb.status)
                 @test _parse_sphv_header(fa.body).particle_count == length(pts_a)
                 @test _parse_sphv_header(fb.body).particle_count == length(pts_b)

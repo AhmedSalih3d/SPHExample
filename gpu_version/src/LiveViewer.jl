@@ -133,6 +133,43 @@ end
 function _write_json(io::IO, x::Enum)
     _json_escape(io, string(x))
 end
+function _write_json(io::IO, x::Vector{Float64})
+    write(io, '[')
+    n = length(x)
+    @inbounds for i in 1:n
+        i > 1 && write(io, ',')
+        v = x[i]
+        if isfinite(v)
+            print(io, v)
+        else
+            write(io, "null")
+        end
+    end
+    write(io, ']')
+end
+function _write_json(io::IO, x::Vector{Float32})
+    write(io, '[')
+    n = length(x)
+    @inbounds for i in 1:n
+        i > 1 && write(io, ',')
+        v = x[i]
+        if isfinite(v)
+            print(io, v)
+        else
+            write(io, "null")
+        end
+    end
+    write(io, ']')
+end
+function _write_json(io::IO, x::Vector{Int})
+    write(io, '[')
+    n = length(x)
+    @inbounds for i in 1:n
+        i > 1 && write(io, ',')
+        print(io, x[i])
+    end
+    write(io, ']')
+end
 function _write_json(io::IO, x::Union{AbstractVector, Tuple})
     write(io, '[')
     first_item = true
@@ -172,7 +209,7 @@ function _write_json(io::IO, x)
 end
 
 function to_json(x)::String
-    io = IOBuffer()
+    io = IOBuffer(; sizehint = 256)
     _write_json(io, x)
     return String(take!(io))
 end
@@ -479,8 +516,9 @@ mutable struct LiveViewer
 
     # Wait-free triple-buffered binary frame mailbox
     mailbox_lock::Threads.SpinLock
-    consumer_lock::ReentrantLock # protects slots[consumer_idx] between broadcaster and late-join handshake
+    consumer_lock::ReentrantLock # protects slots[consumer_idx] & latest_ws_frame between broadcaster and late-join handshake
     slots::NTuple{3, LiveFrameSlot}
+    latest_ws_frame::Union{Nothing, Vector{UInt8}}
     producer_idx::Int
     ready_idx::Int
     consumer_idx::Int
@@ -591,6 +629,7 @@ function LiveViewer(;
         Threads.Atomic{UInt64}(min_ns), Threads.Atomic{Int}(Int(max_particles)),
         Threads.SpinLock(), ReentrantLock(),
         (LiveFrameSlot(), LiveFrameSlot(), LiveFrameSlot()),
+        nothing,
         1, 2, 3, 0, 0, 0,
         Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
         ReentrantLock(), "idle", nothing, nothing, nothing, String[], nothing,
@@ -1084,11 +1123,15 @@ const MIME_TYPES = Dict{String, String}(
     ".ico"  => "image/x-icon",
 )
 
-function _http_response(sock::TCPSocket, status::String, content_type::String, body::AbstractVector{UInt8}; head_only::Bool = false)
+function _http_response(sock::TCPSocket, status::String, content_type::String, body::AbstractVector{UInt8};
+                        head_only::Bool = false, cache_control::String = "no-cache, no-store, must-revalidate",
+                        etag::Union{Nothing, String} = nothing, content_length::Int = length(body))
+    etag_line = etag === nothing ? "" : "ETag: $(etag)\r\n"
     header = "HTTP/1.1 $(status)\r\n" *
              "Content-Type: $(content_type)\r\n" *
-             "Content-Length: $(length(body))\r\n" *
-             "Cache-Control: no-cache, no-store, must-revalidate\r\n" *
+             "Content-Length: $(content_length)\r\n" *
+             "Cache-Control: $(cache_control)\r\n" *
+             etag_line *
              "Access-Control-Allow-Origin: *\r\n" *
              "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" *
              "Access-Control-Allow-Headers: Content-Type\r\n" *
@@ -1098,8 +1141,11 @@ function _http_response(sock::TCPSocket, status::String, content_type::String, b
     return nothing
 end
 
-_http_response(sock::TCPSocket, status::String, content_type::String, body::String; head_only::Bool = false) =
-    _http_response(sock, status, content_type, Vector{UInt8}(codeunits(body)); head_only = head_only)
+_http_response(sock::TCPSocket, status::String, content_type::String, body::String;
+               head_only::Bool = false, cache_control::String = "no-cache, no-store, must-revalidate",
+               etag::Union{Nothing, String} = nothing, content_length::Int = ncodeunits(body)) =
+    _http_response(sock, status, content_type, codeunits(body);
+                   head_only = head_only, cache_control = cache_control, etag = etag, content_length = content_length)
 
 _http_json_error(sock::TCPSocket, status::String, message::AbstractString) =
     _http_response(sock, status, "application/json; charset=utf-8", to_json((; error = String(message))))
@@ -1116,7 +1162,8 @@ function _read_http_body(sock::TCPSocket, headers::Dict{String, String}, max_byt
     return (:ok, buf)
 end
 
-function _serve_static(v::LiveViewer, sock::TCPSocket, target::String)
+function _serve_static(v::LiveViewer, sock::TCPSocket, target::String,
+                       headers::Dict{String, String} = Dict{String, String}(); head_only::Bool = false)
     path_only = first(split(target, '?'))
     if path_only == "/" || isempty(path_only)
         rel = "index.html"
@@ -1133,10 +1180,22 @@ function _serve_static(v::LiveViewer, sock::TCPSocket, target::String)
         _http_response(sock, "404 Not Found", "text/plain; charset=utf-8", "Not found: $(path_only)")
         return nothing
     end
+    st = stat(full)
+    etag = "W/\"$(st.size)-$(round(Int64, st.mtime * 1000))\""
+    if get(headers, "if-none-match", "") == etag
+        hdr = "HTTP/1.1 304 Not Modified\r\n" *
+              "ETag: $(etag)\r\n" *
+              "Cache-Control: no-cache\r\n" *
+              "Access-Control-Allow-Origin: *\r\n" *
+              "Connection: close\r\n\r\n"
+        write(sock, hdr)
+        return nothing
+    end
     ext = lowercase(splitext(full)[2])
     mime = get(MIME_TYPES, ext, "application/octet-stream")
-    data = read(full)
-    _http_response(sock, "200 OK", mime, data)
+    data = head_only ? UInt8[] : read(full)
+    _http_response(sock, "200 OK", mime, data; head_only = head_only, cache_control = "no-cache",
+                   etag = etag, content_length = Int(st.size))
     return nothing
 end
 
@@ -1300,13 +1359,11 @@ function _handle_websocket!(v::LiveViewer, sock::TCPSocket, headers::Dict{String
         meas_hist_json === nothing || _send_client_text!(v, client, meas_hist_json)
         telem_json === nothing || _send_client_text!(v, client, telem_json)
 
-        # Send latest cached binary frame if one exists
-        lock(v.consumer_lock) do
-            slot = v.slots[v.consumer_idx]
-            if slot.ws_end >= slot.ws_start && slot.particle_count > 0
-                _send_client_raw!(v, client, @view slot.buf[slot.ws_start:slot.ws_end])
-            end
+        # Send latest cached binary frame outside consumer_lock so socket I/O never stalls broadcaster
+        latest_frame = lock(v.consumer_lock) do
+            v.latest_ws_frame
         end
+        latest_frame === nothing || _send_client_raw!(v, client, latest_frame)
         end_json === nothing || _send_client_text!(v, client, end_json)
 
         # Read loop for incoming client control / ping / close frames
@@ -1341,6 +1398,10 @@ end
 function _handle_connection!(v::LiveViewer, sock::TCPSocket)
     is_ws = false
     try
+        try
+            Sockets.nagle(sock, false)
+        catch
+        end
         req_line = readline(sock)
         isempty(req_line) && return nothing
         parts = split(strip(req_line), ' ')
@@ -1534,7 +1595,7 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
         elseif path_only == "/api/vtkhdf/stream"
             _handle_vtkhdf_stream!(v, target, sock)
         else
-            _serve_static(v, sock, target)
+            _serve_static(v, sock, target, headers; head_only = head_only)
         end
     catch
     finally
@@ -1619,10 +1680,13 @@ function _broadcaster_loop!(v::LiveViewer)
             any_dead && _prune_dead_clients!(v)
         end
 
-        # 2. Swap & broadcast latest binary particle frame (always swap so late
-        #    joiners see the freshest frame even if no client was connected yet!)
-        has_new_frame = false
+        # 2. Swap & snapshot latest binary particle frame under consumer_lock,
+        #    then release consumer_lock BEFORE any socket I/O so stalled clients
+        #    never block late-join handshakes or future slot swaps.
+        frame_bytes = nothing
+        must_send = false
         lock(v.consumer_lock) do
+            has_new_frame = false
             lock(v.mailbox_lock)
             try
                 if v.ready_seq != v.sent_seq
@@ -1636,30 +1700,50 @@ function _broadcaster_loop!(v::LiveViewer)
             if has_new_frame
                 slot = v.slots[v.consumer_idx]
                 if slot.ws_end >= slot.ws_start && slot.particle_count > 0
-                    clients = _snapshot_clients(v)
-                    if !isempty(clients)
-                        now_ns = time_ns()
-                        any_dead = false
-                        sent_any = false
-                        slice = @view slot.buf[slot.ws_start:slot.ws_end]
-                        must_send = (slot.flags & (FRAME_FLAG_INITIAL | FRAME_FLAG_FINAL)) != 0 || v.sim_status != "running"
-                        for c in clients
-                            c.paused && !must_send && continue
-                            min_ns = UInt64(max(1, round(Int64, 1e9 / c.max_fps)))
-                            # Always send initial/final frames; otherwise respect per-client FPS
-                            if !must_send && c.last_sent_ns != 0 && (now_ns - c.last_sent_ns) < min_ns
-                                continue
-                            end
-                            if _send_client_raw!(v, c, slice)
+                    frame_bytes = Vector{UInt8}(@view slot.buf[slot.ws_start:slot.ws_end])
+                    v.latest_ws_frame = frame_bytes
+                    must_send = (slot.flags & (FRAME_FLAG_INITIAL | FRAME_FLAG_FINAL)) != 0 || v.sim_status != "running"
+                end
+            end
+        end
+
+        if frame_bytes !== nothing
+            clients = _snapshot_clients(v)
+            if !isempty(clients)
+                now_ns = time_ns()
+                eligible = LiveClient[]
+                for c in clients
+                    c.paused && !must_send && continue
+                    min_ns = UInt64(max(1, round(Int64, 1e9 / c.max_fps)))
+                    # Always send initial/final frames; otherwise respect per-client FPS
+                    if !must_send && c.last_sent_ns != 0 && (now_ns - c.last_sent_ns) < min_ns
+                        continue
+                    end
+                    push!(eligible, c)
+                end
+                if length(eligible) == 1
+                    c = eligible[1]
+                    if _send_client_raw!(v, c, frame_bytes)
+                        c.last_sent_ns = now_ns
+                        Threads.atomic_add!(v.frames_broadcast, 1)
+                    else
+                        _prune_dead_clients!(v)
+                    end
+                elseif length(eligible) > 1
+                    sent_any = Threads.Atomic{Bool}(false)
+                    any_dead = Threads.Atomic{Bool}(false)
+                    @sync for c in eligible
+                        @async begin
+                            if _send_client_raw!(v, c, frame_bytes)
                                 c.last_sent_ns = now_ns
-                                sent_any = true
+                                sent_any[] = true
                             else
-                                any_dead = true
+                                any_dead[] = true
                             end
                         end
-                        sent_any && Threads.atomic_add!(v.frames_broadcast, 1)
-                        any_dead && _prune_dead_clients!(v)
                     end
+                    sent_any[] && Threads.atomic_add!(v.frames_broadcast, 1)
+                    any_dead[] && _prune_dead_clients!(v)
                 end
             end
         end
@@ -2745,8 +2829,11 @@ end
     # Pre-allocate triple-buffer slots for zero per-frame allocations during the run
     base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord) +
         (hasproperty(SimParticles, :Pressure) ? n * sizeof(Float32) : 0)
-    for s in v.slots
-        _ensure_slot_capacity!(s, base_bytes)
+    lock(v.consumer_lock) do
+        v.latest_ws_frame = nothing
+        for s in v.slots
+            _ensure_slot_capacity!(s, base_bytes)
+        end
     end
 
     init_payload = build_simulation_metadata_payload(
