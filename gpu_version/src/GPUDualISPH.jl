@@ -683,16 +683,6 @@ function dual_isph_dot_owned_kernel!(out::CuDeviceVector{Float64}, x, y,
     return nothing
 end
 
-function dual_isph_add_vec_owned_kernel!(dst, src, owned_indices, n_owned::Int32)
-    idx = thread_index()
-    idx > n_owned && return nothing
-    @inbounds begin
-        i = owned_indices[idx]
-        dst[i] = dst[i] + src[i]
-    end
-    return nothing
-end
-
 function dual_isph_add_p_inc_kernel!(p_new, p_old, fs_mask, clamp_fs::Bool, n::Int32)
     i = thread_index()
     i > n && return nothing

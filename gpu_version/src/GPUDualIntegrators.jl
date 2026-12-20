@@ -500,7 +500,7 @@ function _run_dual_gpu_dualsphysics_loop!(
             SimMetaData.Iteration = iteration
             SimMetaData.CurrentTimeStep = T(dt_cur)
 
-            if travel >= Float64(SimKernel.h) || fin_excl_pos + fin_excl_rho > 0 || fin_wrapped > 0.0
+            if travel >= min(Float64(SimKernel.h), halo_skin_actual) || fin_excl_pos + fin_excl_rho > 0 || fin_wrapped > 0.0
                 for r_idx in 1:2
                     CUDA.device!(ranks[r_idx].dev) do
                         CUDA.synchronize(ranks[r_idx].compute_stream)

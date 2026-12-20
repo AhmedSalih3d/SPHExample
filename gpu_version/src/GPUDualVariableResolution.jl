@@ -119,6 +119,23 @@ function _dual_vr_exchange_and_transfer!(coarse::ResolutionDomain, fine::Resolut
     return (created_c, created_f)
 end
 
+function _dual_vr_step_domain!(domain::ResolutionDomain, dev::CuDevice, limits, dt::Float64, sim_time::Float64,
+                               SimDensityDiffusion, SimViscosity, damping, ::Type{T}) where {T}
+    return CUDA.device!(dev) do
+        p, s, c = domain.particles, domain.support, domain.constants
+        GPUKernels.launch_dual_predictor!(s.Positionₙ⁺, s.Velocityₙ⁺, s.ρₙ⁺,
+            p.Position, p.Velocity, p.Density, p.Acceleration, s.dρdtI, p.Type, dt, c)
+        pl = predictor_force_stage!(domain, sim_time + dt / 2;
+            density_diffusion = SimDensityDiffusion, viscosity = SimViscosity)
+        GPUKernels.launch_dual_corrector!(p.Position, p.Velocity, p.Density, s.Positionₙ⁺,
+            s.ρₙ⁺, p.Acceleration, s.dρdtI, p.Type, dt, c)
+        !isempty(damping) && launch_damping!(shift_damping(damping, p.origin), p.Position, p.Velocity, p.Type, HostStep(T(dt), sim_time))
+        retire_particles!(domain, limits)
+        rebuild_domain!(domain)
+        pl
+    end
+end
+
 function SPHCellList.run_dual_variable_resolution(;
         SimDualGPU, SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
         SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath = nothing,
@@ -167,16 +184,12 @@ function SPHCellList.run_dual_variable_resolution(;
     initial_time, initial_steps = Float64(meta.TotalTime), Int(meta.Iteration)
     cfg = effective_configuration(meta, SimKernel, SimDensityDiffusion, SimViscosity; particle_count = length(SimParticles))
     scheme = SimTimeStepping
-    standard = !(scheme isa DualSPHysicsSymplectic)
     boundary_mode = typeof(meta).parameters[5]()
     shifting = typeof(meta).parameters[3] === PlanarShifting
     store_log = typeof(meta).parameters[6] === StoreLog
     x_reach = cfg.effective.x_cell_subdivision
     partitioned = cfg.effective.partitioned_cell_list
-    pack_vel_rho = cfg.effective.pack_vel_rho
     use_origin_shift = cfg.effective.origin_shift
-    vr_pos_type = cfg.effective.position_type
-    compact = cfg.effective.compact_buffers
     LOGGER.start_runtime!(SimLogger, initial_time)
     timer = meta.HourGlass
 
@@ -251,32 +264,8 @@ function SPHCellList.run_dual_variable_resolution(;
                 (isfinite(dt) && dt > 0.0) || error("Nonpositive or nonfinite Dual-GPU VariableResolution timestep dt=$dt")
                 previous_limit = Inf
 
-                pred_c = CUDA.device!(dev0) do
-                    p, s, c = coarse.particles, coarse.support, coarse.constants
-                    GPUKernels.launch_dual_predictor!(s.Positionₙ⁺, s.Velocityₙ⁺, s.ρₙ⁺,
-                        p.Position, p.Velocity, p.Density, p.Acceleration, s.dρdtI, p.Type, dt, c)
-                    pl = predictor_force_stage!(coarse, sim_time + dt / 2;
-                        density_diffusion = SimDensityDiffusion, viscosity = SimViscosity)
-                    GPUKernels.launch_dual_corrector!(p.Position, p.Velocity, p.Density, s.Positionₙ⁺,
-                        s.ρₙ⁺, p.Acceleration, s.dρdtI, p.Type, dt, c)
-                    !isempty(damping) && launch_damping!(shift_damping(damping, p.origin), p.Position, p.Velocity, p.Type, HostStep(T(dt), sim_time))
-                    retire_particles!(coarse, limits)
-                    rebuild_domain!(coarse)
-                    pl
-                end
-                pred_f = CUDA.device!(dev1) do
-                    p, s, c = fine.particles, fine.support, fine.constants
-                    GPUKernels.launch_dual_predictor!(s.Positionₙ⁺, s.Velocityₙ⁺, s.ρₙ⁺,
-                        p.Position, p.Velocity, p.Density, p.Acceleration, s.dρdtI, p.Type, dt, c)
-                    pl = predictor_force_stage!(fine, sim_time + dt / 2;
-                        density_diffusion = SimDensityDiffusion, viscosity = SimViscosity)
-                    GPUKernels.launch_dual_corrector!(p.Position, p.Velocity, p.Density, s.Positionₙ⁺,
-                        s.ρₙ⁺, p.Acceleration, s.dρdtI, p.Type, dt, c)
-                    !isempty(damping) && launch_damping!(shift_damping(damping, p.origin), p.Position, p.Velocity, p.Type, HostStep(T(dt), sim_time))
-                    retire_particles!(fine, limits)
-                    rebuild_domain!(fine)
-                    pl
-                end
+                pred_c = _dual_vr_step_domain!(coarse, dev0, limits, dt, sim_time, SimDensityDiffusion, SimViscosity, damping, T)
+                pred_f = _dual_vr_step_domain!(fine, dev1, limits, dt, sim_time, SimDensityDiffusion, SimViscosity, damping, T)
                 previous_limit = min(pred_c, pred_f)
 
                 _dual_vr_exchange_and_transfer!(coarse, fine, dev0, dev1, dev_info.same_device, limits, dt,

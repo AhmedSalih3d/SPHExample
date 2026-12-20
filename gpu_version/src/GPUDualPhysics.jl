@@ -25,9 +25,10 @@ end
 # Generic scalar / UInt8 / matrix halo exchange helpers
 #---------------------------------------------------------------
 
-function _exchange_halo_scalar!(ranks::Tuple{DualRankState, DualRankState},
-                                get_arr, transfer_mode::Symbol, telemetry::DualSimTelemetry;
-                                steps = (nothing, nothing), record_telemetry::Bool = true)
+function _exchange_halo_buffered!(ranks::Tuple{DualRankState, DualRankState},
+                                  get_arr, send_field::Symbol, recv_field::Symbol, host_field::Symbol,
+                                  transfer_mode::Symbol, telemetry::DualSimTelemetry;
+                                  steps = (nothing, nothing), record_telemetry::Bool = true)
     counts = (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
     for r_idx in 1:2
@@ -37,21 +38,22 @@ function _exchange_halo_scalar!(ranks::Tuple{DualRankState, DualRankState},
             CUDA.stream!(r.copy_stream) do
                 CUDA.wait(r.pack_ready_ev, r.copy_stream)
                 if r.n_send > 0
-                    r.send_scalar_buf = _ensure_cuvec!(r.send_scalar_buf, r.n_send)
+                    sbuf = _ensure_cuvec!(getfield(r, send_field), r.n_send)
+                    setfield!(r, send_field, sbuf)
                     @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_vec_kernel!(
-                        r.send_scalar_buf, get_arr(r), r.send_indices, Int32(r.n_send), steps[r_idx])
+                        sbuf, get_arr(r), r.send_indices, Int32(r.n_send), steps[r_idx])
                 end
                 if r.n_recv > 0
-                    r.recv_scalar_buf = _ensure_cuvec!(r.recv_scalar_buf, r.n_recv)
+                    setfield!(r, recv_field, _ensure_cuvec!(getfield(r, recv_field), r.n_recv))
                 end
             end
         end
     end
     bytes = _bidirectional_transfer!(
         ranks,
-        (ranks[1].send_scalar_buf, ranks[2].send_scalar_buf),
-        (ranks[1].recv_scalar_buf, ranks[2].recv_scalar_buf),
-        (ranks[1].host_scalar_stage, ranks[2].host_scalar_stage),
+        (getfield(ranks[1], send_field), getfield(ranks[2], send_field)),
+        (getfield(ranks[1], recv_field), getfield(ranks[2], recv_field)),
+        (getfield(ranks[1], host_field), getfield(ranks[2], host_field)),
         counts, transfer_mode; wait_pack_ready = false)
     record_telemetry && (telemetry.total_halo_bytes += bytes)
     for r_idx in 1:2
@@ -60,7 +62,7 @@ function _exchange_halo_scalar!(ranks::Tuple{DualRankState, DualRankState},
             CUDA.stream!(r.copy_stream) do
                 if r.n_recv > 0
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
-                        get_arr(r), r.recv_scalar_buf, r.recv_indices, Int32(r.n_recv), steps[r_idx])
+                        get_arr(r), getfield(r, recv_field), r.recv_indices, Int32(r.n_recv), steps[r_idx])
                 end
                 CUDA.record(r.halo_ready_ev, r.copy_stream)
                 CUDA.record(r.unpack_done_ev, r.copy_stream)
@@ -72,51 +74,18 @@ function _exchange_halo_scalar!(ranks::Tuple{DualRankState, DualRankState},
     return nothing
 end
 
+function _exchange_halo_scalar!(ranks::Tuple{DualRankState, DualRankState},
+                                get_arr, transfer_mode::Symbol, telemetry::DualSimTelemetry;
+                                steps = (nothing, nothing), record_telemetry::Bool = true)
+    return _exchange_halo_buffered!(ranks, get_arr, :send_scalar_buf, :recv_scalar_buf, :host_scalar_stage,
+        transfer_mode, telemetry; steps, record_telemetry)
+end
+
 function _exchange_halo_u8!(ranks::Tuple{DualRankState, DualRankState},
                             get_arr, transfer_mode::Symbol, telemetry::DualSimTelemetry;
                             steps = (nothing, nothing), record_telemetry::Bool = true)
-    counts = (ranks[1].n_send, ranks[2].n_send)
-    (counts[1] == 0 && counts[2] == 0) && return nothing
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
-                if r.n_send > 0
-                    r.send_u8_buf = _ensure_cuvec!(r.send_u8_buf, r.n_send)
-                    @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_vec_kernel!(
-                        r.send_u8_buf, get_arr(r), r.send_indices, Int32(r.n_send), steps[r_idx])
-                end
-                if r.n_recv > 0
-                    r.recv_u8_buf = _ensure_cuvec!(r.recv_u8_buf, r.n_recv)
-                end
-            end
-        end
-    end
-    bytes = _bidirectional_transfer!(
-        ranks,
-        (ranks[1].send_u8_buf, ranks[2].send_u8_buf),
-        (ranks[1].recv_u8_buf, ranks[2].recv_u8_buf),
-        (ranks[1].host_u8_stage, ranks[2].host_u8_stage),
-        counts, transfer_mode; wait_pack_ready = false)
-    record_telemetry && (telemetry.total_halo_bytes += bytes)
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
-                if r.n_recv > 0
-                    @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
-                        get_arr(r), r.recv_u8_buf, r.recv_indices, Int32(r.n_recv), steps[r_idx])
-                end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
-            end
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
-        end
-    end
-    _dual_refresh_box_images_field!(ranks, get_arr; steps)
-    return nothing
+    return _exchange_halo_buffered!(ranks, get_arr, :send_u8_buf, :recv_u8_buf, :host_u8_stage,
+        transfer_mode, telemetry; steps, record_telemetry)
 end
 
 # Generic host-mediated halo exchange for rare tensor/matrix buffers (e.g. ConservativePressure tau / vel_grad)
