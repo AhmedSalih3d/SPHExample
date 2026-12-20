@@ -15,13 +15,65 @@ let
     Dimensions = 2
     FloatType = Float32
 
-    Re = 100.0                     # Reynolds number (e.g. 100.0, 1000.0, or Inf for inviscid)
-    Ma = 0.1                       # Mach number U₀ / c₀ (ε = Ma²)
+    Re = parse(Float64, get(ENV, "SPH_RE", "100.0")) # Reynolds number (e.g. 100.0, 1000.0, or Inf for inviscid)
+    Ma = parse(Float64, get(ENV, "SPH_MA", "0.1"))   # Mach number U₀ / c₀ (ε = Ma²)
     N = 100                        # Particles per side on [0, 1]² (dx = 1 / N)
+    N = parse(Int, get(ENV, "SPH_N", string(N)))
     duration = 1.5                 # Physical simulation time [s] (t* = t U₀ / L)
+    duration = parse(Float64, get(ENV, "SPH_DURATION", string(duration)))
     use_isph = parse(Bool, get(ENV, "SPH_ISPH", "true"))
+    use_cp = !use_isph && lowercase(strip(get(ENV, "SPH_CONSERVATIVE_PRESSURE", "0"))) in ("1", "true")
+    no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
+        isempty(raw) ? use_cp : (raw in ("1", "true"))
+    end
+    dd_name = let raw = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", "")))
+        isempty(raw) ? (use_isph ? "zero" : "antuono") : raw
+    end
+    SimDensityDiffusion = if dd_name in ("zero", "none", "off", "0")
+        ZeroDensityDiffusion()
+    elseif dd_name == "antuono"
+        AntuonoDensityDiffusion()
+    elseif dd_name in ("linear", "zero_gravity_linear")
+        ZeroGravityLinearDensityDiffusion()
+    elseif dd_name == "fourtakas"
+        FourtakasDensityDiffusion()
+    elseif dd_name == "complex"
+        ComplexDensityDiffusion()
+    else
+        throw(ArgumentError("Unsupported SPH_DENSITY_DIFFUSION=$(dd_name); use zero, antuono, linear, fourtakas, or complex"))
+    end
     weakly_compressible_ic = !use_isph
-    stepping = use_isph ? ISPHTimeStepping(pressure_gradient = :difference) : RK4TimeStepping()
+    stepping = if use_isph
+        ISPHTimeStepping(pressure_gradient = :difference)
+    else
+        step_raw = lowercase(strip(get(ENV, "SPH_STEPPING", "")))
+        if isempty(step_raw)
+            use_cp ? SymplecticTimeStepping() : RK4TimeStepping()
+        elseif step_raw == "symplectic"
+            SymplecticTimeStepping()
+        elseif step_raw == "rk4"
+            RK4TimeStepping()
+        else
+            throw(ArgumentError("Unsupported SPH_STEPPING=$(step_raw); use symplectic or rk4"))
+        end
+    end
+    use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
+        isempty(raw) ? (!use_isph && !(use_cp && no_shifting)) : (raw in ("1", "true"))
+    end
+    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "3"))
+    cp_density = lowercase(strip(get(ENV, "SPH_CP_DENSITY", "1"))) in ("1", "true")
+    cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
+    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", no_shifting ? "0.001875" : "0.0"))
+    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "wall_tangential")))
+    cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
+    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
+    cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
+    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", no_shifting ? "0.25" : "0.0"))
+    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "2.0"))
+    cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
+    cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
+    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", "0.0"))
+    cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", "0.10"))
     lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
     relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
     open_paraview = get(ENV, "TGV_OPEN_PARAVIEW", "true") == "true" # Open animated vortex + analytical KE & center-pressure charts in ParaView
@@ -207,10 +259,13 @@ let
 
     re_tag = isfinite(Re) ? "Re$(round(Int, Re))" : "inviscid"
     ic_tag = weakly_compressible_ic ? "WC" : "incomp"
-    run_tag = use_isph ? "$(re_tag)_N$(N)_ISPH" : "$(re_tag)_Ma$(Ma)_N$(N)_$(ic_tag)"
-    title = use_isph ? "Taylor-Green I-SPH ($(re_tag), N=$(N))" : "SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC)"
-    # I-SPH applies its own shift after projection.
-    ShiftingMode = use_isph ? NoShifting : typeof(ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false))
+    dd_tag = (use_isph || dd_name == "antuono") ? "" : "_dd_$(dd_name)"
+    cp_tag = use_cp ? "_CP_$(cp_shift_mode)" : ""
+    run_tag = use_isph ? "$(re_tag)_N$(N)_ISPH" : "$(re_tag)_Ma$(Ma)_N$(N)_$(ic_tag)$(cp_tag)$(dd_tag)"
+    title = use_isph ? "Taylor-Green I-SPH ($(re_tag), N=$(N))" :
+        "SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(use_cp ? "CP:$(cp_shift_mode)" : "WCSPH"), dd=$(dd_name))"
+    # I-SPH applies its own shift after projection; CP optionally replaces ConsistentShifting with momentum/ALE shifting.
+    ShiftingMode = (use_isph || no_shifting) ? NoShifting : typeof(ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false))
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -228,14 +283,38 @@ let
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
         GPUDoublePosition = true,
-        GPUTensileInstabilityControl = !use_isph,
+        GPUTensileInstabilityControl = use_tic,
+        GPUCacheInteractionFields = use_cp,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_paraview,
     )
+    custom_out_dir = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+    isempty(custom_out_dir) || (SimMetaData.SaveLocation = abspath(custom_out_dir))
 
     SimViscosity = isfinite(Re) ? Laminar(ν₀ = ν) : ZeroViscosity()
-    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
+    default_ppe_screen = round((L / π) / Float64(SimKernel.h); digits = 2)
+    cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
+    SimConservativePressure = use_cp ? ConservativePressure(;
+        iterations = cp_iters,
+        free_surface_threshold = 0.0,
+        max_correction_ratio = 0.5,
+        apply_to_density = cp_density,
+        bulk_viscosity = cp_bulk,
+        shifting_pressure_coeff = cp_shift_coeff,
+        shifting_mode = cp_shift_mode,
+        shifting_damping = cp_shift_damping,
+        regularization = cp_reg,
+        regularization_radius = cp_reg_radius,
+        regularization_damping = cp_reg_damping,
+        pressure_projection = cp_ppe,
+        pressure_projection_every = cp_ppe_every,
+        pressure_projection_iterations = cp_ppe_iters,
+        pressure_projection_coarse = false,
+        pressure_projection_screen = cp_ppe_screen,
+        conservative_viscosity = cp_visc,
+        velocity_filter = cp_vel_filter,
+    ) : nothing
     SimMeasurements = MeasurementConfig(
         pressure_probes = [MeasurementProbe("center", (0.5 * L, 0.5 * L))],
     )
@@ -263,6 +342,7 @@ let
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = stepping,
+            SimConservativePressure = SimConservativePressure,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,
         )
@@ -278,7 +358,8 @@ let
         color_variable = "Velocity", velocity_range = (0.0, U0),
         run_annotation = title)
 
-    times, ke_sim, p_center_sim = h5open(joinpath(SimMetaData.SaveLocation, "TaylorGreenVortex.vtkhdf"), "r") do file
+    times, ke_sim, p_center_sim, u_field_rmse_end, p_field_rmse_end, rho_min_end, rho_max_end, rho_mean_end =
+        h5open(joinpath(SimMetaData.SaveLocation, "TaylorGreenVortex.vtkhdf"), "r") do file
         pgrp = file["VTKHDF/Particles"]
         ts = Float64.(read(pgrp["Steps/Values"]))
         offs = read(pgrp["Steps/PointOffsets"])
@@ -297,7 +378,29 @@ let
         end
         mgrp = file["VTKHDF/PressureProbes"]
         p_probe = vec(Float64.(read(mgrp["PointData/Pressure"])))
-        ts, kes, p_probe .- offsets
+
+        # Final-frame particle-wise L2 errors vs analytical solution (exposes checkerboard pressure/density noise).
+        f_end = length(ts)
+        t_end = ts[f_end]
+        cols_end = offs[f_end] + 1 : offs[f_end] + cnts[f_end]
+        pts_end = pgrp["Points"][:, cols_end]
+        vel_end = pgrp["PointData/Velocity"][:, cols_end]
+        p_end = Float64.(pgrp["PointData/Pressure"][cols_end]) .- offsets[f_end]
+        rho_end = Float64.(pgrp["PointData/Density"][cols_end])
+        u_err2 = 0.0
+        p_err2 = 0.0
+        n_end = cnts[f_end]
+        for k in 1:n_end
+            v_ex, p_ex = tg_state(pts_end[1, k] / L, pts_end[2, k] / L, t_end)
+            du = Float64(vel_end[1, k]) - v_ex[1]
+            dv = Float64(vel_end[2, k]) - v_ex[2]
+            u_err2 += du * du + dv * dv
+            dp_nd = (p_end[k] - p_ex) / (ρ0 * U0^2)
+            p_err2 += dp_nd * dp_nd
+        end
+        u_rmse = sqrt(u_err2 / (2 * n_end))
+        p_f_rmse = sqrt(p_err2 / n_end)
+        ts, kes, p_probe .- offsets, u_rmse, p_f_rmse, minimum(rho_end), maximum(rho_end), sum(rho_end) / n_end
     end
 
     ke_exact = Float64[]
@@ -333,6 +436,7 @@ let
     println("\n=== $title ===")
     println("  KE(0) = $(round(ke_sim[1]; digits=5)) (exact $(round(ke_exact[1]; digits=5))), KE(end) = $(round(ke_sim[end]; digits=5)) (exact $(round(ke_exact[end]; digits=5)))")
     println("  KE RMSE = $(round(ke_rmse; digits=6)) m²/s², Center pressure RMSE = $(round(p_rmse; digits=5)) (max |ε_p| = $(round(maximum(abs, p_rel_err); digits=5)))")
+    println("  Final field RMSE: u = $(round(u_field_rmse_end; digits=6)) m/s, p/(ρ₀U₀²) = $(round(p_field_rmse_end; digits=5)), ρ ∈ [$(round(rho_min_end; digits=3)), $(round(rho_max_end; digits=3))] (mean $(round(rho_mean_end; digits=3)))")
 
     py_path(p) = repr(replace(abspath(p), '\\' => '/'))
     state_file = joinpath(SimMetaData.SaveLocation, "TaylorGreenComparison.py")

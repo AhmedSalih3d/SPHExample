@@ -22,17 +22,33 @@ $env:SPH_ISPH = "true"  # Set to "false" for the original SPHERIC Test 22 RK4 WC
 julia --project=gpu_version "gpu_version/validation cases/spheric_test_22/TaylorGreenVortex.jl"
 ```
 
+To compare `AntuonoDensityDiffusion()` vs `ZeroDensityDiffusion()` (with either
+standard WCSPH or `ConservativePressure`):
+
+```powershell
+$env:SPH_ISPH = "false"
+$env:SPH_CONSERVATIVE_PRESSURE = "1"
+$env:SPH_CP_SHIFT_MODE = "wall_tangential"   # or "transport_velocity", "conservative_ale", "isotropic"
+$env:SPH_DENSITY_DIFFUSION = "zero"          # or "antuono" (default), "linear", "fourtakas", "complex"
+$env:TGV_OPEN_PARAVIEW = "false"
+julia --project=gpu_version "gpu_version/validation cases/spheric_test_22/TaylorGreenVortex.jl"
+```
+
 ## Key settings in `TaylorGreenVortex.jl`
 
-- `Re`: Reynolds number (`100.0` default; try `1000.0` or `Inf` for inviscid).
-- `N`: particles per side on `[0, 1]²` (`100` default, giving `dx = 0.01`).
-- `open_paraview`: set `TGV_OPEN_PARAVIEW=false` to skip opening the interactive viewer.
+- `SPH_RE` (`100.0` default): Reynolds number (try `1000.0` or `Inf` for inviscid).
+- `SPH_N` (`100` default): particles per side on `[0, 1]²` (`dx = 1 / N`).
+- `SPH_DURATION` (`1.5` default): physical simulation time in seconds.
+- `TGV_OPEN_PARAVIEW`: set `"false"` to skip opening the interactive viewer.
 
-### WCSPH settings
+### WCSPH & `ConservativePressure` settings
 
-- `Ma`: Mach number `U₀ / c₀` (`0.1` default; try `0.2` or `0.3`).
-- `SimDensityDiffusion = AntuonoDensityDiffusion()`: Antuono et al. (2010, 2012) MLS-renormalized $\delta$-SPH density diffusion ($\mathcal{O}(h^2 \nabla^4 \rho)$ hyper-diffusion that damps acoustic noise without diffusing the smooth Taylor-Green pressure profile).
-- `ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false)` + `GPUTensileInstabilityControl = true` + `relax_iterations = 15`: Sun et al. (2019) consistent ALE shifting paired with periodic Colagrossi et al. (2012) initial particle packing keeps particle spacing isotropic across the hyperbolic stagnation points.
+- `SPH_MA` (`0.1` default): Mach number `U₀ / c₀` (try `0.2` or `0.3`).
+- `SPH_DENSITY_DIFFUSION`: density diffusion model — `"antuono"` (default for WCSPH), `"zero"` (`ZeroDensityDiffusion()`, default for I-SPH), `"linear"` (`ZeroGravityLinearDensityDiffusion()`), `"fourtakas"`, or `"complex"`.
+- `SPH_CONSERVATIVE_PRESSURE` (`"0"` default): set `"1"` to enable periodic `ConservativePressure` (defaults to `SymplecticTimeStepping()`, `NoShifting`, `SPH_CP_SHIFT_MODE = "wall_tangential"`, `SPH_CP_SHIFT_COEFF = 0.001875`, `SPH_CP_PPE = 2.0`, `SPH_CP_PPE_EVERY = 4`, `SPH_CP_VEL_FILTER = 0.10`, `SPH_CP_VISC = 0.0`).
+- `SPH_STEPPING`: override time stepper (`"symplectic"` or `"rk4"`).
+- `SPH_NO_SHIFTING` / `SPH_TIC`: override `ConsistentShifting` and tensile instability control.
+- `ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false)` + `GPUTensileInstabilityControl = true` + `relax_iterations = 15`: Sun et al. (2019) consistent ALE shifting paired with periodic Colagrossi et al. (2012) initial particle packing keeps particle spacing isotropic across the hyperbolic stagnation points in standard WCSPH mode.
 - `OutputTimes = 0.005`: resolves the $T_{\text{ac}} = 0.50$ and $T_{\text{ac}} = 1/\sqrt{2}$ standing acoustic modes without temporal aliasing.
 
 ## References
