@@ -21,7 +21,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 ## Key settings in `MovingSquare.jl`
 
-- `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner; set it to `false` to run the WCSPH comparison.
+- `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_BOUNDARY_MODE`: `NoMDBC` (default for ISPH), `SalihBC` (default for WCSPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
@@ -36,12 +36,13 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 ## Speed and accuracy
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration
-`Re = 100`, `dx = 0.025 m` run took **38.33 s** end-to-end with the default
-ISPH + multigrid path, versus **174.79 s** with `SPH_ISPH=false` (**4.56×**
-faster). The simulation logger reported 35.07 s and 171.29 s, respectively.
-ParaView launching was disabled for both runs; simulation output and drag
-post-processing remained enabled. The default ISPH drag history had **1.19%**
-total NRMSE against the official reference at the 0.02 s output times.
+`Re = 100`, `dx = 0.025 m` run took **32.82 s** end-to-end with the default
+ISPH + multigrid path with `GPURebuildSkin = 0.04` and coarse Galerkin `A_c`
+reuse (**1,468** cell-list rebuilds over **4,611** steps, down from **35.86 s**
+and **4,612** rebuilds without skin, **1.093×** faster), versus **174.79 s**
+with `SPH_ISPH=false`. The default ISPH drag history had **1.172%** total NRMSE
+(`1.295%` pressure, `1.160%` viscous) against the official reference at the
+0.02 s output times.
 
 ## Force post-processing
 

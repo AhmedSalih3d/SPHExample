@@ -192,6 +192,8 @@ end
 @inline _mg_sb_cap(::Type{Float64}) = Int32(1920)
 @inline _mg_sb_cap(::Type{T}) where {T} = Int32(1920)
 
+const CoarseAssembleKey = Tuple{Int, Int, Int, Bool, Bool, Float64, Float64}
+
 mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     capacity::Int
     nstencil::Int
@@ -205,6 +207,11 @@ mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     meta::CoarseGridMeta{D}
     meta_dev::CuVector{CoarseGridMeta{D}}
     generation::Int
+    meta_loaded::Bool
+    assembled::Bool
+    assembled_key::CoarseAssembleKey
+    assembled_meta::CoarseGridMeta{D}
+    steps_since_assemble::Int
 end
 
 function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) where {D, T<:AbstractFloat}
@@ -226,6 +233,11 @@ function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) whe
         m,
         CuArray([m]),
         0,
+        false,
+        false,
+        (-1, -1, -1, false, false, 0.0, 0.0),
+        m,
+        0,
     )
 end
 
@@ -242,6 +254,7 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     mg.p_c = CUDA.zeros(T, new_cap)
     mg.capacity = new_cap
     mg.generation += 1
+    mg.assembled = false
     CUDA.unsafe_free!(old_diag); CUDA.unsafe_free!(old_inv); CUDA.unsafe_free!(old_off)
     CUDA.unsafe_free!(old_r); CUDA.unsafe_free!(old_u); CUDA.unsafe_free!(old_p)
     return nothing
@@ -309,6 +322,8 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     interval_max_rel_res::Float64
     wall_fluid_stamp::CuVector{Int32}
     wall_fluid_stamp_val::Int32
+    coarse_assemblies::Int
+    coarse_reuses::Int
 end
 
 function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
@@ -373,6 +388,8 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0.0,
         CuVector{Int32}(undef, 0),
         Int32(0),
+        0,
+        0,
     )
 end
 
@@ -6865,6 +6882,7 @@ function solve_ppe!(
     incremental::Bool = false,
     cache_weights::Union{Nothing, Bool} = nothing,
     cache_weights_fp16::Bool = false,
+    reassemble_coarse::Bool = true,
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
     precond_id = if preconditioner === :jacobi
@@ -6969,8 +6987,11 @@ function solve_ppe!(
         cmeta = _compute_coarse_meta(g_host, T, mg_stride, periodicity, SimKernel.H)
         ncoarse = Int(cmeta.ncoarse)
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
-        mg.meta = cmeta
-        @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
+        if !mg.meta_loaded || mg.meta != cmeta
+            mg.meta = cmeta
+            @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
+            mg.meta_loaded = true
+        end
         # In 3D with >512 coarse cells, multi-block spreads the 26-neighbor stencil
         # across all SMs; for <=512 (3D) or <=sb_cap (2D), single-block shared-mem wins.
         sb_limit = D == 3 ? min(Int(_mg_sb_cap(T)), 512) : Int(_mg_sb_cap(T))
@@ -6995,20 +7016,36 @@ function solve_ppe!(
         )
     end
 
-    # 3. Multigrid coarse operator assembly (once per timestep; coarse_id already assigned above)
+    # 3. Multigrid coarse operator assembly (reassembled on rebuilds or metadata changes;
+    #    reused as a preconditioner between cell-list rebuilds while keeping the fine solve exact)
     if mg !== nothing
-        @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
-            mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
-        )
-        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
-            mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
-            ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-            nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-            ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-        )
-        @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
-            mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
-        )
+        akey = (graph_generation, mg.generation, launch_nf, free_surface, open_cfg !== nothing, Float64(gauge), Float64(neg2_vol0))
+        need_assemble = reassemble_coarse || !mg.assembled || mg.assembled_key != akey || mg.assembled_meta != cmeta
+        if need_assemble
+            @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
+                mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
+            )
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
+                mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+            @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
+                mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
+            )
+            mg.assembled = true
+            mg.assembled_key = akey
+            mg.assembled_meta = cmeta
+            mg.steps_since_assemble = 0
+            ws.coarse_assemblies += 1
+        else
+            @cuda threads=128 blocks=c_init_blocks mg_zero_rc_kernel!(
+                mg.r_c, mg.meta_dev, ws.pcg_flags,
+            )
+            mg.steps_since_assemble += 1
+            ws.coarse_reuses += 1
+        end
     end
 
     # 3b. L2-size-gated per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache

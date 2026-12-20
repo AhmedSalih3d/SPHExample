@@ -9,6 +9,7 @@ mutable struct ISPHRuntimeState{D, T}
     time::Float64
     dt::Float64
     initialized::Bool
+    coarse_nrebuilds::Int
 end
 
 function allocate_isph_state(
@@ -30,7 +31,7 @@ function allocate_isph_state(
     pressure_scratch = CUDA.zeros(T, n)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
     shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
-    return ISPHRuntimeState{D, T}(ppe, pressure, pressure_scratch, acc_proj, shift, 0.0, 0.0, false)
+    return ISPHRuntimeState{D, T}(ppe, pressure, pressure_scratch, acc_proj, shift, 0.0, 0.0, false, -1)
 end
 
 function _isph_rigid_dt_kernel!(out::CuDeviceVector{Float64}, ctrl, dt_base::T) where {T}
@@ -407,8 +408,10 @@ end
                 preconditioner = scheme.preconditioner,
                 check_every = scheme.pcg_check_every,
                 incremental = scheme.pressure_incremental,
+                reassemble_coarse = (cl.nrebuilds != isph_state.coarse_nrebuilds),
                 threads,
             )
+            isph_state.coarse_nrebuilds = cl.nrebuilds
             n_p = Int32(length(isph_state.pressure))
             if scheme.pressure_incremental
                 # Accumulate pⁿ⁺¹ = pⁿ + δp into ppe_target (pressure_scratch) with optional FS clamping

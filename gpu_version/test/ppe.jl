@@ -2145,6 +2145,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             end
             @test r_skin.performance.steps == r_ref.performance.steps
             @test r_skin.diagnostics.cell_list_rebuilds < r_ref.diagnostics.cell_list_rebuilds
+            @test r_skin.configuration.effective.rebuild_skin == 0.04
             p3 = r_skin.final_state.particles
             o3 = sortperm(p3.ID)
             @test maximum(norm(p1.Position[o1[k]] - p3.Position[o3[k]]) for k in fl) < 1e-4
@@ -3197,6 +3198,71 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test all(isfinite, h_f16)
             @test norm(h_f16 .- h_ref) / max(norm(h_ref), eps(T)) < 5e-2
         end
+    end
+
+    @testset "Multigrid coarse operator reuse between rebuilds" begin
+        T = Float32
+        dx = T(0.05)
+        consts = SimulationConstants{T}(2; dx = dx, ρ₀ = T(1000), c₀ = T(10), g = T(0))
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(2.0 * sqrt(2) * dx))
+        f_pos = [SVector{2, T}(i * dx, j * dx) for i in 1:10 for j in 1:10]
+        w_pos = vcat(
+            [SVector{2, T}(i * dx, j * dx) for i in -3:14 for j in -3:0],
+            [SVector{2, T}(i * dx, j * dx) for i in -3:14 for j in 11:14],
+            [SVector{2, T}(i * dx, j * dx) for i in -3:0 for j in 1:10],
+            [SVector{2, T}(i * dx, j * dx) for i in 11:14 for j in 1:10],
+        )
+        nf = length(f_pos)
+        n = nf + length(w_pos)
+        pos_h = vcat(f_pos, w_pos)
+        vel_h = [i <= nf ? SVector{2, T}(T(0.1) * sin(T(10) * pos_h[i][1]), T(0.1) * cos(T(10) * pos_h[i][2])) : zero(SVector{2, T}) for i in 1:n]
+        pt_h = vcat(fill(Fluid, nf), fill(Fixed, length(w_pos)))
+
+        d_pos0 = CuArray(pos_h); d_vel0 = CuArray(vel_h); d_pt0 = CuArray(pt_h)
+        d_pos = similar(d_pos0); d_vel = similar(d_vel0); d_pt = similar(d_pt0)
+        cl = CellListWorkspace{2, T}(n; partitioned = true)
+        update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
+        ws = PPEWorkspace{T}(n)
+        dt = T(1e-3)
+
+        # First call must assemble even when reassemble_coarse = false
+        p_first = CUDA.zeros(T, n)
+        solve_ppe!(p_first, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+            WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+            n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+            preconditioner = :multigrid, rtol = 1e-5, maxiter = 200, reassemble_coarse = false)
+        @test ws.coarse_assemblies == 1
+        @test ws.coarse_reuses == 0
+
+        # Dirty r_c simulates an early exit / leftover residual before reuse
+        CUDA.fill!(ws.mg.r_c, T(12345.0))
+        p_reuse = CUDA.zeros(T, n)
+        solve_ppe!(p_reuse, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+            WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+            n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+            preconditioner = :multigrid, rtol = 1e-5, maxiter = 200, reassemble_coarse = false)
+        @test ws.coarse_assemblies == 1
+        @test ws.coarse_reuses == 1
+        @test norm(Array(p_reuse)[1:nf] .- Array(p_first)[1:nf]) / max(norm(Array(p_first)[1:nf]), eps(T)) < 1e-4
+
+        # Changing gauge invalidates the cached coarse operator automatically
+        p_gauge = CUDA.zeros(T, n)
+        solve_ppe!(p_gauge, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+            WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+            n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+            preconditioner = :multigrid, gauge = 1e-5, rtol = 1e-5, maxiter = 200, reassemble_coarse = false)
+        @test ws.coarse_assemblies == 2
+        @test ws.coarse_reuses == 1
+
+        # Explicit reassemble_coarse = true refreshes A_c
+        p_refresh = CUDA.zeros(T, n)
+        solve_ppe!(p_refresh, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+            WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+            n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+            preconditioner = :multigrid, gauge = 1e-5, rtol = 1e-5, maxiter = 200, reassemble_coarse = true)
+        @test ws.coarse_assemblies == 3
+        @test ws.coarse_reuses == 1
+        @test norm(Array(p_refresh)[1:nf] .- Array(p_gauge)[1:nf]) / max(norm(Array(p_gauge)[1:nf]), eps(T)) < 1e-4
     end
 end
 

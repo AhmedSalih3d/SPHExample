@@ -184,10 +184,12 @@ end
         sparse_grid = meta.GPUSparseGrid && D == 3 &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             meta.Periodicity === nothing,
-        rebuild_skin = (((meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
+        rebuild_skin = is_isph ?
+            (meta.VariableResolution === nothing ? meta.GPURebuildSkin : 0.0) :
+            ((((meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
                 (meta.Periodicity === nothing || periodic_images_enabled(meta, kernel))) ||
             (meta.GPUNetDisplacementRebuild && !meta.GPULegacyTimestep)) &&
-            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0,
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0),
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
