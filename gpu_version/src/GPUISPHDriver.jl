@@ -27,6 +27,13 @@ end
 @noinline function _launch_isph_phase_graph!(
     ppe::GPUPPE.PPEWorkspace, key::NamedTuple, arrays::Tuple, parameters::Tuple, enqueue,
 )
+    # Warm up kernels outside stream capture on first encounter to avoid cuMemcpyHtoD_v2 capture errors (906).
+    if !(key in ppe.pipeline_prepared)
+        push!(ppe.pipeline_prepared, key)
+        ppe.direct_batches += 1
+        enqueue()
+        return nothing
+    end
     signature = (
         GPUPPE._pcg_graph_pointer_signature(ppe, arrays, nothing),
         parameters,
@@ -515,9 +522,10 @@ end
                 end
             end
 
-            # PPE readback separates these stages; cache GPU-only predictor and projection/shift graphs on skin reuse.
+            # Only capture when step scalars (dt, t) are constant across replays; otherwise direct launch beats per-step re-capture.
             capture_predictor = use_graph && use_skin && !floats &&
-                (!use_visc_mirror || sup.boundary_data !== nothing)
+                (!use_visc_mirror || sup.boundary_data !== nothing) &&
+                (device_dt_step || (scheme.fixed_dt !== nothing && !motion.active && rotation === nothing))
             if capture_predictor
                 boundary_arrays = sup.boundary_data === nothing ? () : Tuple(values(sup.boundary_data))
                 predictor_nf = (cl.partitioned && 0 <= nf_host_pre <= length(gpu)) ? nf_host_pre : length(gpu)
@@ -742,7 +750,8 @@ end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
-            capture_project_shift = use_graph && use_skin && !floats && !need_rebuild
+            capture_project_shift = use_graph && use_skin && !floats && !need_rebuild &&
+                (device_dt_step || scheme.fixed_dt !== nothing)
             if capture_project_shift && do_shift && isempty(isph_state.shift)
                 isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu))
             end

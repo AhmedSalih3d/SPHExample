@@ -320,6 +320,12 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     strain_rate::CuVector{T}      # |S| buffer for LaminarSPS (empty unless needed)
     raw_dev::CuVector{UInt8}      # Combined device scalar + flag bank
     raw_host::Vector{UInt8}       # Pinned host mirror for single-DMA chunk readbacks
+    step_params_raw_dev::CuVector{UInt8}
+    step_params_raw_host::Vector{UInt8}
+    step_params_f64::CuVector{Float64} # [rtol2, dt]
+    step_params_i32::CuVector{Int32}   # [stamp_val]
+    step_params_f64_host::Vector{Float64}
+    step_params_i32_host::Vector{Int32}
     pcg_scalars::CuVector{T}
     pcg_flags::CuVector{Int32}
     pcg_scalars_host::Vector{T}
@@ -362,6 +368,21 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     mixed::Union{Nothing, MixedPPEWorkspace}
 end
 
+const STEP_PARAMS_RAW_BYTES = 2 * sizeof(Float64) + sizeof(Int32)
+
+function _upload_step_params!(ws::PPEWorkspace, rtol2::Float64, dt::Float64, stamp_val::Int32)
+    @inbounds begin
+        ws.step_params_f64_host[1] = rtol2
+        ws.step_params_f64_host[2] = dt
+        ws.step_params_i32_host[1] = stamp_val
+    end
+    stream = CUDA.stream()
+    GC.@preserve ws begin
+        unsafe_copyto!(pointer(ws.step_params_raw_dev), pointer(ws.step_params_raw_host), STEP_PARAMS_RAW_BYTES; stream, async = true)
+    end
+    return nothing
+end
+
 function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
     n_int = Int(n)
     raw_host = zeros(UInt8, PCG_RAW_BYTES)
@@ -370,6 +391,16 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
     catch
     end
     raw_dev = CuArray(raw_host)
+    step_params_raw_host = zeros(UInt8, STEP_PARAMS_RAW_BYTES)
+    try
+        CUDA.pin(step_params_raw_host)
+    catch
+    end
+    step_params_raw_dev = CuArray(step_params_raw_host)
+    step_params_f64 = unsafe_wrap(CuArray, CuPtr{Float64}(pointer(step_params_raw_dev)), 2; own = false)
+    step_params_i32 = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(step_params_raw_dev, 2 * sizeof(Float64) + 1)), 1; own = false)
+    step_params_f64_host = unsafe_wrap(Vector{Float64}, Ptr{Float64}(pointer(step_params_raw_host)), 2; own = false)
+    step_params_i32_host = unsafe_wrap(Vector{Int32}, Ptr{Int32}(pointer(step_params_raw_host, 2 * sizeof(Float64) + 1)), 1; own = false)
     pcg_scalars = unsafe_wrap(CuArray, CuPtr{T}(pointer(raw_dev)), PCG_NUM_SCALARS; own = false)
     pcg_flags = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
     pcg_scalars_host = unsafe_wrap(Vector{T}, Ptr{T}(pointer(raw_host)), PCG_NUM_SCALARS; own = false)
@@ -390,6 +421,12 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         sps ? CUDA.zeros(T, n_int) : CuVector{T}(undef, 0),
         raw_dev,
         raw_host,
+        step_params_raw_dev,
+        step_params_raw_host,
+        step_params_f64,
+        step_params_i32,
+        step_params_f64_host,
+        step_params_i32_host,
         pcg_scalars,
         pcg_flags,
         pcg_scalars_host,
@@ -453,7 +490,7 @@ function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
     workspace_arrays = (
         ws.b, ws.diag, ws.inv_diag, ws.r, ws.z, ws.d, ws.d_alt, ws.Ad,
         ws.cheb_aux, ws.free_surface, ws.lambda_min, ws.fs_normal, ws.strain_rate,
-        ws.raw_dev, ws.pcg_scalars, ws.pcg_flags,
+        ws.raw_dev, ws.step_params_raw_dev, ws.pcg_scalars, ws.pcg_flags,
         ws.nbr_count, ws.nbr_slice_width, ws.nbr_slice_ptr, ws.nbr_j,
         ws.nbr_w, ws.nbr_w16, ws.wall_fluid_stamp,
     )
@@ -2074,6 +2111,8 @@ function ppe_rhs_kernel!(
     wall_stamp = nothing,
     stamp_val::Int32 = Int32(0),
     dt_device = nothing,
+    step_f64 = nothing,
+    step_i32 = nothing,
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -2087,7 +2126,11 @@ function ppe_rhs_kernel!(
     if dt_device !== nothing
         @inbounds dt_step = T(dt_device[1])
         inv_dt_step = inv(dt_step)
+    elseif step_f64 !== nothing
+        @inbounds dt_step = T(step_f64[2])
+        inv_dt_step = inv(dt_step)
     end
+    sv = step_i32 === nothing ? stamp_val : (@inbounds step_i32[1])
 
     if i <= n_lim
         @inbounds begin
@@ -2258,8 +2301,8 @@ function ppe_rhs_kernel!(
                                     xij = SVector{D, T}(xq - Position[j])
                                     d2 = sum(abs2, xij)
                                     (zero(T) < d2 < SimKernel.H²) || continue
-                                    if wall_stamp !== nothing && wall_stamp[j] != stamp_val
-                                        wall_stamp[j] = stamp_val
+                                    if wall_stamp !== nothing && wall_stamp[j] != sv
+                                        wall_stamp[j] = sv
                                     end
                                     dij = sqrt(d2)
                                     q = dij * SimKernel.h⁻¹
@@ -2319,8 +2362,8 @@ function ppe_rhs_kernel!(
                                         xij = SVector{D, T}(xq - Position[j])
                                         d2 = sum(abs2, xij)
                                         (zero(T) < d2 < SimKernel.H²) || continue
-                                        if wall_stamp !== nothing && wall_stamp[j] != stamp_val
-                                            wall_stamp[j] = stamp_val
+                                        if wall_stamp !== nothing && wall_stamp[j] != sv
+                                            wall_stamp[j] = sv
                                         end
                                         dij = sqrt(d2)
                                         q = dij * SimKernel.h⁻¹
@@ -3235,11 +3278,12 @@ function ppe_reset_state_kernel!(
     rtol2::Float64,
     gauge::Float64,
     maxiter::Int32,
+    step_f64 = nothing,
 ) where {T<:Union{Float32, Float64}}
     @inbounds begin
         scalars[SC_B2]      = 0.0
         scalars[SC_LAST_R2] = 0.0
-        scalars[SC_RTOL2]   = rtol2
+        scalars[SC_RTOL2]   = step_f64 === nothing ? rtol2 : step_f64[1]
         scalars[SC_SUM]     = 0.0
         scalars[SC_GAUGE]   = gauge
         scalars[SC_B0_DAD]  = 0.0
@@ -6545,6 +6589,8 @@ function launch_ppe_rhs!(
     wall_stamp = nothing,
     stamp_val::Int32 = Int32(0),
     device_dt = nothing,
+    step_f64 = nothing,
+    step_i32 = nothing,
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -6587,6 +6633,8 @@ function launch_ppe_rhs!(
         geo_fs ? T(lambda_high) : zero(T),
         wall_stamp, stamp_val,
         device_dt,
+        step_f64,
+        step_i32,
     )
     return nothing
 end
@@ -7227,10 +7275,12 @@ end
         cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val,
         clip_val, cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
         zero_ad_val, _rhs_override, _diag_override, _free_surface_override, _flags_override,
+        step_f64, step_i32,
     ) = plan
 
     @cuda threads=1 blocks=1 ppe_reset_state_kernel!(
         ws.pcg_scalars, ws.pcg_flags, Float64(plan.rtol)^2, Float64(plan.gauge), Int32(max(0, plan.maxiter)),
+        step_f64,
     )
     if store_mg_meta
         @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
@@ -7256,7 +7306,7 @@ end
             incremental, geo_fs = true,
             lambda_low = plan.free_surface_lambda_low, lambda_high = plan.free_surface_lambda_high,
             wall_stamp = stamp_arr, stamp_val, threads = thr,
-            device_dt,
+            device_dt, step_f64, step_i32,
         )
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_geometric_fs_step2_kernel!(
             ws.free_surface, ws.fs_normal, Position, ParticleType,
@@ -7277,7 +7327,7 @@ end
             CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
             sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
             incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
-            device_dt,
+            device_dt, step_f64, step_i32,
         )
     end
 
@@ -7772,6 +7822,9 @@ function solve_ppe!(
     #    and initial preconditioned direction d_0 = M^{-1} r_0
     zero_incremental_guess = incremental && incremental_guess_is_zero
     zero_ad_val = Val(zero_incremental_guess)
+    step_f64 = use_graph ? ws.step_params_f64 : nothing
+    step_i32 = (use_graph && use_wall_stamp) ? ws.step_params_i32 : nothing
+    use_graph && _upload_step_params!(ws, Float64(rtol)^2, Float64(dt), Int32(stamp_val))
     pipeline_plan = (;
         Pressure, ws, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID, grid, SimKernel,
         m0, rho0, g_T, dt_T, device_dt, Density, open_cfg, periodicity,
@@ -7785,6 +7838,7 @@ function solve_ppe!(
         cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val, clip_val,
         cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta, zero_ad_val,
         _rhs_override, _diag_override, _free_surface_override, _flags_override,
+        step_f64, step_i32,
     )
 
     # 5. Pipelined chunked PCG loop (with optional CUDA graph replay)
@@ -7863,12 +7917,12 @@ function solve_ppe!(
         pipeline_signature = (
             pipeline_pointers,
             (
-                SimKernel, m0, rho0, g_T, dt_T, rtol, gauge, maxiter,
+                SimKernel, m0, rho0, g_T, gauge, maxiter,
                 free_surface, free_surface_detection, free_surface_threshold,
                 free_surface_lambda_low, free_surface_lambda_high, density_invariant,
                 density_relaxation, kernel_gradient_renormalization,
                 renormalization_min_eigenvalue, update_density, incremental,
-                incremental_guess_is_zero, has_rhs_override, open_cfg, periodicity, stamp_val,
+                incremental_guess_is_zero, has_rhs_override, open_cfg, periodicity,
                 need_assemble, store_mg_meta, cmeta, mg === nothing ? 0 : mg.capacity,
                 cache_weights_fp16, kmax, n_slices, w_scale, inv_w_scale,
                 cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
