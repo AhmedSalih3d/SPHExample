@@ -32,28 +32,31 @@ end
     return iszero(constants.BackgroundPressure) ? p : p + constants.BackgroundPressure
 end
 
-function dual_criteria_kernel!(partial, velocity, acceleration, types, viscous, n, invalid)
+function dual_criteria_kernel!(partial, velocity, acceleration, types, viscous, n, invalid, target_indices = nothing)
     value = zero(eltype(partial))
     if invalid !== nothing
         @inbounds value = setindex(value,eltype(value)(invalid[1]),4)
     end
-    i = thread_index()
-    @inbounds while i <= n
+    idx = thread_index()
+    @inbounds while idx <= n
+        i = target_indices === nothing ? idx : target_indices[idx]
         if types[i] != Frozen
             v = velocity[i]
             a = types[i] == Fluid ? acceleration[i] : zero(v)
             value = dual_max(value, SVector(dot(a,a), dot(v,v), viscous[i], zero(v[1])))
         end
-        i += blockDim().x * gridDim().x
+        idx += blockDim().x * gridDim().x
     end
     block_reduce_store!(partial, value, dual_max)
     return nothing
 end
 
-function launch_dual_criteria!(support, velocity, acceleration, types)
+function launch_dual_criteria!(support, velocity, acceleration, types; target_indices = nothing)
+    n = target_indices === nothing ? length(types) : length(target_indices)
+    n == 0 && return zero(eltype(support.reduction.partial))
     @cuda threads=REDUCE_THREADS blocks=support.reduction.nblocks dual_criteria_kernel!(
-        support.reduction.partial, velocity, acceleration, types, support.viscous, Int32(length(types)),
-        support.images === nothing ? nothing : support.images.invalid)
+        support.reduction.partial, velocity, acceleration, types, support.viscous, Int32(n),
+        support.images === nothing ? nothing : support.images.invalid, target_indices)
     return finish_reduction(support.reduction, dual_max, zero(eltype(support.reduction.partial)))
 end
 
@@ -65,11 +68,12 @@ end
     return outside
 end
 
-function dual_predictor_kernel!(xp, vp, rp, x, v, rho, acceleration, rate, types, dt, constants, exclusions, periodicity, scheme, n)
-    i = thread_index()
-    i > n && return nothing
+function dual_predictor_kernel!(xp, vp, rp, x, v, rho, acceleration, rate, types, dt, constants, exclusions, periodicity, scheme, n, target_indices = nothing)
+    idx = thread_index()
+    idx > n && return nothing
     T = eltype(rho)
     @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
         kind = types[i]
         xp[i], vp[i], rp[i] = x[i], v[i], rho[i]
         kind == Frozen && return nothing
@@ -99,19 +103,22 @@ function dual_predictor_kernel!(xp, vp, rp, x, v, rho, acceleration, rate, types
 end
 
 function launch_dual_predictor!(xp,vp,rp,x,v,rho,acceleration,rate,types,dt,constants;
-        exclusions=nothing,periodicity=nothing,scheme=DualSPHysicsSymplectic())
+        exclusions=nothing,periodicity=nothing,scheme=DualSPHysicsSymplectic(),target_indices=nothing)
+    n = target_indices === nothing ? length(types) : length(target_indices)
+    n == 0 && return nothing
     needs_exclusions = any(isfinite,scheme.domain_min) || any(isfinite,scheme.domain_max) || isfinite(scheme.density_min) || isfinite(scheme.density_max)
     needs_exclusions && exclusions===nothing && throw(ArgumentError("Reference exclusions require their event buffer"))
-    @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(types),ELEMENTWISE_THREADS) dual_predictor_kernel!(
-        xp,vp,rp,x,v,rho,acceleration,rate,types,dt,constants,exclusions,periodicity,scheme,Int32(length(types)))
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n,ELEMENTWISE_THREADS) dual_predictor_kernel!(
+        xp,vp,rp,x,v,rho,acceleration,rate,types,dt,constants,exclusions,periodicity,scheme,Int32(n),target_indices)
 end
 
 function dual_corrector_kernel!(x,v,rho,xp,rp,acceleration,rate,types,dt,constants,n,
-        gradient=nothing,predictor_velocity=nothing,h=zero(dt),fraction=Inf)
-    i = thread_index()
-    i > n && return nothing
+        gradient=nothing,predictor_velocity=nothing,h=zero(dt),fraction=Inf,target_indices=nothing)
+    idx = thread_index()
+    idx > n && return nothing
     T = eltype(rho)
     @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
         kind = types[i]
         kind == Frozen && return nothing
         epsilon = -Float64(rate[i]) / Float64(rp[i]) * dt
@@ -139,19 +146,22 @@ function dual_corrector_kernel!(x,v,rho,xp,rp,acceleration,rate,types,dt,constan
 end
 
 function launch_dual_corrector!(x,v,rho,xp,rp,acceleration,rate,types,dt,constants;
-        gradient=nothing,predictor_velocity=nothing,h=zero(dt),fraction=Inf)
-    @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(types),ELEMENTWISE_THREADS) dual_corrector_kernel!(
-        x,v,rho,xp,rp,acceleration,rate,types,dt,constants,Int32(length(types)),
-        gradient,predictor_velocity,h,fraction)
+        gradient=nothing,predictor_velocity=nothing,h=zero(dt),fraction=Inf,target_indices=nothing)
+    n = target_indices === nothing ? length(types) : length(target_indices)
+    n == 0 && return nothing
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n,ELEMENTWISE_THREADS) dual_corrector_kernel!(
+        x,v,rho,xp,rp,acceleration,rate,types,dt,constants,Int32(n),
+        gradient,predictor_velocity,h,fraction,target_indices)
 end
 
 @inline dual_finish_merge(a,b) = SVector(a[1]+b[1],a[2]+b[2],max(a[3],b[3]),max(a[4],b[4]))
 
-function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt,periodicity,domain_min,domain_max,rho_min,rho_max,n,predictor_travel=nothing)
+function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt,periodicity,domain_min,domain_max,rho_min,rho_max,n,predictor_travel=nothing,target_indices=nothing)
     value = zero(eltype(partial))
     T = eltype(eltype(v))
-    i = thread_index()
-    @inbounds while i <= n
+    idx = thread_index()
+    @inbounds while idx <= n
+        i = target_indices === nothing ? idx : target_indices[idx]
         if types[i] == Frozen
             event = exclusions[i]
             value = dual_finish_merge(value,SVector(T(event==1),T(event==2),zero(T),zero(T)))
@@ -186,15 +196,17 @@ function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt
             end
             value = dual_finish_merge(value, SVector(T(out_position),T(out_density && !out_position),T(wrapped),T(travel)))
         end
-        i += blockDim().x * gridDim().x
+        idx += blockDim().x * gridDim().x
     end
     block_reduce_store!(partial,value,dual_finish_merge)
     return nothing
 end
 
-function launch_dual_motion_finish!(support,x,v,rho,previous,types,dt,periodicity,scheme; predictor_travel=nothing)
+function launch_dual_motion_finish!(support,x,v,rho,previous,types,dt,periodicity,scheme; predictor_travel=nothing,target_indices=nothing)
+    n = target_indices === nothing ? length(types) : length(target_indices)
+    n == 0 && return zero(eltype(support.reduction.partial))
     @cuda threads=REDUCE_THREADS blocks=support.reduction.nblocks dual_motion_finish_kernel!(
         support.reduction.partial,x,v,rho,previous,types,support.exclusions,dt,periodicity,
-        scheme.domain_min,scheme.domain_max,scheme.density_min,scheme.density_max,Int32(length(types)),predictor_travel)
+        scheme.domain_min,scheme.domain_max,scheme.density_min,scheme.density_max,Int32(n),predictor_travel,target_indices)
     return finish_reduction(support.reduction,dual_finish_merge,zero(eltype(support.reduction.partial)))
 end

@@ -32,7 +32,7 @@ using SPHExampleGPU
     @test Tuple(box.upper) == (1.7, 1.1)
     @test occursin("Periodicity = PeriodicBox{2}((-0.1, -0.1), (1.7, 1.1))", builder.generate_case_script(spec))
     spec["gpu"]["dualGPU"] = true
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
     spec["gpu"]["dualGPU"] = false
     for hi in (nothing, -0.1, 0.0, Inf)
         cfg["x"]["max"] = hi

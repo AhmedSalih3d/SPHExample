@@ -2073,7 +2073,6 @@ function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
     jet || spinning || mode in ("channel", "ports") || throw(ArgumentError("Unknown inlet mode."))
     spinning && dims != 3 && throw(ArgumentError("Spinning inlets require a 3D case."))
     jet && dims != 2 && throw(ArgumentError("The downward jet requires a 2D case."))
-    _builder_dual_gpu(spec) === nothing || throw(ArgumentError("Disable Dual-GPU for inlet boundaries."))
     _get_str(spec, "shiftingMode", "NoShifting") == "NoShifting" || throw(ArgumentError("Inlets require NoShifting."))
     periodic = get(spec, "periodicity", nothing)
     periodic === nothing || _get_str(periodic, "mode", "off") == "off" ||
@@ -2164,8 +2163,6 @@ function _builder_periodicity(spec, dims, kernel = nothing)
     axis = findfirst(==(mode), axes)
     mode == "box" || (axis !== nothing && axis <= dims) ||
         throw(ArgumentError("Invalid periodic axis '$mode' for a $dims-dimensional case"))
-    _builder_dual_gpu(spec) === nothing ||
-        throw(ArgumentError("Disable Dual-GPU mode to use periodic boundaries."))
     boundary = _get_str(spec, "boundaryMode", "NoMDBC")
     boundary == "UpdatedMDBCNoPenetration" &&
         throw(ArgumentError("UpdatedMDBCNoPenetration requires a nonperiodic domain."))
@@ -2206,20 +2203,20 @@ end
 
 function _builder_dual_gpu(spec::AbstractDict)
     gpu = get(spec, "gpu", nothing)
-    gpu isa AbstractDict && _get_bool(gpu, "dualGPU", false) || return nothing
-    _resolve_time_stepping_name(spec) in ("SymplecticTimeStepping", "SingleNeighborTimeStepping", "ISPHTimeStepping") ||
-        throw(ArgumentError("Dual-GPU mode requires Symplectic, Single Neighbor or ISPH time stepping."))
-    _get_int(gpu, "timestepDiagnosticsEvery", 0) > 0 &&
-        throw(ArgumentError("Set timestep diagnostics to 0 for Dual-GPU mode."))
-    for shape in get(spec, "shapes", Any[])
-        kind = lowercase(_get_str(shape, "type", "Fixed"))
-        kind == "floating" && throw(ArgumentError("Dual-GPU mode does not support floating bodies."))
-        motion = get(shape, "motion", nothing)
-        if kind == "moving" && motion isa AbstractDict && lowercase(_get_str(motion, "mode", "linear")) == "prescribed"
-            throw(ArgumentError("Dual-GPU mode supports linear motion only."))
-        end
+    gpu isa AbstractDict || return nothing
+    raw = get(gpu, "dualGPU", false)
+    if raw isa Bool
+        raw || return nothing
+        return _sph_root().DualGPU()
+    elseif raw isa AbstractString
+        s = lowercase(strip(raw))
+        (isempty(s) || s == "false" || s == "off") && return nothing
+        s == "auto" && return _sph_root().DualGPU(:auto)
+        s == "virtual" && return _sph_root().DualGPU(:virtual)
+        s == "true" && return _sph_root().DualGPU()
+        throw(ArgumentError("Unknown dualGPU mode '$raw'. Use false, true, \"auto\", or \"virtual\"."))
     end
-    return _sph_root().DualGPUConfig()
+    throw(ArgumentError("Invalid dualGPU setting: expected boolean or mode string."))
 end
 
 """
@@ -2698,7 +2695,9 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "            SimViscosity = SimViscosity,")
     println(io, "            SimDensityDiffusion = SimDensityDiffusion,")
     println(io, "            SimTimeStepping = SimTimeStepping,")
-    dual_gpu === nothing || println(io, "            SimDualGPU = DualGPUConfig(),")
+    dual_gpu === nothing || println(io, "            SimDualGPU = ",
+        dual_gpu.fallback_single_gpu ? "DualGPU(:auto)," :
+        dual_gpu.virtual_single_gpu ? "DualGPU(:virtual)," : "DualGPU(),")
     inlet === nothing || println(io, "            SimOpenBoundaries = SimOpenBoundaries,")
     joints = _builder_joints(spec, dims)
     damping = _builder_damping(spec, dims)
@@ -3163,9 +3162,9 @@ function _builder_refinement(spec)
         isempty(get(spec,"probes",[])) && isempty(get(spec,"joints",[])) ||
         throw(ArgumentError("Stationary refinement needs only Fluid and Fixed regions and no measurement probes or joints."))
     inlet = get(spec, "inlet", nothing)
-    _builder_periodicity(spec,dims) === nothing && _builder_dual_gpu(spec) === nothing &&
+    _builder_periodicity(spec,dims) === nothing &&
         (inlet === nothing || get(inlet, "mode", "off") in ("off","none")) ||
-        throw(ArgumentError("Refinement requires a nonperiodic, single-GPU case without inlets."))
+        throw(ArgumentError("Refinement requires a nonperiodic case without inlets."))
     gpu = get(spec, "gpu", Dict())
     _get_int(gpu, "cellSubdivision", 1) == 1 && _get_int(gpu, "timestepDiagnosticsEvery", 0) == 0 &&
         !_get_bool(gpu, "tensileInstabilityControl", false) ||
@@ -3741,8 +3740,11 @@ function run_builder_case!(viewer, spec::AbstractDict; sweep_root = SWEEP_ROOT)
     setup_json = viewer === nothing ? nothing : _encode_json(spec)
     plan = haskey(spec, "sweep") ? _sweep_plan(spec, spec["sweep"]; root = sweep_root) : nothing
     built = _build_simulation_objects(plan === nothing ? spec : _sweep_case(spec, plan, 1))
-    if built.sim_dual_gpu !== nothing && !(root.CUDA.functional() && length(root.CUDA.devices()) >= 2)
-        throw(ArgumentError("Dual-GPU mode requires two visible CUDA devices. Disable Dual-GPU mode to run on one GPU."))
+    if built.sim_dual_gpu !== nothing &&
+            !built.sim_dual_gpu.fallback_single_gpu &&
+            !built.sim_dual_gpu.virtual_single_gpu &&
+            !(root.CUDA.functional() && length(root.CUDA.devices()) >= 2)
+        throw(ArgumentError("Dual-GPU mode requires two visible CUDA devices. Disable Dual-GPU mode or use \"auto\" to run on one GPU."))
     end
 
     run_id = lock(BUILDER_RUN_STATE.lock) do

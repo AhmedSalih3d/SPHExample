@@ -585,5 +585,6 @@ end
 include("VariableResolutionSolver.jl")
 include("VariableResolutionHierarchySolver.jl")
 include("GPUVariableResolutionISPH.jl")
+include("GPUDualVariableResolution.jl")
 
 end

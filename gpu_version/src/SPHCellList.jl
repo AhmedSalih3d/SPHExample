@@ -4303,7 +4303,10 @@ include("GPUDualSymplecticDriver.jl")
 include("GPUISPHDriver.jl")
 
 function run_variable_resolution end
+function run_dual_variable_resolution end
 function run_dual_gpu end
+function resolve_dual_gpu_config end
+function dual_gpu_available end
 
 """
     RunSimulation(; SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
@@ -4802,13 +4805,19 @@ end
        SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning, SimConservativePressure,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
        ParaviewPressureRange, SimL2Policy, SimLiveViewer, SimRestart, SimDualGPU) = a
-    if SimDualGPU !== nothing
-        return run_dual_gpu(; SimDualGPU, SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
-            SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath,
-            SimMeasurements, SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping,
-            SimDivergenceCleaning, SimDensityObserver, SimStateSampling, SimOutputClipTimes,
-            SimRotation, SimMotion, ParaviewPressureRange, SimL2Policy,
-            SimLiveViewer, SimRestart)
+    effective_dual_spec = SimDualGPU !== nothing ? SimDualGPU : SimMetaData.GPUDualGPU
+    dual_cfg = resolve_dual_gpu_config(effective_dual_spec)
+    if dual_cfg !== nothing
+        if dual_cfg.fallback_single_gpu && dual_cfg.devices === nothing && !dual_gpu_available()
+            @info "DualGPU (:auto): fewer than 2 CUDA devices detected; running on single GPU."
+        else
+            return run_dual_gpu(; SimDualGPU = dual_cfg, SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
+                SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath,
+                SimMeasurements, SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping,
+                SimDivergenceCleaning, SimConservativePressure, SimDensityObserver, SimStateSampling, SimOutputClipTimes,
+                SimRotation, SimMotion, ParaviewPressureRange, SimL2Policy,
+                SimLiveViewer, SimRestart)
+        end
     end
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     if SimTimeStepping isa ISPHTimeStepping && !hasproperty(SimParticles, :Pressure)

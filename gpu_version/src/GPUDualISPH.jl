@@ -147,15 +147,27 @@ function dual_isph_predictor_update_owned_kernel!(
     Velocity::CuDeviceVector{SVector{D, T}},
     Acc::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     owned_indices::CuDeviceVector{Int32},
     dt::T,
     n_owned::Int32,
+    open_cfg,
 ) where {D, T, TP}
     k = thread_index()
     k <= n_owned || return nothing
     @inbounds begin
         i = owned_indices[k]
-        if ParticleType[i] == Fluid
+        pti = Int32(ParticleType[i])
+        pti == Int32(Fluid) || return nothing
+        grpi = open_cfg === nothing ? Int32(0) : Int32(GroupMarker[i])
+        if GPUPPE._is_inlet_buffer(open_cfg, grpi)
+            v_in = GPUPPE._inlet_velocity(open_cfg, Val(D), T)
+            Velocity[i] = v_in
+            Position[i] = Position[i] + SVector{D, TP}(dt * v_in)
+        elseif GPUPPE._is_outlet_buffer(open_cfg, grpi)
+            v_out = Velocity[i]
+            Position[i] = Position[i] + SVector{D, TP}(dt * v_out)
+        else
             vi = Velocity[i] + dt * Acc[i]
             Velocity[i] = vi
             Position[i] = Position[i] + SVector{D, TP}(dt * vi)
@@ -169,15 +181,19 @@ function dual_isph_corrector_update_owned_kernel!(
     Velocity::CuDeviceVector{SVector{D, T}},
     AccProj::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     owned_indices::CuDeviceVector{Int32},
     dt::T,
     n_owned::Int32,
+    open_cfg,
 ) where {D, T, TP}
     k = thread_index()
     k <= n_owned || return nothing
     @inbounds begin
         i = owned_indices[k]
-        if ParticleType[i] == Fluid
+        pti = Int32(ParticleType[i])
+        grpi = open_cfg === nothing ? Int32(0) : Int32(GroupMarker[i])
+        if GPUPPE._is_interior_fluid(open_cfg, pti, grpi)
             ap = AccProj[i]
             Velocity[i] = Velocity[i] + dt * ap
             Position[i] = Position[i] + SVector{D, TP}((T(0.5) * dt * dt) * ap)
@@ -212,8 +228,10 @@ function dual_isph_rhs_stats_kernel!(
     b::CuDeviceVector{T},
     free_surface::CuDeviceVector{UInt8},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     owned_indices::CuDeviceVector{Int32},
     n_owned::Int32,
+    open_cfg,
 ) where {T}
     k = thread_index()
     sb = 0.0
@@ -222,10 +240,12 @@ function dual_isph_rhs_stats_kernel!(
     if k <= n_owned
         @inbounds begin
             i = owned_indices[k]
-            if ParticleType[i] == Fluid
+            pti = Int32(ParticleType[i])
+            grpi = open_cfg === nothing ? Int32(0) : Int32(GroupMarker[i])
+            if pti == Int32(Fluid)
                 if free_surface[i] != UInt8(0)
                     nfs = Int32(1)
-                else
+                elseif GPUPPE._is_interior_fluid(open_cfg, pti, grpi)
                     sb = Float64(b[i])
                     nact = Int32(1)
                 end
@@ -249,19 +269,22 @@ function dual_isph_prepare_kernel!(
     inv_diag::CuDeviceVector{T},
     free_surface::CuDeviceVector{UInt8},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     is_owned_sorted::CuDeviceVector{UInt8},
     has_dir::Bool,
     b_mean::T,
     g_reg::T,
     n_total::Int32,
+    open_cfg,
 ) where {T}
     i = thread_index()
     b2_c = 0.0
     if i <= n_total
         @inbounds begin
-            pti = ParticleType[i]
+            pti = Int32(ParticleType[i])
+            grpi = open_cfg === nothing ? Int32(0) : Int32(GroupMarker[i])
             is_dir = has_dir && free_surface[i] != UInt8(0)
-            if pti == Fluid && !is_dir
+            if GPUPPE._is_interior_fluid(open_cfg, pti, grpi) && !is_dir
                 if is_owned_sorted[i] != UInt8(0)
                     bi = has_dir ? b[i] : (b[i] - b_mean)
                     b[i] = bi
@@ -536,6 +559,19 @@ function _dual_isph_enqueue_halo_field!(
             wait_on_compute && CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
+    if wait_on_compute && (ranks[1].n_box_imgs > 0 || ranks[2].n_box_imgs > 0)
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            is = istates[r_idx]
+            r.n_box_imgs == 0 && continue
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    @cuda threads=256 blocks=cld(r.n_box_imgs, 256) _dual_refresh_box_field_kernel!(
+                        get_field(r, is), r.box_img_src, r.box_img_dst, Int32(r.n_box_imgs), nothing)
+                end
+            end
+        end
+    end
     return nothing
 end
 
@@ -621,8 +657,65 @@ end
 # Distributed Matrix-Free GPU PCG PPE Solve across 2 GPUs
 # -----------------------------------------------------------------------------
 
+function dual_isph_dot_owned_kernel!(out::CuDeviceVector{Float64}, x, y,
+                                     owned_indices::CuDeviceVector{Int32}, n_owned::Int32)
+    tid = threadIdx().x
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
+    stride = blockDim().x * gridDim().x
+    s = 0.0
+    @inbounds while idx <= n_owned
+        i = owned_indices[idx]
+        s += Float64(x[i]) * Float64(y[i])
+        idx += stride
+    end
+    sh = CuStaticSharedArray(Float64, 256)
+    @inbounds sh[tid] = s
+    sync_threads()
+    st = Int32(128)
+    while st >= Int32(1)
+        if tid <= st
+            @inbounds sh[tid] += sh[tid + st]
+        end
+        sync_threads()
+        st >>= Int32(1)
+    end
+    tid == Int32(1) && (CUDA.@atomic out[1] += sh[1])
+    return nothing
+end
+
+function dual_isph_add_vec_owned_kernel!(dst, src, owned_indices, n_owned::Int32)
+    idx = thread_index()
+    idx > n_owned && return nothing
+    @inbounds begin
+        i = owned_indices[idx]
+        dst[i] = dst[i] + src[i]
+    end
+    return nothing
+end
+
+function dual_isph_add_p_inc_kernel!(p_new, p_old, fs_mask, clamp_fs::Bool, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        if clamp_fs && fs_mask[i] == UInt8(1)
+            p_new[i] = zero(eltype(p_new))
+        else
+            v = p_old[i] + p_new[i]
+            p_new[i] = (clamp_fs && v < zero(v)) ? zero(v) : v
+        end
+    end
+    return nothing
+end
+
+function dual_isph_pressure_diff_kernel!(dp_out, p_new, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds dp_out[i] = p_new[i] - dp_out[i]
+    return nothing
+end
+
 function _dual_isph_apply_operator!(
-    ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
+    ranks::Tuple{DualRankState{D, T, TP}, DualRankState{D, T, TP}},
     istates::Tuple{DualISPHRankState{D, T}, DualISPHRankState{D, T}},
     get_x,
     SimKernel::SPHKernelInstance{<:Any, D, T},
@@ -637,9 +730,10 @@ function _dual_isph_apply_operator!(
     transfer_mode::Symbol,
     telemetry::DualSimTelemetry,
     ::Val{AccumDot},
-) where {D, T, AccumDot}
+) where {D, T, TP, AccumDot}
     fm = GPUPPE._use_fastmath(fastmath, T)
-    clip_val = Val(use_sph_clip && D == 3)
+    has_local_per = ranks[1].local_periodicity !== nothing
+    clip_val = Val(use_sph_clip && D == 3 && !has_local_per)
     # Zero local dot accumulators if requested
     if AccumDot
         for r_idx in 1:2
@@ -653,7 +747,41 @@ function _dual_isph_apply_operator!(
         end
     end
 
-    if overlap
+    if has_local_per || ranks[1].open_boundary !== nothing
+        # Rank-local periodic axis or open boundaries: reuse GPUPPE.launch_ppe_apply! and accumulate owned dot.
+        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = true)
+        m0_fake = -neg2_vol0 / T(2)
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            is = istates[r_idx]
+            r.n_total == 0 && continue
+            per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
+                    nf_host = (r.cl.partitioned && r.open_boundary === nothing && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
+                    GPUPPE.launch_ppe_apply!(
+                        is.ppe.Ad, get_x(r, is), is.ppe,
+                        r.gpu.Position, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl),
+                        SimKernel, m0_fake, one(T);
+                        gauge = g_reg, free_surface = has_dir,
+                        GroupMarker = r.gpu.GroupMarker, open_boundary = r.open_boundary,
+                        periodicity = per_tp,
+                        CellID = r.gpu.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
+                        partitioned = r.cl.partitioned, sph_clip = false,
+                        fastmath, always_inline, threads,
+                    )
+                    if AccumDot && r.n_owned > 0
+                        @cuda threads=256 blocks=min(256, cld(r.n_owned, 256)) dual_isph_dot_owned_kernel!(
+                            is.red_dev, get_x(r, is), is.ppe.Ad, r.owned_indices, Int32(r.n_owned))
+                    end
+                end
+            end
+        end
+        return nothing
+    end
+
+    if overlap && ranks[1].n_box_imgs == 0 && ranks[2].n_box_imgs == 0 && ranks[1].backing.slot_tag2 === nothing
         # Start async scalar halo exchange of `x` on copy_stream (without waiting on compute_stream yet!)
         _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = false)
         # Concurrently evaluate strictly interior owned fluid particles on compute_stream!
@@ -718,7 +846,7 @@ function _dual_isph_apply_operator!(
 end
 
 function _dual_isph_solve_ppe!(
-    ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
+    ranks::Tuple{DualRankState{D, T, TP}, DualRankState{D, T, TP}},
     istates::Tuple{DualISPHRankState{D, T}, DualISPHRankState{D, T}},
     SimKernel::SPHKernelInstance{<:Any, D, T},
     SimConstants,
@@ -726,8 +854,10 @@ function _dual_isph_solve_ppe!(
     scheme::ISPHTimeStepping,
     inter_opts::NamedTuple,
     transfer_mode::Symbol,
-    telemetry::DualSimTelemetry,
-) where {D, T}
+    telemetry::DualSimTelemetry;
+    open_cfg = nothing,
+    zero_initial_guess::Bool = false,
+) where {D, T, TP}
     m0 = T(SimConstants.m₀)
     rho0 = T(SimConstants.ρ₀)
     g_T = T(SimConstants.g)
@@ -735,8 +865,9 @@ function _dual_isph_solve_ppe!(
     threads = GPUPPE._warp_threads(inter_opts.threads)
     fastmath = inter_opts.fastmath
     always_inline = inter_opts.always_inline
-    use_sph_clip = (inter_opts.sph_clip === Val(true)) && D == 3
-    overlap = inter_opts.overlap_communication
+    has_local_per = ranks[1].local_periodicity !== nothing
+    use_sph_clip = (inter_opts.sph_clip === Val(true)) && D == 3 && !has_local_per
+    overlap = inter_opts.overlap_communication && !has_local_per && ranks[1].backing.slot_tag2 === nothing && ranks[1].n_box_imgs == 0
     use_geo_fs = scheme.free_surface && (scheme.free_surface_detection === :geometric)
 
     # 3a. Optional two-step geometric free-surface detection with inter-GPU normal & flag halo exchange
@@ -748,6 +879,7 @@ function _dual_isph_solve_ppe!(
             r = ranks[r_idx]
             is = istates[r_idx]
             r.n_total == 0 && continue
+            per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
             CUDA.device!(r.dev) do
                 if length(is.ppe.lambda_min) < r.n_total
                     is.ppe.lambda_min = CUDA.ones(T, r.n_total)
@@ -763,10 +895,10 @@ function _dual_isph_solve_ppe!(
                     blocks = max(1, cld(launch_n, threads))
                     @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks GPUPPE.ppe_geometric_fs_step1_kernel!(
                         is.ppe.free_surface, is.ppe.lambda_min, is.ppe.fs_normal,
-                        r.gpu.Position, r.gpu.Type, nothing, r.cl.CellStart, wcs, wrm, r.gpu.CellID,
+                        r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker, r.cl.CellStart, wcs, wrm, r.gpu.CellID,
                         nf_dev, kernel_grid(r.cl), SimKernel, vol0,
                         T(scheme.free_surface_lambda_low), T(scheme.free_surface_lambda_high),
-                        nothing, nothing, clip_val,
+                        per_tp, open_cfg, clip_val,
                     )
                 end
             end
@@ -777,6 +909,7 @@ function _dual_isph_solve_ppe!(
             r = ranks[r_idx]
             is = istates[r_idx]
             r.n_total == 0 && continue
+            per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     wcs = r.cl.partitioned ? r.cl.WallCellStart : nothing
@@ -787,7 +920,7 @@ function _dual_isph_solve_ppe!(
                     @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks GPUPPE.ppe_geometric_fs_step2_kernel!(
                         is.ppe.free_surface, is.ppe.fs_normal,
                         r.gpu.Position, r.gpu.Type, r.cl.CellStart, wcs, wrm, r.gpu.CellID,
-                        nf_dev, kernel_grid(r.cl), SimKernel, nothing, clip_val,
+                        nf_dev, kernel_grid(r.cl), SimKernel, per_tp, clip_val,
                     )
                 end
             end
@@ -800,6 +933,7 @@ function _dual_isph_solve_ppe!(
         r = ranks[r_idx]
         is = istates[r_idx]
         r.n_total == 0 && continue
+        per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 wcs = r.cl.partitioned ? r.cl.WallCellStart : nothing
@@ -810,6 +944,9 @@ function _dual_isph_solve_ppe!(
                     is.ppe, r.gpu.Position, r.gpu.Velocity, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl),
                     SimKernel, m0, rho0, dt_T;
                     Density = r.gpu.Density,
+                    GroupMarker = r.gpu.GroupMarker,
+                    open_boundary = open_cfg,
+                    periodicity = per_tp,
                     free_surface = scheme.free_surface,
                     precomputed_fs = use_geo_fs,
                     free_surface_threshold = scheme.free_surface_threshold,
@@ -822,15 +959,15 @@ function _dual_isph_solve_ppe!(
                     WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                     n_fluid_dev = nf_dev, n_fluid = nf_host,
                     sph_clip = use_sph_clip, fastmath, always_inline,
-                    accumulate_stats = false, threads,
+                    accumulate_stats = false, incremental = zero_initial_guess, threads,
                 )
+                if zero_initial_guess
+                    fill!(r.sup.dρdtI, zero(T))
+                end
             end
         end
     end
-    if scheme.free_surface
-        # Always exchange authoritative owned free_surface flags after launch_ppe_rhs!
-        # (including :geometric mode, since ppe_rhs_kernel! also marks disconnected
-        # particles d_ii <= 1e-12 and halo-edge particles have truncated neighborhoods).
+    if scheme.free_surface || open_cfg !== nothing
         _dual_isph_exchange_u8!(ranks, istates, (r, is) -> is.ppe.free_surface, transfer_mode, telemetry)
     end
 
@@ -843,7 +980,8 @@ function _dual_isph_solve_ppe!(
                 fill!(view(is.red_dev, 1:3), 0.0)
                 if r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_rhs_stats_kernel!(
-                        is.red_dev, is.ppe.b, is.ppe.free_surface, r.gpu.Type, r.owned_indices, Int32(r.n_owned),
+                        is.red_dev, is.ppe.b, is.ppe.free_surface, r.gpu.Type, r.gpu.GroupMarker,
+                        r.owned_indices, Int32(r.n_owned), open_cfg,
                     )
                 end
             end
@@ -865,7 +1003,8 @@ function _dual_isph_solve_ppe!(
                     is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
                     @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_prepare_kernel!(
                         is.red_dev, r.sup.dρdtI, is.ppe.b, is.ppe.diag, is.ppe.inv_diag,
-                        is.ppe.free_surface, r.gpu.Type, is_own, has_dir, b_mean, g_reg, Int32(r.n_total),
+                        is.ppe.free_surface, r.gpu.Type, r.gpu.GroupMarker, is_own, has_dir, b_mean, g_reg,
+                        Int32(r.n_total), open_cfg,
                     )
                 end
             end
@@ -1014,31 +1153,62 @@ function _run_dual_gpu_isph_loop!(
     boundary_mode, inter_opts::NamedTuple, alloc_opts::NamedTuple,
     transfer_mode::Symbol, origin::SVector{D, Float64},
     split_axis::Int, cut_dev::Float64, halo_skin_actual::Float64,
+    per_plan, fixed_grid_cfg, floating_io, spring_io, floating_markers::Vector{Int},
+    diagnostic_path::String, has_diagnostics::Bool,
     output, grid_schedule, export_scale, grid_cells_scratch, grid_cells_seen,
     download_fields::Tuple, all_final_fields::Tuple,
     telemetry::DualSimTelemetry, StoreLogOutput::Bool, SimLiveViewer,
+    SimStateSampling, builder_cancel,
 ) where {D, T, TP, I, G}
     HourGlass = SimMetaData.HourGlass
     scheme = SimTimeStepping
     threads = GPUPPE._warp_threads(inter_opts.threads)
     fastmath = inter_opts.fastmath
     always_inline = inter_opts.always_inline
-    use_sph_clip = (inter_opts.sph_clip === Val(true)) && D == 3
+    has_local_per = ranks[1].local_periodicity !== nothing
+    use_sph_clip = (inter_opts.sph_clip === Val(true)) && D == 3 && !has_local_per
     boundary_forces = SimMetaData.GPUBoundaryForces
+    store_kernel = typeof(SimMetaData).parameters[4] === StoreKernelOutput
     use_visc_mirror = mirror_wall_viscosity(boundary_mode) || free_slip_wall_viscosity(boundary_mode)
     use_adami = scheme.boundary_pressure_bc === :adami
+    use_inc = scheme.pressure_incremental
     shift_coeff = T(scheme.shifting_strength * Float64(SimKernel.h)^2)
     max_shift = T(scheme.max_shift_fraction * Float64(SimConstants.dx))
     do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
     has_ext = ranks[1].external_forces !== nothing && !isempty(ranks[1].external_forces)
     has_damp = ranks[1].damping !== nothing && !isempty(ranks[1].damping)
     has_motion = ranks[1].motion.active
-    has_active_walls = boundary_forces || has_motion
+    has_rot = ranks[1].rotation !== nothing
+    has_floats = ranks[1].floating !== nothing && ranks[1].floating.active
+    has_open = ranks[1].open_boundary !== nothing
+    open_cfg = has_open ? ranks[1].open_boundary.configuration : nothing
+    has_frozen_support = fixed_grid_cfg !== nothing || has_open
+    has_active_walls = boundary_forces || has_motion || has_rot || has_floats
+    sample_floating = SimStateSampling !== nothing && get(SimStateSampling, :floating_history, false)
+    sample_times = SimStateSampling === nothing ? Float64[] : Float64.(SimStateSampling.times)
+    sample_index = 1
 
     istates = (_alloc_dual_isph_rank(ranks[1], SimViscosity),
                _alloc_dual_isph_rank(ranks[2], SimViscosity))
     for r_idx in 1:2
         _ensure_dual_isph_capacity!(ranks[r_idx], istates[r_idx], SimViscosity)
+    end
+    p_old_bufs = use_inc ? (CUDA.zeros(T, max(1, ranks[1].n_total)), CUDA.zeros(T, max(1, ranks[2].n_total))) : (nothing, nothing)
+
+    if has_open
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            r.n_total == 0 && continue
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    GPUPPE.launch_isph_open_boundary_values!(
+                        r.gpu.Velocity, r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, SimConstants, open_cfg;
+                        partitioned = r.cl.partitioned, fastmath, always_inline, threads,
+                    )
+                end
+            end
+        end
     end
 
     sim_time = Float64(SimMetaData.TotalTime)
@@ -1048,29 +1218,51 @@ function _run_dual_gpu_isph_loop!(
     frame_counter = 1
     write_time = 0.0
     run_status = "finished"
+    last_pcg_iters = 0
+    last_pcg_relres = 0.0
 
-    current_dt = _dual_isph_compute_dt(ranks, istates, SimKernel, SimConstants, SimViscosity, scheme)
+    spring_dt_lim = (has_floats && isfinite(ranks[1].floating.spring_dt)) ? Float64(ranks[1].floating.spring_dt) : Inf
+    rigid_ctrl = has_floats ? rigid_timestep_controller(ranks[1].floating, SimConstants) : nothing
+
+    function _isph_step_dt()
+        dt0 = _dual_isph_compute_dt(ranks, istates, SimKernel, SimConstants, SimViscosity, scheme)
+        dt0 = min(dt0, spring_dt_lim)
+        if rigid_ctrl !== nothing
+            rdt = CUDA.device!(ranks[1].dev) do
+                tmp = CUDA.zeros(Float64, 1)
+                @cuda threads=1 blocks=1 _dual_rigid_dt_init_kernel!(tmp, rigid_ctrl, T(dt0))
+                Array(tmp)[1]
+            end
+            (isfinite(rdt) && rdt > 0.0) && (dt0 = min(dt0, rdt))
+        end
+        return dt0
+    end
+
+    current_dt = _isph_step_dt()
     SimMetaData.CurrentTimeStep = T(current_dt)
     halo_fresh = true
 
     try
         while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
-            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+            if (builder_cancel !== nothing && builder_cancel[]) ||
+               (SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer))
                 run_status = "cancelled"
                 break
             end
-            t_out = Float64(next_output_time(SimMetaData))
-            clip_out = SimMetaData.GPUClipTimeStepToOutput
+            frame_deadline = Float64(next_output_time(SimMetaData))
+            sample_deadline = sample_index <= length(sample_times) ? sample_times[sample_index] : Inf
+            t_out = min(frame_deadline, sample_deadline)
+            clip_out = SimMetaData.GPUClipTimeStepToOutput || (sample_deadline < frame_deadline)
 
             @timeit HourGlass "00 Dual-GPU ISPH Loop" while sim_time < t_out
-                dt_base = _dual_isph_compute_dt(ranks, istates, SimKernel, SimConstants, SimViscosity, scheme)
+                dt_base = _isph_step_dt()
                 rem = t_out - sim_time
                 dt = clip_out ? min(dt_base, rem) : dt_base
                 dt <= 0.0 && break
                 dt_T = T(dt)
                 step = HostStep(dt_T, sim_time)
 
-                # 1. Viscous + gravity + external-force predictor on both GPUs
+                # 1. Viscous + gravity + external-force (+ optional incremental -∇p^n/ρ₀) predictor on both GPUs
                 @timeit HourGlass "01 Dual-GPU ISPH Predictor" begin
                     if !halo_fresh
                         _enqueue_halo_state_exchange!(ranks, false, SimKernel, SimConstants, boundary_mode,
@@ -1087,26 +1279,29 @@ function _run_dual_gpu_isph_loop!(
                         r = ranks[r_idx]
                         is = istates[r_idx]
                         r.n_total == 0 && continue
+                        per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
                         CUDA.device!(r.dev) do
                             CUDA.stream!(r.compute_stream) do
                                 wcs = r.cl.partitioned ? r.cl.WallCellStart : nothing
                                 wrm = (r.cl.partitioned && !isempty(r.cl.WallRowMask)) ? r.cl.WallRowMask : nothing
                                 nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
-                                nf_host = (r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
+                                nf_host = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
                                 has_g = !isempty(r.gpu.GhostIndex)
                                 GPUPPE.launch_isph_viscous!(
                                     r.gpu.Acceleration, is.ppe, r.gpu.Position, r.gpu.Velocity, r.gpu.Type,
                                     r.cl.CellStart, kernel_grid(r.cl), SimKernel, SimConstants, SimViscosity;
                                     boundary_forces, GroupMarker = r.gpu.GroupMarker,
+                                    open_boundary = open_cfg, periodicity = per_tp,
                                     WallCellStart = wcs, WallRowMask = wrm,
                                     n_fluid_dev = nf_dev, n_fluid = nf_host,
-                                    has_active_walls, fastmath, always_inline,
+                                    has_active_walls, sph_clip = use_sph_clip, fastmath, always_inline,
                                     boundary_mode,
                                     boundary_data = use_visc_mirror ? r.sup.boundary_data : nothing,
                                     GhostPoints = has_g ? r.gpu.GhostPoints : nothing,
                                     GhostNormals = has_g ? r.gpu.GhostNormals : nothing,
                                     GhostIndex = has_g ? r.gpu.GhostIndex : nothing,
                                     BoundarySlot = r.gpu.BoundarySlot,
+                                    floating_state = _dual_floating_mdbc_state(r, false; fraction = 0.0),
                                     compact_ghosts = Val(r.gpu.BoundarySlot !== nothing),
                                     step, threads,
                                 )
@@ -1116,10 +1311,29 @@ function _run_dual_gpu_isph_loop!(
                                         r.gpu.Type, r.gpu.GroupMarker, step, SimConstants.g,
                                     )
                                 end
+                                if use_inc
+                                    # Add -∇p^n / ρ₀ into predictor fluid acceleration (Van Kan 1986)
+                                    GPUPPE.launch_ppe_project!(
+                                        is.acc_proj, r.sup.dρdtI, r.gpu.Position, r.gpu.Type,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀);
+                                        AccTotal = r.gpu.Acceleration,
+                                        pressure_gradient = scheme.pressure_gradient,
+                                        boundary_pressure_bc = scheme.boundary_pressure_bc,
+                                        boundary_forces = false, accumulate_total = true, fluid_only = true,
+                                        open_boundary = open_cfg, periodicity = per_tp,
+                                        kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                                        renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                                        GroupMarker = r.gpu.GroupMarker,
+                                        WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
+                                        n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        has_active_walls = false, sph_clip = use_sph_clip,
+                                        fastmath, always_inline, threads,
+                                    )
+                                end
                                 if r.n_owned > 0
                                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_predictor_update_owned_kernel!(
                                         r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration, r.gpu.Type,
-                                        r.owned_indices, dt_T, Int32(r.n_owned),
+                                        r.gpu.GroupMarker, r.owned_indices, dt_T, Int32(r.n_owned), open_cfg,
                                     )
                                 end
                                 if has_motion
@@ -1131,9 +1345,22 @@ function _run_dual_gpu_isph_loop!(
                             end
                         end
                     end
+                    if has_rot
+                        _dual_launch_rotation!(ranks, false, step, SimKernel;
+                            fraction = 1.0, coeff_slot = 1, use_cell_overflow = false)
+                    end
+                    if per_plan.active
+                        _dual_wrap_periodic_owned!(ranks, per_plan)
+                    end
+                    if fixed_grid_cfg !== nothing
+                        for r_idx in 1:2
+                            CUDA.device!(ranks[r_idx].dev) do; CUDA.synchronize(ranks[r_idx].compute_stream); end
+                        end
+                        _dual_apply_fixed_grid_freeze!(ranks, fixed_grid_cfg, SimLogger, sim_time + dt, iteration + 1)
+                    end
                 end
 
-                # 2. Rebuild cell lists & migrate particles at x* (automatically preserving Pressure in r.sup.dρdtI!)
+                # 2. Rebuild cell lists & migrate particles at x* (preserving Pressure in r.sup.dρdtI!)
                 @timeit HourGlass "02 Dual-GPU ISPH Rebuild & Migrate" begin
                     for r_idx in 1:2
                         r = ranks[r_idx]
@@ -1143,27 +1370,90 @@ function _run_dual_gpu_isph_loop!(
                         end
                     end
                     if SimDualGPU.rebalance_every > 0 && rebuild_count % SimDualGPU.rebalance_every == 0
-                        cut_dev = _maybe_rebalance_cut!(ranks, cut_dev, split_axis, Float64(SimKernel.H), SimDualGPU, telemetry)
+                        cut_dev = _maybe_rebalance_cut!(ranks, cut_dev, split_axis, Float64(SimKernel.H),
+                            SimDualGPU, telemetry; per_plan)
                     end
                     _dual_rebuild_and_migrate!(
                         ranks, cut_dev, split_axis, SimKernel, SimConstants, boundary_mode,
                         halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
                         threads_i = threads, K_i = 1, fuse_corrector = false,
+                        per_plan, has_frozen_support,
                     )
                     rebuild_count += 1
                     for r_idx in 1:2
                         _ensure_dual_isph_capacity!(ranks[r_idx], istates[r_idx], SimViscosity)
                     end
+                    if has_open
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    GPUPPE.launch_isph_open_boundary_values!(
+                                        r.gpu.Velocity, r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, SimConstants, open_cfg;
+                                        partitioned = r.cl.partitioned, fastmath, always_inline, threads,
+                                    )
+                                end
+                            end
+                        end
+                        _enqueue_halo_state_exchange!(ranks, false, SimKernel, SimConstants, boundary_mode,
+                            transfer_mode, telemetry; use_cell_overflow = false)
+                        for r_idx in 1:2
+                            CUDA.device!(ranks[r_idx].dev) do
+                                (ranks[1].n_send > 0 || ranks[2].n_send > 0) && CUDA.wait(ranks[r_idx].halo_ready_ev, ranks[r_idx].compute_stream)
+                            end
+                        end
+                    end
                     halo_fresh = true
                 end
 
-                # 3. Distributed matrix-free GPU PPE solve + Adami wall pressure extrapolation
+                # 3. Distributed matrix-free GPU PPE solve + Adami/open wall pressure extrapolation
                 @timeit HourGlass "03 Dual-GPU ISPH PPE Solve" begin
-                    _dual_isph_solve_ppe!(
+                    if use_inc
+                        p_old_bufs = ntuple(2) do r_idx
+                            r = ranks[r_idx]
+                            CUDA.device!(r.dev) do
+                                buf = p_old_bufs[r_idx]
+                                buf = _ensure_cuvec!(buf, max(1, r.n_total))
+                                r.n_total > 0 && copyto!(buf, 1, r.sup.dρdtI, 1, r.n_total)
+                                buf
+                            end
+                        end
+                    end
+                    last_pcg_iters, last_pcg_relres = _dual_isph_solve_ppe!(
                         ranks, istates, SimKernel, SimConstants, dt_T, scheme,
-                        inter_opts, transfer_mode, telemetry,
+                        inter_opts, transfer_mode, telemetry;
+                        open_cfg, zero_initial_guess = use_inc,
                     )
-                    if scheme.free_surface
+                    if has_open
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
+                                    @cuda threads=threads blocks=cld(r.n_total, threads) GPUPPE.ppe_set_dirichlet_pressure_kernel!(
+                                        r.sup.dρdtI, istates[r_idx].ppe.free_surface, r.gpu.Position, r.gpu.Type,
+                                        r.gpu.GroupMarker, nf_dev, open_cfg, T(SimConstants.ρ₀), T(SimConstants.g), use_inc,
+                                    )
+                                end
+                            end
+                        end
+                    end
+                    if use_inc
+                        # Accumulate p^{n+1} = p^n + δp into r.sup.dρdtI before inlet/wall BCs (Van Kan 1986)
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_add_p_inc_kernel!(
+                                        r.sup.dρdtI, p_old_bufs[r_idx], istates[r_idx].ppe.free_surface, scheme.free_surface, Int32(r.n_total))
+                                end
+                            end
+                        end
+                    elseif scheme.free_surface
                         for r_idx in 1:2
                             r = ranks[r_idx]
                             r.n_total == 0 && continue
@@ -1176,22 +1466,43 @@ function _run_dual_gpu_isph_loop!(
                             end
                         end
                     end
-                    # Sync solved fluid Pressure to peer halos before Adami wall extrapolation
                     _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
+
+                    if has_open
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    GPUPPE.launch_isph_open_inlet_pressure!(
+                                        r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, SimConstants, open_cfg;
+                                        clamp_negative = scheme.free_surface,
+                                        partitioned = r.cl.partitioned, fastmath, always_inline, threads,
+                                    )
+                                end
+                            end
+                        end
+                        _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
+                    end
 
                     for r_idx in 1:2
                         r = ranks[r_idx]
                         r.n_total == 0 && continue
+                        per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
                         CUDA.device!(r.dev) do
                             CUDA.stream!(r.compute_stream) do
                                 nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
-                                nf_host = (r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
+                                nf_host = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
                                 GPUPPE.launch_adami_wall_pressure!(
                                     r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl),
                                     SimKernel, SimConstants;
                                     clamp_negative = scheme.free_surface && use_adami,
                                     Velocity = r.gpu.Velocity, GroupMarker = r.gpu.GroupMarker,
                                     step, motion = has_motion ? r.motion : nothing,
+                                    prescribed_motion = r.rotation,
+                                    floating_state = _dual_floating_mdbc_state(r, false; fraction = 0.0),
+                                    periodicity = per_tp,
                                     CellID = r.gpu.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
                                     partitioned = r.cl.partitioned, sph_clip = use_sph_clip,
                                     fastmath, always_inline, threads,
@@ -1199,42 +1510,94 @@ function _run_dual_gpu_isph_loop!(
                             end
                         end
                     end
-                    # Sync extrapolated wall Pressure to peer halos before pressure-gradient projection
                     _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
+                    if use_inc
+                        # Form exact increment δp = p^{n+1} - p^n into p_old_bufs (keeping p^{n+1} in r.sup.dρdtI)
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_pressure_diff_kernel!(
+                                        p_old_bufs[r_idx], r.sup.dρdtI, Int32(r.n_total))
+                                end
+                            end
+                        end
+                    end
                 end
 
-                # 4. Pressure-gradient projection, corrector, damping, and optional shifting
+                # 4. Pressure-gradient projection, corrector, floating corrector, damping, and optional shifting
                 @timeit HourGlass "04 Dual-GPU ISPH Project & Shift" begin
                     for r_idx in 1:2
                         r = ranks[r_idx]
                         is = istates[r_idx]
                         r.n_total == 0 && continue
+                        per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
                         CUDA.device!(r.dev) do
                             CUDA.stream!(r.compute_stream) do
                                 wcs = r.cl.partitioned ? r.cl.WallCellStart : nothing
                                 wrm = (r.cl.partitioned && !isempty(r.cl.WallRowMask)) ? r.cl.WallRowMask : nothing
                                 nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
-                                nf_host = (r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
-                                GPUPPE.launch_ppe_project!(
-                                    is.acc_proj, r.sup.dρdtI, r.gpu.Position, r.gpu.Type,
-                                    r.cl.CellStart, kernel_grid(r.cl), SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀);
-                                    AccTotal = r.gpu.Acceleration,
-                                    pressure_gradient = scheme.pressure_gradient,
-                                    boundary_pressure_bc = scheme.boundary_pressure_bc,
-                                    boundary_forces,
-                                    accumulate_total = true,
-                                    kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-                                    renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
-                                    GroupMarker = r.gpu.GroupMarker,
-                                    WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
-                                    n_fluid_dev = nf_dev, n_fluid = nf_host,
-                                    has_active_walls, sph_clip = use_sph_clip,
-                                    fastmath, always_inline, threads,
-                                )
+                                nf_host = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
+                                if use_inc
+                                    GPUPPE.launch_ppe_project!(
+                                        is.acc_proj, p_old_bufs[r_idx], r.gpu.Position, r.gpu.Type,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀);
+                                        AccTotal = r.gpu.Acceleration,
+                                        pressure_gradient = scheme.pressure_gradient,
+                                        boundary_pressure_bc = scheme.boundary_pressure_bc,
+                                        boundary_forces = false, accumulate_total = true, fluid_only = true,
+                                        open_boundary = open_cfg, periodicity = per_tp,
+                                        kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                                        renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                                        GroupMarker = r.gpu.GroupMarker,
+                                        WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
+                                        n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        has_active_walls = false, sph_clip = use_sph_clip,
+                                        fastmath, always_inline, threads,
+                                    )
+                                    if has_active_walls || boundary_forces
+                                        GPUPPE.launch_ppe_project!(
+                                            is.acc_proj, r.sup.dρdtI, r.gpu.Position, r.gpu.Type,
+                                            r.cl.CellStart, kernel_grid(r.cl), SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀);
+                                            AccTotal = r.gpu.Acceleration,
+                                            pressure_gradient = scheme.pressure_gradient,
+                                            boundary_pressure_bc = scheme.boundary_pressure_bc,
+                                            boundary_forces = boundary_forces || has_floats,
+                                            accumulate_total = true, wall_only = true,
+                                            open_boundary = open_cfg, periodicity = per_tp,
+                                            kernel_gradient_renormalization = false,
+                                            renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                                            GroupMarker = r.gpu.GroupMarker,
+                                            WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
+                                            n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                            has_active_walls, sph_clip = use_sph_clip,
+                                            fastmath, always_inline, threads,
+                                        )
+                                    end
+                                else
+                                    GPUPPE.launch_ppe_project!(
+                                        is.acc_proj, r.sup.dρdtI, r.gpu.Position, r.gpu.Type,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀);
+                                        AccTotal = r.gpu.Acceleration,
+                                        pressure_gradient = scheme.pressure_gradient,
+                                        boundary_pressure_bc = scheme.boundary_pressure_bc,
+                                        boundary_forces = boundary_forces || has_floats,
+                                        accumulate_total = true,
+                                        open_boundary = open_cfg, periodicity = per_tp,
+                                        kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                                        renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                                        GroupMarker = r.gpu.GroupMarker,
+                                        WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
+                                        n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        has_active_walls, sph_clip = use_sph_clip,
+                                        fastmath, always_inline, threads,
+                                    )
+                                end
                                 if r.n_owned > 0
                                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_corrector_update_owned_kernel!(
                                         r.gpu.Position, r.gpu.Velocity, is.acc_proj, r.gpu.Type,
-                                        r.owned_indices, dt_T, Int32(r.n_owned),
+                                        r.gpu.GroupMarker, r.owned_indices, dt_T, Int32(r.n_owned), open_cfg,
                                     )
                                 end
                                 if has_damp
@@ -1244,8 +1607,20 @@ function _run_dual_gpu_isph_loop!(
                         end
                     end
 
+                    if has_floats
+                        # Match single-GPU GPUISPHDriver.jl: both half and final floating updates run in Step 4
+                        # from the total fluid-on-floating acceleration (viscous + full p^{n+1} pressure) at accepted pos/center.
+                        _dual_floating_update_and_place!(ranks, SimKernel, SimConstants, step, false, transfer_mode;
+                            SingleNeighbor = false, cloned_boundary = false, use_mdbc = !(boundary_mode isa NoMDBC),
+                            is_salih = boundary_mode isa SalihBC, use_cell_overflow = false,
+                            place_particles = false, do_forces = true, use_predictor_pos = false, cache_derivative = true)
+                        _dual_floating_update_and_place!(ranks, SimKernel, SimConstants, step, true, transfer_mode;
+                            SingleNeighbor = false, cloned_boundary = false, use_mdbc = !(boundary_mode isa NoMDBC),
+                            is_salih = boundary_mode isa SalihBC, use_cell_overflow = false,
+                            place_particles = true, do_forces = true, use_predictor_pos = false, cache_derivative = false)
+                    end
+
                     if do_shift
-                        # Exchange updated (Position, Velocity, Density) so shifting sees exact post-corrector halo
                         _enqueue_halo_state_exchange!(ranks, false, SimKernel, SimConstants, boundary_mode,
                             transfer_mode, telemetry; use_cell_overflow = inter_opts.use_cell_overflow)
                         fm = GPUPPE._use_fastmath(fastmath, T)
@@ -1254,6 +1629,7 @@ function _run_dual_gpu_isph_loop!(
                         for r_idx in 1:2
                             r = ranks[r_idx]
                             is = istates[r_idx]
+                            per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
                             CUDA.device!(r.dev) do
                                 (r.n_send > 0 || r.n_recv > 0) && CUDA.wait(r.halo_ready_ev, r.compute_stream)
                                 r.n_total == 0 && return
@@ -1261,14 +1637,14 @@ function _run_dual_gpu_isph_loop!(
                                     wcs = r.cl.partitioned ? r.cl.WallCellStart : nothing
                                     wrm = (r.cl.partitioned && !isempty(r.cl.WallRowMask)) ? r.cl.WallRowMask : nothing
                                     nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
-                                    launch_n = (r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : r.n_total
+                                    launch_n = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : r.n_total
                                     blocks = max(1, cld(launch_n, threads))
                                     @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks GPUPPE.isph_shift_kernel!(
                                         is.shift, is.acc_proj, is.ppe.free_surface,
-                                        r.gpu.Position, r.gpu.Velocity, r.gpu.Type, nothing,
+                                        r.gpu.Position, r.gpu.Velocity, r.gpu.Type, r.gpu.GroupMarker,
                                         r.cl.CellStart, wcs, wrm, nf_dev, kernel_grid(r.cl),
                                         SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀),
-                                        dx_nom, shift_coeff, max_shift, scheme.free_surface, true, nothing, nothing,
+                                        dx_nom, shift_coeff, max_shift, scheme.free_surface, true, per_tp, open_cfg,
                                     )
                                     if r.n_owned > 0
                                         @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_apply_shift_owned_kernel!(
@@ -1276,6 +1652,25 @@ function _run_dual_gpu_isph_loop!(
                                             r.gpu.Type, r.owned_indices, Int32(r.n_owned),
                                         )
                                     end
+                                end
+                            end
+                        end
+                    end
+                    if per_plan.active
+                        _dual_wrap_periodic_owned!(ranks, per_plan)
+                    end
+                    if has_open
+                        _dual_open_boundary_events!(ranks, SimKernel, SimConstants, step)
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    GPUPPE.launch_isph_open_boundary_values!(
+                                        r.gpu.Velocity, r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                                        r.cl.CellStart, kernel_grid(r.cl), SimKernel, SimConstants, open_cfg;
+                                        partitioned = r.cl.partitioned, fastmath, always_inline, threads,
+                                    )
                                 end
                             end
                         end
@@ -1294,12 +1689,55 @@ function _run_dual_gpu_isph_loop!(
                 telemetry.direct_batches += 1
             end
 
+            # Optional StoreKernelOutput refresh on both ranks before output!
+            if store_kernel
+                if !halo_fresh
+                    _enqueue_halo_state_exchange!(ranks, false, SimKernel, SimConstants, boundary_mode,
+                        transfer_mode, telemetry; use_cell_overflow = false)
+                    for r_idx in 1:2
+                        CUDA.device!(ranks[r_idx].dev) do
+                            (ranks[1].n_send > 0 || ranks[2].n_send > 0) && CUDA.wait(ranks[r_idx].halo_ready_ev, ranks[r_idx].compute_stream)
+                        end
+                    end
+                end
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    r.n_total == 0 && continue
+                    per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            GPUPPE.launch_isph_kernel_output!(
+                                r.gpu.Kernel, r.gpu.KernelGradient, r.gpu.Position, r.gpu.Type,
+                                r.cl.CellStart, kernel_grid(r.cl), SimKernel;
+                                WallCellStart = r.cl.partitioned ? r.cl.WallCellStart : nothing,
+                                periodicity = per_tp, always_inline, threads,
+                            )
+                        end
+                    end
+                end
+            end
+
             # Drain both GPUs before stitching output frame
             for r_idx in 1:2
                 r = ranks[r_idx]
                 CUDA.device!(r.dev) do
                     CUDA.synchronize(r.compute_stream)
                     CUDA.synchronize(r.copy_stream)
+                end
+            end
+
+            if sample_index <= length(sample_times) && sim_time >= sample_deadline
+                if sample_floating
+                    has_floats && _dual_log_floating_state!(floating_io, spring_io, floating_markers, ranks[1].floating, sim_time, Val(D))
+                else
+                    _dual_gather_owned_to_host!(SimParticles, ranks, download_fields, origin)
+                    SimStateSampling.sample(sim_time, SimParticles)
+                end
+                while sample_index <= length(sample_times) && sample_times[sample_index] <= sim_time
+                    sample_index += 1
+                end
+                if sample_deadline < frame_deadline && sim_time < frame_deadline
+                    continue
                 end
             end
 
@@ -1311,10 +1749,29 @@ function _run_dual_gpu_isph_loop!(
             frame_counter += 1
             output_frames += 1
 
+            if has_diagnostics && (frame_counter - 1) % SimMetaData.GPUTimestepDiagnosticsEvery == 0
+                n_fs_now = 0
+                if scheme.free_surface
+                    for r_idx in 1:2
+                        r = ranks[r_idx]
+                        r.n_owned == 0 && continue
+                        n_fs_now += CUDA.device!(r.dev) do
+                            count(==(UInt8(1)), Array(istates[r_idx].ppe.free_surface[r.owned_indices]))
+                        end
+                    end
+                end
+                open(diagnostic_path, "a") do io
+                    println(io, join((sim_time, iteration, sim_time, Float64(SimMetaData.CurrentTimeStep),
+                        "isph_dual_gpu", "", NaN, NaN, NaN, Float64(scheme.max_dt),
+                        last_pcg_iters, last_pcg_relres, n_fs_now), ","))
+                end
+            end
+
             @timeit HourGlass "13 Dual-GPU Output Stitch & Write" begin
                 _dual_gather_owned_to_host!(SimParticles, ranks, download_fields, origin)
+                body_now = has_floats ? _dual_log_floating_state!(floating_io, spring_io, floating_markers, ranks[1].floating, sim_time, Val(D)) : nothing
                 t_w0 = time()
-                output.save_particles(frame_counter, sim_time)
+                output.save_particles(frame_counter, sim_time; body_state = body_now)
                 frame_grid_cells = nothing
                 if SimMetaData.ExportGridCells && grid_export_due(grid_schedule, sim_time)
                     cells = occupied_cells_host(SimParticles.Position, export_scale, grid_cells_scratch, grid_cells_seen)
@@ -1335,11 +1792,12 @@ function _run_dual_gpu_isph_loop!(
                         sim_time = sim_time, dt = Float64(SimMetaData.CurrentTimeStep),
                         wall_time = wall_t,
                         cell_list_rebuilds = ranks[1].cl.nrebuilds + ranks[2].cl.nrebuilds,
-                        grid_dims = Tuple(ranks[1].cl.grid.dims),
-                        frozen_particles = 0,
+                        grid_dims = Tuple(_dual_grid_origin_dims(ranks[1].cl)[2]),
+                        frozen_particles = ranks[1].frozen_total + ranks[2].frozen_total,
                         readbacks = telemetry.step_readbacks,
                         captured_graphs = 0,
-                        execution_path = :dual_gpu_isph)
+                        execution_path = :dual_gpu_isph,
+                        floating_state = body_now, floating_markers)
                 end
             end
         end
@@ -1356,8 +1814,11 @@ function _run_dual_gpu_isph_loop!(
     end
 
     isph_diag = (;
+        solves = istates[1].total_ppe_solves,
+        total_iterations = istates[1].total_pcg_iters,
         total_pcg_iters = istates[1].total_pcg_iters,
         total_ppe_solves = istates[1].total_ppe_solves,
+        mean_iterations = istates[1].total_ppe_solves > 0 ? (istates[1].total_pcg_iters / istates[1].total_ppe_solves) : 0.0,
         mean_pcg_iters = istates[1].total_ppe_solves > 0 ? (istates[1].total_pcg_iters / istates[1].total_ppe_solves) : 0.0,
         max_rel_res = max(istates[1].max_rel_res, istates[2].max_rel_res),
     )

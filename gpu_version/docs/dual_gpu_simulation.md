@@ -1,45 +1,59 @@
 # Dual-GPU simulation in SPHExampleGPU
 
-`SPHExampleGPU` supports advancing a single uniform-resolution 2D or 3D SPH
-simulation across two NVIDIA GPUs via spatial domain decomposition (`SimDualGPU = DualGPUConfig(...)`).
-Splitting a case across two devices doubles aggregate VRAM capacity for large 3D
-simulations and accelerates compute-heavy cases once particle count and interface
-geometry amortize halo transfer and synchronization overhead.
+`SPHExampleGPU` advances any 2D or 3D SPH simulation across two NVIDIA GPUs
+via spatial domain decomposition (or coarse/fine split for two-domain
+`VariableResolution`). Splitting a case across two devices doubles aggregate
+VRAM capacity for large 3D simulations and accelerates compute-heavy cases once
+particle count and interface geometry amortize halo transfer and synchronization
+overhead.
 
-## Quick start (testing on a Dual-GPU PC)
+## Quick start (one line to enable)
 
-### 1. Inspect devices & measure bidirectional link bandwidth
+### 1. Pass `SimDualGPU = true` (or `:auto`) to `RunSimulation`
+
+`DualGPU` is an alias for `DualGPUConfig`, and `RunSimulation` accepts concise
+shorthands directly — or you can set `GPUDualGPU` on `SimulationMetaData`:
 
 ```julia
 using SPHExampleGPU
 
-# List GPUs, VRAM, compute capabilities, and P2P matrix
-dual_gpu_devices()
+# Simplest: run across GPUs (0, 1) with automatic axis selection & load balancing
+result = RunSimulation(; ..., SimDualGPU = true)
 
-# Benchmark bidirectional P2P/D2D vs portable pinned host staging (16 MiB)
+# Portable scripts: use 2 GPUs if >= 2 are visible, else fall back cleanly to 1 GPU
+result = RunSimulation(; ..., SimDualGPU = :auto)
+
+# Test/validate the full dual-rank pipeline on a single-GPU laptop/workstation
+result = RunSimulation(; ..., SimDualGPU = :virtual)   # equivalent to (0, 0)
+
+# Pick explicit device ordinals or customize split axis / cut / tuning
+result = RunSimulation(; ..., SimDualGPU = (0, 1))
+result = RunSimulation(; ..., SimDualGPU = DualGPU(0, 1; split_axis = :x, rebalance_every = 8))
+
+# Or set once on SimulationMetaData (SimDualGPU = false still overrides it off)
+SimMetaData = SimulationMetaData{3, Float32}(; ..., GPUDualGPU = :auto)
+
+# Quick boolean check and device/link discovery:
+dual_gpu_available()                                   # true when >= 2 CUDA GPUs are visible
+dual_gpu_devices()                                     # VRAM, compute capabilities, P2P matrix
 benchmark_dual_gpu_link(; bytes = 16 * 1024^2, rounds = 5)
 ```
 
-### 2. Enable Dual-GPU in any `RunSimulation` call
-
-Pass `SimDualGPU = DualGPUConfig(...)` alongside your normal `RunSimulation`
-keyword arguments:
+### 2. Full configuration options (`DualGPU` / `DualGPUConfig`)
 
 ```julia
-result = RunSimulation(;
-    SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
-    SimViscosity, SimDensityDiffusion, SimTimeStepping,
-    SimDualGPU = DualGPUConfig(;
-        devices = nothing,             # auto-selects (0, 1); use (0, 0) on a 1-GPU machine
-        split_axis = :auto,            # :auto (longest fluid span), :x, :y, or :z
-        cut = nothing,                 # optional explicit world coordinate along split_axis
-        transfer_mode = :auto,         # :auto (P2P if supported, else portable pinned host staging), :p2p, :host_staged
-        overlap_communication = true,  # overlap halo DMA with interior interactions on compute_stream
-        rebalance_every = 8,           # whole-cell dynamic load balancing cadence in rebuilds (0 = static)
-        rebalance_threshold = 0.08,    # fractional owned-fluid imbalance triggering a cut shift
-        halo_skin_factor = 1.0,        # skin width in multiples of h so halo stays static between rebuilds
-        capacity_headroom = 1.25,      # initial per-GPU buffer headroom for migration growth
-    ),
+dual = DualGPU(;
+    devices = nothing,             # auto-selects (0, 1); pass (0, 0) or DualGPU(:virtual) on 1 GPU
+    split_axis = :auto,            # :auto (longest fluid span), :x, :y, or :z
+    cut = nothing,                 # optional explicit world coordinate along split_axis
+    transfer_mode = :auto,         # :auto (P2P if supported, else portable pinned host staging), :p2p, :host_staged
+    overlap_communication = true,  # overlap halo DMA with interior interactions on compute_stream
+    rebalance_every = 8,           # whole-cell dynamic load balancing cadence in rebuilds (0 = static)
+    rebalance_threshold = 0.08,    # fractional owned-fluid imbalance triggering a cut shift
+    halo_skin_factor = 1.0,        # skin width in multiples of h so halo stays static between rebuilds
+    capacity_headroom = 1.25,      # initial per-GPU buffer headroom for migration growth
+    fallback_single_gpu = false,   # true in DualGPU(:auto): fall back to 1 GPU when < 2 devices exist
+    virtual_single_gpu = false,    # true in DualGPU(:virtual): split virtually on device (0, 0)
 )
 
 # Per-GPU ownership, halo traffic, migration, rebalancing, and live VRAM breakdown:
@@ -51,8 +65,8 @@ result.diagnostics.dual_gpu
 From the repository root:
 
 ```bash
-# Run the full Dual-GPU regression suite (runs virtual (0, 0) tests everywhere,
-# plus real (0, 1) hardware tests automatically when >= 2 CUDA devices are present)
+# Run the full Dual-GPU regression suite (runs virtual (0, 0) parity tests across
+# all physics modules everywhere, plus real (0, 1) hardware tests when >= 2 GPUs exist)
 julia --project=gpu_version gpu_version/test/dual_gpu.jl
 
 # Run the standalone 3D Dual-GPU DamBreak example
@@ -69,28 +83,61 @@ pipeline virtually on device 0.
 
 ## Architecture & implementation
 
-The implementation lives in [GPUDualDevice.jl](../src/GPUDualDevice.jl) with
-minimal, zero-overhead target-subset hooks in [GPUKernels.jl](../src/GPUKernels.jl)
-and [GPUStepState.jl](../src/GPUStepState.jl).
+The Dual-GPU engine is organized into five cohesive modules under `gpu_version/src/`,
+with zero-overhead `target_indices = nothing` hooks in [GPUKernels.jl](../src/GPUKernels.jl),
+[GPUDualSymplectic.jl](../src/GPUDualSymplectic.jl), and [OpenBoundaries.jl](../src/OpenBoundaries.jl):
+
+- [GPUDualDevice.jl](../src/GPUDualDevice.jl): `DualGPU` / `DualGPUConfig` ergonomics,
+  P2P & portable pinned host staging transport, capacity-backed `[owned + halo]` pools,
+  static-skin halo exchange, migration & dynamic load balancing, CUDA Graph capture,
+  zero-sync multi-step batching, and `SPHCellList.run_dual_gpu`.
+- [GPUDualPhysics.jl](../src/GPUDualPhysics.jl): distributed implementations of
+  `GPUFixedGrid` + `GPUGridExpansion`, `SimRotation`/`SimMotion` (carried `DualMotionRef`),
+  `Floating` + 2D/3D `SimRigidBodyDynamics` (reduced body forces + deterministic contact merge),
+  `Periodicity` (`PeriodicBoundary` & 2D/3D `PeriodicBox`), `SimOpenBoundaries`
+  (`OpenChannel`, `ImpingingJet`, `SpinningInlet`), `SimDivergenceCleaning`,
+  `SimConservativePressure` (distributed Block-PCG, `tau`/`vel_grad`, TVF/ALE, floating
+  reactions, and distributed Helmholtz PPE), `GPUTimestepDiagnosticsEvery`,
+  `SimOutputClipTimes`, `SimDensityObserver`, and floating/spring CSV logging.
+- [GPUDualIntegrators.jl](../src/GPUDualIntegrators.jl): distributed `RK4TimeStepping`
+  and `DualSPHysicsSymplectic` time-integration loops.
+- [GPUDualISPH.jl](../src/GPUDualISPH.jl): distributed matrix-free PCG ISPH solver with
+  `StoreKernelOutput`, Van Kan `pressure_incremental`, geometric/kernel-sum free-surface
+  detection, `Periodicity`, `Floating`/`SimRigidBodyDynamics`, `SimOpenBoundaries`,
+  `SimRotation`/`SimMotion`, `GPUFixedGrid`, `GPUTimestepDiagnosticsEvery`, and `SimStateSampling`.
+- [GPUDualVariableResolution.jl](../src/GPUDualVariableResolution.jl): two-GPU
+  `VariableResolution` backend placing the coarse domain on GPU 0 and fine domain on GPU 1
+  for 2-domain WCSPH (with compact interface-zone exchange), and explicit single-device
+  fallback metadata for VRISPH, nested hierarchies, and body-attached VR.
 
 | Solver concern | Implemented two-GPU design |
 | --- | --- |
 | Ownership | Splits the domain in the shared shifted coordinate frame (`origin`) at a coarse `H`-cell face `cut` along `split_axis` (`x[axis] < cut` on rank 1, `x[axis] >= cut` on rank 2). Ownership stays fixed during predictor and corrector stages and every global ID is owned by exactly one GPU. |
-| Memory layout | Each GPU keeps a single capacity-backed, cell-sorted `[owned + halo]` pool wrapped via zero-allocation `CuVector` views (`_subcu`), avoiding owned/sorted duplication and preserving packed `VelRho`, `VelRhoP`, `Pos4`, `PosCell`, and fluid/wall partitioning. |
+| Memory layout | Each GPU keeps a single capacity-backed, cell-sorted `[owned + halo]` pool wrapped via zero-allocation `CuVector` views (`_subcu`), avoiding owned/sorted duplication and preserving packed `VelRho`, `VelRhoP`, `Pos4`, `PosCell`, 3D `GPUSparseGrid`, and fluid/wall partitioning. Optional physics fields (`DualParticleRecord` and `HaloBoundaryState`) are parameterized with `Nothing` when unused, adding zero overhead to standard WCSPH. |
 | Static-skin halo & overlap | At each cell-list rebuild, halo selection exports owned particles within `H + halo_skin + ghost_ext` of `cut` using deterministic prefix-scan compaction (`scan_int32!`). Between rebuilds, `send_indices` / `recv_indices` remain 1-to-1 aligned via `slot_tag`. Each GPU uses dedicated non-blocking `compute_stream` and `copy_stream`: strictly interior owned targets (whose entire cell stencil avoids every halo cell) run on `compute_stream` while halo pack, P2P/pinned DMA, and unpack run concurrently on `copy_stream`. |
 | Transport | Automatically enables bidirectional peer-to-peer DMA (`cuMemcpyPeerAsync`) when `CUDA.can_access_peer` and `enable_peer_access` succeed on both GPUs; otherwise uses reusable portable page-locked host staging (`CUDA.alloc(CUDA.HostMemory, ..., MEMHOSTALLOC_PORTABLE)`) with cross-context `CuEvent` stream waits (`cuStreamWaitEvent`) so both GPUs pipeline D2H and H2D without CPU stalls. |
 | Migration & dynamic load balancing | At synchronized rebuild boundaries (`dx >= h`, `cumulative_d4 >= halo_skin`, or `ov >= rebuild_skin`), optional whole-cell dynamic load balancing (`rebalance_every > 0`) computes a 1D `H`-cell histogram of owned fluid counts and shifts `cut` toward the heavier GPU before migrating particles that crossed `cut`. |
-| mDBC & Updated-mDBC | Owned wall particles occupy compact boundary slots `1:n_owned_ghosts` and halo walls occupy `(n_owned_ghosts + 1):(n_owned_ghosts + n_halo_walls)`. Halo width includes `ghost_ext` (the furthest owned ghost query point past `cut`). After `launch_mdbc!` / `launch_updated_mdbc!` runs on owned ghosts, corrected halo wall states (`rho`, and for `ClonedPressureBoundary` also `active`, `velocity`, `tangent_velocity`, `contact_offsets`) are exchanged before fluid interactions. |
-| Fusion (`GPUFusePredictor` & `GPUFuseCorrector`) | Fully supported on Dual-GPU using `inplace_targets = Val(true)` and zero-allocation disjoint `fused_partials` subslices per interior/interface launch. Stage 1 fuses half-step prediction directly into the accepted-state gather (`store_acc = Val(false)`), and Stage 2 fuses final integration + squared-norm reduction directly into the corrector gather, followed by a strict-math 1-block `dual_local_stats_squared_kernel!`. |
-| CUDA Graphs & zero-sync batching (`GPUUseGraph`) | Each rank maintains its own device-resident `StepState{T}` (`DeviceStep`) and captures single-stream per-phase `CuGraphExec` graphs (`g_pack1/2`, `g_unpack1/2`, `g_int1/2`, `g_s1_compute`, `g_mdbc1/2`, `g_s2_compute_stats_send`, `g_finish`) once per cell-list rebuild. At step end, both GPUs exchange only their 20-byte local reduction summary (`local_stats_dev` ↔ `peer_stats_dev`, via P2P or portable pinned host staging) and run the canonical 1-thread `dual_global_finish_kernel!` identically on both devices, allowing up to `GPUMaxStepsPerSync` consecutive steps to execute back-to-back with **zero CPU synchronization** between steps. |
-| Time integration | Both GPUs compute bit-identical `dt`, `time`, `dx`, `cum_d4`, `u_max`, `STOP_REBUILD`, and `STOP_OUTPUT` on-device from the canonically ordered `(rank1_stats, rank2_stats)` pair, matching the single-GPU timestep formula while reading back `StepState` only once per multi-step batch. |
-| Output & grid export | At each output deadline, owned particles are compacted on both GPUs, unshifted back to world coordinates, stitched into `SimParticles`, and passed directly to `SetupVTKOutput` (single-file or numbered VTKHDF, `SimMeasurements`, `LiveViewer`). `ExportGridCells` computes the exact occupied-cell union from merged owned positions at edge length `H / GPUCellSubdivision`. |
+| mDBC, Updated-mDBC & SalihBC | Owned wall particles occupy compact boundary slots `1:n_owned_ghosts` and halo walls occupy `(n_owned_ghosts + 1):(n_owned_ghosts + n_halo_walls)`. Halo width includes `ghost_ext` (the furthest owned ghost query point past `cut`). After boundary correction runs on owned walls, corrected halo wall states (`rho`, `wall_normals` for `SalihBC`, and for `ClonedPressureBoundary` also `active`, `velocity`, `tangent_velocity`, `contact_offsets`) are exchanged before fluid interactions. |
+| Floating & RigidBodyDynamics | Floating body state is replicated on both GPUs; each rank sums hydrodynamic forces/torques on its owned floating particles, exchanges the tiny `6*nbodies` force buffer, and runs identical body integration and rigid-joint solves. With `RigidContacts`, both ranks scan owned floating particles against `[owned + halo]` solids and deterministically merge the winning contact slots before running identical 2D/3D contact projection. |
+| Periodicity | Non-split periodic axes use native rank-local periodic stencils (`local_periodicity`). Split-axis periodicity uses dual-interface halos (interior `cut` + periodic wrap seam via `send_shifts` and `slot_tag2`) and wraps owned particles cleanly across ranks. 3D `PeriodicBox{3}` adds local self-images for the two non-split periodic axes. |
+| ConservativePressure | Runs distributed Block-PCG force & continuity projection across both GPUs with halo exchange of `lambda`, `mu`, `p_bulk`, `tau`, `vel_grad`, `shift_vel`, and `pmass` plus global 2-GPU inner products, exact TVF/ALE advection, floating reactions, and distributed Helmholtz PPE (`pressure_projection`). |
+| Fusion & CUDA Graphs (`GPUUseGraph`) | Standard WCSPH supports `GPUFusePredictor`, `GPUFuseCorrector`, and per-phase single-stream `CuGraphExec` capture with 20-byte on-device stats exchange (`dual_global_finish_kernel!`), running up to `GPUMaxStepsPerSync` consecutive steps with **zero CPU synchronization** between steps. |
+| Output & grid export | At each output deadline, owned particles are compacted on both GPUs, unshifted back to world coordinates, stitched into `SimParticles`, and passed directly to `SetupVTKOutput` (single-file or numbered VTKHDF, `SimMeasurements`, `LiveViewer`, floating/spring CSVs, timestep diagnostics CSV). `ExportGridCells` computes the exact occupied-cell union from merged owned positions at edge length `H / GPUCellSubdivision`. |
 
-## Supported modes & current limitations
+## Supported physics & automatic fallbacks
 
-- **Supported:** 2D and 3D; `Float32` and `Float64`; `GPUDoublePosition` (`PosCell`) and `GPUOriginShift`; `SymplecticTimeStepping` and `SingleNeighborTimeStepping`; `GPUFusePredictor`, `GPUFuseCorrector`, `GPUUseGraph` (per-phase single-stream CUDA Graph capture & multi-step zero-sync batching up to `GPUMaxStepsPerSync`); `NoMDBC`, `SimpleMDBC`, `UpdatedMDBC`, `UpdatedMDBCWithImpedance`, `UpdatedMDBCNoPenetration`, `DBCPlus`, and `DBCPlusImpedance`; all SPH kernels, viscosity models (`ZeroViscosity`, `ArtificialViscosity`, `Laminar`, `LaminarSPS`), and density diffusion models (including `FourtakasDensityDiffusion` and `AntuonoDensityDiffusion`); `NoShifting`, `PlanarShifting`, and `ConsistentShifting`; `GPUTensileInstabilityControl`, `StoreKernelOutput`, `GPURadialInteractions`, `GPUCellSubdivision`, `GPUXCellSubdivision`, `GPUPartitionedCellList`, `GPUPackVelRho`, `GPUPackVelRhoP`, `GPUPackPosition`, `GPUSphericalRowClip`, `GPUCacheInteractionFields`, `GPULegacyTimestep`, `GPUClipTimeStepToOutput`, `GPUDeterministicSort`; `MotionDetails`, `SimDamping`, `SimExternalForces`, `SimMeasurements`, `LiveViewer`, `ExportGridCells`, and `SimRestart`.
-- **Automatic fallbacks (recorded in `result.configuration.fallbacks`):** `GPUSymmetricInteractions` falls back to gather kernels (`interaction_kernel!`), and `GPUUseGraph` falls back to direct-batched execution when `AntuonoDensityDiffusion`, `ConsistentShifting`, or `GPUSyncTimers = true` is selected (both fusion options and multi-step zero-sync batching remain active where eligible).
-- **Not yet supported (rejected with explicit `ArgumentError`):** `RK4TimeStepping`, `DualSPHysicsSymplectic`, `VariableResolution`, `Periodicity`, `GPUFixedGrid`, `GPUSparseGrid`, `SimOpenBoundaries`, `SimDivergenceCleaning`, `Floating` / `SimRigidBodyDynamics`, `SimRotation` / `SimMotion`, `SimDensityObserver`, `SimStateSampling`, `SimOutputClipTimes`, and `GPUTimestepDiagnosticsEvery > 0`.
+All physics modules implemented in `SPHExampleGPU` now run under `DualGPU`:
+
+- **Dimensions & precision:** 2D and 3D; `Float32` and `Float64`; `GPUDoublePosition` (`PosCell`), `GPUOriginShift`, 3D `GPUSparseGrid`, and `GPUFixedGrid` + `GPUGridExpansion`.
+- **Time integrators:** `SymplecticTimeStepping`, `SingleNeighborTimeStepping`, `RK4TimeStepping`, `DualSPHysicsSymplectic` (including `respect_stability_limits`), and `ISPHTimeStepping` (including `StoreKernelOutput`, Van Kan `pressure_incremental`, geometric & kernel-sum free-surface detection, and `Adami` wall pressure).
+- **Boundary modes:** `NoMDBC`, `SimpleMDBC`, `UpdatedMDBC`, `UpdatedMDBCWithImpedance`, `UpdatedMDBCNoPenetration`, `DBCPlus`, `DBCPlusImpedance`, and `SalihBC`.
+- **Constitutive & stabilization models:** all SPH kernels; `ZeroViscosity`, `ArtificialViscosity`, `Laminar`, `LaminarSPS`; all density diffusion models (`ZeroDensityDiffusion`, `LinearDensityDiffusion`, `FourtakasDensityDiffusion`, `AntuonoDensityDiffusion`); `NoShifting`, `PlanarShifting`, `ConsistentShifting`; `GPUTensileInstabilityControl`; `SimDivergenceCleaning`; and `SimConservativePressure` (Block-PCG force/continuity, conservative viscosity, velocity filter, TVF, `:conservative_ale`, floating reactions, and Helmholtz PPE).
+- **Bodies, motion & boundaries:** `MotionDetails`, `SimRotation`, `SimMotion`, `Floating` (free, springs/dampers, constraints, `InteractionMass`), 2D & 3D `SimRigidBodyDynamics` (joints, motors, torsions, body springs, `RigidContacts`), `Periodicity` (`PeriodicBoundary` along any axis and 2D/3D `PeriodicBox`), `SimOpenBoundaries` (`OpenChannel`, `ImpingingJet`, `SpinningInlet`), `SimDamping`, `SimExternalForces`, and `VariableResolution`.
+- **Output, diagnostics & tooling:** `StoreKernelOutput`, `ExportGridCells`, `SimMeasurements`, `LiveViewer` & Case Builder (`dualGPU = true / "auto" / "virtual"`), `SimRestart`, `GPUTimestepDiagnosticsEvery`, `SimOutputClipTimes`, `SimStateSampling`, `SimDensityObserver`, `GPUFusePredictor`, `GPUFuseCorrector`, `GPUUseGraph`, `GPURadialInteractions`, `GPUCellSubdivision`, `GPUXCellSubdivision`, `GPUPartitionedCellList`, `GPUPackVelRho`, `GPUPackVelRhoP`, `GPUPackPosition`, `GPUSphericalRowClip`, `GPUCacheInteractionFields`, `GPULegacyTimestep`, `GPUClipTimeStepToOutput`, and `GPUDeterministicSort`.
+- **Automatic fallbacks (recorded in `result.configuration.fallbacks`):**
+  - `GPUSymmetricInteractions` falls back to gather kernels (`interaction_kernel!`).
+  - `GPUUseGraph` falls back to direct-batched execution when per-step host reductions or non-graphable modes (`AntuonoDensityDiffusion`, `ConsistentShifting`, `SimConservativePressure`, `SimDivergenceCleaning`, `SimOpenBoundaries`, `Periodicity`, `Floating`, `RK4TimeStepping`, `SimDensityObserver`, or `GPUSyncTimers = true`) are active.
+  - `VariableResolution` splits 2-domain WCSPH across `(dev0, dev1)` (`mode = :vr_coarse_fine_split`); VRISPH, nested hierarchies (`child !== nothing`), and body-attached VR (`follow !== nothing`) run cleanly on `dev0` with `mode = :vr_single_device_fallback`.
 
 ## Validation & expected scaling
 

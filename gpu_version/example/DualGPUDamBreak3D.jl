@@ -105,13 +105,9 @@ function run_dual_gpu_dambreak_3d(;
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimGeometry, SimMetaData)
-    dual_cfg = DualGPUConfig(;
-        devices,
-        split_axis = :auto,
-        transfer_mode,
-        overlap_communication,
-        rebalance_every,
-    )
+    dual_cfg = devices === nothing ?
+        DualGPU(:auto; split_axis = :auto, transfer_mode, overlap_communication, rebalance_every) :
+        DualGPU(devices...; split_axis = :auto, transfer_mode, overlap_communication, rebalance_every)
 
     result = try
         RunSimulation(

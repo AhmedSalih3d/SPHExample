@@ -92,30 +92,34 @@ end
     return weight > zero(T) ? v/weight : previous_velocity
 end
 
-function jet_values_kernel!(positions,velocity,density,types,groups,starts,gridarg,kernel,constants,flow,step,n)
+function jet_values_kernel!(positions,velocity,density,types,groups,starts,gridarg,kernel,constants,flow,step,n,target_indices=nothing)
     step_active(step) || return nothing
-    i = thread_index()
-    i > n && return nothing
-    @inbounds if types[i] == Fluid
-        if groups[i] == 2
-            velocity[i] = SVector(zero(flow.velocity),-flow.velocity)
-            density[i] = constants.ρ₀
-        elseif groups[i] == 3 || groups[i] == 4
-            density[i] = constants.ρ₀
-            velocity[i] = jet_ghost_velocity(positions[i],groups[i],velocity[i],flow,positions,velocity,density,types,groups,starts,load_grid(gridarg),kernel,constants)
+    idx = thread_index()
+    idx > n && return nothing
+    @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
+        if types[i] == Fluid
+            if groups[i] == 2
+                velocity[i] = SVector(zero(flow.velocity),-flow.velocity)
+                density[i] = constants.ρ₀
+            elseif groups[i] == 3 || groups[i] == 4
+                density[i] = constants.ρ₀
+                velocity[i] = jet_ghost_velocity(positions[i],groups[i],velocity[i],flow,positions,velocity,density,types,groups,starts,load_grid(gridarg),kernel,constants)
+            end
         end
     end
     return nothing
 end
 
-function jet_events_kernel!(positions,velocity,density,types,groups,ids,cells,pos_cells,grid,state,kernel,constants,step,n)
+function jet_events_kernel!(positions,velocity,density,types,groups,ids,cells,pos_cells,grid,state,kernel,constants,step,n,target_indices=nothing)
     step_active(step) || return nothing
-    i = thread_index()
-    i > n && return nothing
+    idx = thread_index()
+    idx > n && return nothing
     flow = state.configuration
     outlet_bottom = hasproperty(state, :outlet_bottom) ? state.outlet_bottom : 0.0
     time = step_time(step)+Float64(step_dt(step))
     @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
         id = ids[i]
         if types[i] == Frozen && groups[i] == flow.reserve_marker && state.emission_time[id] <= time+64eps(max(1.,time))
             positions[i] = state.emission_position[id]+SVector(0.,-(time-state.emission_time[id])*flow.velocity)

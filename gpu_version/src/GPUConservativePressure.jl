@@ -30,7 +30,7 @@ using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ, radial_gradient_fact
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Frozen, Floating
 using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
-using ..GPUStepState: step_active, I_ITER, F_DT
+using ..GPUStepState: step_active, step_dt, HostStep, I_ITER, F_DT
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      local_coords, global_coords, cell_size, cell_anchor,
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
@@ -955,6 +955,7 @@ struct _SolveStep{S}
     every::Int32
 end
 Adapt.adapt_structure(to, s::_SolveStep) = _SolveStep(Adapt.adapt(to, s.step), s.every)
+@inline _cp_step_active(s::_SolveStep{<:HostStep}) = true
 @inline _cp_step_active(s::_SolveStep) =
     step_active(s.step) && ((@inbounds s.step.i[I_ITER]) % s.every == Int32(0))
 
@@ -3699,8 +3700,8 @@ end
 # ---------------------------------------------------------------------------
 
 @inline _cp_step_dt(::Nothing, dt_fb::T) where {T} = dt_fb
-@inline _cp_step_dt(s::_SolveStep, ::T) where {T} = T(@inbounds s.step.f[F_DT])
-@inline _cp_step_dt(step, ::T) where {T} = T(@inbounds step.f[F_DT])
+@inline _cp_step_dt(s::_SolveStep, dt_fb::T) where {T} = _cp_step_dt(s.step, dt_fb)
+@inline _cp_step_dt(step, ::T) where {T} = T(step_dt(step))
 
 function _ensure_coarse_ppe_workspace!(ppe::PressureProjectionWorkspace{D, T}, grid) where {D, T}
     if !(grid isa CellGrid) && ppe.coarse !== nothing

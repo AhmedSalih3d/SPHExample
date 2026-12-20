@@ -778,6 +778,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUOutputQueueBytes::Int     # reusable host frames between collector and disk writer
     GPUOutputBufferBytes::Int    # host memory that holds output frames before they are written to the file
     GPUTimestepDiagnosticsEvery::Int # record the timestep limiter every N output intervals (0 disables)
+    GPUDualGPU::Any              # false/nothing (single GPU), true, :auto, :virtual, (d0, d1), or DualGPU(...)
 end
 
 """
@@ -958,6 +959,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUOutputQueueBytes::Int                = 256 * 2^20,
         GPUOutputBufferBytes::Int               = 256 * 2^20,
         GPUTimestepDiagnosticsEvery::Int        = 0,
+        GPUDualGPU                              = false,
     ) where {Dimensions, FloatType <: AbstractFloat, SMode <: ShiftingMode, KMode <: KernelOutputMode,
              BMode <: MDBCMode, LMode <: LogMode}
     GPUCellSubdivision >= 1 || throw(ArgumentError("GPUCellSubdivision must be at least 1, got $GPUCellSubdivision"))
@@ -989,7 +991,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUPackVelRho, GPUPackVelRhoP, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUFuseCorrector, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
-        GPUTimestepDiagnosticsEvery,
+        GPUTimestepDiagnosticsEvery, GPUDualGPU,
     )
 end
 

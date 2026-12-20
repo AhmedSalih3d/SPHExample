@@ -187,7 +187,7 @@ module SPHExampleGPU
            RunSimulation, SimulationLoop, position_type, uses_pos_cells
 
     using .GPUDualDevice
-    export DualGPUConfig, dual_gpu_devices, benchmark_dual_gpu_link
+    export DualGPU, DualGPUConfig, dual_gpu_available, dual_gpu_devices, benchmark_dual_gpu_link
 
     using .SimulationResults
     export SimulationResult

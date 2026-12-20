@@ -164,7 +164,7 @@ using CUDA
         end
     end
     spec["gpu"]["dualGPU"] = true
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
     spec["gpu"]["dualGPU"] = false
     spec["periodicity"] = Dict("mode" => "x", "x" => Dict("min" => 0, "max" => 1))
     @test_throws ArgumentError builder.generate_case_script(spec)

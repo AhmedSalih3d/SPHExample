@@ -3950,7 +3950,7 @@ end
     density_budget === nothing || all(length(getproperty(density_budget, name)) == length(Density)
         for name in (:continuity, :diffusion, :absolute)) ||
         throw(DimensionMismatch("Density budget arrays must match the evaluated particle count"))
-    cleaning === nothing || (target_indices === nothing && length(cleaning.psi) == length(Density) &&
+    cleaning === nothing || ((target_indices === nothing || inplace_targets isa Val{true}) && length(cleaning.psi) == length(Density) &&
         length(cleaning.derivative) == length(Density)) ||
         throw(ArgumentError("Divergence cleaning requires dense, unmapped particle fields"))
     inverse_density === nothing || length(inverse_density) == length(Density) ||
@@ -6500,12 +6500,14 @@ function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
                            cleaning = nothing, psi_sum = nothing,
                            vel_rho_stage = nothing, cell_overflow = nothing, vel_rho_src = nothing,
                            shift_velocity = nothing, ∇Cᵢ = nothing, h = zero(eltype(Density)),
-                           ::Val{FlagShift} = Val(false), shift_velocity_out = nothing) where {Stage, FlagShift}
+                           ::Val{FlagShift} = Val(false), shift_velocity_out = nothing,
+                           target_indices = nothing) where {Stage, FlagShift}
     step_active(step) || return nothing
-    i = thread_index()
+    idx = thread_index()
     T = eltype(Density)
     ov = zero(T)
-    if i <= n
+    if idx <= n
+        i = target_indices === nothing ? idx : (@inbounds target_indices[idx])
         dt = step_dt(step)
         w = Stage == 1 ? (one(T) / T(6)) : (one(T) / T(3))
         α_dt = Stage == 3 ? dt : (dt / T(2))
@@ -6627,8 +6629,8 @@ function launch_rk4_stage!(pos_sum, vel_sum, rho_sum,
                            cleaning = nothing, psi_sum = nothing,
                            vel_rho_stage = nothing, cell_overflow = nothing,
                            shift_velocity = nothing, ∇Cᵢ = nothing, flag_shift::Val = Val(false),
-                           shift_velocity_out = nothing)
-    n = length(Position)
+                           shift_velocity_out = nothing, target_indices = nothing)
+    n = target_indices === nothing ? length(Position) : length(target_indices)
     n == 0 && return nothing
     canonical_stg = vel_rho_pair(Velocityₛ, ρₛ)
     vel_rho_stage = vel_rho_stage === nothing ? canonical_stg : vel_rho_stage
@@ -6644,7 +6646,7 @@ function launch_rk4_stage!(pos_sum, vel_sum, rho_sum,
         inverse_density, pressure, stage, Int32(n),
         cleaning, psi_sum,
         vel_rho_stage, cell_overflow, vel_rho_src,
-        shift_velocity, ∇Cᵢ, h, flag_shift, shift_velocity_out)
+        shift_velocity, ∇Cᵢ, h, flag_shift, shift_velocity_out, target_indices)
     return nothing
 end
 
@@ -6659,7 +6661,8 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
                            cleaning = nothing, psi_sum = nothing,
                            pair_signal = nothing, batch_end = nothing,
                            vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
-                           shift_velocity = nothing, shift_velocity_in = nothing) where {FlagShift, CommitStep}
+                           shift_velocity = nothing, shift_velocity_in = nothing,
+                           target_indices = nothing) where {FlagShift, CommitStep}
     step_active(step) || return nothing
     dt = step_dt(step)
     (; g, ρ₀) = SimConstants
@@ -6673,9 +6676,10 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
     cleaning_speed = zero(T)
     acc_diagnostic = diagnostic_init(diagnostic_partial)
 
-    i = thread_index()
+    idx = thread_index()
     stride = blockDim().x * gridDim().x
-    @inbounds while i <= n
+    @inbounds while idx <= n
+        i = target_indices === nothing ? idx : target_indices[idx]
         type = ParticleType[i]
         cleaning_rk4_final!(cleaning, psi_sum, i, type, dt)
         if type == Frozen
@@ -6687,7 +6691,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
             if NextPressure !== nothing
                 store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
             end
-            i += stride
+            idx += stride
             continue
         end
         ML = MotionLimiterValue(T, type)
@@ -6779,7 +6783,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
         end
         acc_red = step_reduce(acc_red, values)
         acc_diagnostic = diagnostic_accumulate(acc_diagnostic, values, particle_ids, i)
-        i += stride
+        idx += stride
     end
 
     store_step_statistics!(partial, acc_red, pair_signal)
@@ -6804,8 +6808,9 @@ function launch_rk4_final!(pos_sum, vel_sum, rho_sum,
                            cleaning = nothing, psi_sum = nothing,
                            pair_signal = nothing, batch_end = nothing,
                            vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
-                           shift_velocity = nothing, shift_velocity_in = nothing)
-    n = length(Position)
+                           shift_velocity = nothing, shift_velocity_in = nothing,
+                           target_indices = nothing)
+    n = target_indices === nothing ? length(Position) : length(target_indices)
     n == 0 && return nothing
     canonical_dst = vel_rho_pair(Velocity, Density)
     vel_rho = vel_rho === nothing ? canonical_dst : vel_rho
@@ -6822,7 +6827,7 @@ function launch_rk4_final!(pos_sum, vel_sum, rho_sum,
         pos_cells, CellID, grid, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n),
         cleaning, psi_sum,
-        pair_signal, batch_end, vel_rho, cell_overflow, vel_rho_stage, shift_velocity, shift_velocity_in)
+        pair_signal, batch_end, vel_rho, cell_overflow, vel_rho_stage, shift_velocity, shift_velocity_in, target_indices)
     return nothing
 end
 

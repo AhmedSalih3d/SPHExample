@@ -196,12 +196,13 @@ end
     return isfinite(value) && value > 0 ? value : constants.ρ₀
 end
 
-function open_values_kernel!(positions,velocity,density,types,groups,starts,gridarg,kernel,constants,flow,step,n)
+function open_values_kernel!(positions,velocity,density,types,groups,starts,gridarg,kernel,constants,flow,step,n,target_indices=nothing)
     step_active(step) || return nothing
-    i = thread_index()
-    i > n && return nothing
+    idx = thread_index()
+    idx > n && return nothing
     TP = eltype(eltype(positions))
     @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
         buffer = types[i] == Fluid && (groups[i] == flow.inlet_marker || groups[i] == flow.outlet_marker)
         # Outside the open planes the DBC floor has a truncated fluid
         # neighbourhood. Extend ghost density there instead of accumulating
@@ -216,11 +217,13 @@ function open_values_kernel!(positions,velocity,density,types,groups,starts,grid
     return nothing
 end
 
-launch_open_boundary_values!(::Nothing,args...) = nothing
-function launch_open_boundary_values!(state,position,velocity,density,types,groups,starts,grid,kernel,constants,step)
+launch_open_boundary_values!(::Nothing,args...;kwargs...) = nothing
+function launch_open_boundary_values!(state,position,velocity,density,types,groups,starts,grid,kernel,constants,step;target_indices=nothing)
     state.configuration isa SpinningInlet && return nothing
+    n = target_indices === nothing ? length(position) : length(target_indices)
+    n == 0 && return nothing
     value_kernel! = state.configuration isa ImpingingJet ? jet_values_kernel! : open_values_kernel!
-    @cuda threads=128 blocks=cld(length(position),128) value_kernel!(position,velocity,density,types,groups,starts,grid,kernel,constants,state.configuration,step,Int32(length(position)))
+    @cuda threads=128 blocks=cld(n,128) value_kernel!(position,velocity,density,types,groups,starts,grid,kernel,constants,state.configuration,step,Int32(n),target_indices)
     return nothing
 end
 
@@ -230,14 +233,15 @@ end
 end
 @inline _request_open_rebuild!(::HostStep, H) = nothing
 
-function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,pos_cells,grid,state,kernel,constants,step,n)
+function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,pos_cells,grid,state,kernel,constants,step,n,target_indices=nothing)
     step_active(step) || return nothing
-    i = thread_index()
-    i > n && return nothing
+    idx = thread_index()
+    idx > n && return nothing
     flow = state.configuration
     time = step_time(step)+Float64(step_dt(step))
     changed = false
     @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
         id = ids[i]
         if types[i] == Frozen && groups[i] == flow.reserve_marker && state.emission_time[id] <= time+max(64eps(max(1.,time)),8eps(eltype(density))*flow.spacing)
             positions[i] = state.emission_position[id]+channel_offset(flow,Val(length(positions[i])),(time-state.emission_time[id])*flow.velocity,true)
@@ -280,12 +284,14 @@ function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,p
     return nothing
 end
 
-launch_open_boundary_events!(::Nothing,args...) = nothing
-function launch_open_boundary_events!(state,gpu,support,cl,kernel,constants,step)
+launch_open_boundary_events!(::Nothing,args...;kwargs...) = nothing
+function launch_open_boundary_events!(state,gpu,support,cl,kernel,constants,step;target_indices=nothing)
+    n = target_indices === nothing ? length(gpu) : length(target_indices)
+    n == 0 && return nothing
     event_kernel! = state.configuration isa SpinningInlet ? spray_events_kernel! :
         state.configuration isa ImpingingJet ? jet_events_kernel! : open_events_kernel!
-    @cuda threads=128 blocks=cld(length(gpu),128) event_kernel!(gpu.Position,gpu.Velocity,gpu.Density,gpu.Type,
-        gpu.GroupMarker,gpu.ID,gpu.CellID,support.PosCells,cl.grid_dev,state,kernel,constants,step,Int32(length(gpu)))
+    @cuda threads=128 blocks=cld(n,128) event_kernel!(gpu.Position,gpu.Velocity,gpu.Density,gpu.Type,
+        gpu.GroupMarker,gpu.ID,gpu.CellID,support.PosCells,cl.grid_dev,state,kernel,constants,step,Int32(n),target_indices)
     return nothing
 end
 

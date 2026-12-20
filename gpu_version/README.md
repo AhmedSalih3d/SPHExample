@@ -10,8 +10,11 @@ boundary conditions, particle shifting, prescribed motion of bodies) is
 supported in 2D and 3D, in `Float64` or `Float32`.
 
 A single simulation runs on one CUDA device by default, or across two NVIDIA
-GPUs via spatial domain decomposition with `SimDualGPU = DualGPUConfig(...)`
-(see the [dual-GPU simulation guide](docs/dual_gpu_simulation.md),
+GPUs via `SimDualGPU = true` / `:auto` / `:virtual` / `DualGPU(...)` (or
+`GPUDualGPU = :auto` on `SimulationMetaData`) with full physics support across
+all WCSPH/ISPH integrators, boundary modes, floating/rigid bodies, open
+boundaries, periodicity, conservative pressure, divergence cleaning, and
+variable resolution (see the [dual-GPU simulation guide](docs/dual_gpu_simulation.md),
 [3D Dual-GPU DamBreak example](example/DualGPUDamBreak3D.jl), and
 [paired Single vs. Dual-GPU benchmark](benchmark/dual_gpu.jl)).
 
@@ -6273,12 +6276,15 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
     reverses it. Teal dashed lines mark the limits in orthographic views.
     Each span must exceed twice the kernel support radius. Keep fixed
     particles inside `[min, max)` and remove walls across wrapping faces.
-    WCSPH boxes require NoMDBC. Periodic cases require single-GPU mode.
-    Live runs and exported scripts use the same `Periodicity` setting.
-  - Under **GPU**, enable **Dual-GPU mode** to use `DualGPUConfig()` for
-    live runs and exported scripts. This requires two visible CUDA devices
-    and Symplectic, SingleNeighbor or ISPH. Disable timestep diagnostics.
-    Floating bodies and prescribed trajectories require single-GPU mode.
+    WCSPH boxes require NoMDBC. Live runs and exported scripts use the same
+    `Periodicity` setting (supported on both single-GPU and Dual-GPU).
+  - Under **GPU**, enable **Dual-GPU mode** to use `DualGPU()` for live runs
+    and exported scripts (`dualGPU = true`, `"auto"`, or `"virtual"` in specs).
+    Live dual-device execution requires two visible CUDA devices (or `"auto"`
+    for automatic single-GPU fallback) and supports all time-stepping schemes,
+    boundary modes, floating/rigid bodies, prescribed motion, periodicity,
+    open boundaries, conservative pressure, divergence cleaning, diagnostics,
+    and variable resolution.
   - Under **Probes**, enter coordinates in metres as `x, y` or `x, y, z`.
     Choose **Add Probe** for one point. For a profile, enter both endpoints
     and choose **Add Probe Line**. For example, 11 velocity samples from

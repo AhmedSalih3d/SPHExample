@@ -12,26 +12,41 @@ using CUDA
 
     gpu["dualGPU"] = true
     built = builder._build_simulation_objects(spec)
-    @test built.sim_dual_gpu isa DualGPUConfig
+    @test built.sim_dual_gpu isa DualGPU
     @test built.sim_dual_gpu.devices === nothing
-    @test occursin("SimDualGPU = DualGPUConfig(),", builder.generate_case_script(spec))
-    spec["timeStepping"] = "ISPHTimeStepping"
-    @test builder._builder_dual_gpu(spec) isa DualGPUConfig
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
+
+    # Ergonomic string modes ("auto", "virtual")
+    gpu["dualGPU"] = "auto"
+    @test builder._builder_dual_gpu(spec).fallback_single_gpu
+    @test occursin("SimDualGPU = DualGPU(:auto),", builder.generate_case_script(spec))
+    gpu["dualGPU"] = "virtual"
+    @test builder._builder_dual_gpu(spec).virtual_single_gpu
+    @test occursin("SimDualGPU = DualGPU(:virtual),", builder.generate_case_script(spec))
+    gpu["dualGPU"] = true
+
+    # All time-stepping schemes, diagnostics, floating bodies, and prescribed motion are now supported!
+    for scheme in ("SymplecticTimeStepping", "SingleNeighborTimeStepping", "ISPHTimeStepping", "RK4TimeStepping", "DualSPHysicsSymplectic")
+        spec["timeStepping"] = scheme
+        @test builder._builder_dual_gpu(spec) isa DualGPU
+    end
     spec["timeStepping"] = "RK4TimeStepping"
-    @test_throws ArgumentError builder._build_simulation_objects(spec)
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test builder._build_simulation_objects(spec).sim_dual_gpu isa DualGPU
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
+
     spec["timeStepping"] = "SingleNeighborTimeStepping"
     gpu["timestepDiagnosticsEvery"] = 1
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
     gpu["timestepDiagnosticsEvery"] = 0
+
     shape = first(spec["shapes"])
     shape["type"] = "Floating"
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test occursin("SimDualGPU = DualGPU(),", builder.generate_case_script(spec))
     shape["type"] = "Moving"
     shape["motion"] = Dict("mode" => "prescribed")
-    @test_throws ArgumentError builder.generate_case_script(spec)
+    @test builder._builder_dual_gpu(spec) isa DualGPU
     shape["motion"]["mode"] = "linear"
-    @test builder._builder_dual_gpu(spec) isa DualGPUConfig
+    @test builder._builder_dual_gpu(spec) isa DualGPU
 end
 
 if CUDA.functional() && length(CUDA.devices()) >= 2

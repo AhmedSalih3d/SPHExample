@@ -26,7 +26,7 @@ a single-GPU workstation.
 """
 module GPUDualDevice
 
-export DualGPUConfig, dual_gpu_devices, benchmark_dual_gpu_link
+export DualGPU, DualGPUConfig, dual_gpu_available, dual_gpu_devices, benchmark_dual_gpu_link, resolve_dual_gpu_config
 
 using CUDA
 using StaticArrays
@@ -40,7 +40,10 @@ using ..SimulationGeometry
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, host_position_float_type
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, host_position_float_type,
+    periodic_images_enabled, WallContactMDBC, shifting_ricci
+using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox,
+    wrap_periodic_position, periodic_min_span, periodic_inside, shift_periodic_origin, periodic_expansion_flags
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -50,18 +53,41 @@ using ..OpenExternalPrograms
 using ..SPHKernels
 using ..SPHViscosityModels
 using ..SPHDensityDiffusionModels
+using ..SPHDensityDiffusionModels: AbstractFourtakasDiffusion
+using ..Constraints: RigidBodyDynamics
 using ..GPUReductions
 using ..GPUStepState
 using ..ExternalForces: prepare_external_forces, launch_external_forces!
-using ..DampingZones: prepare_damping, shift_damping
+using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUCellGrid
-using ..GPUCellGrid: cell_coords, bin_scale, axis_reach
+using ..GPUCellGrid: cell_coords, bin_scale, axis_reach, global_coords, is_sparse, host_cell_grid
+using ..GPUL2Policy: L2AccessPolicy, activate_l2_set_aside!, restore_l2_set_aside!
 using ..GPUKernels
 using ..GPUPPE
-using ..GPUKernels: launch_updated_mdbc!, store_vel_rho_state!, store_pos_cell_overflow!, store_inverse_density!, store_pressure!,
+using ..GPUKernels: launch_updated_mdbc!, launch_salih_bc!, launch_rk4_stage!, launch_rk4_final!,
+    launch_refresh_floating_ghosts!, launch_step_reduction!,
+    store_vel_rho_state!, store_pos_cell_overflow!, store_inverse_density!, store_pressure!,
     launch_renormalized_density_gradient!, step_reduce, choose_lanes,
     _load_partial4, step_reduce_max4, _nonneg_sqrt
 using ..GPUPairwiseTimesteps: reset_pair_signal!
+using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning, cleaning_fields, cleaning_configuration
+using ..GPUConservativePressure
+using ..GPUConservativePressure: ConservativePressure, ConservativePressureState, ConservativePressureWorkspace,
+    _cp_uses_advect_shift, launch_conservative_pressure_advect_shift!
+using ..OpenBoundaries: OpenChannel, ImpingingJet, SpinningInlet,
+    prepare_open_boundary, launch_open_boundary_values!, launch_open_boundary_events!, open_boundary_state
+using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!
+using ..PrescribedMotions: PrescribedMotion, MotionSystem, motion_position, motion_velocity,
+    combine_motions, validate_simple_mdbc_motion, validate_periodic_motion
+import ..PrescribedRotation
+import ..PrescribedMotions
+using ..MotionStageSampling: MotionStageSampler
+using ..GPUFloating
+using ..GPUFloating: FloatingArrays, initialize_floating_velocities!, launch_floating_forces!, launch_floating_update!,
+    prepare_floating_rk4, launch_floating_rk4_stage!, launch_floating_rk4_final!,
+    launch_floating_particles!, launch_floating_derivative!, floating_state, freeze_body_state!,
+    floating_spring_state, attach_rigid_dynamics, prepare_rigid_stage!, solve_rigid_stage!,
+    rigid_configuration, initialize_rigid_velocities!, rigid_dynamics_state, rigid_timestep_controller
 using ..GPUConfiguration: effective_configuration, log_effective_configuration
 using ..SimulationResults: SimulationResult
 using ..SimulationRestart: RestartCheckpoint, load_restart_checkpoint, prepare_restart!
@@ -70,13 +96,15 @@ using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, pu
                           wait_for_live_step!, build_simulation_metadata_json
 using ..SPHCellList
 using ..SPHCellList: GPUParticles, GPUSupportArrays, MotionArrays,
+    dual_gpu_available, resolve_dual_gpu_config, run_dual_variable_resolution,
     rebuild_cell_list!, predictor_arrays, predictor_density, predictor_vel_rho, accepted_vel_rho,
     has_canonical_pos4, has_canonical_vel_rho, has_canonical_vel_rho_p,
     canonical_pos4_enabled, canonical_vel_rho_enabled, canonical_vel_rho_p_enabled,
     predictor_fusion_enabled, corrector_fusion_enabled,
     origin_shift_enabled, compute_position_origin,
     next_output_time, output_deadline, GridExportSchedule, grid_export_due, advance_grid_export!,
-    validate_shifting, resolve_pair_coordinates
+    validate_shifting, resolve_pair_coordinates, periodic_bounds,
+    dual_time_step, reference_viscous_limit, grid_freeze_state, periodic_particle_state
 
 import StructArrays: StructArray, components
 
@@ -126,7 +154,28 @@ struct DualGPUConfig
     rebalance_threshold::Float64
     halo_skin_factor::Float64
     capacity_headroom::Float64
+    fallback_single_gpu::Bool
+    virtual_single_gpu::Bool
 end
+
+"""
+    DualGPU
+
+Ergonomic alias for [`DualGPUConfig`](@ref). Enables dual-GPU execution via
+either `RunSimulation(...; SimDualGPU = ...)` or
+`SimulationMetaData(...; GPUDualGPU = ...)`.
+
+Convenient shorthands accepted by both `SimDualGPU` and `GPUDualGPU`:
+- `true` or `DualGPU()` — split across CUDA devices `(0, 1)` (requires >= 2 GPUs).
+- `:auto` or `DualGPU(:auto)` — split across `(0, 1)` when >= 2 GPUs are present,
+  otherwise run seamlessly on single GPU.
+- `:virtual` or `DualGPU(:virtual)` — split across `(0, 1)` on >= 2 GPUs, or
+  virtual `(0, 0)` dual-partition on a 1-GPU workstation.
+- `(d0, d1)` or `DualGPU(d0, d1)` — split across explicit 0-based CUDA devices.
+- `:x`, `:y`, `:z` or `DualGPU(:x; ...)` — split along the chosen axis.
+- `false` or `nothing` — disable Dual-GPU (single GPU).
+"""
+const DualGPU = DualGPUConfig
 
 function _parse_device_ordinal(d)
     d isa CuDevice && return Int(CUDA.deviceid(d))
@@ -151,7 +200,16 @@ function DualGPUConfig(;
         rebalance_every::Integer = cut === nothing ? 8 : 0,
         rebalance_threshold::Real = 0.08,
         halo_skin_factor::Real = 1.0,
-        capacity_headroom::Real = 1.25)
+        capacity_headroom::Real = 1.25,
+        fallback_single_gpu::Bool = false,
+        virtual_single_gpu::Bool = false)
+    if devices === :auto
+        devices = nothing
+        fallback_single_gpu = true
+    elseif devices === :virtual
+        devices = nothing
+        virtual_single_gpu = true
+    end
     parsed_devices = if devices === nothing
         nothing
     elseif devices isa Tuple && length(devices) == 2
@@ -159,7 +217,7 @@ function DualGPUConfig(;
     elseif devices isa AbstractVector && length(devices) == 2
         (_parse_device_ordinal(devices[1]), _parse_device_ordinal(devices[2]))
     else
-        throw(ArgumentError("DualGPUConfig devices must be nothing or a 2-element tuple/vector of device ordinals, got $devices"))
+        throw(ArgumentError("DualGPUConfig devices must be nothing, :auto, :virtual, or a 2-element tuple/vector of device ordinals, got $devices"))
     end
     parsed_axis = _parse_split_axis(split_axis)
     parsed_cut = if cut === nothing
@@ -183,7 +241,65 @@ function DualGPUConfig(;
     (isfinite(headroom) && headroom >= 1.05) ||
         throw(ArgumentError("DualGPUConfig capacity_headroom must be finite and at least 1.05, got $capacity_headroom"))
     return DualGPUConfig(parsed_devices, parsed_axis, parsed_cut, transfer_mode,
-        Bool(overlap_communication), Int(rebalance_every), rthresh, skin, headroom)
+        Bool(overlap_communication), Int(rebalance_every), rthresh, skin, headroom,
+        Bool(fallback_single_gpu), Bool(virtual_single_gpu))
+end
+
+# Ergonomic positional constructors for `DualGPU(...)` / `DualGPUConfig(...)`
+DualGPUConfig(d0::Union{Integer, CuDevice}, d1::Union{Integer, CuDevice}; kwargs...) =
+    DualGPUConfig(; devices = (d0, d1), kwargs...)
+DualGPUConfig(devices::Union{Tuple{Any, Any}, AbstractVector}; kwargs...) =
+    DualGPUConfig(; devices, kwargs...)
+function DualGPUConfig(mode::Symbol; kwargs...)
+    mode === :auto && return DualGPUConfig(; fallback_single_gpu = true, kwargs...)
+    mode === :virtual && return DualGPUConfig(; virtual_single_gpu = true, kwargs...)
+    mode in (:x, :y, :z) && return DualGPUConfig(; split_axis = mode, kwargs...)
+    throw(ArgumentError("DualGPU positional symbol must be :auto, :virtual, :x, :y, or :z, got :$mode"))
+end
+DualGPUConfig(enabled::Bool; kwargs...) = enabled ? DualGPUConfig(; kwargs...) : nothing
+
+function Base.show(io::IO, cfg::DualGPUConfig)
+    devs = cfg.devices !== nothing ? string(cfg.devices) :
+           cfg.virtual_single_gpu ? ":virtual" :
+           cfg.fallback_single_gpu ? ":auto" : "(0, 1)"
+    print(io, "DualGPU(devices=", devs, ", split_axis=:", cfg.split_axis)
+    cfg.cut !== nothing && print(io, ", cut=", cfg.cut)
+    print(io, ", transfer_mode=:", cfg.transfer_mode,
+          ", overlap=", cfg.overlap_communication,
+          ", rebalance_every=", cfg.rebalance_every, ")")
+end
+
+"""
+    dual_gpu_available() -> Bool
+
+Return `true` when CUDA is functional and at least two NVIDIA GPUs are visible.
+"""
+function SPHCellList.dual_gpu_available()
+    return CUDA.functional() && length(CUDA.devices()) >= 2
+end
+
+"""
+    resolve_dual_gpu_config(spec) -> Union{Nothing, DualGPUConfig}
+
+Normalize any `SimDualGPU` or `SimulationMetaData.GPUDualGPU` shorthand
+(`nothing`, `false`, `true`, `:auto`, `:virtual`, `:x`/`:y`/`:z`, `(d0, d1)`,
+`[d0, d1]`, or `DualGPUConfig`) into `nothing` (single GPU) or a `DualGPUConfig`.
+"""
+SPHCellList.resolve_dual_gpu_config(::Nothing) = nothing
+SPHCellList.resolve_dual_gpu_config(cfg::DualGPUConfig) = cfg
+SPHCellList.resolve_dual_gpu_config(enabled::Bool) = enabled ? DualGPUConfig() : nothing
+function SPHCellList.resolve_dual_gpu_config(mode::Symbol)
+    mode === :off && return nothing
+    mode === :on && return DualGPUConfig()
+    return DualGPUConfig(mode)
+end
+function SPHCellList.resolve_dual_gpu_config(devices::Union{Tuple, AbstractVector})
+    return DualGPUConfig(; devices)
+end
+function SPHCellList.resolve_dual_gpu_config(other)
+    throw(ArgumentError(
+        "SimDualGPU / GPUDualGPU must be nothing, false, true, :auto, :virtual, :x/:y/:z, " *
+        "a 2-element device tuple/vector like (0, 1), or DualGPU(...); got $(typeof(other)) ($other)."))
 end
 
 """
@@ -215,10 +331,16 @@ function _resolve_dual_devices(cfg::DualGPUConfig)
     devs = collect(CUDA.devices())
     nd = length(devs)
     d0, d1 = if cfg.devices === nothing
-        nd >= 2 || throw(ArgumentError(
-            "DualGPUConfig() with devices=nothing requires at least 2 CUDA devices (found $nd). " *
-            "Pass DualGPUConfig(devices=(0, 0)) for single-GPU virtual dual-partition testing."))
-        (0, 1)
+        if nd >= 2
+            (0, 1)
+        elseif cfg.virtual_single_gpu
+            (0, 0)
+        else
+            throw(ArgumentError(
+                "DualGPU() with devices=nothing requires at least 2 CUDA devices (found $nd). " *
+                "Use SimDualGPU = :auto (fallback to single GPU), SimDualGPU = :virtual / DualGPU(0, 0) " *
+                "(single-GPU virtual dual-partition), or specify explicit device ordinals."))
+        end
     else
         cfg.devices
     end
@@ -411,21 +533,38 @@ end
 # Packed transfer record structs (bitstypes for single-DMA copies)
 #---------------------------------------------------------------
 
+struct DualMotionRef{D}
+    ref::SVector{D, Float64}
+    owner::Int32
+    kind::UInt8
+end
+
+@inline DualMotionRef{D}() where {D} = DualMotionRef{D}(zero(SVector{D, Float64}), Int32(0), UInt8(0))
+
+struct DualCPCarry{D, T}
+    lam::SVector{D, T}
+    mu::T
+    pmass::T
+end
+
+@inline DualCPCarry{D, T}() where {D, T} = DualCPCarry{D, T}(zero(SVector{D, T}), zero(T), zero(T))
+
 struct HaloStateRecord{D, T, TP}
     pos::SVector{D, TP}
     vel::SVector{D, T}
     rho::T
 end
 
-struct HaloBoundaryState{D, T, CO}
+struct HaloBoundaryState{D, T, CO, WN}
     rho::T
     velocity::SVector{D, T}
     tangent_velocity::SVector{D, T}
     contact_offset::CO
+    wall_normal::WN
     active::UInt8
 end
 
-struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned, GP, GN, SV}
+struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned, GP, GN, SV, RP, PSI, CPL}
     pos::SVector{D, TP}
     vel::SVector{D, T}
     rho::T
@@ -437,6 +576,9 @@ struct DualParticleRecord{D, T, TP, I <: Integer, G <: Unsigned, GP, GN, SV}
     ghost_point::GP
     ghost_normal::GN
     shift_vel::SV
+    motion_ref::RP
+    psi::PSI
+    cp_carry::CPL
 end
 
 #---------------------------------------------------------------
@@ -473,13 +615,17 @@ const STOP_DUAL_ERROR = Int32(99)
 
 function dual_pack_halo_state_kernel!(dst::CuDeviceVector{HaloStateRecord{D, T, TP}},
                                       Position, Velocity, Density, vel_rho,
-                                      send_indices, n::Int32, step = nothing) where {D, T, TP}
+                                      send_indices, n::Int32, step = nothing,
+                                      send_shifts = nothing) where {D, T, TP}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
     @inbounds begin
         s = send_indices[idx]
         x = load_vec(Position, s)
+        if send_shifts !== nothing
+            x = x + send_shifts[idx]
+        end
         v, ρ = if vel_rho !== nothing
             vr = load_vel_rho(vel_rho, s)
             vr.vel, vr.rho
@@ -583,13 +729,14 @@ function dual_unpack_wall_rho_kernel!(Density, Velocity, vel_rho, InvDensity, Pr
     return nothing
 end
 
-function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{D, T, CO}},
+function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{D, T, CO, WN}},
                                           Density, vel_rho, BoundarySlot, bdata,
-                                          indices, n::Int32, step = nothing) where {D, T, CO}
+                                          indices, n::Int32, step = nothing) where {D, T, CO, WN}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
     has_contact = CO !== Nothing && hasproperty(bdata, :contact_offsets)
+    has_wn = WN !== Nothing && hasproperty(bdata, :wall_normals)
     @inbounds begin
         s = indices[idx]
         bs = BoundarySlot === nothing ? s : BoundarySlot[s]
@@ -598,7 +745,8 @@ function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{
         vel = bdata.velocity[bs]
         tvel = bdata.tangent_velocity[bs]
         coff = CO === Nothing ? nothing : (has_contact ? bdata.contact_offsets[bs] : zero(SVector{D, T}))
-        dst[idx] = HaloBoundaryState{D, T, CO}(ρ, vel, tvel, coff, act)
+        wn = WN === Nothing ? nothing : (has_wn ? bdata.wall_normals[bs] : zero(SVector{D, T}))
+        dst[idx] = HaloBoundaryState{D, T, CO, WN}(ρ, vel, tvel, coff, wn, act)
     end
     return nothing
 end
@@ -606,8 +754,8 @@ end
 function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensity, Pressure,
                                             ParticleType, BoundarySlot, bdata,
                                             SimConstants, boundary_mode,
-                                            src::CuDeviceVector{HaloBoundaryState{D, T, CO}},
-                                            indices, n::Int32, step = nothing) where {D, T, CO}
+                                            src::CuDeviceVector{HaloBoundaryState{D, T, CO, WN}},
+                                            indices, n::Int32, step = nothing) where {D, T, CO, WN}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -615,6 +763,7 @@ function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensi
     ρ₀⁻¹ = inv(ρ₀)
     canonical_vr = is_canonical_vel_rho(vel_rho, Velocity, Density)
     has_contact = hasproperty(bdata, :contact_offsets)
+    has_wn = hasproperty(bdata, :wall_normals)
     @inbounds begin
         s = indices[idx]
         bs = BoundarySlot === nothing ? s : BoundarySlot[s]
@@ -641,6 +790,9 @@ function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensi
         bdata.tangent_velocity[bs] = st.tangent_velocity
         if has_contact && st.contact_offset !== nothing
             bdata.contact_offsets[bs] = st.contact_offset
+        end
+        if has_wn && st.wall_normal !== nothing
+            bdata.wall_normals[bs] = st.wall_normal
         end
     end
     return nothing
@@ -678,15 +830,21 @@ function dual_scatter_migrate_kernel!(stay_slots, mig_slots,
     return nothing
 end
 
-function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
+function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
                                    Position, Velocity, Density, vel_rho,
                                    Acceleration, dρdtI, ID, ParticleType, GroupMarker,
                                    GhostPoints, GhostNormals, BoundarySlot, ShiftVelocity,
-                                   slots, n::Int32) where {D, T, TP, I, G, GP, GN, SV}
+                                   ref_pos, cleaning_psi, cp_lam, cp_mu, cp_pmass,
+                                   slots, n::Int32) where {D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}
     idx = thread_index()
     idx > n && return nothing
     has_ghosts = GP !== Nothing && !isempty(GhostPoints)
     has_sv = SV !== Nothing && ShiftVelocity !== nothing
+    has_rp = RP !== Nothing && ref_pos !== nothing
+    has_psi = PSI !== Nothing && cleaning_psi !== nothing
+    has_cp = CPL !== Nothing && cp_lam !== nothing
+    has_cp_mu = has_cp && cp_mu !== nothing && !isempty(cp_mu)
+    has_cp_pm = has_cp && cp_pmass !== nothing && !isempty(cp_pmass)
     @inbounds begin
         s = slots[idx]
         x = load_vec(Position, s)
@@ -711,15 +869,21 @@ function dual_pack_records_kernel!(dst::CuDeviceVector{DualParticleRecord{D, T, 
             end
         end
         sv = SV === Nothing ? nothing : (has_sv ? ShiftVelocity[s] : zero(SVector{D, T}))
-        dst[idx] = DualParticleRecord{D, T, TP, I, G, GP, GN, SV}(x, v, ρ, acc, rate, pid, pt, grp, gp, gn, sv)
+        rp = RP === Nothing ? nothing : (has_rp ? ref_pos[s] : DualMotionRef{D}())
+        psi = PSI === Nothing ? nothing : (has_psi ? cleaning_psi[s] : zero(T))
+        cpl = CPL === Nothing ? nothing : (has_cp ?
+            DualCPCarry{D, T}(cp_lam[s], has_cp_mu ? cp_mu[s] : zero(T), has_cp_pm ? cp_pmass[s] : zero(T)) :
+            DualCPCarry{D, T}())
+        dst[idx] = DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}(
+            x, v, ρ, acc, rate, pid, pt, grp, gp, gn, sv, rp, psi, cpl)
     end
     return nothing
 end
 
 # Compute maximum distance any owned wall ghost point extends past `cut` toward the peer side.
 function dual_ghost_reach_kernel!(max_bits::CuDeviceVector{UInt32},
-                                  owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
-                                  cut::Float64, axis::Int32, is_left::Bool, n::Int32) where {D, T, TP, I, G, GP, GN, SV}
+                                  owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
+                                  cut::Float64, axis::Int32, is_left::Bool, n::Int32) where {D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}
     GP === Nothing && return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -739,25 +903,30 @@ end
 
 # Deterministically flag & pack owned particles within `reach_dist` of `cut` for export to peer GPU.
 function dual_flag_halo_kernel!(flags::CuDeviceVector{Int32},
-                                owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
+                                owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
                                 cut::TP, reach_dist::TP, axis::Int32, is_left::Bool,
-                                n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV}
+                                n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}
     idx = thread_index()
     idx > n_owned && return nothing
     @inbounds begin
-        x_a = owned_records[idx].pos[axis]
+        rec = owned_records[idx]
+        if rec.ptype == Frozen
+            flags[idx] = Int32(0)
+            return nothing
+        end
+        x_a = rec.pos[axis]
         in_halo = is_left ? (x_a >= cut - reach_dist) : (x_a <= cut + reach_dist)
         flags[idx] = in_halo ? Int32(1) : Int32(0)
     end
     return nothing
 end
 
-function dual_scatter_halo_kernel!(send_buf::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
+function dual_scatter_halo_kernel!(send_buf::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
                                    send_tags::CuDeviceVector{Int32},
                                    flags::CuDeviceVector{Int32},
                                    scan_inclusive::CuDeviceVector{Int32},
-                                   owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV}},
-                                   n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV}
+                                   owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
+                                   n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}
     idx = thread_index()
     idx > n_owned && return nothing
     @inbounds if flags[idx] != Int32(0)
@@ -775,7 +944,7 @@ end
 function dual_count_ghosts_kernel!(counts::CuDeviceVector{Int32},
                                    owned_records, n_owned::Int32,
                                    halo_records, n_halo::Int32,
-                                   use_mdbc::Bool)
+                                   use_mdbc::Bool, salih_bc::Bool = false)
     idx = thread_index()
     if !use_mdbc
         return nothing
@@ -783,14 +952,18 @@ function dual_count_ghosts_kernel!(counts::CuDeviceVector{Int32},
     if idx <= n_owned
         @inbounds begin
             rec = owned_records[idx]
-            if rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
+            has_g = salih_bc ? is_pressure_boundary(rec.ptype) :
+                (rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point))
+            if has_g
                 CUDA.atomic_add!(pointer(counts, 1), Int32(1))
             end
         end
     elseif idx <= n_owned + n_halo
         @inbounds begin
             rec = halo_records[idx - n_owned]
-            if rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
+            has_g = salih_bc ? is_pressure_boundary(rec.ptype) :
+                (rec.ghost_point !== nothing && is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point))
+            if has_g
                 CUDA.atomic_add!(pointer(counts, 2), Int32(1))
             end
         end
@@ -801,11 +974,12 @@ end
 function dual_unpack_records_to_gpu_kernel!(Position, Velocity, Density, vel_rho,
                                             Acceleration, dρdtI, ID, ParticleType, GroupMarker,
                                             GhostPoints, GhostNormals, BoundarySlot, ShiftVelocity,
-                                            slot_tag, ghost_counters,
-                                            owned_records, send_tags, n_owned::Int32,
+                                            ref_pos, cleaning_psi, cp_lam, cp_mu, cp_pmass,
+                                            slot_tag, slot_tag2, ghost_counters,
+                                            owned_records, send_tags, send_tags2, n_owned::Int32,
                                             halo_records, n_halo::Int32,
-                                            n_owned_ghosts::Int32,
-                                            SimConstants, use_mdbc::Bool)
+                                            n_owned_ghosts::Int32, n_peer_halo::Int32,
+                                            SimConstants, use_mdbc::Bool, salih_bc::Bool = false)
     idx = thread_index()
     n_total = n_owned + n_halo
     idx > n_total && return nothing
@@ -813,6 +987,11 @@ function dual_unpack_records_to_gpu_kernel!(Position, Velocity, Density, vel_rho
     ρ₀⁻¹ = inv(ρ₀)
     canonical_vr = is_canonical_vel_rho(vel_rho, Velocity, Density)
     has_sv = ShiftVelocity !== nothing
+    has_rp = ref_pos !== nothing
+    has_psi = cleaning_psi !== nothing
+    has_cp = cp_lam !== nothing
+    has_cp_mu = has_cp && cp_mu !== nothing && !isempty(cp_mu)
+    has_cp_pm = has_cp && cp_pmass !== nothing && !isempty(cp_pmass)
     compact_ghosts = BoundarySlot !== nothing
     @inbounds begin
         is_owned = idx <= n_owned
@@ -833,9 +1012,32 @@ function dual_unpack_records_to_gpu_kernel!(Position, Velocity, Density, vel_rho
         if has_sv && rec.shift_vel !== nothing
             ShiftVelocity[idx] = rec.shift_vel
         end
-        slot_tag[idx] = is_owned ? send_tags[idx] : -(idx - n_owned)
-        if use_mdbc && rec.ghost_point !== nothing
-            has_g = is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point)
+        if has_rp && rec.motion_ref !== nothing
+            ref_pos[idx] = rec.motion_ref
+        end
+        if has_psi && rec.psi !== nothing
+            cleaning_psi[idx] = rec.psi
+        end
+        if has_cp && rec.cp_carry !== nothing
+            cp_lam[idx] = rec.cp_carry.lam
+            has_cp_mu && (cp_mu[idx] = rec.cp_carry.mu)
+            has_cp_pm && (cp_pmass[idx] = rec.cp_carry.pmass)
+        end
+        if is_owned
+            slot_tag[idx] = send_tags[idx]
+            if slot_tag2 !== nothing
+                slot_tag2[idx] = send_tags2 === nothing ? Int32(0) : send_tags2[idx]
+            end
+        else
+            h_rel = idx - n_owned
+            # Peer halo slots carry negative tags `-1:-n_peer_halo`; local 3D PeriodicBox self-images carry `typemin(Int32)`.
+            slot_tag[idx] = h_rel <= n_peer_halo ? -h_rel : typemin(Int32)
+            if slot_tag2 !== nothing
+                slot_tag2[idx] = Int32(0)
+            end
+        end
+        if use_mdbc && (salih_bc || rec.ghost_point !== nothing)
+            has_g = salih_bc ? is_pressure_boundary(rec.ptype) : (is_pressure_boundary(rec.ptype) && !iszero(rec.ghost_point))
             if compact_ghosts
                 if has_g
                     if is_owned
@@ -844,12 +1046,14 @@ function dual_unpack_records_to_gpu_kernel!(Position, Velocity, Density, vel_rho
                         gslot = n_owned_ghosts + CUDA.atomic_add!(pointer(ghost_counters, 2), Int32(1)) + Int32(1)
                     end
                     BoundarySlot[idx] = gslot
-                    GhostPoints[gslot] = rec.ghost_point
-                    GhostNormals[gslot] = rec.ghost_normal
+                    if !salih_bc
+                        GhostPoints[gslot] = rec.ghost_point
+                        GhostNormals[gslot] = rec.ghost_normal
+                    end
                 else
                     BoundarySlot[idx] = Int32(0)
                 end
-            else
+            elseif !salih_bc
                 GhostPoints[idx] = rec.ghost_point
                 GhostNormals[idx] = rec.ghost_normal
             end
@@ -860,29 +1064,41 @@ end
 
 # After cell-list sorting (`cl.Perm`), recover 1-to-1 `send_indices`, `recv_indices`,
 # `is_owned_sorted`, and extreme halo cell coordinate along `split_axis`.
+# Uses `global_coords` so both dense `CellGrid` and 3D sparse `LoadedBrickGrid` work seamlessly!
 function dual_post_sort_tags_kernel!(send_indices, recv_indices, is_owned_sorted,
                                      halo_cell_ext::CuDeviceVector{Int32},
-                                     slot_tag, perm, CellID, gridarg,
+                                     slot_tag, slot_tag2, perm, CellID, ParticleType, gridarg,
                                      axis::Int32, is_left::Bool, n_total::Int32)
     s = thread_index()
     s > n_total && return nothing
     grid = load_grid(gridarg)
     @inbounds begin
-        tag = slot_tag[perm[s]]
+        p = perm[s]
+        tag = slot_tag[p]
         if tag >= Int32(0)
             is_owned_sorted[s] = UInt8(1)
             if tag > Int32(0)
                 send_indices[tag] = s
             end
+            if slot_tag2 !== nothing
+                t2 = slot_tag2[p]
+                if t2 > Int32(0)
+                    send_indices[t2] = s
+                end
+            end
         else
             is_owned_sorted[s] = UInt8(0)
-            recv_indices[-tag] = s
-            lc = local_coords(grid, CellID[s])
-            c_axis = lc[axis]
-            if is_left
-                CUDA.atomic_min!(pointer(halo_cell_ext, 1), c_axis)
-            else
-                CUDA.atomic_max!(pointer(halo_cell_ext, 1), c_axis)
+            if tag > typemin(Int32)
+                recv_indices[-tag] = s
+            end
+            if ParticleType[s] != Frozen
+                gc = global_coords(grid, CellID[s])
+                c_axis = gc[axis]
+                if is_left
+                    CUDA.atomic_min!(pointer(halo_cell_ext, 1), c_axis)
+                else
+                    CUDA.atomic_max!(pointer(halo_cell_ext, 1), c_axis)
+                end
             end
         end
     end
@@ -902,7 +1118,7 @@ function dual_classify_sorted_kernel!(flag_owned, flag_int_f, flag_ifc_f, flag_i
     @inbounds begin
         owned = is_owned_sorted[s] != UInt8(0)
         flag_owned[s] = owned ? Int32(1) : Int32(0)
-        if !owned
+        if !owned || ParticleType[s] == Frozen
             flag_int_f[s] = Int32(0)
             flag_ifc_f[s] = Int32(0)
             flag_int_w[s] = Int32(0)
@@ -912,8 +1128,8 @@ function dual_classify_sorted_kernel!(flag_owned, flag_int_f, flag_ifc_f, flag_i
         is_interior = if !has_halo
             true
         else
-            lc = local_coords(grid, CellID[s])
-            c_axis = lc[axis]
+            gc = global_coords(grid, CellID[s])
+            c_axis = gc[axis]
             r_axis = axis_reach(grid, axis)
             ext = halo_cell_ext[1]
             is_left ? (c_axis < ext - r_axis) : (c_axis > ext + r_axis)
@@ -1031,7 +1247,10 @@ function dual_global_finish_kernel!(step::DeviceStep{T},
                                     halo_skin_trigger::Float64,
                                     ::Val{LegacyTimestep},
                                     ::Val{NetDispRebuild},
-                                    ::Val{UseOverflow}) where {T, LegacyTimestep, NetDispRebuild, UseOverflow}
+                                    ::Val{UseOverflow},
+                                    dt_limit::Float64 = Inf,
+                                    rigid_ctrl = nothing,
+                                    force_rebuild::Bool = false) where {T, LegacyTimestep, NetDispRebuild, UseOverflow}
     step_active(step) || return nothing
     f = step.f
     s = step.i
@@ -1050,7 +1269,11 @@ function dual_global_finish_kernel!(step::DeviceStep{T},
         acoustic = LegacyTimestep ?
             (h / (c₀ + visc)) :
             (h / (max(c₀, T(10) * visc) + h * pair_max))
-        dt_next = Float64(CFL * min(dt1, acoustic))
+        dt_base = Float64(CFL * min(dt1, acoustic))
+        dt_next = min(dt_base, dt_limit)
+        if rigid_ctrl !== nothing
+            dt_next = Float64(GPUStepState.controlled_timestep(rigid_ctrl, T(dt_next)))
+        end
         next_dt_dev[1] = dt_next
 
         d4 = T(4) * maxdisp
@@ -1081,7 +1304,7 @@ function dual_global_finish_kernel!(step::DeviceStep{T},
 
         skin_exceeded = (UseOverflow && rebuild_skin > zero(T) && ov >= rebuild_skin) ||
                         (new_cum >= halo_skin_trigger)
-        if dx >= rebuild_limit || skin_exceeded
+        if force_rebuild || dx >= rebuild_limit || skin_exceeded
             s[I_STOP] = STOP_REBUILD
             return nothing
         end
@@ -1150,11 +1373,26 @@ mutable struct DualRankBacking{D, T, TP, I <: Integer, G <: Unsigned}
     shift_vel::Union{Nothing, CuVector{SVector{D, T}}}
     shift_vel_half::Union{Nothing, CuVector{SVector{D, T}}}
     density_grad::Union{Nothing, CuVector{SVector{D, T}}}
-    # UpdatedMDBC boundary_data backing
+    # UpdatedMDBC / SalihBC boundary_data backing
     bd_active::Union{Nothing, CuVector{Bool}}
     bd_vel::Union{Nothing, CuVector{SVector{D, T}}}
     bd_tvel::Union{Nothing, CuVector{SVector{D, T}}}
     bd_contact::Union{Nothing, CuVector{SVector{D, T}}}
+    bd_normals::Union{Nothing, CuVector{SVector{D, T}}}
+    # Optional physics backing (nothing when unused -> 0 B)
+    fs_mask_1::Union{Nothing, CuVector{UInt8}}
+    fs_mask_2::Union{Nothing, CuVector{UInt8}}
+    ref_pos_a::Union{Nothing, CuVector{DualMotionRef{D}}}
+    ref_pos_b::Union{Nothing, CuVector{DualMotionRef{D}}}
+    psi_a::Union{Nothing, CuVector{T}}
+    psi_b::Union{Nothing, CuVector{T}}
+    psi_half::Union{Nothing, CuVector{T}}
+    psi_deriv::Union{Nothing, CuVector{T}}
+    rk4_pos_sum::Union{Nothing, CuVector{SVector{D, T}}}
+    rk4_vel_sum::Union{Nothing, CuVector{SVector{D, T}}}
+    rk4_rho_sum::Union{Nothing, CuVector{T}}
+    rk4_psi_sum::Union{Nothing, CuVector{T}}
+    slot_tag2::Union{Nothing, CuVector{Int32}}
     # CellListWorkspace per-particle backing
     cl_perm::CuVector{Int32}
     cl_cid_scratch::CuVector{Int32}
@@ -1189,10 +1427,14 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
                                 cap::Int, gcap::Int;
                                 pack_pos4::Bool, pack_vr::Bool, pack_vrp::Bool,
                                 use_pos_cells::Bool, use_mdbc::Bool, cloned_boundary::Bool,
+                                salih_bc::Bool = false,
                                 no_penetration::Bool, free_slip_contact::Bool, store_kernel::Bool,
                                 need_grad_c::Bool, need_div_r::Bool,
                                 cache_fields::Bool, consistent_shift::Bool,
-                                antuono::Bool, deterministic::Bool) where {D, T, TP, I, G}
+                                antuono::Bool, deterministic::Bool,
+                                has_rotation::Bool = false, has_cleaning::Bool = false,
+                                has_cp::Bool = false, has_rk4::Bool = false,
+                                split_periodic::Bool = false) where {D, T, TP, I, G}
     cap = max(cap, 64)
     gcap = use_mdbc ? max(gcap, 32) : 0
     pos_a = pack_pos4 ? CuVector{SVector{D, TP}}(undef, 0) : CuVector{SVector{D, TP}}(undef, cap)
@@ -1223,8 +1465,8 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
         CuVector{Int32}(undef, cap),
         use_mdbc ? CuVector{Int32}(undef, cap) : nothing,
         use_mdbc ? CuVector{Int32}(undef, cap) : nothing,
-        CuVector{SVector{D, TP}}(undef, gcap),
-        CuVector{SVector{D, T}}(undef, gcap),
+        CuVector{SVector{D, TP}}(undef, (use_mdbc && !salih_bc) ? gcap : 0),
+        CuVector{SVector{D, T}}(undef, (use_mdbc && !salih_bc) ? gcap : 0),
         CuVector{Int32}(undef, gcap),
         CuVector{T}(undef, store_kernel ? cap : 0),
         CuVector{SVector{D, T}}(undef, store_kernel ? cap : 0),
@@ -1245,6 +1487,20 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
         cloned_boundary ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         cloned_boundary ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         (cloned_boundary && (no_penetration || free_slip_contact)) ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
+        salih_bc ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
+        has_cp ? CUDA.zeros(UInt8, cap) : nothing,
+        has_cp ? CUDA.zeros(UInt8, cap) : nothing,
+        has_rotation ? CuVector{DualMotionRef{D}}(undef, cap) : nothing,
+        has_rotation ? CuVector{DualMotionRef{D}}(undef, cap) : nothing,
+        has_cleaning ? CUDA.zeros(T, cap) : nothing,
+        has_cleaning ? CUDA.zeros(T, cap) : nothing,
+        has_cleaning ? CUDA.zeros(T, cap) : nothing,
+        has_cleaning ? CUDA.zeros(T, cap) : nothing,
+        has_rk4 ? CUDA.zeros(SVector{D, T}, cap) : nothing,
+        has_rk4 ? CUDA.zeros(SVector{D, T}, cap) : nothing,
+        has_rk4 ? CUDA.zeros(T, cap) : nothing,
+        (has_rk4 && has_cleaning) ? CUDA.zeros(T, cap) : nothing,
+        split_periodic ? CuVector{Int32}(undef, cap) : nothing,
         CuVector{Int32}(undef, cap),
         CuVector{Int32}(undef, cap),
         CuVector{Int32}(undef, deterministic ? max(1, cld(cap, 2)) : 0),
@@ -1326,6 +1582,38 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     motion::Any
     external_forces::Any
     damping::Any
+    # Extended physics handles (nothing when unused)
+    rotation::Any
+    ref_pos::Union{Nothing, CuVector{DualMotionRef{D}}}
+    floating::Any
+    floating_force_peer::Union{Nothing, CuVector{T}}
+    floating_force_host::PortableHostBuffer{T}
+    cleaning::Any
+    cleaning_model::Any
+    cp::Any
+    cp_cfg::Any
+    cp_dot_dev::CuVector{Float64}
+    open_boundary::Any
+    rk4_pos_sum::Union{Nothing, CuVector{SVector{D, T}}}
+    rk4_vel_sum::Union{Nothing, CuVector{SVector{D, T}}}
+    rk4_rho_sum::Union{Nothing, CuVector{T}}
+    rk4_psi_sum::Union{Nothing, CuVector{T}}
+    rk4_floating::Any
+    dual_symp::Any
+    local_periodicity::Any
+    send_shifts::CuVector{SVector{D, TP}}
+    send_tags2::CuVector{Int32}
+    send_scalar_buf::CuVector{T}
+    recv_scalar_buf::CuVector{T}
+    host_scalar_stage::PortableHostBuffer{T}
+    send_u8_buf::CuVector{UInt8}
+    recv_u8_buf::CuVector{UInt8}
+    host_u8_stage::PortableHostBuffer{UInt8}
+    box_img_src::CuVector{Int32}
+    box_img_dst::CuVector{Int32}
+    box_img_shift::CuVector{SVector{D, TP}}
+    n_box_imgs::Int
+    frozen_total::Int
     # Device-resident step state & fusion/graph buffers
     step_state::StepState{T}
     cum_d4_dev::CuVector{Float64}
@@ -1405,15 +1693,16 @@ function _make_support_arrays(::Val{D}, ::Type{T}, ::Type{TP},
                               drhodt, vel_half, pos_half, pos4_half, rho_half,
                               inv_rho, pressure, inv_rho_half, pressure_half,
                               grad_c, div_r, sv, sv_half, dgrad,
-                              pc, pc_half, vr_half, bdata, pair_signal) where {D, T, TP}
-    pbounds = CuVector{SVector{6, Float64}}(undef, 0)
+                              pc, pc_half, vr_half, bdata, pair_signal;
+                              fs_masks = nothing, has_local_periodicity::Bool = false) where {D, T, TP}
+    pbounds = has_local_periodicity ? CUDA.zeros(SVector{6, Float64}, 1 + max(1, min(cld(length(drhodt), 256), 256))) : CuVector{SVector{6, Float64}}(undef, 0)
     return GPUSupportArrays{D, T, TP, typeof(drhodt), typeof(pos_half), typeof(pos4_half),
         typeof(vel_half), typeof(rho_half), typeof(pc), typeof(vr_half), typeof(bdata),
         typeof(inv_rho), Nothing, Nothing, typeof(pair_signal), Nothing, Nothing,
-        typeof(sv), typeof(sv_half), typeof(dgrad), Nothing}(
+        typeof(sv), typeof(sv_half), typeof(dgrad), typeof(fs_masks)}(
         drhodt, vel_half, pos_half, pos4_half, rho_half,
         inv_rho, pressure, inv_rho_half, pressure_half,
-        grad_c, div_r, sv, sv_half, dgrad, nothing,
+        grad_c, div_r, sv, sv_half, dgrad, fs_masks,
         pc, pc_half, nothing, vr_half, bdata, pbounds,
         nothing, nothing, pair_signal, nothing, nothing,
         false, false, false)
@@ -1422,10 +1711,14 @@ end
 function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_ghosts::Int,
                            origin::SVector{D, Float64};
                            pack_pos4::Bool, pack_vr::Bool, pack_vrp::Bool,
-                           use_mdbc::Bool, cloned_boundary::Bool, no_penetration::Bool, free_slip_contact::Bool,
+                           use_mdbc::Bool, cloned_boundary::Bool, salih_bc::Bool = false,
+                           no_penetration::Bool, free_slip_contact::Bool,
                            store_kernel::Bool, need_grad_c::Bool, need_div_r::Bool,
                            cache_fields::Bool, consistent_shift::Bool, antuono::Bool,
-                           deterministic::Bool) where {D, T, TP, I, G}
+                           deterministic::Bool,
+                           has_rotation::Bool = false, has_cleaning::Bool = false,
+                           has_cp::Bool = false, has_rk4::Bool = false,
+                           has_dual_symp::Bool = false) where {D, T, TP, I, G}
     b = r.backing
     # Primary & scratch particle arrays
     pos4_a = pack_pos4 ? _subcu(b.pos4_a, n_total) : nothing
@@ -1445,8 +1738,8 @@ function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_gho
     cid = _subcu(b.cid, n_total)
     bslot_a = use_mdbc ? _subcu(b.bslot_a, n_total) : nothing
     bslot_b = use_mdbc ? _subcu(b.bslot_b, n_total) : nothing
-    gp = use_mdbc ? _subcu(b.gp, n_ghosts) : CuVector{SVector{D, TP}}(undef, 0)
-    gn = use_mdbc ? _subcu(b.gn, n_ghosts) : CuVector{SVector{D, T}}(undef, 0)
+    gp = (use_mdbc && !salih_bc) ? _subcu(b.gp, n_ghosts) : CuVector{SVector{D, TP}}(undef, 0)
+    gn = (use_mdbc && !salih_bc) ? _subcu(b.gn, n_ghosts) : CuVector{SVector{D, T}}(undef, 0)
     ghost_idx = use_mdbc ? _subcu(b.ghost_idx, n_ghosts) : CuVector{Int32}(undef, 0)
     kern = store_kernel ? _subcu(b.kern, n_total) : CuVector{T}(undef, 0)
     kgrad = store_kernel ? _subcu(b.kgrad, n_total) : CuVector{SVector{D, T}}(undef, 0)
@@ -1491,16 +1784,52 @@ function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_gho
             base = merge(base, (; contact_offsets = _subcu(b.bd_contact, n_ghosts)))
             free_slip_contact && (base = merge(base, (; free_slip_contact = Val(true))))
         end
+        if salih_bc && b.bd_normals !== nothing
+            base = merge(base, (; wall_normals = _subcu(b.bd_normals, n_ghosts)))
+        end
         base
     else
         nothing
     end
 
+    fs_masks = (has_cp && b.fs_mask_1 !== nothing) ?
+        (_subcu(b.fs_mask_1, n_total), _subcu(b.fs_mask_2, n_total)) : nothing
+
     r.sup = _make_support_arrays(Val(D), T, TP,
         drhodt, vel_half, pos_half, pos4_half, rho_half,
         inv_rho, pressure, inv_rho_half, pressure_half,
         grad_c, div_r, sv, sv_half, dgrad,
-        pc, pc_half, vr_half, bdata, r.pair_signal)
+        pc, pc_half, vr_half, bdata, r.pair_signal;
+        fs_masks, has_local_periodicity = r.local_periodicity !== nothing)
+
+    # Optional extended physics views
+    r.ref_pos = (has_rotation && b.ref_pos_a !== nothing) ? _subcu(b.ref_pos_a, n_total) : nothing
+    if has_cleaning && r.cleaning_model !== nothing && b.psi_a !== nothing
+        typed_cm = DivergenceCleaning{T}(r.cleaning_model.kappa, r.cleaning_model.sigma,
+            r.cleaning_model.courant, r.cleaning_model.absolute_pressure, r.cleaning_model.symmetric_gradient)
+        sig = (r.cleaning !== nothing && r.cleaning.signal.nblocks >= cld(max(n_total, 1), GPUReductions.REDUCE_THREADS)) ?
+            r.cleaning.signal : ReductionWorkspace{SVector{1, T}}(max(n_total, 1))
+        r.cleaning = CleaningWorkspace(typed_cm, _subcu(b.psi_a, n_total), _subcu(b.psi_half, n_total),
+            _subcu(b.psi_deriv, n_total), sig)
+    end
+    if has_rk4 && b.rk4_pos_sum !== nothing
+        r.rk4_pos_sum = _subcu(b.rk4_pos_sum, n_total)
+        r.rk4_vel_sum = _subcu(b.rk4_vel_sum, n_total)
+        r.rk4_rho_sum = _subcu(b.rk4_rho_sum, n_total)
+        r.rk4_psi_sum = (has_cleaning && b.rk4_psi_sum !== nothing) ? _subcu(b.rk4_psi_sum, n_total) : nothing
+    end
+    if has_cp && r.cp_cfg !== nothing
+        need_cp = max(n_total, 1)
+        if r.cp === nothing || length(r.cp.ws.lambda) < need_cp
+            r.cp = ConservativePressureState(r.cp_cfg, Val(D), T, max(need_cp, b.capacity))
+        end
+    end
+    if has_dual_symp
+        need_ds = max(n_total, 1)
+        if r.dual_symp === nothing || length(r.dual_symp.viscous) < need_ds
+            r.dual_symp = GPUKernels.DualStepSupport{T}(max(need_ds, b.capacity); dimensions = D)
+        end
+    end
 
     # CellListWorkspace per-particle scratch views
     r.cl.Perm = _subcu(b.cl_perm, n_total)
@@ -1554,7 +1883,10 @@ function _rank_host_staging_bytes(r::DualRankState)
            portable_bytes(r.host_wall_rho_stage) +
            portable_bytes(r.host_bstate_stage) +
            portable_bytes(r.host_vec_stage) +
-           portable_bytes(r.host_rec_stage)
+           portable_bytes(r.host_rec_stage) +
+           portable_bytes(r.floating_force_host) +
+           portable_bytes(r.host_scalar_stage) +
+           portable_bytes(r.host_u8_stage)
 end
 
 #---------------------------------------------------------------
@@ -1706,7 +2038,8 @@ end
 
 function _maybe_rebalance_cut!(ranks::Tuple{DualRankState, DualRankState},
                                cut::Float64, axis::Int, H::Float64,
-                               cfg::DualGPUConfig, telemetry::DualSimTelemetry)
+                               cfg::DualGPUConfig, telemetry::DualSimTelemetry;
+                               per_plan = nothing)
     n1, n2 = ranks[1].n_owned, ranks[2].n_owned
     ntot = n1 + n2
     ntot == 0 && return cut
@@ -1719,11 +2052,12 @@ function _maybe_rebalance_cut!(ranks::Tuple{DualRankState, DualRankState},
     imbalance <= cfg.rebalance_threshold && return cut
 
     # Build a compact 1D H-cell histogram along `axis` from both GPUs' local grid bounds.
-    g1, g2 = ranks[1].cl.grid, ranks[2].cl.grid
-    r_a = Int(axis_reach(g1, axis))
-    lo_c = min(Int(g1.origin[axis]) ÷ max(1, r_a), Int(g2.origin[axis]) ÷ max(1, r_a)) - 2
-    hi_c = max((Int(g1.origin[axis]) + Int(g1.dims[axis])) ÷ max(1, r_a),
-               (Int(g2.origin[axis]) + Int(g2.dims[axis])) ÷ max(1, r_a)) + 2
+    o1, d1 = _dual_grid_origin_dims(ranks[1].cl)
+    o2, d2 = _dual_grid_origin_dims(ranks[2].cl)
+    r_a = Int(axis_reach(ranks[1].cl.grid, axis))
+    lo_c = min(Int(o1[axis]) ÷ max(1, r_a), Int(o2[axis]) ÷ max(1, r_a)) - 2
+    hi_c = max((Int(o1[axis]) + Int(d1[axis])) ÷ max(1, r_a),
+               (Int(o2[axis]) + Int(d2[axis])) ÷ max(1, r_a)) + 2
     nbins = clamp(hi_c - lo_c + 1, 1, 4096)
     nbins <= 2 && return cut
     inv_H = 1.0 / H
@@ -1764,6 +2098,9 @@ function _maybe_rebalance_cut!(ranks::Tuple{DualRankState, DualRankState},
     max_step = max(1, nbins ÷ 8)
     new_cell = clamp(target_cell, cur_cell - max_step, cur_cell + max_step)
     new_cut = (new_cell + 0.5) * H
+    if per_plan !== nothing && per_plan.split_wraps
+        new_cut = clamp(new_cut, per_plan.split_lo + H, per_plan.split_hi - H)
+    end
     if abs(new_cut - cut) > 0.25 * H
         telemetry.rebalances += 1
         return new_cut
@@ -1779,9 +2116,14 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                                     alloc_opts::NamedTuple,
                                     telemetry::DualSimTelemetry;
                                     initial_owned::Union{Nothing, Tuple{Vector, Vector}} = nothing,
-                                    threads_i::Int = 128, K_i::Int = 1, fuse_corrector::Bool = false) where {D, T, TP, I, G}
+                                    threads_i::Int = 128, K_i::Int = 1, fuse_corrector::Bool = false,
+                                    per_plan = nothing, has_frozen_support::Bool = false) where {D, T, TP, I, G}
     use_mdbc = !(boundary_mode isa NoMDBC)
     cloned_boundary = boundary_mode isa ClonedPressureBoundary
+    salih_bc = boundary_mode isa SalihBC
+    split_wraps = per_plan !== nothing && per_plan.split_wraps
+    has_box_3d = per_plan !== nothing && !isempty(per_plan.box_3d_local_axes)
+    has_open = ranks[1].open_boundary !== nothing
     cut_tp = TP(cut)
     n_owned_new = (0, 0)
 
@@ -1842,10 +2184,15 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                 CUDA.stream!(r.compute_stream) do
                     if n_mig[r_idx] > 0
                         r.mig_send_buf = _ensure_cuvec!(r.mig_send_buf, n_mig[r_idx])
+                        cln_psi = r.cleaning === nothing ? nothing : r.cleaning.psi
+                        cp_lam = r.cp === nothing ? nothing : r.cp.ws.lambda
+                        cp_mu = r.cp === nothing ? nothing : r.cp.ws.mu
+                        cp_pm = r.cp === nothing ? nothing : r.cp.ws.pmass
                         @cuda threads=256 blocks=cld(n_mig[r_idx], 256) dual_pack_records_kernel!(
                             r.mig_send_buf, r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu),
                             r.gpu.Acceleration, r.sup.dρdtI, r.gpu.ID, r.gpu.Type, r.gpu.GroupMarker,
                             r.gpu.GhostPoints, r.gpu.GhostNormals, r.gpu.BoundarySlot, r.sup.ShiftVelocity,
+                            r.ref_pos, cln_psi, cp_lam, cp_mu, cp_pm,
                             r.mig_slots, Int32(n_mig[r_idx]))
                     end
                     if n_mig[p_idx] > 0
@@ -1880,10 +2227,15 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                 CUDA.stream!(r.compute_stream) do
                     r.owned_stage = _ensure_cuvec!(r.owned_stage, max(1, n_owned_new[r_idx]))
                     if n_stay[r_idx] > 0
+                        cln_psi = r.cleaning === nothing ? nothing : r.cleaning.psi
+                        cp_lam = r.cp === nothing ? nothing : r.cp.ws.lambda
+                        cp_mu = r.cp === nothing ? nothing : r.cp.ws.mu
+                        cp_pm = r.cp === nothing ? nothing : r.cp.ws.pmass
                         @cuda threads=256 blocks=cld(n_stay[r_idx], 256) dual_pack_records_kernel!(
                             r.owned_stage, r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu),
                             r.gpu.Acceleration, r.sup.dρdtI, r.gpu.ID, r.gpu.Type, r.gpu.GroupMarker,
                             r.gpu.GhostPoints, r.gpu.GhostNormals, r.gpu.BoundarySlot, r.sup.ShiftVelocity,
+                            r.ref_pos, cln_psi, cp_lam, cp_mu, cp_pm,
                             r.stay_slots, Int32(n_stay[r_idx]))
                     end
                     if n_mig[p_idx] > 0
@@ -1894,9 +2246,9 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
         end
     end
 
-    # Step M2: if mDBC is active, compute how far owned wall ghost points reach past `cut`.
+    # Step M2: if mDBC with ghost points is active, compute how far owned wall ghost points reach past `cut`.
     ghost_ext = (0.0, 0.0)
-    if use_mdbc
+    if use_mdbc && !salih_bc
         for r_idx in 1:2
             r = ranks[r_idx]
             CUDA.device!(r.dev) do
@@ -1922,7 +2274,6 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
     # Step M3: select halo particles from `owned_stage` and exchange across GPUs.
     H = Float64(SimKernel.H)
     eps_pad = 1e-4 * H
-    # Rank 1 exports particles needed by Rank 2 (which uses Rank 2's ghost_ext[2]).
     reach_sent_by = (TP(H + halo_skin + ghost_ext[2] + eps_pad),
                      TP(H + halo_skin + ghost_ext[1] + eps_pad))
     n_halo_send_vec = Vector{Int}(undef, 2)
@@ -1932,19 +2283,45 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
             CUDA.stream!(r.compute_stream) do
                 n_own = n_owned_new[r_idx]
                 if n_own > 0
-                    r.halo_send_buf = _ensure_cuvec!(r.halo_send_buf, n_own)
-                    r.send_tags = _ensure_cuvec!(r.send_tags, n_own)
-                    r.wall_flags = _ensure_cuvec!(r.wall_flags, n_own)
-                    r.wall_scan = _ensure_cuvec!(r.wall_scan, n_own)
-                    hf = _subcu(r.wall_flags, n_own)
-                    hs = _subcu(r.wall_scan, n_own)
-                    @cuda threads=256 blocks=cld(n_own, 256) dual_flag_halo_kernel!(
-                        hf, r.owned_stage, cut_tp, reach_sent_by[r_idx], Int32(axis), r_idx == 1,
-                        Int32(n_own))
-                    n_hs = _gpu_inclusive_scan!(r.cl, hs, hf, n_own)
-                    @cuda threads=256 blocks=cld(n_own, 256) dual_scatter_halo_kernel!(
-                        r.halo_send_buf, r.send_tags, hf, hs, r.owned_stage, Int32(n_own))
-                    n_halo_send_vec[r_idx] = n_hs
+                    if split_wraps
+                        # Two-interface halo: interior cut (shift=0) + periodic wrap seam (shift=±translation).
+                        r.halo_send_buf = _ensure_cuvec!(r.halo_send_buf, 2 * n_own)
+                        r.send_shifts = _ensure_cuvec!(r.send_shifts, 2 * n_own)
+                        r.send_tags = _ensure_cuvec!(r.send_tags, n_own)
+                        r.send_tags2 = _ensure_cuvec!(r.send_tags2, n_own)
+                        r.wall_flags = _ensure_cuvec!(r.wall_flags, 2 * n_own)
+                        r.wall_scan = _ensure_cuvec!(r.wall_scan, 2 * n_own)
+                        f_cut = _subcu_offset(r.wall_flags, 0, n_own)
+                        f_seam = _subcu_offset(r.wall_flags, n_own, n_own)
+                        s_cut = _subcu_offset(r.wall_scan, 0, n_own)
+                        s_seam = _subcu_offset(r.wall_scan, n_own, n_own)
+                        @cuda threads=256 blocks=cld(n_own, 256) dual_flag_periodic_halo_kernel!(
+                            f_cut, f_seam, r.owned_stage, cut_tp, TP(per_plan.split_lo), TP(per_plan.split_hi),
+                            reach_sent_by[r_idx], Int32(axis), r_idx == 1, Int32(n_own))
+                        n_cut = _gpu_inclusive_scan!(r.cl, s_cut, f_cut, n_own)
+                        n_seam = _gpu_inclusive_scan!(r.cl, s_seam, f_seam, n_own)
+                        seam_shift = r_idx == 1 ? SVector{D, TP}(-per_plan.split_translation) :
+                                                  SVector{D, TP}(per_plan.split_translation)
+                        @cuda threads=256 blocks=cld(n_own, 256) dual_scatter_periodic_halo_kernel!(
+                            r.halo_send_buf, r.send_shifts, r.send_tags, r.send_tags2,
+                            f_cut, s_cut, f_seam, s_seam, Int32(n_cut),
+                            r.owned_stage, seam_shift, Int32(n_own))
+                        n_halo_send_vec[r_idx] = n_cut + n_seam
+                    else
+                        r.halo_send_buf = _ensure_cuvec!(r.halo_send_buf, n_own)
+                        r.send_tags = _ensure_cuvec!(r.send_tags, n_own)
+                        r.wall_flags = _ensure_cuvec!(r.wall_flags, n_own)
+                        r.wall_scan = _ensure_cuvec!(r.wall_scan, n_own)
+                        hf = _subcu(r.wall_flags, n_own)
+                        hs = _subcu(r.wall_scan, n_own)
+                        @cuda threads=256 blocks=cld(n_own, 256) dual_flag_halo_kernel!(
+                            hf, r.owned_stage, cut_tp, reach_sent_by[r_idx], Int32(axis), r_idx == 1,
+                            Int32(n_own))
+                        n_hs = _gpu_inclusive_scan!(r.cl, hs, hf, n_own)
+                        @cuda threads=256 blocks=cld(n_own, 256) dual_scatter_halo_kernel!(
+                            r.halo_send_buf, r.send_tags, hf, hs, r.owned_stage, Int32(n_own))
+                        n_halo_send_vec[r_idx] = n_hs
+                    end
                 else
                     n_halo_send_vec[r_idx] = 0
                 end
@@ -1980,17 +2357,42 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
         end
     end
 
-    # Step M4: count owned & halo ghosts, resize/rewrap views, unpack records, and rebuild local cell list!
+    # Step M4: optional 3D PeriodicBox local self-images, count ghosts, resize/rewrap, unpack & rebuild!
     for r_idx in 1:2
         r = ranks[r_idx]
         n_own = n_owned_new[r_idx]
-        n_hal = n_halo_recv[r_idx]
+        n_peer_hal = n_halo_recv[r_idx]
+        n_box_img = 0
+        box_pre_src = Int32[]
+        box_shifts = SVector{D, TP}[]
+        if has_box_3d && D == 3 && (n_own + n_peer_hal) > 0
+            CUDA.device!(r.dev) do
+                CUDA.synchronize(r.compute_stream)
+                img_recs, box_pre_src, box_shifts = _dual_build_3d_box_images(
+                    r.owned_stage, r.halo_recv_buf, n_own, n_peer_hal,
+                    per_plan.full_periodicity, per_plan.box_3d_local_axes, Float64(reach_sent_by[3 - r_idx]))
+                n_box_img = length(img_recs)
+                if n_box_img > 0
+                    # Append local box self-images onto `halo_recv_buf` right after peer halo, preserving 1:n_peer_hal!
+                    if length(r.halo_recv_buf) < n_peer_hal + n_box_img
+                        old_buf = r.halo_recv_buf
+                        new_cap = max(n_peer_hal + n_box_img, ceil(Int, 1.35 * (n_peer_hal + n_box_img)), 64)
+                        new_buf = CuVector{eltype(old_buf)}(undef, new_cap)
+                        n_peer_hal > 0 && copyto!(new_buf, 1, old_buf, 1, n_peer_hal)
+                        r.halo_recv_buf = new_buf
+                    end
+                    copyto!(r.halo_recv_buf, n_peer_hal + 1, img_recs, 1, n_box_img)
+                end
+            end
+        end
+        n_hal = n_peer_hal + n_box_img
         n_tot = n_own + n_hal
         r.n_owned = n_own
         r.n_halo = n_hal
         r.n_total = n_tot
         r.n_send = n_halo_send[r_idx]
-        r.n_recv = n_hal
+        r.n_recv = n_peer_hal
+        r.n_box_imgs = n_box_img
         r.peak_owned = max(r.peak_owned, n_own)
         r.peak_halo = max(r.peak_halo, n_hal)
 
@@ -2002,7 +2404,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     fill!(r.small_counts, Int32(0))
                     @cuda threads=256 blocks=cld(n_tot, 256) dual_count_ghosts_kernel!(
                         r.small_counts, r.owned_stage, Int32(n_own),
-                        r.halo_recv_buf, Int32(n_hal), true)
+                        r.halo_recv_buf, Int32(n_hal), true, salih_bc)
                     CUDA.synchronize(r.compute_stream)
                     gc = Array(r.small_counts)
                     n_own_g = Int(gc[1])
@@ -2016,37 +2418,79 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                 _wrap_rank_views!(r, n_tot, n_tot_g, origin;
                     pack_pos4 = alloc_opts.pack_pos4, pack_vr = alloc_opts.pack_vr,
                     pack_vrp = alloc_opts.pack_vrp, use_mdbc = alloc_opts.use_mdbc,
-                    cloned_boundary = alloc_opts.cloned_boundary, no_penetration = alloc_opts.no_penetration,
+                    cloned_boundary = alloc_opts.cloned_boundary, salih_bc = alloc_opts.salih_bc,
+                    no_penetration = alloc_opts.no_penetration,
                     free_slip_contact = alloc_opts.free_slip_contact,
                     store_kernel = alloc_opts.store_kernel, need_grad_c = alloc_opts.need_grad_c,
                     need_div_r = alloc_opts.need_div_r, cache_fields = alloc_opts.cache_fields,
                     consistent_shift = alloc_opts.consistent_shift, antuono = alloc_opts.antuono,
-                    deterministic = alloc_opts.deterministic)
+                    deterministic = alloc_opts.deterministic,
+                    has_rotation = alloc_opts.has_rotation, has_cleaning = alloc_opts.has_cleaning,
+                    has_cp = alloc_opts.has_cp, has_rk4 = alloc_opts.has_rk4,
+                    has_dual_symp = r.dual_symp !== nothing)
 
                 slot_tag = _subcu(r.backing.slot_tag, n_tot)
+                slot_tag2 = (split_wraps && r.backing.slot_tag2 !== nothing) ? _subcu(r.backing.slot_tag2, n_tot) : nothing
                 if n_tot > 0
                     fill!(r.small_counts, Int32(0))
+                    cln_psi = r.cleaning === nothing ? nothing : r.cleaning.psi
+                    cp_lam = r.cp === nothing ? nothing : r.cp.ws.lambda
+                    cp_mu = r.cp === nothing ? nothing : r.cp.ws.mu
+                    cp_pm = r.cp === nothing ? nothing : r.cp.ws.pmass
                     @cuda threads=256 blocks=cld(n_tot, 256) dual_unpack_records_to_gpu_kernel!(
                         r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu),
                         r.gpu.Acceleration, r.sup.dρdtI, r.gpu.ID, r.gpu.Type, r.gpu.GroupMarker,
                         r.gpu.GhostPoints, r.gpu.GhostNormals, r.gpu.BoundarySlot, r.sup.ShiftVelocity,
-                        slot_tag, r.small_counts,
-                        r.owned_stage, r.send_tags, Int32(n_own),
-                        r.halo_recv_buf, Int32(n_hal), Int32(n_own_g),
-                        SimConstants, use_mdbc)
+                        r.ref_pos, cln_psi, cp_lam, cp_mu, cp_pm,
+                        slot_tag, slot_tag2, r.small_counts,
+                        r.owned_stage, r.send_tags, split_wraps ? r.send_tags2 : nothing, Int32(n_own),
+                        r.halo_recv_buf, Int32(n_hal), Int32(n_own_g), Int32(n_peer_hal),
+                        SimConstants, use_mdbc, salih_bc)
 
                     # Reorder ALL owned + halo particles into local cell-sorted (and fluid|wall partitioned) order!
-                    # Preserve carried acceleration (needed for SingleNeighbor & output downloads).
                     rebuild_cell_list!(r.gpu, r.cl, SimKernel.H⁻¹;
                         prepared = false, support = r.sup, constants = SimConstants,
                         boundary_mode, discard_acceleration = false,
-                        preserve_pressure = false, kernel = SimKernel)
-                    # Also reorder dρdtI using `r.cl.Perm` so SingleNeighbor carried density rate stays aligned!
+                        preserve_pressure = false, kernel = SimKernel,
+                        inactive_particles = has_frozen_support || has_open,
+                        sort_inactive = !has_open)
+                    # Also reorder dρdtI, ref_pos, cleaning.psi, and cp carry arrays using `r.cl.Perm`!
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n_tot)
                     dtmp = _subcu(r.out_scalar, n_tot)
                     @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
                         r.cl.Perm, (r.sup.dρdtI,), (dtmp,), Int32(n_tot))
                     copyto!(r.sup.dρdtI, 1, dtmp, 1, n_tot)
+                    if r.ref_pos !== nothing && r.backing.ref_pos_b !== nothing
+                        rtmp = _subcu(r.backing.ref_pos_b, n_tot)
+                        @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
+                            r.cl.Perm, (r.ref_pos,), (rtmp,), Int32(n_tot))
+                        copyto!(r.ref_pos, 1, rtmp, 1, n_tot)
+                    end
+                    if r.cleaning !== nothing && r.backing.psi_b !== nothing
+                        ptmp = _subcu(r.backing.psi_b, n_tot)
+                        @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
+                            r.cl.Perm, (r.cleaning.psi,), (ptmp,), Int32(n_tot))
+                        copyto!(r.cleaning.psi, 1, ptmp, 1, n_tot)
+                    end
+                    if r.cp !== nothing
+                        ws = r.cp.ws
+                        r.out_vec = _ensure_cuvec!(r.out_vec, n_tot)
+                        vtmp = _subcu(r.out_vec, n_tot)
+                        @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
+                            r.cl.Perm, (ws.lambda,), (vtmp,), Int32(n_tot))
+                        copyto!(ws.lambda, 1, vtmp, 1, n_tot)
+                        if !isempty(ws.mu)
+                            @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
+                                r.cl.Perm, (ws.mu,), (dtmp,), Int32(n_tot))
+                            copyto!(ws.mu, 1, dtmp, 1, n_tot)
+                        end
+                        if !isempty(ws.pmass)
+                            @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
+                                r.cl.Perm, (ws.pmass,), (dtmp,), Int32(n_tot))
+                            copyto!(ws.pmass, 1, dtmp, 1, n_tot)
+                            ws.pmass_ready = true
+                        end
+                    end
 
                     # Re-sync `boundary_data.slots` to point at the post-swap `r.gpu.BoundarySlot`!
                     if cloned_boundary && r.sup.boundary_data !== nothing
@@ -2056,7 +2500,23 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                             s0.InvDensity, s0.Pressure, s0.InvDensityₙ⁺, s0.Pressureₙ⁺,
                             s0.∇Cᵢ, s0.∇◌rᵢ, s0.ShiftVelocity, s0.ShiftVelocityₙ⁺, s0.DensityGradient,
                             s0.PosCells, s0.PosCellsₙ⁺, s0.VelRhoₙ⁺,
-                            merge(s0.boundary_data, (; slots = r.gpu.BoundarySlot)), s0.PairSignal)
+                            merge(s0.boundary_data, (; slots = r.gpu.BoundarySlot)), s0.PairSignal;
+                            fs_masks = s0.FreeSurfaceMasks, has_local_periodicity = r.local_periodicity !== nothing)
+                    end
+
+                    # Map 3D PeriodicBox local self-image source/dest indices into post-sort order!
+                    if n_box_img > 0
+                        inv_perm = _subcu(r.backing.scan_tmp, n_tot)
+                        @cuda threads=256 blocks=cld(n_tot, 256) _dual_inv_perm_kernel!(
+                            inv_perm, r.cl.Perm, Int32(n_tot))
+                        r.box_img_src = _ensure_cuvec!(r.box_img_src, n_box_img)
+                        r.box_img_dst = _ensure_cuvec!(r.box_img_dst, n_box_img)
+                        r.box_img_shift = _ensure_cuvec!(r.box_img_shift, n_box_img)
+                        pre_src_dev = CuArray(box_pre_src)
+                        copyto!(r.box_img_shift, 1, box_shifts, 1, n_box_img)
+                        @cuda threads=256 blocks=cld(n_box_img, 256) _dual_map_box_imgs_kernel!(
+                            r.box_img_src, r.box_img_dst, pre_src_dev, inv_perm,
+                            Int32(n_own + n_peer_hal), Int32(n_box_img))
                     end
 
                     # Recover post-sort `send_indices`, `recv_indices`, `is_owned_sorted`, and halo cell bound.
@@ -2064,7 +2524,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     r.recv_indices = _ensure_cuvec!(r.recv_indices, max(1, r.n_recv))
                     r.send_state_buf = _ensure_cuvec!(r.send_state_buf, max(1, r.n_send))
                     r.recv_state_buf = _ensure_cuvec!(r.recv_state_buf, max(1, r.n_recv))
-                    if alloc_opts.consistent_shift || alloc_opts.antuono
+                    if alloc_opts.consistent_shift || alloc_opts.antuono || alloc_opts.has_cp
                         r.send_vec_buf = _ensure_cuvec!(r.send_vec_buf, max(1, r.n_send))
                         r.recv_vec_buf = _ensure_cuvec!(r.recv_vec_buf, max(1, r.n_recv))
                     end
@@ -2072,7 +2532,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     fill!(r.halo_cell_ext, r_idx == 1 ? typemax(Int32) : typemin(Int32))
                     @cuda threads=256 blocks=cld(n_tot, 256) dual_post_sort_tags_kernel!(
                         r.send_indices, r.recv_indices, is_owned_sorted, r.halo_cell_ext,
-                        slot_tag, r.cl.Perm, r.gpu.CellID, kernel_grid(r.cl),
+                        slot_tag, slot_tag2, r.cl.Perm, r.gpu.CellID, r.gpu.Type, kernel_grid(r.cl),
                         Int32(axis), r_idx == 1, Int32(n_tot))
 
                     # Classify sorted particles into owned / interior / interface lists preserving cell order!
@@ -2102,6 +2562,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     r.interface_fluid_indices = _compact_flags(f_cf, r.backing.ifc_f_idx_back)
                     r.interior_wall_indices = _compact_flags(f_iw, r.backing.int_w_idx_back)
                     r.interface_wall_indices = _compact_flags(f_cw, r.backing.ifc_w_idx_back)
+                    _dual_update_owned_floating_indices!(r)
 
                     # Deterministic 1-to-1 wall subsets of `send_indices` / `recv_indices` for mDBC wall exchange!
                     if use_mdbc
@@ -2171,6 +2632,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     r.interface_wall_indices = CuVector{Int32}(undef, 0)
                     r.n_send_walls = 0
                     r.n_recv_walls = 0
+                    _dual_update_owned_floating_indices!(r)
                 end
             end
         end
@@ -2297,8 +2759,9 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                     else
                         (r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu))
                     end
+                    shifts_arg = (r.backing.slot_tag2 !== nothing && length(r.send_shifts) >= r.n_send) ? r.send_shifts : nothing
                     @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_halo_state_kernel!(
-                        r.send_state_buf, pos, vel, rho, vr, r.send_indices, Int32(r.n_send), steps[r_idx])
+                        r.send_state_buf, pos, vel, rho, vr, r.send_indices, Int32(r.n_send), steps[r_idx], shifts_arg)
                 end
             end
         end
@@ -2340,6 +2803,16 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                 CUDA.record(r.unpack_done_ev, r.copy_stream)
             end
         end
+    end
+    if ranks[1].n_box_imgs > 0 || ranks[2].n_box_imgs > 0
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.wait(r.halo_ready_ev, r.compute_stream)
+            end
+        end
+        _dual_refresh_box_images_state!(ranks, half, SimKernel, SimConstants, boundary_mode;
+            use_cell_overflow, steps)
     end
     return nothing
 end
@@ -2383,6 +2856,7 @@ function _exchange_halo_vector!(ranks::Tuple{DualRankState, DualRankState},
             CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
+    _dual_refresh_box_images_field!(ranks, get_vec; steps)
     return nothing
 end
 
@@ -2391,10 +2865,13 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                          boundary_mode, mdbc_threads::Int, mdbc_lanes::Val,
                          use_cell_overflow::Bool, sph_clip::Val,
                          transfer_mode::Symbol, telemetry::DualSimTelemetry;
-                         record_telemetry::Bool = true)
+                         record_telemetry::Bool = true,
+                         fraction::Float64 = half ? 0.5 : 0.0,
+                         coeff_slot::Int = half ? 2 : 1)
     step_pair = steps isa Tuple ? steps : (steps, steps)
     cloned = boundary_mode isa ClonedPressureBoundary
-    # Run mDBC strictly on owned ghost owners (`1:n_owned_ghosts`) on each GPU.
+    is_salih = boundary_mode isa SalihBC
+    # Run mDBC / SalihBC strictly on owned ghost/wall owners (`1:n_owned_ghosts`) on each GPU.
     for r_idx in 1:2
         r = ranks[r_idx]
         r.n_owned_ghosts == 0 && continue
@@ -2410,28 +2887,54 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                 end
                 owned_gidx = _subcu(r.gpu.GhostIndex, r.n_owned_ghosts)
                 cell_ov = use_cell_overflow ? r.cl.cell_overflow : nothing
-                if cloned
+                per = r.local_periodicity
+                pbounds = periodic_bounds(r.sup)
+                if per !== nothing && pbounds !== nothing
+                    GPUKernels.launch_periodic_halo!(pbounds, pos, r.gpu.CellID, kernel_grid(r.cl), SimKernel.H, step_pair[r_idx])
+                end
+                fl_only = Val(r.cl.partitioned && r.open_boundary === nothing)
+                sc_eff = per === nothing ? sph_clip : Val(false)
+                if is_salih
+                    launch_salih_bc!(rho, pos, vel, owned_gidx, r.gpu.Type,
+                        r.cl.CellStart, kernel_grid(r.cl), step_pair[r_idx], SimKernel, SimConstants,
+                        r.sup.boundary_data;
+                        threads = mdbc_threads, motion = r.motion, groups = r.gpu.GroupMarker,
+                        prescribed_motion = r.rotation, prepared = false,
+                        coefficient_slot = coeff_slot, fraction,
+                        inverse_density = inv_d, pressure = p_c,
+                        periodicity = per, periodic_bounds = pbounds,
+                        floating_state = _dual_floating_mdbc_state(r, half; fraction),
+                        fluid_only = fl_only, vel_rho = vr,
+                        cell_overflow = cell_ov, spherical_row_clip = sc_eff)
+                elseif cloned
                     launch_updated_mdbc!(rho, pos, vel, r.gpu.GhostPoints, r.gpu.GhostNormals,
                         owned_gidx, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl), step_pair[r_idx],
                         SimKernel, SimConstants, r.sup.boundary_data;
                         threads = mdbc_threads, lanes = mdbc_lanes, pos_cells = pc,
                         motion = r.motion, groups = r.gpu.GroupMarker,
+                        prescribed_motion = r.rotation, prepared = false,
+                        coefficient_slot = coeff_slot, fraction,
                         compact_ghosts = Val(r.gpu.BoundarySlot !== nothing),
                         inverse_density = inv_d, pressure = p_c,
+                        periodicity = per, periodic_bounds = pbounds,
                         mirror_viscosity = mirror_wall_viscosity(boundary_mode),
                         free_slip = free_slip_wall_viscosity(boundary_mode),
                         normal_impedance = normal_wall_impedance(boundary_mode),
-                        fluid_only = Val(r.cl.partitioned), vel_rho = vr,
-                        cell_overflow = cell_ov, spherical_row_clip = sph_clip)
+                        floating_state = _dual_floating_mdbc_state(r, half; fraction),
+                        fluid_only = fl_only, vel_rho = vr,
+                        cell_overflow = cell_ov, spherical_row_clip = sc_eff)
                 else
                     launch_mdbc!(rho, pos, r.gpu.GhostPoints, owned_gidx, r.gpu.Type,
                         r.cl.CellStart, kernel_grid(r.cl), step_pair[r_idx], SimKernel, SimConstants;
                         threads = mdbc_threads, lanes = mdbc_lanes, pos_cells = pc,
                         ghost_normals = r.gpu.GhostNormals,
+                        floating_pose = _dual_floating_mdbc_pose(r, half),
                         compact_ghosts = Val(r.gpu.BoundarySlot !== nothing),
                         inverse_density = inv_d, pressure = p_c,
-                        fluid_only = Val(r.cl.partitioned), vel_rho = vr, Velocity = vel,
-                        cell_overflow = cell_ov, spherical_row_clip = sph_clip)
+                        periodicity = per, periodic_bounds = pbounds,
+                        reset_dry = Val(r.open_boundary !== nothing && r.open_boundary.configuration isa ImpingingJet),
+                        fluid_only = fl_only, vel_rho = vr, Velocity = vel,
+                        cell_overflow = cell_ov, spherical_row_clip = sc_eff)
                 end
             end
         end
@@ -2536,6 +3039,17 @@ function _launch_rank_interaction_subset!(r::DualRankState,
     end
     cell_ov = opts.use_cell_overflow ? r.cl.cell_overflow : nothing
     ps = (collect_pair_signal && corrector_output === nothing) ? r.pair_signal : nothing
+    per = r.local_periodicity
+    pbounds = periodic_bounds(r.sup)
+    sc_eff = per === nothing ? opts.sph_clip : Val(false)
+    cln = cleaning_fields(r.cleaning, half)
+    flt = r.floating
+    has_flt = flt !== nothing && flt.active
+    nat_rigid = has_flt && hasproperty(flt, :mechanics)
+    imass = (has_flt && flt.interaction_mass !== nothing) ? (; groups = r.gpu.GroupMarker, values = flt.interaction_mass) : nothing
+    fs_masks = r.sup.FreeSurfaceMasks === nothing ? nothing :
+        (half ? (r.sup.FreeSurfaceMasks[2], r.sup.FreeSurfaceMasks[1]) : (r.sup.FreeSurfaceMasks[1], r.sup.FreeSurfaceMasks[2]))
+    frz_val = Val(opts.frozen_particles)
 
     if r.cl.partitioned
         launch_interactions!(r.sup.dρdtI, r.gpu.Acceleration, r.gpu.Kernel, r.gpu.KernelGradient,
@@ -2546,20 +3060,25 @@ function _launch_rank_interaction_subset!(r::DualRankState,
             pos_cells = pc, boundary_data = r.sup.boundary_data,
             radial = opts.radial, scalar_sps = opts.scalar_sps, preload_types = opts.preload_types,
             inverse_density = inv_d, pressure = p_c,
-            frozen_particles = Val(false), include_gravity,
+            frozen_particles = frz_val, include_gravity,
+            periodicity = per, periodic_bounds = pbounds,
             always_inline = opts.always_inline, fastmath = opts.fastmath,
             target_indices = isempty(fluid_targets) ? nothing : fluid_targets,
             target_count = length(fluid_targets),
             wall_target_indices = isempty(wall_targets) ? nothing : wall_targets,
             inplace_targets = Val(true),
+            native_rigid = Val(nat_rigid), interaction_mass = imass,
+            has_floating = Val(has_flt),
             predictor_output, corrector_output,
+            cleaning = cln,
             pair_signal = ps, pair_signal_precleared,
             short_row_bit_walk = opts.short_row_bit_walk,
             boundary_mode, wall_cell_start = wall_cell_start(r.cl),
             wall_row_mask = wall_row_mask(r.cl), n_fluid_dev = r.cl.n_fluid_dev,
             stationary_walls = Val(opts.stationary_walls),
-            vel_rho = vr, cell_overflow = cell_ov, spherical_row_clip = opts.sph_clip,
+            vel_rho = vr, cell_overflow = cell_ov, spherical_row_clip = sc_eff,
             tensile_instability_control = opts.tic, shift_velocity = sv,
+            free_surface_masks = fs_masks,
             density_gradient = r.sup.DensityGradient)
     else
         # Unpartitioned: `fluid_targets` holds ALL targets (fluid + wall).
@@ -2571,16 +3090,21 @@ function _launch_rank_interaction_subset!(r::DualRankState,
             pos_cells = pc, boundary_data = r.sup.boundary_data,
             radial = opts.radial, scalar_sps = opts.scalar_sps, preload_types = opts.preload_types,
             inverse_density = inv_d, pressure = p_c,
-            frozen_particles = Val(false), include_gravity,
+            frozen_particles = frz_val, include_gravity,
+            periodicity = per, periodic_bounds = pbounds,
             always_inline = opts.always_inline, fastmath = opts.fastmath,
             target_indices = fluid_targets, target_count = length(fluid_targets),
             inplace_targets = Val(true),
+            native_rigid = Val(nat_rigid), interaction_mass = imass,
+            has_floating = Val(has_flt),
             predictor_output, corrector_output,
+            cleaning = cln,
             pair_signal = ps, pair_signal_precleared,
             short_row_bit_walk = opts.short_row_bit_walk,
             boundary_mode,
-            vel_rho = vr, cell_overflow = cell_ov, spherical_row_clip = opts.sph_clip,
+            vel_rho = vr, cell_overflow = cell_ov, spherical_row_clip = sc_eff,
             tensile_instability_control = opts.tic, shift_velocity = sv,
+            free_surface_masks = fs_masks,
             density_gradient = r.sup.DensityGradient)
     end
     return nothing
@@ -2602,12 +3126,20 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
                                 fuse_corrector::Bool = false,
                                 SingleNeighbor::Bool = false,
                                 cache_final::Bool = false,
-                                record_telemetry::Bool = true)
+                                record_telemetry::Bool = true,
+                                nu0::Real = 0.0,
+                                time_fraction::Union{Nothing, Float64} = nothing,
+                                coeff_slot::Int = half ? 2 : 1)
     step_pair = steps isa Tuple ? steps : (steps, steps)
     use_antuono = SimDensityDiffusion isa AntuonoDensityDiffusion
     use_consistent = is_consistent_shifting(FlagShift)
+    use_cleaning = ranks[1].cleaning !== nothing
+    use_cp = ranks[1].cp !== nothing
+    has_per = ranks[1].local_periodicity !== nothing || ranks[1].backing.slot_tag2 !== nothing || ranks[1].n_box_imgs > 0
+    has_open = ranks[1].open_boundary !== nothing
     flag_shift = (!half && is_planar_shifting(FlagShift)) ? Val(false) : FlagShift
-    overlap = opts.overlap_communication && !run_mdbc && !use_antuono && !use_consistent
+    overlap = opts.overlap_communication && !run_mdbc && !use_antuono && !use_consistent &&
+              !use_cleaning && !use_cp && !has_per && !has_open && !opts.has_floating
 
     # Reset per-rank atomic pair_signal before launching interior + interface subsets (unfused corrector).
     if collect_pair_signal && !fuse_corrector
@@ -2691,11 +3223,31 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
                 r -> (half && r.sup.ShiftVelocityₙ⁺ !== nothing) ? r.sup.ShiftVelocityₙ⁺ : r.sup.ShiftVelocity,
                 transfer_mode, telemetry; steps = step_pair, record_telemetry)
         end
-        # mDBC / UpdatedMDBC: correct owned wall particles using fresh halo fluid state, then exchange wall corrections.
+        # DivergenceCleaning: exchange halo psi (or half-step psi) alongside halo state!
+        if use_cleaning
+            _dual_exchange_cleaning_psi!(ranks, half, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        end
+        # Prepare rank-local periodic bounds when a non-split periodic axis is present.
+        if ranks[1].local_periodicity !== nothing
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                pbounds = periodic_bounds(r.sup)
+                pbounds === nothing && continue
+                CUDA.device!(r.dev) do
+                    CUDA.stream!(r.compute_stream) do
+                        pos = half ? predictor_arrays(r.sup, r.gpu)[1] : r.gpu.Position
+                        GPUKernels.launch_periodic_halo!(pbounds, pos, r.gpu.CellID, kernel_grid(r.cl), SimKernel.H, step_pair[r_idx])
+                    end
+                end
+            end
+        end
+        # mDBC / UpdatedMDBC / SalihBC: correct owned wall particles using fresh halo fluid state, then exchange wall corrections.
         if run_mdbc
             _run_dual_mdbc!(ranks, step_pair, half, SimKernel, SimConstants, boundary_mode,
                 opts.mdbc_threads, opts.mdbc_lanes, opts.use_cell_overflow, opts.sph_clip,
-                transfer_mode, telemetry; record_telemetry)
+                transfer_mode, telemetry; record_telemetry,
+                fraction = time_fraction === nothing ? (half ? 0.5 : 0.0) : time_fraction,
+                coeff_slot)
         end
         # AntuonoDensityDiffusion: compute renormalized DensityGradient on owned fluids, then exchange for halo fluids.
         if use_antuono
@@ -2712,15 +3264,19 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
                              r.sup.PosCells, r.sup.InvDensity)
                         end
                         cell_ov = opts.use_cell_overflow ? r.cl.cell_overflow : nothing
+                        per = r.local_periodicity
+                        pbounds = periodic_bounds(r.sup)
+                        sc_eff = per === nothing ? opts.sph_clip : Val(false)
                         for targets in (r.interior_fluid_indices, r.interface_fluid_indices)
                             isempty(targets) && continue
                             launch_renormalized_density_gradient!(r.sup.DensityGradient, pos, rho, r.gpu.Type,
                                 r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl), step_pair[r_idx], SimKernel, SimConstants;
                                 threads = opts.threads, lanes = opts.lanes, pos_cells = pc,
-                                inverse_density = inv_d, frozen_particles = Val(false),
+                                inverse_density = inv_d, frozen_particles = Val(opts.frozen_particles),
+                                periodicity = per, periodic_bounds = pbounds,
                                 target_indices = targets, target_count = length(targets),
-                                vel_rho = vr, fluid_only = Val(r.cl.partitioned),
-                                cell_overflow = cell_ov, spherical_row_clip = opts.sph_clip,
+                                vel_rho = vr, fluid_only = Val(r.cl.partitioned && r.open_boundary === nothing),
+                                cell_overflow = cell_ov, spherical_row_clip = sc_eff,
                                 short_row_bit_walk = opts.short_row_bit_walk,
                                 accepted_overflow = Val(!half),
                                 inplace_targets = Val(true),
@@ -2753,6 +3309,12 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
         end
     end
 
+    # Distributed ConservativePressure delta (Block-PCG force/continuity + viscosity + TVF/ALE + floating reaction)
+    if use_cp
+        _dual_cp_delta!(ranks, half, step_pair, SimKernel, SimConstants, nu0, transfer_mode, telemetry;
+            SingleNeighbor, sph_clip = opts.sph_clip, record_telemetry)
+    end
+
     # External forces (applied directly on each rank's GPU; absent whenever fusion is active).
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -2760,9 +3322,15 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 pos, vel = half ? predictor_arrays(r.sup, r.gpu) : (r.gpu.Position, r.gpu.Velocity)
-                launch_external_forces!(r.external_forces, r.gpu.Acceleration, pos, vel,
-                    r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], SimConstants.g;
-                    half_time = half, prepared = false)
+                if time_fraction === nothing
+                    launch_external_forces!(r.external_forces, r.gpu.Acceleration, pos, vel,
+                        r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], SimConstants.g;
+                        half_time = half, prepared = false)
+                else
+                    launch_external_forces!(r.external_forces, r.gpu.Acceleration, pos, vel,
+                        r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], SimConstants.g;
+                        time_fraction, prepared = false)
+                end
             end
         end
     end
@@ -2778,7 +3346,17 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                                          fuse_corrector::Bool, legacy_timestep::Bool,
                                          use_net_disp_rebuild::Bool, use_cell_overflow::Bool,
                                          rebuild_limit::T, rebuild_skin::T,
-                                         halo_skin_trigger::Float64) where {D, T}
+                                         halo_skin_trigger::Float64;
+                                         force_rebuild::Bool = false) where {D, T}
+    # Optional global timestep bounds from springs, rigid body controller, and divergence cleaning.
+    has_flt = ranks[1].floating !== nothing && ranks[1].floating.active
+    dt_lim = has_flt ? Float64(ranks[1].floating.spring_dt) : Inf
+    if ranks[1].cleaning !== nothing
+        clean_spd = _dual_cleaning_max_speed(ranks)
+        cm = ranks[1].cleaning.model
+        clean_dt = Float64(cm.courant) * Float64(SimKernel.h) / max(Float64(SimConstants.c₀), clean_spd)
+        dt_lim = min(dt_lim, clean_dt)
+    end
     # 1. Local 1-block stats reduction + 20-byte send on each rank's compute_stream.
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -2824,11 +3402,13 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                 end
                 s1 = r_idx == 1 ? r.local_stats_dev : r.peer_stats_dev
                 s2 = r_idx == 1 ? r.peer_stats_dev : r.local_stats_dev
+                rctrl = has_flt ? rigid_timestep_controller(r.floating, SimConstants) : nothing
                 @cuda threads=1 blocks=1 dual_global_finish_kernel!(
                     r.step_state, r.cum_d4_dev, r.next_dt_dev, s1, s2,
                     SimConstants.CFL, SimConstants.c₀, SimKernel.h,
                     rebuild_limit, rebuild_skin, halo_skin_trigger,
-                    Val(legacy_timestep), Val(use_net_disp_rebuild), Val(use_cell_overflow))
+                    Val(legacy_timestep), Val(use_net_disp_rebuild), Val(use_cell_overflow),
+                    dt_lim, rctrl, force_rebuild)
                 CUDA.record(p.stats_free_ev, s)
             end
         end
@@ -2836,7 +3416,7 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
     return nothing
 end
 
-# Enqueue ONE complete step directly on `r.step_state` (DeviceStep) with full fusion & overlap!
+# Enqueue ONE complete step directly on `r.step_state` (DeviceStep) with full fusion, overlap & physics!
 function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                                         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                         FlagKernel::Val, FlagShift::Val, boundary_mode,
@@ -2853,11 +3433,27 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                                         use_net_disp_rebuild::Bool,
                                         rebuild_limit::T,
                                         rebuild_skin::T,
-                                        halo_skin_trigger::Float64) where {D, T}
+                                        halo_skin_trigger::Float64,
+                                        nu0::Real = 0.0,
+                                        per_plan = nothing,
+                                        density_observer = nothing,
+                                        SimParticles = nothing,
+                                        origin = zero(SVector{D, Float64})) where {D, T}
     steps = (ranks[1].step_state, ranks[2].step_state)
     motion_active = ranks[1].motion.active || ranks[2].motion.active
+    has_rot = ranks[1].rotation !== nothing
+    has_floats = ranks[1].floating !== nothing && ranks[1].floating.active
+    has_open = ranks[1].open_boundary !== nothing
+    has_open_values = has_open && !(ranks[1].open_boundary.configuration isa SpinningInlet)
+    has_cp = ranks[1].cp !== nothing
+    is_salih = boundary_mode isa SalihBC
 
-    # 1. Optional prescribed motion (first half increment) on owned particles.
+    # 1. Optional prescribed rotation / linear motion on owned particles.
+    if has_rot
+        _dual_launch_rotation!(ranks, false, steps, SimKernel;
+            fraction = 0.0, coeff_slot = 1, use_cell_overflow = opts.use_cell_overflow)
+        exchange_accepted = true
+    end
     if motion_active
         for r_idx in 1:2
             r = ranks[r_idx]
@@ -2875,6 +3471,11 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
         end
         exchange_accepted = true
     end
+    if has_open_values
+        _dual_open_boundary_values!(ranks, false, steps, SimKernel, SimConstants, boundary_mode,
+            transfer_mode, telemetry; use_cell_overflow = opts.use_cell_overflow)
+        exchange_accepted = false
+    end
 
     # 2. Stage 1: accepted forces (+ fused predictor!) or pre-predictor mDBC (SingleNeighbor).
     if SingleNeighbor
@@ -2891,7 +3492,8 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
             end
             _run_dual_mdbc!(ranks, steps, false, SimKernel, SimConstants, boundary_mode,
                 opts.mdbc_threads, opts.mdbc_lanes, opts.use_cell_overflow,
-                opts.sph_clip, transfer_mode, telemetry; record_telemetry = false)
+                opts.sph_clip, transfer_mode, telemetry; record_telemetry = false,
+                fraction = 0.0, coeff_slot = 1)
         end
     else
         _dual_evaluate_forces!(ranks, false, steps, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
@@ -2899,7 +3501,15 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
             exchange_state = exchange_accepted, run_mdbc = UseMDBC,
             include_gravity = Val(false), collect_pair_signal = false,
             fuse_predictor, fuse_corrector = false, SingleNeighbor, cache_final,
-            record_telemetry = false)
+            record_telemetry = false, nu0, time_fraction = 0.0, coeff_slot = 1)
+        density_observer !== nothing && _dual_observe_density!(density_observer, :predictor_rate, ranks, SimParticles, origin, ranks[1].step_state)
+    end
+
+    # 2b. Floating body predictor update (before particle half-step / placement).
+    if has_floats
+        _dual_floating_update_and_place!(ranks, SimKernel, SimConstants, steps, false, transfer_mode;
+            SingleNeighbor, cloned_boundary, use_mdbc = UseMDBC, is_salih,
+            use_cell_overflow = opts.use_cell_overflow, place_particles = false, do_forces = !SingleNeighbor)
     end
 
     # 3. Predictor (`half_step`) when not fused into Stage 1!
@@ -2918,6 +3528,7 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                         SimKernel, boundary_mode, reuse_predictors = false,
                         inverse_density = r.sup.InvDensityₙ⁺, pressure = r.sup.Pressureₙ⁺,
                         carried = SingleNeighbor, first_motion = false,
+                        cleaning = cleaning_fields(r.cleaning, false),
                         vel_rho_half = vr_h,
                         cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing,
                         shift_velocity = r.sup.ShiftVelocity, ∇Cᵢ = r.sup.∇Cᵢ,
@@ -2927,14 +3538,56 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
             end
         end
     end
+    if has_cp
+        _dual_cp_advect_shift!(ranks, true, steps, SimKernel, SimConstants, 0.5;
+            update_mass = false, use_cell_overflow = opts.use_cell_overflow)
+    end
+    density_observer !== nothing && _dual_observe_density!(density_observer, :predictor_stored, ranks, SimParticles, origin, ranks[1].step_state)
+    if has_floats
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    pos_h, vel_h = predictor_arrays(r.sup, r.gpu)
+                    rho_h = predictor_density(r.sup, r.gpu)
+                    vr_h = predictor_vel_rho(r.sup, r.gpu)
+                    launch_floating_particles!(r.floating, pos_h, vel_h, r.gpu.Position,
+                        r.gpu.Type, r.gpu.GroupMarker, r.step_state, false;
+                        pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                        H = SimKernel.H, particle_ids = r.gpu.ID,
+                        vel_rho = vr_h, Density = rho_h,
+                        cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing)
+                end
+            end
+        end
+    end
+    if has_rot
+        _dual_launch_rotation!(ranks, true, steps, SimKernel;
+            fraction = 0.5, coeff_slot = 2, use_cell_overflow = opts.use_cell_overflow)
+    end
+    if has_open_values
+        _dual_open_boundary_values!(ranks, true, steps, SimKernel, SimConstants, boundary_mode,
+            transfer_mode, telemetry; use_cell_overflow = opts.use_cell_overflow)
+    end
 
     # 4. Stage 2 (Corrector): exchange predictor halo + evaluate corrector (+ fused final step!).
     _dual_evaluate_forces!(ranks, true, steps, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         FlagKernel, FlagShift, boundary_mode, opts, transfer_mode, telemetry;
-        exchange_state = true, run_mdbc = cloned_boundary,
+        exchange_state = !has_open_values, run_mdbc = cloned_boundary,
         include_gravity = Val(false), collect_pair_signal = !legacy_timestep,
         fuse_predictor = false, fuse_corrector, SingleNeighbor, cache_final,
-        record_telemetry = false)
+        record_telemetry = false, nu0, time_fraction = 0.5, coeff_slot = 2)
+    density_observer !== nothing && _dual_observe_density!(density_observer, :corrector_rate, ranks, SimParticles, origin, ranks[1].step_state)
+
+    if has_floats
+        _dual_floating_update_and_place!(ranks, SimKernel, SimConstants, steps, true, transfer_mode;
+            SingleNeighbor, cloned_boundary, use_mdbc = UseMDBC, is_salih,
+            use_cell_overflow = opts.use_cell_overflow, place_particles = false, do_forces = true)
+    end
+    if has_rot
+        _dual_launch_rotation!(ranks, false, steps, SimKernel;
+            fraction = 1.0, coeff_slot = 3, use_cell_overflow = opts.use_cell_overflow)
+    end
 
     # 5. Final integration when not fused into Stage 2!
     if !fuse_corrector
@@ -2949,14 +3602,16 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                         r.gpu.Density, r.sup.dρdtI, rho_h, pos_h, vel_h,
                         r.gpu.Type, r.sup.∇Cᵢ, r.sup.∇◌rᵢ, r.step_state, SimKernel, SimConstants,
                         r.red, FlagShift;
-                        boundary_mode, ghost_points = r.gpu.GhostPoints,
-                        ghost_normals = r.gpu.GhostNormals, boundary_slots = r.gpu.BoundarySlot,
+                        boundary_mode, ghost_points = isempty(r.gpu.GhostPoints) ? nothing : r.gpu.GhostPoints,
+                        ghost_normals = isempty(r.gpu.GhostNormals) ? nothing : r.gpu.GhostNormals,
+                        boundary_slots = r.gpu.BoundarySlot,
                         pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
                         commit_step = false,
                         inverse_density = r.sup.InvDensityₙ⁺,
                         next_inverse_density = cache_final ? r.sup.InvDensity : nothing,
                         next_pressure = cache_final ? r.sup.Pressure : nothing,
-                        damping = r.damping, pair_signal = r.pair_signal,
+                        damping = r.damping, cleaning = cleaning_fields(r.cleaning, false),
+                        pair_signal = r.pair_signal,
                         vel_rho = accepted_vel_rho(r.gpu),
                         cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing,
                         vel_rho_half = vr_h,
@@ -2967,11 +3622,46 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
             end
         end
     end
+    if has_cp
+        _dual_cp_advect_shift!(ranks, false, steps, SimKernel, SimConstants, 1.0;
+            update_mass = true, use_cell_overflow = opts.use_cell_overflow)
+        _dual_cp_projection!(ranks, steps, SimKernel, SimConstants, boundary_mode,
+            transfer_mode, telemetry; cache_final, sph_clip = opts.sph_clip,
+            use_cell_overflow = opts.use_cell_overflow, record_telemetry = false)
+    end
+    density_observer !== nothing && _dual_observe_density!(density_observer, :corrector_stored, ranks, SimParticles, origin, ranks[1].step_state)
+    if has_floats
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    launch_floating_particles!(r.floating, r.gpu.Position, r.gpu.Velocity, r.gpu.Position,
+                        r.gpu.Type, r.gpu.GroupMarker, r.step_state, true;
+                        pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                        H = SimKernel.H, particle_ids = r.gpu.ID,
+                        vel_rho = accepted_vel_rho(r.gpu), Density = r.gpu.Density,
+                        cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing)
+                    if UseMDBC && !is_salih
+                        launch_refresh_floating_ghosts!(r.gpu, _dual_floating_mdbc_pose(r, false), r.step_state)
+                    end
+                end
+            end
+        end
+    end
+
+    # Periodic wrap & open-boundary emission/retirement events
+    force_rebuild = false
+    if per_plan !== nothing && per_plan.active
+        force_rebuild |= _dual_wrap_periodic_owned!(ranks, per_plan)
+    end
+    if has_open
+        force_rebuild |= _dual_open_boundary_events!(ranks, SimKernel, SimConstants, steps)
+    end
 
     # 6. On-device 20-byte stats exchange + canonical global finish kernel on BOTH GPUs!
     _dual_enqueue_stats_and_finish!(ranks, SimKernel, SimConstants, transfer_mode,
         fuse_corrector, legacy_timestep, use_net_disp_rebuild, opts.use_cell_overflow,
-        rebuild_limit, rebuild_skin, halo_skin_trigger)
+        rebuild_limit, rebuild_skin, halo_skin_trigger; force_rebuild)
     return nothing
 end
 
@@ -3099,7 +3789,15 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                     owned_gidx = _subcu(r.gpu.GhostIndex, r.n_owned_ghosts)
                     return _capture_single_stream(s_comp, () -> begin
                         if r.n_owned_ghosts > 0
-                            if cloned_boundary
+                            if boundary_mode isa SalihBC
+                                launch_salih_bc!(rho, pos, vel, owned_gidx, r.gpu.Type,
+                                    r.cl.CellStart, kernel_grid(r.cl), r.step_state, SimKernel, SimConstants,
+                                    r.sup.boundary_data;
+                                    threads = opts.mdbc_threads, motion = r.motion, groups = r.gpu.GroupMarker,
+                                    inverse_density = inv_d, pressure = p_c,
+                                    fluid_only = Val(r.cl.partitioned), vel_rho = vr,
+                                    cell_overflow = cell_ov, spherical_row_clip = opts.sph_clip)
+                            elseif cloned_boundary
                                 launch_updated_mdbc!(rho, pos, vel, r.gpu.GhostPoints, r.gpu.GhostNormals,
                                     owned_gidx, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl), r.step_state,
                                     SimKernel, SimConstants, r.sup.boundary_data;
@@ -3851,37 +4549,79 @@ end
 
 function _validate_dual_gpu_run(SimDualGPU::DualGPUConfig, SimGeometry,
                                 SimMetaData::SimulationMetaData{D, T, SMode, KMode, BMode, LMode},
+                                SimKernel, SimViscosity, SimDensityDiffusion,
                                 SimParticles, SimTimeStepping, SimRigidBodyDynamics,
-                                SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
-                                SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion) where {D, T, SMode, KMode, BMode, LMode}
+                                SimOpenBoundaries, SimDivergenceCleaning, SimConservativePressure,
+                                SimDensityObserver, SimStateSampling, SimOutputClipTimes,
+                                SimRotation, SimMotion, SimExternalForces, SimDamping) where {D, T, SMode, KMode, BMode, LMode}
     D in (2, 3) || throw(ArgumentError("DualGPU requires 2D or 3D simulation, got D=$D"))
-    SimTimeStepping isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping, ISPHTimeStepping} ||
-        throw(ArgumentError("DualGPU currently supports SymplecticTimeStepping, SingleNeighborTimeStepping, and ISPHTimeStepping; got $(typeof(SimTimeStepping))"))
-    SimMetaData.VariableResolution === nothing ||
-        throw(ArgumentError("DualGPU cannot be combined with VariableResolution"))
-    SimMetaData.Periodicity === nothing ||
-        throw(ArgumentError("DualGPU does not yet support periodic boundaries"))
-    !SimMetaData.GPUFixedGrid ||
-        throw(ArgumentError("DualGPU does not yet support GPUFixedGrid"))
-    !SimMetaData.GPUSparseGrid ||
-        throw(ArgumentError("DualGPU currently requires the dense uniform cell grid (GPUSparseGrid = false)"))
-    SimOpenBoundaries === nothing ||
-        throw(ArgumentError("DualGPU does not yet support SimOpenBoundaries"))
-    SimDivergenceCleaning === nothing ||
-        throw(ArgumentError("DualGPU does not yet support SimDivergenceCleaning"))
-    SimRigidBodyDynamics === nothing && !any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry) ||
-        throw(ArgumentError("DualGPU does not yet support floating or native rigid bodies"))
-    SimRotation === nothing && SimMotion === nothing ||
-        throw(ArgumentError("DualGPU currently supports MotionDetails on SPHGeometry, not SimRotation/SimMotion"))
-    SimDensityObserver === nothing ||
-        throw(ArgumentError("DualGPU does not support SimDensityObserver"))
-    SimStateSampling === nothing ||
-        throw(ArgumentError("DualGPU does not yet support SimStateSampling"))
-    SimOutputClipTimes === nothing ||
-        throw(ArgumentError("DualGPU does not yet support SimOutputClipTimes"))
-    SimMetaData.GPUTimestepDiagnosticsEvery == 0 ||
-        throw(ArgumentError("DualGPU does not yet support GPUTimestepDiagnosticsEvery"))
-    validate_shifting(SMode, SimTimeStepping, nothing)
+    validate_shifting(SMode, SimTimeStepping, SimMetaData.VariableResolution)
+    sample_floating = SimStateSampling !== nothing && get(SimStateSampling, :floating_history, false)
+    if SimStateSampling !== nothing
+        times = SimStateSampling.times
+        !isempty(times) && all(isfinite, times) && all(>(0), diff(times)) &&
+            SimMetaData.TotalTime < first(times) && last(times) <= SimMetaData.SimulationTime ||
+            throw(ArgumentError("State sampling requires strictly increasing deadlines within the run"))
+    end
+    if SimOutputClipTimes !== nothing
+        outputs = SimMetaData.OutputTimes
+        SimMetaData.GPUClipTimeStepToOutput && SimTimeStepping isa SymplecticTimeStepping &&
+            SimOpenBoundaries === nothing && outputs isa Vector{Float64} && !isempty(SimOutputClipTimes) &&
+            all(>(0), diff(SimOutputClipTimes)) && first(SimOutputClipTimes) > 0 &&
+            last(SimOutputClipTimes) == SimMetaData.SimulationTime && all(in(outputs), SimOutputClipTimes) ||
+            throw(ArgumentError("SimOutputClipTimes requires standard clipped symplectic output and an increasing subset of OutputTimes ending at SimulationTime"))
+    end
+    !(SimTimeStepping isa ISPHTimeStepping) && !SimMetaData.GPULegacyTimestep && SimMetaData.GPUTimestepDiagnosticsEvery > 0 &&
+        throw(ArgumentError("Pairwise timestep limiter provenance is not implemented; set GPULegacyTimestep=true for the legacy diagnostic"))
+    validate_cleaning(SimDivergenceCleaning, SimMetaData, SimKernel, SimTimeStepping;
+        open_boundary = SimOpenBoundaries, floating = any(g -> g.Type == Floating, SimGeometry))
+    if BMode <: WallContactMDBC
+        SimMetaData.Periodicity === nothing &&
+            (SimTimeStepping isa SymplecticTimeStepping || SimTimeStepping isa ISPHTimeStepping) &&
+            (SMode === NoShifting || SMode <: ConsistentShifting) ||
+            throw(ArgumentError("$BMode requires uniform, nonperiodic symplectic or ISPH stepping with NoShifting or ConsistentShifting"))
+    end
+    if SimOpenBoundaries !== nothing
+        is_isph_open = SimTimeStepping isa ISPHTimeStepping
+        supported_open_mode = (SimOpenBoundaries isa OpenChannel{T} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
+            (SimOpenBoundaries isa ImpingingJet{T} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
+        supported_open_mode |= SimOpenBoundaries isa SpinningInlet{T} && !is_isph_open && BMode === NoMDBC
+        valid_dims = SimOpenBoundaries isa SpinningInlet ? D == 3 : SimOpenBoundaries isa OpenChannel ? D in (2, 3) : D == 2
+        supported_open_mode && valid_dims && SMode === NoShifting &&
+            SimMetaData.Periodicity === nothing && !SimMetaData.GPUFixedGrid &&
+            !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.TotalTime == 0 && SimMetaData.Iteration == 0 &&
+            SimMotion === nothing && SimRotation === nothing &&
+            SimExternalForces === nothing && SimDamping === nothing ||
+            throw(ArgumentError("Open boundaries require matching precision, a nonperiodic expanding grid, no shifting and no prescribed/external particle motion."))
+    end
+    if SimRigidBodyDynamics !== nothing
+        SimRigidBodyDynamics isa RigidBodyDynamics || throw(ArgumentError("SimRigidBodyDynamics must be RigidBodyDynamics or nothing"))
+        D in (2, 3) && SimMetaData.Periodicity === nothing ||
+            throw(ArgumentError("native multibody dynamics requires nonperiodic, single-resolution 2D or 3D"))
+        SimTimeStepping isa DualSPHysicsSymplectic && throw(ArgumentError("native multibody dynamics requires the standard symplectic or single-neighbor integrator"))
+        SimRigidBodyDynamics.max_timestep === nothing || SimMetaData.GPUTimestepDiagnosticsEvery == 0 ||
+            throw(ArgumentError("SPH acoustic/force timestep diagnostics do not support the native rigid timestep controller"))
+    end
+    if SimMetaData.GPUTensileInstabilityControl && (SimTimeStepping isa DualSPHysicsSymplectic)
+        throw(ArgumentError("GPUTensileInstabilityControl requires uniform-resolution SymplecticTimeStepping, SingleNeighborTimeStepping, or RK4TimeStepping"))
+    end
+    SimRotation === nothing || (D == 2 && BMode === NoMDBC && SimMetaData.Periodicity === nothing) ||
+        throw(ArgumentError("SimRotation currently requires a nonperiodic 2D DBC case (NoMDBC)"))
+    SimMotion === nothing || (D in (2, 3) &&
+        (BMode === NoMDBC || BMode === SimpleMDBC || BMode <: ClonedPressureBoundary)) ||
+        throw(ArgumentError("SimMotion requires 2D/3D DBC, SimpleMDBC or a cloned-pressure boundary"))
+    SimMotion === nothing || !(BMode === SimpleMDBC) || validate_simple_mdbc_motion(SimMotion, BMode)
+    validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
+    if SimTimeStepping isa DualSPHysicsSymplectic
+        (BMode === NoMDBC && KMode === NoKernelOutput &&
+            SimKernel.kernel isa WendlandC2 && SimViscosity isa Union{ArtificialViscosity, Laminar} &&
+            SimDensityDiffusion isa AbstractFourtakasDiffusion && SimExternalForces === nothing &&
+            !SimMetaData.GPUFixedGrid && !SimMetaData.GPUCacheInteractionFields &&
+            !SimMetaData.GPUBoundaryForces && SimMetaData.GPULanesPerParticle == 1 &&
+            SimMetaData.GPUTimestepDiagnosticsEvery == 0 &&
+            SimMetaData.GPUDoublePosition && all(g -> g.Type != Floating && g.Motion === nothing, SimGeometry)) ||
+            throw(ArgumentError("DualSPHysicsSymplectic requires double-position DBC, Wendland C2, artificial or laminar viscosity, Fourtakas inner diffusion, a dynamic grid, direct steps and no external forces/floating bodies"))
+    end
     return nothing
 end
 
@@ -3891,13 +4631,24 @@ function SPHCellList.run_dual_gpu(;
         SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath = nothing,
         SimMeasurements = nothing, SimExternalForces = nothing, SimRigidBodyDynamics = nothing,
         SimOpenBoundaries = nothing, SimDamping = nothing, SimDivergenceCleaning = nothing,
+        SimConservativePressure = nothing,
         SimDensityObserver = nothing, SimStateSampling = nothing, SimOutputClipTimes = nothing,
         SimRotation = nothing, SimMotion = nothing,
         ParaviewPressureRange = nothing, SimL2Policy = nothing,
         SimLiveViewer = nothing, SimRestart = nothing)
 
+    # Delegate VariableResolution runs to the dedicated two-GPU coarse/fine VariableResolution backend!
+    if SimMetaData.VariableResolution !== nothing
+        return run_dual_variable_resolution(; SimDualGPU, SimGeometry, SimMetaData, SimConstants,
+            SimKernel, SimLogger, SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping,
+            ParticleNormalsPath, SimMeasurements, SimExternalForces, SimDamping, SimRotation,
+            SimMotion, ParaviewPressureRange, SimStateSampling, SimLiveViewer)
+    end
+
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     is_isph = SimTimeStepping isa ISPHTimeStepping
+    is_rk4 = SimTimeStepping isa RK4TimeStepping
+    is_dual_symp = SimTimeStepping isa DualSPHysicsSymplectic
     if is_isph && !hasproperty(SimParticles, :Pressure)
         SimParticles = StructArray(merge(components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
     end
@@ -3906,10 +4657,15 @@ function SPHCellList.run_dual_gpu(;
         prepare_restart!(SimParticles, SimMetaData, checkpoint;
             SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
     end
-    SimLiveViewer = resolve_live_viewer(SimLiveViewer)
-    _validate_dual_gpu_run(SimDualGPU, SimGeometry, SimMetaData, SimParticles, SimTimeStepping,
-        SimRigidBodyDynamics, SimOpenBoundaries, SimDivergenceCleaning, SimDensityObserver,
-        SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion)
+    builder_cancel = get(task_local_storage(), :sph_builder_cancel, nothing)
+    if builder_cancel === nothing || SimLiveViewer !== nothing
+        SimLiveViewer = resolve_live_viewer(SimLiveViewer)
+    end
+    _validate_dual_gpu_run(SimDualGPU, SimGeometry, SimMetaData, SimKernel, SimViscosity,
+        SimDensityDiffusion, SimParticles, SimTimeStepping, SimRigidBodyDynamics,
+        SimOpenBoundaries, SimDivergenceCleaning, SimConservativePressure,
+        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
+        SimExternalForces, SimDamping)
 
     dev_info = _resolve_dual_devices(SimDualGPU)
     dev0, dev1 = dev_info.devs
@@ -3926,6 +4682,8 @@ function SPHCellList.run_dual_gpu(;
     HostPositionType = host_position_float_type(SimMetaData)
     NumberOfPoints = length(SimParticles)::Int
     UseMDBC = BMode !== NoMDBC
+    is_salih = BMode === SalihBC
+    need_ghost_geom = UseMDBC && !is_salih
     boundary_mode = BMode()
     cloned_boundary = BMode <: ClonedPressureBoundary
     no_penetration = BMode === UpdatedMDBCNoPenetration
@@ -3934,12 +4692,23 @@ function SPHCellList.run_dual_gpu(;
     FlagKernel = Val(KMode === StoreKernelOutput)
     FlagShift = Val((SMode <: PlanarShifting || SMode <: ConsistentShifting) ? SMode : false)
     need_grad_c = (SMode !== NoShifting) || SimMetaData.GPUTensileInstabilityControl
-    need_div_r = SMode === ShiftingMode && false # kept false; true only for old Bool shifting
+    need_div_r = false
     consistent_shift = SMode <: ConsistentShifting
     antuono = SimDensityDiffusion isa AntuonoDensityDiffusion
+    has_rotation = SimRotation !== nothing || SimMotion !== nothing
+    has_floating_geom = any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry)
+    has_floating = has_floating_geom || SimRigidBodyDynamics !== nothing
+    has_cleaning = SimDivergenceCleaning !== nothing
+    has_cp = SimConservativePressure !== nothing
+    has_open = SimOpenBoundaries !== nothing
+    has_fixed_grid = SimMetaData.GPUFixedGrid
+    has_frozen_support = has_fixed_grid || has_open || is_dual_symp || any(==(Frozen), SimParticles.Type)
+    has_diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery > 0
+    sample_floating = SimStateSampling !== nothing && get(SimStateSampling, :floating_history, false)
+    nu0_val = hasproperty(SimViscosity, :ν₀) ? SimViscosity.ν₀ : 0.0
 
-    # Load mDBC boundary normals onto host particles (identical to single-GPU RunSimulation).
-    if UseMDBC
+    # Load mDBC boundary normals onto host particles (identical to single-GPU RunSimulation; skipped for SalihBC).
+    if need_ghost_geom
         if ParticleNormalsPath === nothing
             all(geom -> !is_pressure_boundary(geom.Type) ||
                 (hasproperty(geom.Particles, :GhostPoints) &&
@@ -3976,6 +4745,35 @@ function SPHCellList.run_dual_gpu(;
         end
     end
 
+    # Validate & wrap initial periodic positions on host (identical to single-GPU RunSimulation).
+    if SimMetaData.Periodicity !== nothing
+        p = SimMetaData.Periodicity
+        periodic_min_span(p) > 2 * SimKernel.H ||
+            throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
+        for i in eachindex(SimParticles.Position)
+            x = SimParticles.Position[i]
+            if SimParticles.Type[i] == Fixed
+                periodic_inside(x, p) || throw(ArgumentError("Fixed boundary particles must lie inside the periodic interval"))
+                continue
+            end
+            SimParticles.Type[i] in (Floating, Frozen) && continue
+            wrapped = wrap_periodic_position(x, p)
+            SimParticles.Position[i] = wrapped
+            if hasproperty(SimParticles, :GhostPoints) && !iszero(SimParticles.GhostPoints[i])
+                SimParticles.GhostPoints[i] += wrapped - x
+            end
+        end
+        for geom in SimGeometry
+            geom.Type == Floating || continue
+            positions = SimParticles.Position[(SimParticles.Type .== Floating) .& (SimParticles.GroupMarker .== geom.GroupMarker)]
+            center = sum(positions) / length(positions)
+            periodic_inside(center, p) || throw(ArgumentError("Initial floating body centers must lie inside the periodic interval"))
+            radius = maximum(x -> norm(x - center), positions)
+            2 * (radius + SimKernel.H) < periodic_min_span(p) ||
+                throw(ArgumentError("Floating body diameter plus twice the support radius must be smaller than the periodic interval"))
+        end
+    end
+
     output_vars = resolve_output_variables!(SimMetaData)
     function _device_fields_for(vars)
         fs = Symbol[]
@@ -4004,18 +4802,59 @@ function SPHCellList.run_dual_gpu(;
         [:Velocity, :Density, :ID, :Type, :GroupMarker, :Acceleration],
         is_isph ? [:Pressure] : Symbol[],
         KMode === StoreKernelOutput ? [:Kernel, :KernelGradient] : Symbol[],
-        UseMDBC ? [:GhostPoints, :GhostNormals] : Symbol[],
+        need_ghost_geom ? [:GhostPoints, :GhostNormals] : Symbol[],
     )))
 
     # Shared coordinate origin across BOTH GPUs.
-    use_origin_shift = origin_shift_enabled(SimMetaData)
+    use_origin_shift = origin_shift_enabled(SimMetaData) && !is_dual_symp && (SimStateSampling === nothing || sample_floating)
     origin = use_origin_shift ? compute_position_origin(SimParticles.Position) : zero(SVector{Dimensions, Float64})
     damping = prepare_damping(SimDamping, Val(Dimensions))
     device_damping = shift_damping(damping, origin)
+    device_periodicity = if SimMetaData.Periodicity === nothing || iszero(origin)
+        SimMetaData.Periodicity
+    else
+        shift_periodic_origin(SimMetaData.Periodicity, origin)
+    end
+
+    # Prescribed motion reference coordinates & initial placement (matching single-GPU t=TotalTime).
+    motion_refs_host = has_rotation ? _dual_build_rotation_refs(SimRotation, SimMotion, SimGeometry, SimParticles, origin) : nothing
+    if has_rotation && !is_dual_symp
+        rot_init = CUDA.device!(dev0) do
+            combine_motions(SimRotation, SimMotion, SimGeometry, SimParticles; origin)
+        end
+        if rot_init !== nothing
+            CUDA.device!(dev0) do
+                pos_tmp = CuArray([SVector{Dimensions, HostPositionType}(SVector{Dimensions, Float64}(x) - origin) for x in SimParticles.Position])
+                vel_tmp = CuArray(SVector{Dimensions, FloatType}.(SimParticles.Velocity))
+                typ_tmp = CuArray(SimParticles.Type)
+                grp_tmp = CuArray(SimParticles.GroupMarker)
+                id_tmp = CuArray(SimParticles.ID)
+                launch_rotation!(rot_init, pos_tmp, vel_tmp, typ_tmp, grp_tmp, id_tmp, HostStep(zero(FloatType), initial_time))
+                p_h = Array(pos_tmp); v_h = Array(vel_tmp)
+                for i in 1:NumberOfPoints
+                    SimParticles.Position[i] = iszero(origin) ? p_h[i] : SVector{Dimensions, HostPositionType}(SVector{Dimensions, Float64}(p_h[i]) + origin)
+                    SimParticles.Velocity[i] = v_h[i]
+                end
+            end
+        end
+    end
 
     # Resolve split axis & initial cut (in shifted device coordinates).
     split_axis, cut_dev = _choose_initial_split(SimParticles, SimKernel, origin, SimDualGPU)
+    per_plan = _dual_periodic_plan(device_periodicity, split_axis, Val(Dimensions))
+    if per_plan.split_wraps
+        cut_dev = clamp(cut_dev, per_plan.split_lo + Float64(SimKernel.H), per_plan.split_hi - Float64(SimKernel.H))
+    end
     initial_cut_world = cut_dev + origin[split_axis]
+
+    # Global fixed grid bounds when GPUFixedGrid = true
+    fixed_grid_cfg = if has_fixed_grid
+        exp_flags = periodic_expansion_flags(device_periodicity, SimMetaData.GPUGridExpansion)
+        _build_global_fixed_grid(SimParticles, origin, PositionType, PositionType(SimKernel.H⁻¹),
+            SimMetaData.GPUCellSubdivision, SimMetaData.GPUXCellSubdivision, exp_flags)
+    else
+        nothing
+    end
 
     # Resolve GPU execution options cleanly (matching single-GPU configuration semantics).
     base_cfg = effective_configuration(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
@@ -4024,58 +4863,80 @@ function SPHCellList.run_dual_gpu(;
     has_motion_details = any(g -> g.Motion !== nothing, SimGeometry) && any(==(Moving), SimParticles.Type)
     motion_stub = (; active = has_motion_details)
     ext_stub = SimExternalForces === nothing ? () : (SimExternalForces,)
-    fuse_predictor = !is_isph && predictor_fusion_enabled(SimMetaData;
-        motion = motion_stub, floating = nothing, external_forces = ext_stub,
-        rotation = nothing, open_boundary = nothing, divergence_cleaning = nothing,
+    flt_stub = has_floating ? (; active = true) : nothing
+    rot_stub = has_rotation ? true : nothing
+    open_stub = has_open ? true : nothing
+    cln_stub = has_cleaning ? true : nothing
+    cp_stub = has_cp ? true : nothing
+    diag_stub = has_diagnostics ? true : nothing
+    no_simple_extra = !is_isph && !is_rk4 && !is_dual_symp && !has_rotation && !has_floating &&
+                      !has_cleaning && !has_cp && !has_open && !per_plan.active && !has_fixed_grid &&
+                      !has_diagnostics && SimDensityObserver === nothing && SimOutputClipTimes === nothing &&
+                      SimStateSampling === nothing
+    fuse_predictor = no_simple_extra && predictor_fusion_enabled(SimMetaData;
+        motion = motion_stub, floating = flt_stub, external_forces = ext_stub,
+        rotation = rot_stub, open_boundary = open_stub, divergence_cleaning = cln_stub,
+        conservative_pressure = cp_stub,
         symmetric_interactions = false, lanes = eff.lanes_per_particle, kernel = SimKernel)
-    fuse_corrector = !is_isph && corrector_fusion_enabled(SimMetaData;
-        motion = motion_stub, floating = nothing, external_forces = ext_stub,
-        rotation = nothing, open_boundary = nothing, damping = device_damping,
-        divergence_cleaning = nothing, density_observer = nothing, diagnostics = nothing,
+    fuse_corrector = no_simple_extra && corrector_fusion_enabled(SimMetaData;
+        motion = motion_stub, floating = flt_stub, external_forces = ext_stub,
+        rotation = rot_stub, open_boundary = open_stub, damping = device_damping,
+        divergence_cleaning = cln_stub, conservative_pressure = cp_stub,
+        density_observer = SimDensityObserver, diagnostics = diag_stub,
         symmetric_interactions = false, lanes = eff.lanes_per_particle, kernel = SimKernel)
-    use_graph = !is_isph && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift
-    kmax = SimMetaData.GPUSyncTimers ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
+    use_graph = no_simple_extra && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift
+    # Advanced modes with per-step host checks (periodic wrap, open events, cleaning/CP dots, rigid contacts, observer)
+    # run 1 step per readback; standard direct/graph modes batch up to GPUMaxStepsPerSync steps!
+    need_single_step_sync = SimMetaData.GPUSyncTimers || has_cleaning || has_cp || has_open || per_plan.active ||
+                            has_fixed_grid || has_floating || SimDensityObserver !== nothing || is_rk4
+    kmax = need_single_step_sync ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
+
+    sparse = SimMetaData.GPUSparseGrid && Dimensions == 3 && !is_dual_symp && !is_isph &&
+             SimMetaData.Periodicity === nothing && SimRigidBodyDynamics === nothing &&
+             !has_open && SimDensityObserver === nothing
 
     dual_fallbacks = NamedTuple[base_cfg.fallbacks...]
     for (opt, req, eff_v) in (
             (:GPUSymmetricInteractions, SimMetaData.GPUSymmetricInteractions, false),
             (:GPUFusePredictor, SimMetaData.GPUFusePredictor, fuse_predictor),
             (:GPUFuseCorrector, SimMetaData.GPUFuseCorrector, fuse_corrector),
-            (:GPUUseGraph, SimMetaData.GPUUseGraph, use_graph))
+            (:GPUUseGraph, SimMetaData.GPUUseGraph, use_graph),
+            (:GPUSparseGrid, SimMetaData.GPUSparseGrid, sparse))
         req == eff_v || push!(dual_fallbacks, (; option = opt, requested = req, effective = eff_v, reason = :dual_gpu_backend))
     end
 
-    pack_pos4 = !is_isph && canonical_pos4_enabled(SimMetaData)
-    pack_vr = !is_isph && canonical_vel_rho_enabled(SimMetaData)
-    pack_vrp = !is_isph && canonical_vel_rho_p_enabled(SimMetaData)
+    pack_pos4 = !is_isph && !is_dual_symp && canonical_pos4_enabled(SimMetaData)
+    pack_vr = !is_isph && !is_dual_symp && canonical_vel_rho_enabled(SimMetaData)
+    pack_vrp = !is_isph && !is_dual_symp && !has_cp && canonical_vel_rho_p_enabled(SimMetaData)
     use_pos_cells = !is_isph && PositionType !== FloatType
-    partitioned = SimMetaData.GPUPartitionedCellList &&
-        !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces && !is_isph)
-    cache_fields = !is_isph && SimMetaData.GPUCacheInteractionFields
+    partitioned = SimMetaData.GPUPartitionedCellList && !is_dual_symp && SimDensityObserver === nothing &&
+        !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces && !is_isph) &&
+        (SimRigidBodyDynamics === nothing || any(==(Fluid), SimParticles.Type))
+    cache_fields = !is_isph && !is_dual_symp && SimMetaData.GPUCacheInteractionFields
     deterministic = SimMetaData.GPUDeterministicSort
-    use_sph_clip = eff.spherical_row_clip
-    use_net_disp_rebuild = eff.net_displacement_rebuild
+    use_sph_clip = eff.spherical_row_clip && !per_plan.active && !is_dual_symp && SimDensityObserver === nothing
+    use_net_disp_rebuild = eff.net_displacement_rebuild && !is_dual_symp && SimDensityObserver === nothing
     use_cell_overflow = use_sph_clip || use_net_disp_rebuild
     rebuild_skin = FloatType(eff.rebuild_skin)
     rebuild_limit = SimKernel.h
-    # Halo skin guarantees static halo membership across a full cell-list rebuild cycle
-    # (`cumulative_d4 < halo_skin_trigger`, plus `0.25 h` margin for the triggering step).
     halo_skin_trigger = Float64(SimDualGPU.halo_skin_factor) * Float64(SimKernel.h)
     halo_skin_actual = halo_skin_trigger + 0.25 * Float64(SimKernel.h)
 
-    stationary_walls = !any(g -> g.Motion !== nothing, SimGeometry) &&
+    stationary_walls = !has_motion_details && !has_rotation && !has_floating &&
         all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
             eachindex(SimParticles.Type))
 
-    # Compact device metadata types (identical to single-GPU GPUCompactBuffers).
     id_type = SimMetaData.GPUCompactBuffers && NumberOfPoints <= typemax(Int32) &&
         all(id -> 0 <= id <= typemax(Int32), SimParticles.ID) ? Int32 : eltype(SimParticles.ID)
     grp_type = SimMetaData.GPUCompactBuffers &&
         all(g -> g <= typemax(UInt16), SimParticles.GroupMarker) ? UInt16 : eltype(SimParticles.GroupMarker)
 
     alloc_opts = (; pack_pos4, pack_vr, pack_vrp, use_pos_cells, use_mdbc = UseMDBC,
-                    cloned_boundary, no_penetration, free_slip_contact, store_kernel = KMode === StoreKernelOutput,
-                    need_grad_c, need_div_r, cache_fields, consistent_shift, antuono, deterministic)
+                    cloned_boundary, salih_bc = is_salih, no_penetration, free_slip_contact,
+                    store_kernel = KMode === StoreKernelOutput,
+                    need_grad_c, need_div_r, cache_fields, consistent_shift, antuono, deterministic,
+                    has_rotation, has_cleaning, has_cp, has_rk4 = is_rk4,
+                    split_periodic = per_plan.split_wraps)
 
     inter_opts = (;
         threads = SimMetaData.GPUInteractionThreads,
@@ -4094,15 +4955,38 @@ function SPHCellList.run_dual_gpu(;
         sph_clip = Val(use_sph_clip),
         tic = Val(eff.tensile_instability_control),
         overlap_communication = SimDualGPU.overlap_communication,
+        frozen_particles = has_frozen_support,
+        has_floating = has_floating,
     )
 
+    # Pre-initialize floating velocities on SimParticles if any floating body has constraints / initial velocity.
+    if has_floating
+        flt_host_init = CUDA.device!(dev0) do
+            f = FloatingArrays(SimGeometry, SimParticles, SimConstants; position_type = PositionType, time = initial_time, origin)
+            if SimRigidBodyDynamics !== nothing
+                f = attach_rigid_dynamics(f, SimRigidBodyDynamics, SimParticles, SimKernel; gravity = SimConstants.g)
+                initialize_rigid_velocities!(f, initial_time)
+            end
+            if f.constrained || f.initial_velocity
+                gpu_tmp = upload_particles(SimParticles, SimMetaData; origin)
+                initialize_floating_velocities!(f, gpu_tmp)
+                copyto!(SimParticles.Velocity, gpu_tmp.Velocity)
+            end
+            f
+        end
+    end
+
     # Partition initial host particles by `cut_dev` into Rank 1 (`x[axis] < cut_dev`) and Rank 2 (`x[axis] >= cut_dev`).
-    GPType = UseMDBC ? SVector{Dimensions, PositionType} : Nothing
-    GNType = UseMDBC ? SVector{Dimensions, FloatType} : Nothing
+    GPType = need_ghost_geom ? SVector{Dimensions, PositionType} : Nothing
+    GNType = need_ghost_geom ? SVector{Dimensions, FloatType} : Nothing
     SVType = consistent_shift ? SVector{Dimensions, FloatType} : Nothing
+    RPType = has_rotation ? DualMotionRef{Dimensions} : Nothing
+    PSIType = has_cleaning ? FloatType : Nothing
+    CPLType = has_cp ? DualCPCarry{Dimensions, FloatType} : Nothing
     COType = (no_penetration || free_slip_contact) ? SVector{Dimensions, FloatType} : Nothing
-    RecT = DualParticleRecord{Dimensions, FloatType, PositionType, id_type, grp_type, GPType, GNType, SVType}
-    BStateT = HaloBoundaryState{Dimensions, FloatType, COType}
+    WNType = is_salih ? SVector{Dimensions, FloatType} : Nothing
+    RecT = DualParticleRecord{Dimensions, FloatType, PositionType, id_type, grp_type, GPType, GNType, SVType, RPType, PSIType, CPLType}
+    BStateT = HaloBoundaryState{Dimensions, FloatType, COType, WNType}
     recs1 = RecT[]
     recs2 = RecT[]
     sizehint!(recs1, cld(NumberOfPoints, 2) + 64)
@@ -4118,17 +5002,20 @@ function SPHCellList.run_dual_gpu(;
         pid = id_type(SimParticles.ID[i])
         pt = SimParticles.Type[i]
         grp = grp_type(SimParticles.GroupMarker[i])
-        gp = if !UseMDBC
+        gp = if !need_ghost_geom
             nothing
         elseif has_host_gp && !iszero(SimParticles.GhostPoints[i])
             SVector{Dimensions, PositionType}(SVector{Dimensions, Float64}(SimParticles.GhostPoints[i]) - origin)
         else
             zero(SVector{Dimensions, PositionType})
         end
-        gn = !UseMDBC ? nothing : (has_host_gn ? SVector{Dimensions, FloatType}(SimParticles.GhostNormals[i]) : zero(SVector{Dimensions, FloatType}))
+        gn = !need_ghost_geom ? nothing : (has_host_gn ? SVector{Dimensions, FloatType}(SimParticles.GhostNormals[i]) : zero(SVector{Dimensions, FloatType}))
         sv = consistent_shift ? zero(SVector{Dimensions, FloatType}) : nothing
+        rp = has_rotation ? motion_refs_host[i] : nothing
+        psi0 = has_cleaning ? zero(FloatType) : nothing
+        cp0 = has_cp ? DualCPCarry{Dimensions, FloatType}(zero(SVector{Dimensions, FloatType}), zero(FloatType), FloatType(SimConstants.m₀)) : nothing
         init_drho_or_p = (is_isph && hasproperty(SimParticles, :Pressure)) ? FloatType(SimParticles.Pressure[i]) : zero(FloatType)
-        rec = RecT(x_dev, v, ρ, a, init_drho_or_p, pid, pt, grp, gp, gn, sv)
+        rec = RecT(x_dev, v, ρ, a, init_drho_or_p, pid, pt, grp, gp, gn, sv, rp, psi0, cp0)
         if x_dev[split_axis] < cut_tp
             push!(recs1, rec)
         else
@@ -4136,9 +5023,15 @@ function SPHCellList.run_dual_gpu(;
         end
     end
 
+    # Activate L2 persistence policy on both GPUs if requested.
+    saved_l2_limits = ntuple(2) do r_idx
+        CUDA.device!(dev_info.devs[r_idx]) do
+            activate_l2_set_aside!(SimL2Policy)[2]
+        end
+    end
+
     # Allocate both rank states on their respective CUDA devices!
     ranks = @timeit HourGlass "00a Dual-GPU Setup & Upload" begin
-        # Create streams and events in each rank's own device context first.
         streams = ntuple(2) do r_idx
             CUDA.device!(dev_info.devs[r_idx]) do
                 (CuStream(; flags = CUDA.STREAM_NON_BLOCKING),
@@ -4155,7 +5048,6 @@ function SPHCellList.run_dual_gpu(;
                  CuEvent(CUDA.EVENT_DISABLE_TIMING))
             end
         end
-        # `host_buf_free_ev[r]` and `stats_free_ev[r]` are recorded on `peer`'s streams -> create in `peer`'s context!
         peer_free_evs = ntuple(2) do r_idx
             CUDA.device!(dev_info.devs[3 - r_idx]) do
                 (CuEvent(CUDA.EVENT_DISABLE_TIMING),
@@ -4164,10 +5056,13 @@ function SPHCellList.run_dual_gpu(;
         end
 
         init_counts = (length(recs1), length(recs2))
-        init_ghosts = UseMDBC ? (
-            count(r -> !iszero(r.ghost_point), recs1),
-            count(r -> !iszero(r.ghost_point), recs2),
-        ) : (0, 0)
+        init_ghosts = if is_salih
+            (count(r -> is_pressure_boundary(r.ptype), recs1), count(r -> is_pressure_boundary(r.ptype), recs2))
+        elseif need_ghost_geom
+            (count(r -> !iszero(r.ghost_point), recs1), count(r -> !iszero(r.ghost_point), recs2))
+        else
+            (0, 0)
+        end
         ntuple(2) do r_idx
             dev = dev_info.devs[r_idx]
             ctx = dev_info.ctxs[r_idx]
@@ -4178,11 +5073,31 @@ function SPHCellList.run_dual_gpu(;
                     est_n, est_g; alloc_opts...)
                 cl = CellListWorkspace{Dimensions, PositionType}(est_n;
                     reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
-                    max_cells = SimMetaData.GPUMaxCells, deterministic, partitioned, sparse = false)
+                    max_cells = SimMetaData.GPUMaxCells,
+                    periodicity = per_plan.local_periodicity,
+                    deterministic, partitioned, sparse)
                 red = ReductionWorkspace{SVector{3, FloatType}}(est_n)
-                ps = SimMetaData.GPULegacyTimestep ? nothing : CUDA.zeros(FloatType, 1)
+                ps = (SimMetaData.GPULegacyTimestep || is_dual_symp || is_isph) ? nothing : CUDA.zeros(FloatType, 1)
                 mot = MotionArrays(SimGeometry, SimParticles)
                 ext = prepare_external_forces(SimExternalForces, SimParticles, Val(Dimensions), FloatType; origin)
+                rot = _dual_prepare_rank_rotation(SimRotation, SimMotion, SimGeometry, SimParticles, origin, dev)
+                flt = if has_floating
+                    f = FloatingArrays(SimGeometry, SimParticles, SimConstants;
+                        position_type = PositionType, time = initial_time, origin)
+                    if SimRigidBodyDynamics !== nothing
+                        f = attach_rigid_dynamics(f, SimRigidBodyDynamics, SimParticles, SimKernel; gravity = SimConstants.g)
+                        initialize_rigid_velocities!(f, initial_time)
+                    end
+                    f
+                else
+                    nothing
+                end
+                nf_force = (flt !== nothing && flt.active) ? length(flt.force) : 0
+                flt_peer = nf_force > 0 ? CUDA.zeros(FloatType, nf_force) : nothing
+                flt_host = PortableHostBuffer{FloatType}(nf_force)
+                rk4_flt = (is_rk4 && flt !== nothing && flt.active) ? prepare_floating_rk4(flt) : nothing
+                ob = _dual_prepare_open_boundary(SimOpenBoundaries, SimParticles, SimConstants, SimKernel, SimMetaData, origin, dev)
+                ds = is_dual_symp ? GPUKernels.DualStepSupport{FloatType}(est_n; dimensions = Dimensions) : nothing
                 st = StepState{FloatType}(; time = initial_time, iteration = initial_steps, dx = zero(FloatType))
                 cstream, kstream = streams[r_idx]
                 ev_pr, ev_sd, ev_hr, ev_ud, ev_sr, ev_ss = rank_events[r_idx]
@@ -4191,6 +5106,18 @@ function SPHCellList.run_dual_gpu(;
                     r_idx, dev, ctx, cstream, kstream,
                     ev_pr, ev_sd, ev_hr, ev_ud, ev_sr, ev_ss, ev_hbf, ev_sf,
                     backing, nothing, nothing, cl, red, ps, mot, ext, device_damping,
+                    rot, nothing, flt, flt_peer, flt_host,
+                    nothing, SimDivergenceCleaning,
+                    nothing, SimConservativePressure, CUDA.zeros(Float64, 2),
+                    ob,
+                    nothing, nothing, nothing, nothing, rk4_flt,
+                    ds, per_plan.local_periodicity,
+                    CuVector{SVector{Dimensions, PositionType}}(undef, 1),
+                    CuVector{Int32}(undef, 1),
+                    CuVector{FloatType}(undef, 1), CuVector{FloatType}(undef, 1), PortableHostBuffer{FloatType}(0),
+                    CuVector{UInt8}(undef, 1), CuVector{UInt8}(undef, 1), PortableHostBuffer{UInt8}(0),
+                    CuVector{Int32}(undef, 1), CuVector{Int32}(undef, 1), CuVector{SVector{Dimensions, PositionType}}(undef, 1),
+                    0, 0,
                     st, CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1),
                     CUDA.zeros(FloatType, 5), PortableHostBuffer{FloatType}(5),
                     CUDA.zeros(SVector{4, FloatType}, fuse_corrector ? max(1, cld(est_n * eff.lanes_per_particle, SimMetaData.GPUInteractionThreads) + 4) : 1),
@@ -4251,7 +5178,7 @@ function SPHCellList.run_dual_gpu(;
             pack_position = pack_pos4,
             spherical_row_clip = use_sph_clip,
             net_displacement_rebuild = use_net_disp_rebuild,
-            sparse_grid = false,
+            sparse_grid = sparse,
             dual_gpu = (;
                 devices = dev_info.ordinals,
                 device_names = dev_info.names,
@@ -4267,10 +5194,32 @@ function SPHCellList.run_dual_gpu(;
         )),
         fallbacks = Tuple(dual_fallbacks),
     ))
+    if has_floating
+        resolved_config = rigid_configuration(resolved_config, ranks[1].floating)
+    end
+    if has_cleaning
+        resolved_config = merge(resolved_config, (; effective = merge(resolved_config.effective,
+            (; divergence_cleaning = SimDivergenceCleaning))))
+    end
 
     paraview_pressure_range = ParaviewPressureRange === nothing ?
         OpenExternalPrograms.hydrostatic_pressure_range(SimParticles, SimConstants) :
         ParaviewPressureRange
+
+    initial_floating = has_floating ? floating_state(ranks[1].floating) : nothing
+    floating_io, spring_io, floating_markers = _dual_open_floating_logs(SimMetaData, SimGeometry, ranks[1].floating, Val(Dimensions))
+    has_floating && _dual_log_floating_state!(floating_io, spring_io, floating_markers, ranks[1].floating, initial_time, Val(Dimensions))
+
+    diagnostic_path = joinpath(SimMetaData.SaveLocation, SimMetaData.SimulationName * "_Timestep.csv")
+    if has_diagnostics
+        open(diagnostic_path, "w") do io
+            if is_isph
+                GPUPPE.write_isph_timestep_diagnostic_header!(io)
+            else
+                println(io, "OutputTime,Iteration,Time,TimeStep,Criterion,ParticleID,ForceTimeStep,AcousticViscousTimeStep")
+            end
+        end
+    end
 
     sim_metadata_json = build_simulation_metadata_json(
         SimGeometry, SimMetaData, SimConstants, SimKernel, SimParticles,
@@ -4285,6 +5234,7 @@ function SPHCellList.run_dual_gpu(;
         SimMetaData, SimParticles, SimKernel, Dimensions;
         measurements = SimMeasurements, fluid_type = Fluid,
         constants = SimConstants, damping,
+        floating_state = initial_floating, floating_markers,
         on_measurement_sample = SimLiveViewer === nothing ? nothing :
             (t, mw) -> publish_measurement_sample!(SimLiveViewer, t, mw),
         simulation_metadata = sim_metadata_json,
@@ -4310,6 +5260,7 @@ function SPHCellList.run_dual_gpu(;
         begin_simulation!(SimLiveViewer, SimGeometry, SimMetaData, SimConstants, SimKernel,
             SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping;
             configuration = resolved_config, damping, paraview_pressure_range,
+            initial_floating, floating_markers,
             output_vars = output.variable_names,
             measurement_writer = output.measurement_writer)
     end
@@ -4321,7 +5272,7 @@ function SPHCellList.run_dual_gpu(;
     output_frames = 1
     frame_counter = 1
     t_write0 = time()
-    output.save_particles(frame_counter)
+    output.save_particles(frame_counter; body_state = initial_floating)
     init_grid_cells = nothing
     if SimMetaData.ExportGridCells
         output.save_grid(frame_counter, CartesianIndex{Dimensions}[], SimParticles)
@@ -4347,12 +5298,15 @@ function SPHCellList.run_dual_gpu(;
         halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
         initial_owned = (recs1, recs2),
         threads_i = SimMetaData.GPUInteractionThreads,
-        K_i = eff.lanes_per_particle, fuse_corrector)
+        K_i = eff.lanes_per_particle, fuse_corrector,
+        per_plan, has_frozen_support)
 
-    # Compute initial derivative (for SingleNeighbor, external forces, or pairwise signal) & initial timestep!
+    # Compute initial derivative (for SingleNeighbor, external forces, floating, or pairwise signal) & initial timestep!
     sim_time = initial_time
     iteration = initial_steps
     isph_diag = nothing
+    dual_symp_diag = nothing
+    frozen_extra = 0
     u_max = 0.0
     dx_accum = 0.0
     disp_last = 0.0
@@ -4362,35 +5316,77 @@ function SPHCellList.run_dual_gpu(;
     next_unclipped_dt = 0.0
     current_dt = 0.0
     halo_accepted_fresh = true
-    if !is_isph
+    if !is_isph && !is_dual_symp
         init_step = HostStep(zero(FloatType), sim_time, zero(FloatType))
-        need_init_deriv = SingleNeighbor || SimExternalForces !== nothing || !SimMetaData.GPULegacyTimestep
+        if has_open
+            _dual_open_boundary_values!(ranks, false, init_step, SimKernel, SimConstants, boundary_mode,
+                transfer_mode, telemetry; use_cell_overflow)
+        end
+        need_init_deriv = SingleNeighbor || SimExternalForces !== nothing || !SimMetaData.GPULegacyTimestep || has_floating || has_cp
         if need_init_deriv
             @timeit HourGlass "00b Dual-GPU Initial Derivative" _dual_evaluate_forces!(
                 ranks, false, init_step, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                 FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
                 exchange_state = false, run_mdbc = UseMDBC,
-                include_gravity = Val(true), collect_pair_signal = !SimMetaData.GPULegacyTimestep)
+                include_gravity = Val(true), collect_pair_signal = !SimMetaData.GPULegacyTimestep,
+                nu0 = nu0_val)
+            if SingleNeighbor && has_floating
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            launch_floating_forces!(r.floating, r.gpu.Acceleration, r.gpu.Position,
+                                r.gpu.Type, r.gpu.GroupMarker, r.floating.center, SimConstants.m₀, init_step)
+                        end
+                    end
+                end
+                _dual_exchange_and_sum_floating_forces!(ranks, transfer_mode)
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            launch_floating_derivative!(r.floating, init_step, SimConstants.g)
+                        end
+                    end
+                end
+            end
         end
-        # Initial reduction over owned particles on both GPUs.
         for r_idx in 1:2
             r = ranks[r_idx]
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     launch_step_reduction!(r.red, r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration,
-                        r.gpu.Position, SimKernel; pair_signal = r.pair_signal,
-                        target_indices = r.owned_indices)
+                        r.gpu.Position, SimKernel;
+                        cleaning_state = r.cleaning, density = r.gpu.Density, types = r.gpu.Type, constants = SimConstants,
+                        pair_signal = r.pair_signal, target_indices = r.owned_indices)
                 end
             end
         end
         init_stats = _dual_global_reduce!(ranks, use_cell_overflow, telemetry)
         u_max = SimMetaData.GPULegacyTimestep ? 0.0 : Float64(init_stats.visc)
 
-        # Compute first step's unclipped dt.
         first_deadline = Float64(next_output_time(SimMetaData))
         next_unclipped_dt = _dual_compute_timestep(init_stats, SimKernel, SimConstants,
             SimMetaData.GPULegacyTimestep, sim_time, false, first_deadline)
-        current_dt = SimMetaData.GPUClipTimeStepToOutput ? min(next_unclipped_dt, first_deadline - sim_time) : next_unclipped_dt
+        if has_floating
+            next_unclipped_dt = min(next_unclipped_dt, Float64(ranks[1].floating.spring_dt))
+            rctrl = rigid_timestep_controller(ranks[1].floating, SimConstants)
+            if rctrl !== nothing
+                rdt = CUDA.device!(ranks[1].dev) do
+                    tmp = CUDA.zeros(Float64, 1)
+                    @cuda threads=1 blocks=1 _dual_rigid_dt_init_kernel!(tmp, rctrl, FloatType(next_unclipped_dt))
+                    Array(tmp)[1]
+                end
+                (isfinite(rdt) && rdt > 0.0) && (next_unclipped_dt = min(next_unclipped_dt, rdt))
+            end
+        end
+        if has_cleaning
+            clean_spd = _dual_cleaning_max_speed(ranks)
+            cm = ranks[1].cleaning.model
+            next_unclipped_dt = min(next_unclipped_dt, Float64(cm.courant) * Float64(SimKernel.h) / max(Float64(SimConstants.c₀), clean_spd))
+        end
+        clip_init, clip_t_init = _dual_clip_deadline(SimMetaData, SimOutputClipTimes, first_deadline, sim_time)
+        current_dt = clip_init ? min(next_unclipped_dt, clip_t_init - sim_time) : next_unclipped_dt
         SimMetaData.CurrentTimeStep = FloatType(current_dt)
     end
 
@@ -4424,14 +5420,26 @@ function SPHCellList.run_dual_gpu(;
     dev_mem = (0, 0)
     host_mem = 0
     fluid_counts = (0, 0)
+    final_floating = nothing
+    final_rigid = nothing
+    final_psi = nothing
+    final_open = nothing
+    sample_times = SimStateSampling === nothing ? Float64[] : Float64.(SimStateSampling.times)
+    sample_index = 1
+    if SimStateSampling !== nothing && !sample_floating
+        SimStateSampling.sample(sim_time, SimParticles)
+    end
     try
         if is_isph
             isph_res = _run_dual_gpu_isph_loop!(
                 ranks, SimDualGPU, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
                 SimViscosity, SimTimeStepping, boundary_mode, inter_opts, alloc_opts,
                 transfer_mode, origin, split_axis, cut_dev, halo_skin_actual,
+                per_plan, fixed_grid_cfg, floating_io, spring_io, floating_markers,
+                diagnostic_path, has_diagnostics,
                 output, grid_schedule, export_scale, grid_cells_scratch, grid_cells_seen,
                 download_fields, all_final_fields, telemetry, StoreLogOutput, SimLiveViewer,
+                SimStateSampling, builder_cancel,
             )
             sim_time = isph_res.sim_time
             iteration = isph_res.iteration
@@ -4440,17 +5448,42 @@ function SPHCellList.run_dual_gpu(;
             write_time += isph_res.write_time
             run_status = isph_res.run_status
             isph_diag = isph_res.isph_diag
+        elseif is_dual_symp
+            ds_res = _run_dual_gpu_dualsphysics_loop!(
+                ranks, SimDualGPU, SimMetaData, SimConstants, SimKernel, SimLogger, SimParticles,
+                SimViscosity, SimDensityDiffusion, SimTimeStepping,
+                FlagShift, inter_opts, alloc_opts, transfer_mode, origin,
+                split_axis, cut_dev, halo_skin_actual, per_plan, fixed_grid_cfg,
+                output, grid_schedule, export_scale, grid_cells_scratch, grid_cells_seen,
+                download_fields, telemetry, StoreLogOutput, SimLiveViewer,
+                SimStateSampling, builder_cancel,
+            )
+            sim_time = ds_res.sim_time
+            iteration = ds_res.iteration
+            cut_dev = ds_res.cut_dev
+            output_frames = ds_res.output_frames
+            write_time += ds_res.write_time
+            run_status = ds_res.run_status
+            frozen_extra = ds_res.frozen_particles
+            dual_symp_diag = ds_res.timestep_criteria
         else
         while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
-            if SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer)
+            if (builder_cancel !== nothing && builder_cancel[]) ||
+               (SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer))
                 run_status = "cancelled"
                 break
             end
-            t_out = Float64(next_output_time(SimMetaData))
-            clip_out = SimMetaData.GPUClipTimeStepToOutput
-            dt_start = clip_out ? min(next_unclipped_dt, t_out - sim_time) : next_unclipped_dt
+            frame_deadline = Float64(next_output_time(SimMetaData))
+            sample_deadline = sample_index <= length(sample_times) ? sample_times[sample_index] : Inf
+            t_out = min(frame_deadline, sample_deadline)
+            clip_out, t_clip = if sample_deadline < frame_deadline && sample_floating
+                (true, sample_deadline)
+            else
+                _dual_clip_deadline(SimMetaData, SimOutputClipTimes, t_out, sim_time)
+            end
+            dt_start = clip_out ? min(next_unclipped_dt, t_clip - sim_time) : next_unclipped_dt
             _dual_sync_step_states!(ranks, dt_start, sim_time, dx_accum, disp_last,
-                t_out, t_out, u_max, iteration, clip_out, cumulative_d4, next_unclipped_dt)
+                t_out, t_clip, u_max, iteration, clip_out, cumulative_d4, next_unclipped_dt)
 
             # Advance steps in K-step zero-sync batches until reaching `t_out`.
             @timeit HourGlass "00 Dual-GPU SimulationLoop" while true
@@ -4459,21 +5492,31 @@ function SPHCellList.run_dual_gpu(;
                 iter_before = iteration
                 skipped_first_accepted = false
 
-                if halo_accepted_fresh
-                    # Warm step 1 right after startup/rebuild: skips redundant accepted halo exchange
-                    # AND compiles every kernel specialization outside CUDA graph capture!
+                if is_rk4
+                    @timeit HourGlass "03 Dual-GPU RK4 Step" _dual_enqueue_one_rk4_step!(
+                        ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                        FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                        exchange_accepted = !halo_accepted_fresh, UseMDBC, cloned_boundary, is_salih,
+                        cache_final = cache_fields, legacy_timestep = SimMetaData.GPULegacyTimestep,
+                        use_net_disp_rebuild, rebuild_limit, rebuild_skin, halo_skin_trigger,
+                        nu0 = nu0_val, per_plan)
+                    telemetry.direct_batches += 1
+                    skipped_first_accepted = halo_accepted_fresh
+                    halo_accepted_fresh = false
+                elseif halo_accepted_fresh
                     @timeit HourGlass "03 Dual-GPU Direct Step" _dual_enqueue_one_step_direct!(
                         ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                         FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
                         exchange_accepted = false, SingleNeighbor, UseMDBC, cloned_boundary,
                         fuse_predictor, fuse_corrector, cache_final = cache_fields,
                         legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
-                        rebuild_limit, rebuild_skin, halo_skin_trigger)
+                        rebuild_limit, rebuild_skin, halo_skin_trigger,
+                        nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                        SimParticles, origin)
                     telemetry.direct_batches += 1
                     halo_accepted_fresh = false
                     skipped_first_accepted = true
 
-                    # Capture steady-state per-phase CUDA graphs once per rebuild if more steps remain!
                     if K > 1
                         if use_graph && ranks[1].graphs === nothing
                             @timeit HourGlass "03a Dual-GPU Capture Graphs" _dual_capture_step_graphs!(
@@ -4499,7 +5542,9 @@ function SPHCellList.run_dual_gpu(;
                                         exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
                                         fuse_predictor, fuse_corrector, cache_final = cache_fields,
                                         legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
-                                        rebuild_limit, rebuild_skin, halo_skin_trigger)
+                                        rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                        nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                        SimParticles, origin)
                                 end
                                 telemetry.direct_batches += 1
                             end
@@ -4530,7 +5575,9 @@ function SPHCellList.run_dual_gpu(;
                                     exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
                                     fuse_predictor, fuse_corrector, cache_final = cache_fields,
                                     legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
-                                    rebuild_limit, rebuild_skin, halo_skin_trigger)
+                                    rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                    nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                    SimParticles, origin)
                             end
                             telemetry.direct_batches += 1
                         end
@@ -4563,10 +5610,22 @@ function SPHCellList.run_dual_gpu(;
                 SimMetaData.CurrentTimeStep = FloatType(current_dt)
                 _record_batch_halo_telemetry!(iteration - iter_before, skipped_first_accepted)
 
+                # Fixed-grid escape check across both ranks when active
+                if fixed_grid_cfg !== nothing
+                    for r_idx in 1:2
+                        CUDA.device!(ranks[r_idx].dev) do
+                            CUDA.synchronize(ranks[r_idx].compute_stream)
+                            CUDA.synchronize(ranks[r_idx].copy_stream)
+                        end
+                    end
+                    if _dual_apply_fixed_grid_freeze!(ranks, fixed_grid_cfg, SimLogger, sim_time, iteration) > 0 && stop == STOP_NONE
+                        stop = STOP_REBUILD
+                    end
+                end
+
                 if stop == STOP_DUAL_ERROR
                     error("Dual-GPU computed nonfinite or nonpositive timestep (next_dt=$next_unclipped_dt) at time=$sim_time, step=$iteration.")
                 elseif stop == STOP_OUTPUT || GPUStepState.output_time_reached(sim_time, t_out, clip_out)
-                    # Drain both GPUs cleanly before stitching output frame.
                     for r_idx in 1:2
                         CUDA.device!(ranks[r_idx].dev) do
                             CUDA.synchronize(ranks[r_idx].compute_stream)
@@ -4575,7 +5634,6 @@ function SPHCellList.run_dual_gpu(;
                     end
                     break
                 elseif stop == STOP_REBUILD
-                    # Drain both GPUs cleanly before migration & cell-list rebuild!
                     for r_idx in 1:2
                         CUDA.device!(ranks[r_idx].dev) do
                             CUDA.synchronize(ranks[r_idx].compute_stream)
@@ -4585,30 +5643,67 @@ function SPHCellList.run_dual_gpu(;
                     @timeit HourGlass "02 Dual-GPU Rebuild & Migrate" begin
                         if SimDualGPU.rebalance_every > 0 && rebuild_count % SimDualGPU.rebalance_every == 0
                             cut_dev = _maybe_rebalance_cut!(ranks, cut_dev, split_axis, Float64(SimKernel.H),
-                                SimDualGPU, telemetry)
+                                SimDualGPU, telemetry; per_plan)
                         end
                         _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                             boundary_mode, halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
                             threads_i = SimMetaData.GPUInteractionThreads,
-                            K_i = eff.lanes_per_particle, fuse_corrector)
+                            K_i = eff.lanes_per_particle, fuse_corrector,
+                            per_plan, has_frozen_support)
                         rebuild_count += 1
                         dx_accum = 0.0
                         cumulative_d4 = 0.0
                         halo_accepted_fresh = true
 
                         if SingleNeighbor
-                            # Refresh carried derivative cleanly after rebuild (matching single-GPU contract).
                             rstep = HostStep(FloatType(next_unclipped_dt), sim_time, FloatType(u_max))
                             _dual_evaluate_forces!(ranks, false, rstep, SimDensityDiffusion, SimViscosity,
                                 SimKernel, SimConstants, FlagKernel, FlagShift, boundary_mode,
                                 inter_opts, transfer_mode, telemetry;
                                 exchange_state = false, run_mdbc = UseMDBC,
-                                include_gravity = Val(true), collect_pair_signal = false)
+                                include_gravity = Val(true), collect_pair_signal = false,
+                                nu0 = nu0_val)
+                            if has_floating
+                                for r_idx in 1:2
+                                    r = ranks[r_idx]
+                                    CUDA.device!(r.dev) do
+                                        CUDA.stream!(r.compute_stream) do
+                                            launch_floating_forces!(r.floating, r.gpu.Acceleration, r.gpu.Position,
+                                                r.gpu.Type, r.gpu.GroupMarker, r.floating.center, SimConstants.m₀, rstep)
+                                        end
+                                    end
+                                end
+                                _dual_exchange_and_sum_floating_forces!(ranks, transfer_mode)
+                                for r_idx in 1:2
+                                    r = ranks[r_idx]
+                                    CUDA.device!(r.dev) do
+                                        CUDA.stream!(r.compute_stream) do
+                                            launch_floating_derivative!(r.floating, rstep, SimConstants.g)
+                                        end
+                                    end
+                                end
+                            end
                         end
-                        dt_resume = clip_out ? min(next_unclipped_dt, t_out - sim_time) : next_unclipped_dt
+                        dt_resume = clip_out ? min(next_unclipped_dt, t_clip - sim_time) : next_unclipped_dt
                         _dual_sync_step_states!(ranks, dt_resume, sim_time, 0.0, disp_last,
-                            t_out, t_out, u_max, iteration, clip_out, 0.0, next_unclipped_dt)
+                            t_out, t_clip, u_max, iteration, clip_out, 0.0, next_unclipped_dt)
                     end
+                end
+            end
+
+            # Handle optional SimStateSampling deadline
+            if sample_index <= length(sample_times) && sim_time >= sample_deadline
+                if sample_floating
+                    has_floating && _dual_log_floating_state!(floating_io, spring_io, floating_markers, ranks[1].floating, sim_time, Val(Dimensions))
+                else
+                    _dual_gather_owned_to_host!(SimParticles, ranks, download_fields, origin)
+                    SimStateSampling.sample(sim_time, SimParticles)
+                end
+                while sample_index <= length(sample_times) && sample_times[sample_index] <= sim_time
+                    sample_index += 1
+                end
+                if sample_deadline < frame_deadline && !GPUStepState.output_time_reached(sim_time, frame_deadline, SimMetaData.GPUClipTimeStepToOutput)
+                    continue
                 end
             end
 
@@ -4621,10 +5716,17 @@ function SPHCellList.run_dual_gpu(;
             frame_counter += 1
             output_frames += 1
 
+            if has_diagnostics && (frame_counter - 1) % SimMetaData.GPUTimestepDiagnosticsEvery == 0
+                open(diagnostic_path, "a") do io
+                    _dual_write_timestep_diagnostic!(io, ranks, sim_time, iteration, sim_time, current_dt, SimKernel, SimConstants)
+                end
+            end
+
             @timeit HourGlass "13 Dual-GPU Output Stitch & Write" begin
                 _dual_gather_owned_to_host!(SimParticles, ranks, download_fields, origin)
+                body_now = has_floating ? _dual_log_floating_state!(floating_io, spring_io, floating_markers, ranks[1].floating, sim_time, Val(Dimensions)) : nothing
                 t_w0 = time()
-                output.save_particles(frame_counter, sim_time)
+                output.save_particles(frame_counter, sim_time; body_state = body_now)
                 frame_grid_cells = nothing
                 if SimMetaData.ExportGridCells && grid_export_due(grid_schedule, sim_time)
                     cells = occupied_cells_host(SimParticles.Position, export_scale, grid_cells_scratch, grid_cells_seen)
@@ -4647,26 +5749,28 @@ function SPHCellList.run_dual_gpu(;
                         sim_time = sim_time, dt = Float64(SimMetaData.CurrentTimeStep),
                         wall_time = wall_t,
                         cell_list_rebuilds = ranks[1].cl.nrebuilds + ranks[2].cl.nrebuilds,
-                        grid_dims = Tuple(ranks[1].cl.grid.dims),
-                        frozen_particles = 0,
+                        grid_dims = Tuple(_dual_grid_origin_dims(ranks[1].cl)[2]),
+                        frozen_particles = ranks[1].frozen_total + ranks[2].frozen_total,
                         readbacks = telemetry.step_readbacks,
                         captured_graphs = telemetry.total_captured_graphs,
-                        execution_path = lv_exec)
+                        execution_path = lv_exec,
+                        floating_state = body_now, floating_markers)
                 end
             end
 
             # If a rebuild also came due on the output-reaching step, run it cleanly before the next interval!
-            if !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), clip_out) &&
+            if !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput) &&
                     (dx_accum >= Float64(rebuild_limit) || cumulative_d4 >= halo_skin_trigger)
                 @timeit HourGlass "02 Dual-GPU Rebuild & Migrate" begin
                     if SimDualGPU.rebalance_every > 0 && rebuild_count % SimDualGPU.rebalance_every == 0
                         cut_dev = _maybe_rebalance_cut!(ranks, cut_dev, split_axis, Float64(SimKernel.H),
-                            SimDualGPU, telemetry)
+                            SimDualGPU, telemetry; per_plan)
                     end
                     _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                         boundary_mode, halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
                         threads_i = SimMetaData.GPUInteractionThreads,
-                        K_i = eff.lanes_per_particle, fuse_corrector)
+                        K_i = eff.lanes_per_particle, fuse_corrector,
+                        per_plan, has_frozen_support)
                     rebuild_count += 1
                     dx_accum = 0.0
                     cumulative_d4 = 0.0
@@ -4677,7 +5781,8 @@ function SPHCellList.run_dual_gpu(;
                             SimKernel, SimConstants, FlagKernel, FlagShift, boundary_mode,
                             inter_opts, transfer_mode, telemetry;
                             exchange_state = false, run_mdbc = UseMDBC,
-                            include_gravity = Val(true), collect_pair_signal = false)
+                            include_gravity = Val(true), collect_pair_signal = false,
+                            nu0 = nu0_val)
                     end
                 end
             end
@@ -4702,15 +5807,22 @@ function SPHCellList.run_dual_gpu(;
                 end
                 @timeit HourGlass "13d Dual-GPU Final Download" begin
                     _dual_gather_owned_to_host!(SimParticles, ranks, all_final_fields, origin)
+                    final_floating = has_floating ? floating_state(ranks[1].floating) : nothing
+                    final_rigid = SimRigidBodyDynamics !== nothing ? rigid_dynamics_state(ranks[1].floating) : nothing
+                    final_psi = has_cleaning ? _dual_gather_cleaning_psi(ranks, NumberOfPoints) : nothing
+                    final_open = has_open ? _dual_open_boundary_state(ranks, SimParticles) : nothing
                 end
             end
         finally
             output.close_files()
+            floating_io !== nothing && isopen(floating_io) && close(floating_io)
+            spring_io !== nothing && isopen(spring_io) && close(spring_io)
             for r_idx in 1:2
                 r = ranks[r_idx]
                 CUDA.device!(r.dev) do
                     CUDA.synchronize(r.compute_stream)
                     CUDA.synchronize(r.copy_stream)
+                    restore_l2_set_aside!(saved_l2_limits[r_idx])
                 end
                 r.graphs = nothing
             end
@@ -4737,6 +5849,9 @@ function SPHCellList.run_dual_gpu(;
                 free_portable!(r.host_bstate_stage)
                 free_portable!(r.host_vec_stage)
                 free_portable!(r.host_rec_stage)
+                free_portable!(r.floating_force_host)
+                free_portable!(r.host_scalar_stage)
+                free_portable!(r.host_u8_stage)
             end
             if StoreLogOutput
                 LogFinal(SimLogger, HourGlass)
@@ -4752,18 +5867,32 @@ function SPHCellList.run_dual_gpu(;
     final_cut_world = cut_dev + origin[split_axis]
     wall_counts = (ranks[1].n_owned - fluid_counts[1], ranks[2].n_owned - fluid_counts[2])
 
-    # Union grid dims across both ranks
-    g1, g2 = ranks[1].cl.grid, ranks[2].cl.grid
-    union_dims = ntuple(d -> Int(max(g1.origin[d] + g1.dims[d], g2.origin[d] + g2.dims[d]) - min(g1.origin[d], g2.origin[d])), Dimensions)
+    # Union grid dims across both ranks (works for both dense CellGrid and 3D GPUSparseGrid)
+    o1, d1 = _dual_grid_origin_dims(ranks[1].cl)
+    o2, d2 = _dual_grid_origin_dims(ranks[2].cl)
+    union_dims = ntuple(d -> Int(max(o1[d] + d1[d], o2[d] + d2[d]) - min(o1[d], o2[d])), Dimensions)
 
     final_state = (;
         particles = SimParticles,
-        floating = nothing,
+        floating = final_floating,
         time = SimMetaData.TotalTime,
         iteration = SimMetaData.Iteration,
         timestep = SimMetaData.CurrentTimeStep,
         complete = run_status == "finished",
     )
+    if final_psi !== nothing
+        final_state = merge(final_state, (; divergence_cleaning = (; psi = final_psi, parameters = SimDivergenceCleaning)))
+    end
+    if final_rigid !== nothing
+        final_state = merge(final_state, (; rigid = final_rigid))
+    end
+    if final_open !== nothing
+        final_state = merge(final_state, (; open_boundary = final_open))
+    end
+
+    total_frozen = has_open ? count(==(Frozen), SimParticles.Type) :
+        (ranks[1].frozen_total + ranks[2].frozen_total + frozen_extra)
+
     performance = (;
         steps,
         simulated_time,
@@ -4806,7 +5935,7 @@ function SPHCellList.run_dual_gpu(;
         grid_dims = union_dims,
         periodic_source_rebuilds = 0,
         periodic_source_count = 0,
-        frozen_particles = 0,
+        frozen_particles = total_frozen,
         step_state_readbacks = telemetry.step_readbacks,
         grid_status_readbacks = ranks[1].cl.grid_status_readbacks + ranks[2].cl.grid_status_readbacks,
         capacity_growths = ranks[1].cl.capacity_growths + ranks[2].cl.capacity_growths,
@@ -4815,7 +5944,10 @@ function SPHCellList.run_dual_gpu(;
         dual_gpu = dual_diag,
     )
     if isph_diag !== nothing
-        run_diagnostics = merge(run_diagnostics, (; isph = isph_diag))
+        run_diagnostics = merge(run_diagnostics, (; isph = isph_diag, pcg = isph_diag))
+    end
+    if dual_symp_diag !== nothing
+        run_diagnostics = merge(run_diagnostics, (; timestep_criteria = dual_symp_diag))
     end
     exec_path = telemetry.graph_batches > 0 ?
         (telemetry.direct_batches > 0 ? :dual_gpu_mixed : :dual_gpu_graph) :
@@ -4849,6 +5981,13 @@ function SPHCellList.run_dual_gpu(;
     return result
 end
 
+function _dual_rigid_dt_init_kernel!(out::CuDeviceVector{Float64}, ctrl, dt_base::T) where {T}
+    @inbounds out[1] = Float64(GPUStepState.controlled_timestep(ctrl, dt_base))
+    return nothing
+end
+
+include("GPUDualPhysics.jl")
+include("GPUDualIntegrators.jl")
 include("GPUDualISPH.jl")
 
 end # module

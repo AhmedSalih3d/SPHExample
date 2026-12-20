@@ -1085,7 +1085,7 @@
           <section class="panel-section">
             <div class="section-header"><h3>CUDA Execution &amp; Grid</h3></div>
             <div class="field-grid">
-              <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor and ISPH."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU Mode (CUDA Devices 0 and 1)</span></label>
+              <label class="check-row" title="Split one simulation across two NVIDIA GPUs with automatic load balancing. Supports Symplectic, Single Neighbor, RK4, DualSPHysicsSymplectic, ISPH, ConservativePressure, SalihBC/mDBC, Floating/Rigid bodies, Open Boundaries, Periodicity, DivergenceCleaning, and VariableResolution."><input id="chkDualGPU" type="checkbox" /><span>Dual-GPU Mode (CUDA Devices 0 and 1)</span></label>
               <div class="grid-2">
                 <label class="mini-field"><span>Cell Subdivision R</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
                 <label class="mini-field"><span>X Subdivision Rₓ</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>

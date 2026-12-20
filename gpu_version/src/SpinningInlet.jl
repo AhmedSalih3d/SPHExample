@@ -102,22 +102,25 @@ function prepare_open_boundary(flow::SpinningInlet{T}, particles, constants, ker
 end
 
 function spray_events_kernel!(positions, velocity, density, types, groups, ids, cells, pos_cells,
-                              grid, state, kernel, constants, step, n)
+                              grid, state, kernel, constants, step, n, target_indices = nothing)
     step_active(step) || return nothing
-    i = thread_index()
-    i > n && return nothing
+    idx = thread_index()
+    idx > n && return nothing
     flow = state.configuration
-    @inbounds if types[i] == Frozen && groups[i] == flow.reserve_marker
-        id = ids[i]
-        elapsed = step_time(step) + Float64(step_dt(step)) - state.emission_time[id]
-        if elapsed >= 0
-            velocity[i] = state.emission_velocity[id]
-            positions[i] = state.emission_position[id] + elapsed * state.emission_velocity[id]
-            density[i] = constants.ρ₀
-            groups[i], types[i] = flow.fluid_marker, Fluid
-            store_pos_cell!(pos_cells, i, positions[i], cells, grid, kernel.H)
-            CUDA.@atomic state.counters[1] += Int32(1)
-            _request_open_rebuild!(step, kernel.H)
+    @inbounds begin
+        i = target_indices === nothing ? idx : target_indices[idx]
+        if types[i] == Frozen && groups[i] == flow.reserve_marker
+            id = ids[i]
+            elapsed = step_time(step) + Float64(step_dt(step)) - state.emission_time[id]
+            if elapsed >= 0
+                velocity[i] = state.emission_velocity[id]
+                positions[i] = state.emission_position[id] + elapsed * state.emission_velocity[id]
+                density[i] = constants.ρ₀
+                groups[i], types[i] = flow.fluid_marker, Fluid
+                store_pos_cell!(pos_cells, i, positions[i], cells, grid, kernel.H)
+                CUDA.@atomic state.counters[1] += Int32(1)
+                _request_open_rebuild!(step, kernel.H)
+            end
         end
     end
     return nothing
