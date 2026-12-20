@@ -110,6 +110,24 @@ function _still_wedge_with_mode(::Type{BMode}) where {BMode <: MDBCMode}
 end
 
 @testset "Dual-GPU domain decomposition" begin
+    @testset "Float32 distributed PCG reductions" begin
+        P = SPHExampleGPU.GPUDualDevice
+        red = CUDA.zeros(Float32, 6)
+        b = CuArray(Float32[2, -3, 4])
+        Ad = CuArray(Float32[0.5, 1, -1])
+        r = CUDA.zeros(Float32, 3)
+        z = CUDA.zeros(Float32, 3)
+        d = CUDA.zeros(Float32, 3)
+        inv_diag = CuArray(Float32[2, 0.5, 0.25])
+        owned = CUDA.ones(UInt8, 3)
+        @cuda threads=32 blocks=1 P.dual_isph_pcg_init_kernel!(
+            red, b, Ad, r, z, d, inv_diag, owned, Int32(3),
+        )
+        red_h = Array(red)
+        @test red_h[1] ≈ 43.25f0
+        @test red_h[2] ≈ 18.75f0
+    end
+
     @testset "Config validation & device discovery" begin
         c_default = DualGPUConfig()
         @test c_default.devices === nothing

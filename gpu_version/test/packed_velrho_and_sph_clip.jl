@@ -193,6 +193,38 @@ function run_synthetic_3d_floating(; R = 2, Rx = 4, pack_vr = true, sph_clip = t
 end
 
 @testset "Packed VelRho4 and spherical row-range clipping" begin
+    @testset "ISPH spherical clip padding expands candidate rows only" begin
+        T = Float32
+        kernel = SPHKernelInstance{3, T}(WendlandC2(); h = T(0.5))
+        padded_kernel = SPHKernelInstance{3, T}(
+            WendlandC2(); h = T(0.5), sph_clip_padding = T(0.1),
+        )
+        grid = G.CellGrid{3, 2, 2}(
+            ntuple(_ -> Int32(0), 3), ntuple(_ -> Int32(16), 3), Int32(16^3),
+        )
+        s = G.cell_size(grid, kernel.H)
+        rel = zero(SVector{3, T})
+        r_z², ok_dz = SPHExampleGPU.GPUPPE._ppe_sph_clip_dz_r2(
+            rel, true, s, kernel, Int32(2),
+        )
+        lo, hi = SPHExampleGPU.GPUPPE._ppe_sph_clip_row_xbounds(
+            grid, rel, true, s, kernel, Int32(2), r_z², ok_dz,
+        )
+        r_z²_pad, ok_dz_pad = SPHExampleGPU.GPUPPE._ppe_sph_clip_dz_r2(
+            rel, true, s, padded_kernel, Int32(2),
+        )
+        lo_pad, hi_pad = SPHExampleGPU.GPUPPE._ppe_sph_clip_row_xbounds(
+            grid, rel, true, s, padded_kernel, Int32(2), r_z²_pad, ok_dz_pad,
+        )
+        @test kernel.H == padded_kernel.H
+        @test kernel.H² == padded_kernel.H²
+        @test lo > hi
+        @test lo_pad <= hi_pad
+        @test_throws ArgumentError SPHKernelInstance{3, T}(
+            WendlandC2(); h = T(0.5), sph_clip_padding = T(-0.1),
+        )
+    end
+
     @testset "VelRho4 layout, canonical views and 128-bit device round-trip" begin
         @test sizeof(G.VelRho{3, Float32}) == 16
         n = 64

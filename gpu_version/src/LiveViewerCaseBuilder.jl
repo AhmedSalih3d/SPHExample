@@ -967,6 +967,7 @@ function _parse_isph_spec(spec::AbstractDict)
         "preconditioner",
         (:jacobi, :chebyshev, :multigrid),
     )
+    mixed_precision = _get_bool_any(d, ("mixed_precision", "mixedPrecision"), false)
     pcg_check_every = _get_int_any(d, ("pcg_check_every", "pcgCheckEvery"), 8)
     pcg_check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $pcg_check_every"))
     kernel_gradient_renormalization = _get_bool_any(
@@ -990,7 +991,7 @@ function _parse_isph_spec(spec::AbstractDict)
         cfl_convective, cfl_viscous, cfl_force,
         fixed_dt, max_dt,
         pressure_gradient, boundary_pressure_bc,
-        preconditioner, pcg_check_every,
+        preconditioner, mixed_precision, pcg_check_every,
         kernel_gradient_renormalization, renormalization_min_eigenvalue,
         pressure_incremental,
     )
@@ -1026,6 +1027,7 @@ function _build_time_stepping(root, spec::AbstractDict)
             pressure_gradient = p.pressure_gradient,
             boundary_pressure_bc = p.boundary_pressure_bc,
             preconditioner = p.preconditioner,
+            mixed_precision = p.mixed_precision,
             pcg_check_every = p.pcg_check_every,
             kernel_gradient_renormalization = p.kernel_gradient_renormalization,
             renormalization_min_eigenvalue = p.renormalization_min_eigenvalue,
@@ -1060,6 +1062,8 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         push!(lines, "pressure_gradient = :$(p.pressure_gradient)")
     p.preconditioner !== :jacobi &&
         push!(lines, "preconditioner = :$(p.preconditioner)")
+    p.mixed_precision &&
+        push!(lines, "mixed_precision = true")
     p.pcg_check_every != 8 &&
         push!(lines, "pcg_check_every = $(p.pcg_check_every)")
     p.kernel_gradient_renormalization &&

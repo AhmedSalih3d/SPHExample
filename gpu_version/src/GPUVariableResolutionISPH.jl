@@ -291,14 +291,14 @@ function vr_isph_dirichlet_rhs_kernel!(
     neg2_vol0::T,
     limits,
     fine::Bool,
-    stats_scalars::CuDeviceVector{Float64},
+    stats_scalars::CuDeviceVector{T},
     stats_flags::CuDeviceVector{Int32},
     ::Val{Partitioned},
 ) where {D, T, TP, Partitioned}
     i = thread_index()
     n_tot = Int32(length(position))
     n_lim = Partitioned ? (@inbounds n_fluid_dev[1]) : n_tot
-    b_contrib = 0.0
+    b_contrib = zero(T)
     ndir_contrib = Int32(0)
     nfl_contrib = Int32(0)
     nfs_contrib = Int32(0)
@@ -352,7 +352,7 @@ function vr_isph_dirichlet_rhs_kernel!(
                     b[i] = rhs
                     diag[i] = diag_base[i]
                     free_surface[i] = UInt8(0)
-                    b_contrib = Float64(rhs)
+                    b_contrib = rhs
                     nfl_contrib = Int32(1)
                 end
             end
@@ -361,7 +361,7 @@ function vr_isph_dirichlet_rhs_kernel!(
 
     sb, sd, sf, ss = GPUPPE._block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
     if threadIdx().x == Int32(1)
-        sb != 0.0 && CUDA.atomic_add!(pointer(stats_scalars, GPUPPE.SC_SUM), sb)
+        sb != zero(T) && GPUPPE._red_add_pcg!(stats_scalars, GPUPPE.SC_SUM, sb)
         sd != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, GPUPPE.FL_N_DIR), sd)
         sf != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, GPUPPE.FL_N_FLUID), sf)
         ss != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, GPUPPE.FL_N_FS), ss)
@@ -572,6 +572,9 @@ function _solve_vr_isph_domain_ppe!(
     use_graph::Bool = false,
     threads::Int = 128,
 ) where {T, D}
+    if scheme.mixed_precision && T === Float64
+        throw(ArgumentError("ISPH mixed_precision is not supported by variable-resolution PPE solves"))
+    end
     d = vd.base
     p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
     ws = vd.ppe
@@ -601,7 +604,6 @@ function _solve_vr_isph_domain_ppe!(
     end
 
     if ws.graph_generation != Int(c.generation)
-        empty!(ws.graphs)
         ws.graph_generation = Int(c.generation)
     end
 
@@ -732,7 +734,6 @@ function _solve_vr_isph_domain_ppe!(
         GPUPPE._readback_pcg_state!(ws)
     else
         chunk_size = min(check_every, maxiter)
-        mg_gen = mg === nothing ? 0 : mg.generation
         mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
         precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
         nchunks = cld(maxiter, chunk_size)
@@ -742,60 +743,56 @@ function _solve_vr_isph_domain_ppe!(
             start_phase = mod(chunk_idx * chunk_size, 6)
             if use_graph
                 gkey = (
-                    UInt(pointer(p.Position)), UInt(pointer(vd.pressure)), UInt(pointer(c.CellStart)),
-                    Int(c.generation), launch_nf, chunk_size, precond_id, start_phase,
-                    mg_gen, mg_key_blocks, precond_param, cache_mode, UInt64(0),
+                    kind = :vr_pcg_chunk,
+                    n, launch_nf, chunk_size, precond_id, start_phase,
+                    mg_key_blocks, precond_param, cache_mode, partitioned, fm, always_inline,
+                    threads = thr,
+                    type_signature = (D, eltype(p.Position), typeof(k)),
                 )
-                exec = get(ws.graphs, gkey, nothing)
-                if exec === nothing
-                    prep_key = (precond_id, chunk_size, start_phase, partitioned, false, fm, mg_single_block, Int(cache_mode))
-                    if !(prep_key in ws.graph_prepared)
-                        stopped_flags = CUDA.fill(Int32(1), GPUPPE.PCG_NUM_FLAGS)
-                        try
-                            GPUPPE._enqueue_pcg_chunk!(
-                                vd.pressure, ws, p.Position, p.Type, nothing, c.CellStart, p.CellID,
-                                nf_dev, c.grid_dev, k, neg2_vol0, nothing, nothing,
-                                ws.pcg_scalars, stopped_flags, chunk_size, start_phase,
-                                part_val, clip_val, fm, always_inline, thr, fblocks,
-                                precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                                mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
-                            )
-                        finally
-                            CUDA.synchronize()
-                            CUDA.unsafe_free!(stopped_flags)
-                        end
-                        push!(ws.graph_prepared, prep_key)
-                    end
-                    graph = CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = false) do
+                prep_key = (precond_id, chunk_size, start_phase, partitioned, false, fm, mg_single_block, Int(cache_mode))
+                if !(prep_key in ws.graph_prepared)
+                    stopped_flags = CUDA.fill(Int32(1), GPUPPE.PCG_NUM_FLAGS)
+                    try
                         GPUPPE._enqueue_pcg_chunk!(
                             vd.pressure, ws, p.Position, p.Type, nothing, c.CellStart, p.CellID,
                             nf_dev, c.grid_dev, k, neg2_vol0, nothing, nothing,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
+                            ws.pcg_scalars, stopped_flags, chunk_size, start_phase,
                             part_val, clip_val, fm, always_inline, thr, fblocks,
                             precond_id, cheb_degree, cheb_alpha, cheb_beta,
                             mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
                         )
+                    finally
+                        CUDA.synchronize()
+                        CUDA.unsafe_free!(stopped_flags)
                     end
-                    if graph === nothing
-                        ws.graph_capture_failures += 1
-                        ws.direct_batches += 1
-                        GPUPPE._enqueue_pcg_chunk!(
-                            vd.pressure, ws, p.Position, p.Type, nothing, c.CellStart, p.CellID,
-                            nf_dev, c.grid_dev, k, neg2_vol0, nothing, nothing,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
-                            part_val, clip_val, fm, always_inline, thr, fblocks,
-                            precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                            mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
-                        )
-                    else
-                        exec = CUDA.instantiate(graph)
-                        ws.graphs[gkey] = exec
-                        CUDA.launch(exec)
-                        ws.graph_batches += 1
-                    end
-                else
-                    CUDA.launch(exec)
-                    ws.graph_batches += 1
+                    push!(ws.graph_prepared, prep_key)
+                end
+                graph_pointers = GPUPPE._pcg_graph_pointer_signature(
+                    ws,
+                    (vd.pressure, p.Position, p.Type, c.CellStart, p.CellID, nf_dev, c.grid_dev),
+                    mg,
+                )
+                graph_signature = (
+                    graph_pointers,
+                    (
+                        k, neg2_vol0, precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                        eff_mg_iters, mg_alpha, mg_beta, mg_blocks, cache_mode, w_scale,
+                        mg === nothing ? 0 : mg.capacity,
+                        mg === nothing ? nothing : mg.meta,
+                    ),
+                )
+                enqueue_chunk = () -> GPUPPE._enqueue_pcg_chunk!(
+                    vd.pressure, ws, p.Position, p.Type, nothing, c.CellStart, p.CellID,
+                    nf_dev, c.grid_dev, k, neg2_vol0, nothing, nothing,
+                    ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
+                    part_val, clip_val, fm, always_inline, thr, fblocks,
+                    precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                    mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
+                )
+                if !GPUPPE._launch_or_update_pcg_graph!(ws, gkey, graph_signature, enqueue_chunk)
+                    ws.graph_capture_failures += 1
+                    ws.direct_batches += 1
+                    enqueue_chunk()
                 end
             else
                 ws.direct_batches += 1
@@ -1013,18 +1010,20 @@ function _step_vr_isph!(
     _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
     _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
 
-    # 3c. Adami wall pressure extrapolation on both domains
-    for vd in vdomains
-        d = vd.base
-        p, c = d.particles, d.cells
-        nf_dev = c.partitioned ? c.n_fluid_dev : nothing
-        nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-        GPUPPE.launch_adami_wall_pressure!(
-            vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev, d.kernel, d.constants;
-            clamp_negative = clamp_wall_p, Velocity = p.Velocity, step,
-            CellID = p.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
-            partitioned = c.partitioned, fastmath, always_inline, threads,
-        )
+    # 3c. Adami wall pressure extrapolation on both domains (only when :adami BC is selected)
+    if use_adami
+        for vd in vdomains
+            d = vd.base
+            p, c = d.particles, d.cells
+            nf_dev = c.partitioned ? c.n_fluid_dev : nothing
+            nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
+            GPUPPE.launch_adami_wall_pressure!(
+                vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev, d.kernel, d.constants;
+                clamp_negative = clamp_wall_p, Velocity = p.Velocity, step,
+                CellID = p.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
+                partitioned = c.partitioned, fastmath, always_inline, threads,
+            )
+        end
     end
 
     # 4. Pressure-gradient projection, corrector update, damping, shifting
@@ -1309,6 +1308,10 @@ function run_variable_resolution_isph(;
             state.graph_batches = vcoarse.ppe.graph_batches + vfine.ppe.graph_batches
             state.direct_batches = vcoarse.ppe.direct_batches + vfine.ppe.direct_batches
             state.graph_capture_failures = vcoarse.ppe.graph_capture_failures + vfine.ppe.graph_capture_failures
+            if state.graph_capture_error === nothing
+                state.graph_capture_error = vcoarse.ppe.graph_capture_error === nothing ?
+                    vfine.ppe.graph_capture_error : vcoarse.ppe.graph_capture_error
+            end
             state.readbacks = vcoarse.ppe.readbacks + vfine.ppe.readbacks
             write_vr_isph_frame!()
         end

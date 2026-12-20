@@ -54,6 +54,8 @@ CubicSpline{T}() where {T} = CubicSpline{T}(one(T))
     η²::FloatType  = (0.01 * h)^2
     αD_grad::FloatType = αD * FloatType(5//8) * (h⁻¹ * h⁻¹)
     αD_grad_fused::FloatType = αD * FloatType(-5) * (h⁻¹ * h⁻¹)
+    sph_clip_H::FloatType = H
+    sph_clip_H²::FloatType = H²
 end
 
 function SPHKernelInstance{D,T}(
@@ -63,6 +65,7 @@ function SPHKernelInstance{D,T}(
     k::T = T(2.0),
     αD::Union{T,Nothing} = nothing,
     η²::Union{T,Nothing} = nothing,
+    sph_clip_padding::T = zero(T),
 ) where {KernelType<:SPHKernel, D, T}
 
     # pick h
@@ -83,12 +86,16 @@ function SPHKernelInstance{D,T}(
     eta_squared = η² === nothing ? (0.01*h₀)^2 : η²
     isfinite(alpha_d) && alpha_d > 0 || throw(ArgumentError("Kernel normalization must be finite and positive"))
     isfinite(eta_squared) && eta_squared >= 0 || throw(ArgumentError("Kernel regularization must be finite and nonnegative"))
+    isfinite(sph_clip_padding) && sph_clip_padding >= zero(T) ||
+        throw(ArgumentError("Spherical clip padding must be finite and nonnegative, got $sph_clip_padding"))
 
     return SPHKernelInstance{KernelType,D,T}(
         kernel=kernel, k=k,
         h=h₀, h⁻¹=h₀⁻¹,
         H=H, H⁻¹=H⁻¹, H²=H²,
-        αD=alpha_d, η²=eta_squared
+        αD=alpha_d, η²=eta_squared,
+        sph_clip_H=H + sph_clip_padding,
+        sph_clip_H²=(H + sph_clip_padding) * (H + sph_clip_padding),
     )
 end
 

@@ -19,8 +19,8 @@ mutable struct DualISPHRankState{D, T <: AbstractFloat}
     recv_vec::CuVector{SVector{D, T}}
     host_vec::PortableHostBuffer{SVector{D, T}}
     # Device & host reduction scratch (CUDA.allowscalar(false) safe)
-    red_dev::CuVector{Float64}
-    red_host::Vector{Float64}
+    red_dev::CuVector{T}
+    red_host::Vector{T}
     dt_dev::CuVector{Float64}
     dt_host::Vector{Float64}
     total_pcg_iters::Int
@@ -44,8 +44,8 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
             CuVector{SVector{D, T}}(undef, 1),
             CuVector{SVector{D, T}}(undef, 1),
             PortableHostBuffer{SVector{D, T}}(0),
-            CUDA.zeros(Float64, 6),
-            zeros(Float64, 6),
+            CUDA.zeros(T, 6),
+            zeros(T, 6),
             CUDA.zeros(Float64, 2),
             zeros(Float64, 2),
             0, 0, 0.0,
@@ -224,7 +224,7 @@ function dual_isph_apply_shift_owned_kernel!(
 end
 
 function dual_isph_rhs_stats_kernel!(
-    red::CuDeviceVector{Float64},
+    red::CuDeviceVector{T},
     b::CuDeviceVector{T},
     free_surface::CuDeviceVector{UInt8},
     ParticleType::CuDeviceVector,
@@ -234,7 +234,7 @@ function dual_isph_rhs_stats_kernel!(
     open_cfg,
 ) where {T}
     k = thread_index()
-    sb = 0.0
+    sb = zero(T)
     nact = Int32(0)
     nfs = Int32(0)
     if k <= n_owned
@@ -246,7 +246,7 @@ function dual_isph_rhs_stats_kernel!(
                 if free_surface[i] != UInt8(0)
                     nfs = Int32(1)
                 elseif GPUPPE._is_interior_fluid(open_cfg, pti, grpi)
-                    sb = Float64(b[i])
+                    sb = b[i]
                     nact = Int32(1)
                 end
             end
@@ -254,15 +254,15 @@ function dual_isph_rhs_stats_kernel!(
     end
     bs, ds, fs, _ = GPUPPE._block_sum_rhs_stats(sb, nfs, nact, Int32(0))
     if threadIdx().x == Int32(1)
-        bs != 0.0 && CUDA.atomic_add!(pointer(red, 1), bs)
-        fs != Int32(0) && CUDA.atomic_add!(pointer(red, 2), Float64(fs))
-        ds != Int32(0) && CUDA.atomic_add!(pointer(red, 3), Float64(ds))
+        bs != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), bs)
+        fs != Int32(0) && GPUPPE._red_add_pcg!(red, Int32(2), T(fs))
+        ds != Int32(0) && GPUPPE._red_add_pcg!(red, Int32(3), T(ds))
     end
     return nothing
 end
 
 function dual_isph_prepare_kernel!(
-    red::CuDeviceVector{Float64},
+    red::CuDeviceVector{T},
     Pressure::CuDeviceVector{T},
     b::CuDeviceVector{T},
     diag::CuDeviceVector{T},
@@ -278,7 +278,7 @@ function dual_isph_prepare_kernel!(
     open_cfg,
 ) where {T}
     i = thread_index()
-    b2_c = 0.0
+    b2_c = zero(T)
     if i <= n_total
         @inbounds begin
             pti = Int32(ParticleType[i])
@@ -288,7 +288,7 @@ function dual_isph_prepare_kernel!(
                 if is_owned_sorted[i] != UInt8(0)
                     bi = has_dir ? b[i] : (b[i] - b_mean)
                     b[i] = bi
-                    b2_c = Float64(bi) * Float64(bi)
+                    b2_c = bi * bi
                     inv_diag[i] = inv(diag[i] + g_reg)
                 else
                     b[i] = zero(T)
@@ -301,9 +301,9 @@ function dual_isph_prepare_kernel!(
             end
         end
     end
-    blk_b2 = GPUPPE._block_sum_f64(b2_c)
-    if threadIdx().x == Int32(1) && blk_b2 != 0.0
-        CUDA.atomic_add!(pointer(red, 1), blk_b2)
+    blk_b2 = GPUPPE._block_sum_T(b2_c)
+    if threadIdx().x == Int32(1) && blk_b2 != zero(T)
+        GPUPPE._red_add_pcg!(red, Int32(1), blk_b2)
     end
     return nothing
 end
@@ -331,7 +331,7 @@ function dual_isph_ppe_apply_subset_kernel!(
     ::Val{AccumDot},
 ) where {D, T, TP, Partitioned, SphClip, AccumDot}
     k = thread_index()
-    contrib = 0.0
+    contrib = zero(T)
     if k <= n_targets
         @inbounds begin
             i = target_indices[k]
@@ -343,21 +343,21 @@ function dual_isph_ppe_apply_subset_kernel!(
             )
             y[i] = yi
             if AccumDot
-                contrib = Float64(x[i]) * Float64(yi)
+                contrib = x[i] * yi
             end
         end
     end
     if AccumDot
-        blk = GPUPPE._block_sum_f64(contrib)
-        if threadIdx().x == Int32(1) && blk != 0.0
-            CUDA.atomic_add!(pointer(red, 1), blk)
+        blk = GPUPPE._block_sum_T(contrib)
+        if threadIdx().x == Int32(1) && blk != zero(T)
+            GPUPPE._red_add_pcg!(red, Int32(1), blk)
         end
     end
     return nothing
 end
 
 function dual_isph_pcg_init_kernel!(
-    red::CuDeviceVector{Float64},
+    red::CuDeviceVector{T},
     b::CuDeviceVector{T},
     Ad::CuDeviceVector{T},
     r::CuDeviceVector{T},
@@ -368,8 +368,8 @@ function dual_isph_pcg_init_kernel!(
     n_total::Int32,
 ) where {T}
     i = thread_index()
-    r2_c = 0.0
-    rz_c = 0.0
+    r2_c = zero(T)
+    rz_c = zero(T)
     if i <= n_total
         @inbounds begin
             if is_owned_sorted[i] != UInt8(0) && inv_diag[i] != zero(T)
@@ -378,9 +378,8 @@ function dual_isph_pcg_init_kernel!(
                 r[i] = ri
                 z[i] = zi
                 d[i] = zi
-                rf = Float64(ri)
-                r2_c = rf * rf
-                rz_c = rf * Float64(zi)
+                r2_c = ri * ri
+                rz_c = ri * zi
             else
                 r[i] = zero(T)
                 z[i] = zero(T)
@@ -388,16 +387,16 @@ function dual_isph_pcg_init_kernel!(
             end
         end
     end
-    s_r2, s_rz = GPUPPE._block_sum_2f64(r2_c, rz_c)
+    s_r2, s_rz = GPUPPE._block_sum_2T(r2_c, rz_c)
     if threadIdx().x == Int32(1)
-        s_r2 != 0.0 && CUDA.atomic_add!(pointer(red, 1), s_r2)
-        s_rz != 0.0 && CUDA.atomic_add!(pointer(red, 2), s_rz)
+        s_r2 != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_r2)
+        s_rz != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_rz)
     end
     return nothing
 end
 
 function dual_isph_pcg_update_pr_z_kernel!(
-    red::CuDeviceVector{Float64},
+    red::CuDeviceVector{T},
     Pressure::CuDeviceVector{T},
     r::CuDeviceVector{T},
     z::CuDeviceVector{T},
@@ -409,8 +408,8 @@ function dual_isph_pcg_update_pr_z_kernel!(
     n_owned::Int32,
 ) where {T}
     k = thread_index()
-    r2_c = 0.0
-    rz_c = 0.0
+    r2_c = zero(T)
+    rz_c = zero(T)
     if k <= n_owned
         @inbounds begin
             i = owned_indices[k]
@@ -421,16 +420,15 @@ function dual_isph_pcg_update_pr_z_kernel!(
                 zi = ri * idi
                 r[i] = ri
                 z[i] = zi
-                rf = Float64(ri)
-                r2_c = rf * rf
-                rz_c = rf * Float64(zi)
+                r2_c = ri * ri
+                rz_c = ri * zi
             end
         end
     end
-    s_r2, s_rz = GPUPPE._block_sum_2f64(r2_c, rz_c)
+    s_r2, s_rz = GPUPPE._block_sum_2T(r2_c, rz_c)
     if threadIdx().x == Int32(1)
-        s_r2 != 0.0 && CUDA.atomic_add!(pointer(red, 1), s_r2)
-        s_rz != 0.0 && CUDA.atomic_add!(pointer(red, 2), s_rz)
+        s_r2 != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_r2)
+        s_rz != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_rz)
     end
     return nothing
 end
@@ -455,28 +453,28 @@ function dual_isph_pcg_update_d_kernel!(
 end
 
 function dual_isph_sum_owned_pressure_kernel!(
-    red::CuDeviceVector{Float64},
+    red::CuDeviceVector{T},
     Pressure::CuDeviceVector{T},
     ParticleType::CuDeviceVector,
     owned_indices::CuDeviceVector{Int32},
     n_owned::Int32,
 ) where {T}
     k = thread_index()
-    ps = 0.0
-    cnt = 0.0
+    ps = zero(T)
+    cnt = zero(T)
     if k <= n_owned
         @inbounds begin
             i = owned_indices[k]
             if ParticleType[i] == Fluid
-                ps = Float64(Pressure[i])
-                cnt = 1.0
+                ps = Pressure[i]
+                cnt = one(T)
             end
         end
     end
-    s_p, s_c = GPUPPE._block_sum_2f64(ps, cnt)
+    s_p, s_c = GPUPPE._block_sum_2T(ps, cnt)
     if threadIdx().x == Int32(1)
-        s_p != 0.0 && CUDA.atomic_add!(pointer(red, 1), s_p)
-        s_c != 0.0 && CUDA.atomic_add!(pointer(red, 2), s_c)
+        s_p != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_p)
+        s_c != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_c)
     end
     return nothing
 end
@@ -660,18 +658,23 @@ end
 # Distributed Matrix-Free GPU PCG PPE Solve across 2 GPUs
 # -----------------------------------------------------------------------------
 
-function dual_isph_dot_owned_kernel!(out::CuDeviceVector{Float64}, x, y,
-                                     owned_indices::CuDeviceVector{Int32}, n_owned::Int32)
+function dual_isph_dot_owned_kernel!(
+    out::CuDeviceVector{T},
+    x::CuDeviceVector{T},
+    y::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    n_owned::Int32,
+) where {T<:Union{Float32, Float64}}
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
-    s = 0.0
+    s = zero(T)
     @inbounds while idx <= n_owned
         i = owned_indices[idx]
-        s += Float64(x[i]) * Float64(y[i])
+        s += x[i] * y[i]
         idx += stride
     end
-    sh = CuStaticSharedArray(Float64, 256)
+    sh = CuStaticSharedArray(T, 256)
     @inbounds sh[tid] = s
     sync_threads()
     st = Int32(128)
@@ -682,7 +685,9 @@ function dual_isph_dot_owned_kernel!(out::CuDeviceVector{Float64}, x, y,
         sync_threads()
         st >>= Int32(1)
     end
-    tid == Int32(1) && (CUDA.@atomic out[1] += sh[1])
+    if tid == Int32(1)
+        GPUPPE._red_add_pcg!(out, Int32(1), @inbounds sh[1])
+    end
     return nothing
 end
 
@@ -852,6 +857,9 @@ function _dual_isph_solve_ppe!(
     open_cfg = nothing,
     zero_initial_guess::Bool = false,
 ) where {D, T, TP}
+    if scheme.mixed_precision && T === Float64
+        throw(ArgumentError("ISPH mixed_precision is not supported by the DualGPU PPE solver"))
+    end
     m0 = T(SimConstants.m₀)
     rho0 = T(SimConstants.ρ₀)
     g_T = T(SimConstants.g)
@@ -1480,31 +1488,33 @@ function _run_dual_gpu_isph_loop!(
                         _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
                     end
 
-                    for r_idx in 1:2
-                        r = ranks[r_idx]
-                        r.n_total == 0 && continue
-                        per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
-                        CUDA.device!(r.dev) do
-                            CUDA.stream!(r.compute_stream) do
-                                nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
-                                nf_host = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
-                                GPUPPE.launch_adami_wall_pressure!(
-                                    r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl),
-                                    SimKernel, SimConstants;
-                                    clamp_negative = scheme.free_surface && use_adami,
-                                    Velocity = r.gpu.Velocity, GroupMarker = r.gpu.GroupMarker,
-                                    step, motion = has_motion ? r.motion : nothing,
-                                    prescribed_motion = r.rotation,
-                                    floating_state = _dual_floating_mdbc_state(r, false; fraction = 0.0),
-                                    periodicity = per_tp,
-                                    CellID = r.gpu.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
-                                    partitioned = r.cl.partitioned, sph_clip = use_sph_clip,
-                                    fastmath, always_inline, threads,
-                                )
+                    if use_adami
+                        for r_idx in 1:2
+                            r = ranks[r_idx]
+                            r.n_total == 0 && continue
+                            per_tp = r.local_periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, r.local_periodicity)
+                            CUDA.device!(r.dev) do
+                                CUDA.stream!(r.compute_stream) do
+                                    nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
+                                    nf_host = (r.cl.partitioned && !has_open && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : -1
+                                    GPUPPE.launch_adami_wall_pressure!(
+                                        r.sup.dρdtI, r.gpu.Position, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl),
+                                        SimKernel, SimConstants;
+                                        clamp_negative = scheme.free_surface,
+                                        Velocity = r.gpu.Velocity, GroupMarker = r.gpu.GroupMarker,
+                                        step, motion = has_motion ? r.motion : nothing,
+                                        prescribed_motion = r.rotation,
+                                        floating_state = _dual_floating_mdbc_state(r, false; fraction = 0.0),
+                                        periodicity = per_tp,
+                                        CellID = r.gpu.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        partitioned = r.cl.partitioned, sph_clip = use_sph_clip,
+                                        fastmath, always_inline, threads,
+                                    )
+                                end
                             end
                         end
+                        _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
                     end
-                    _dual_isph_exchange_scalar!(ranks, istates, (r, is) -> r.sup.dρdtI, transfer_mode, telemetry)
                     if use_inc
                         # Form exact increment δp = p^{n+1} - p^n into p_old_bufs (keeping p^{n+1} in r.sup.dρdtI)
                         for r_idx in 1:2

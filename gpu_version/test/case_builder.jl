@@ -508,6 +508,7 @@ endsolid unit_box
         @test built_def.sim_ts.boundary_pressure_bc === :neumann
         @test built_def.sim_ts.pressure_gradient === :symmetric
         @test built_def.sim_ts.preconditioner === :jacobi
+        @test built_def.sim_ts.mixed_precision === false
         @test built_def.sim_ts.pcg_check_every == 8
         @test built_def.sim_ts.kernel_gradient_renormalization === false
         @test built_def.sim_ts.renormalization_min_eigenvalue ≈ 0.25
@@ -527,6 +528,7 @@ endsolid unit_box
             "boundary_pressure_bc" => "adami",
             "pressure_gradient" => "difference",
             "preconditioner" => "multigrid",
+            "mixed_precision" => true,
             "pcg_check_every" => 4,
             "kernel_gradient_renormalization" => true,
             "renormalization_min_eigenvalue" => 0.2,
@@ -545,6 +547,7 @@ endsolid unit_box
         @test ts.boundary_pressure_bc === :adami
         @test ts.pressure_gradient === :difference
         @test ts.preconditioner === :multigrid
+        @test ts.mixed_precision === true
         @test ts.pcg_check_every == 4
         @test ts.kernel_gradient_renormalization === true
         @test ts.renormalization_min_eigenvalue ≈ 0.2
@@ -587,6 +590,7 @@ endsolid unit_box
         @test occursin("boundary_pressure_bc = :adami", s_isph)
         @test occursin("pressure_gradient = :difference", s_isph)
         @test occursin("preconditioner = :multigrid", s_isph)
+        @test occursin("mixed_precision = true", s_isph)
         @test occursin("pcg_check_every = 4", s_isph)
         @test occursin("kernel_gradient_renormalization = true", s_isph)
         @test occursin("renormalization_min_eigenvalue = 0.2", s_isph)

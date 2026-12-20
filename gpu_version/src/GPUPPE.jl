@@ -3,23 +3,36 @@ module GPUPPE
 using CUDA
 using StaticArrays
 using LinearAlgebra: dot
-using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ, kernel_value_and_gradient,
+using ..SPHKernels: SPHKernelInstance, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, kernel_value_and_gradient,
     has_radial_gradient, radial_gradient_factor
 using ..SPHViscosityModels: SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS
 using ..SimulationGeometry: ParticleType, Fluid, Fixed, Moving, Floating, Frozen
 using ..SimulationMetaDataConfiguration: MDBCMode, NoMDBC, FreeSlipMDBC, mirror_wall_viscosity, free_slip_wall_viscosity
 using ..OpenBoundaries: OpenChannel, ImpingingJet, channel_velocity, channel_ghost
 using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, wrap_periodic_position
-using ..GPUStepState: HostStep
-using ..GPUReductions: ReductionWorkspace, reduce_svector
+using ..GPUStepState: HostStep, controlled_timestep
+using ..GPUReductions: ReductionWorkspace, reduce_svector, launch_reduce!
 using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_coords,
     cell_size, cell_anchor, row_range, clipped_row_range, load_grid, bin_scale, reach, x_reach,
-    resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
+    resolve_wall_cell_start, WallCellStartView, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
     FastU32Div, fast_u32_div, fast_udiv
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
     prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!,
     contact_offsets, normal_contact_rate, free_slip_contact_enabled
+
+@inline function _ppe_sph_clip_dz_r2(rel, rel_ok::Bool, s, kernel::SPHKernelInstance{K, D, T}, dz::Int32) where {K, D, T}
+    return sph_clip_dz_r2(rel, rel_ok, s, kernel.sph_clip_H, zero(T), dz)
+end
+
+@inline function _ppe_sph_clip_row_xbounds(grid, rel, rel_ok::Bool, s,
+                                           kernel::SPHKernelInstance{K, D, T},
+                                           dy::Int32, r_z²::T, ok_dz::Bool) where {K, D, T}
+    return sph_clip_row_xbounds(
+        grid, rel, rel_ok, s, kernel.sph_clip_H, kernel.sph_clip_H²,
+        kernel.H⁻¹, zero(T), dy, r_z², ok_dz,
+    )
+end
 
 export PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
        launch_isph_viscous!, launch_isph_wall_velocity!, launch_adami_wall_pressure!, launch_isph_shift!,
@@ -60,6 +73,11 @@ const PCG_NUM_FLAGS = 6
 const PCG_SCALAR_BYTES = PCG_NUM_SCALARS * sizeof(Float64)
 const PCG_FLAG_BYTES   = PCG_NUM_FLAGS * sizeof(Int32)
 const PCG_RAW_BYTES    = PCG_SCALAR_BYTES + PCG_FLAG_BYTES
+
+mutable struct MixedPPEWorkspace{W}
+    solver::W
+    correction::CuVector{Float32}
+end
 
 @inline _bank_dad(::Val{0}) = SC_B0_DAD
 @inline _bank_dad(::Val{1}) = SC_B1_DAD
@@ -173,6 +191,15 @@ end
     return nothing
 end
 
+@inline function _red_add_pcg!(arr::CuDeviceVector{Float32}, idx::Int32, val::Float32)
+    _red_add_f32_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
+    return nothing
+end
+@inline function _red_add_pcg!(arr::CuDeviceVector{Float64}, idx::Int32, val::Float64)
+    _red_add_f64_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
+    return nothing
+end
+
 @inline function _red_add_i32!(arr::CuDeviceVector{Int32}, idx::Int32, val::Int32)
     _red_add_i32_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
     return nothing
@@ -203,6 +230,7 @@ mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     off::CuVector{T}             # SoA: off[(slot - 1) * capacity + c], slot in 1:nstencil
     r_c::CuVector{T}
     u_c::CuVector{T}
+    u_alt::CuVector{T}
     p_c::CuVector{T}
     meta::CoarseGridMeta{D}
     meta_dev::CuVector{CoarseGridMeta{D}}
@@ -230,6 +258,7 @@ function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) whe
         CUDA.zeros(T, cap),
         CUDA.zeros(T, cap),
         CUDA.zeros(T, cap),
+        CUDA.zeros(T, cap),
         m,
         CuArray([m]),
         0,
@@ -245,22 +274,24 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     ncoarse <= mg.capacity && return nothing
     new_cap = max(ncoarse, (3 * mg.capacity) ÷ 2 + 64)
     old_diag, old_inv, old_off = mg.diag, mg.inv_diag, mg.off
-    old_r, old_u, old_p = mg.r_c, mg.u_c, mg.p_c
+    old_r, old_u, old_u_alt, old_p = mg.r_c, mg.u_c, mg.u_alt, mg.p_c
     mg.diag = CUDA.zeros(T, new_cap)
     mg.inv_diag = CUDA.zeros(T, new_cap)
     mg.off = CUDA.zeros(T, mg.nstencil * new_cap)
     mg.r_c = CUDA.zeros(T, new_cap)
     mg.u_c = CUDA.zeros(T, new_cap)
+    mg.u_alt = CUDA.zeros(T, new_cap)
     mg.p_c = CUDA.zeros(T, new_cap)
     mg.capacity = new_cap
     mg.generation += 1
     mg.assembled = false
     CUDA.unsafe_free!(old_diag); CUDA.unsafe_free!(old_inv); CUDA.unsafe_free!(old_off)
-    CUDA.unsafe_free!(old_r); CUDA.unsafe_free!(old_u); CUDA.unsafe_free!(old_p)
+    CUDA.unsafe_free!(old_r); CUDA.unsafe_free!(old_u); CUDA.unsafe_free!(old_u_alt); CUDA.unsafe_free!(old_p)
     return nothing
 end
 
-const PCGGraphKey = Tuple{UInt, UInt, UInt, Int, Int, Int, Int, Int, Int, Int, Int, Int32, UInt}
+# Keys describe graph topology; pointer and launch-value fingerprints are stored separately for in-place updates.
+const PCGGraphKey = NamedTuple
 
 """
     PPEWorkspace{T}(n)
@@ -268,9 +299,10 @@ const PCGGraphKey = Tuple{UInt, UInt, UInt, Int, Int, Int, Int, Int, Int, Int, I
 Reusable GPU scratch buffers for matrix-free Preconditioned Conjugate Gradient
 (PCG) solution of the Incompressible SPH (ISPH) Pressure Poisson Equation
 (Cummins & Rudman 1999; Lind et al. 2012; Asai et al. 2012), including
-device-resident double-buffered PCG scalar/flag banks, pinned host readback
-mirror, lazy Chebyshev/2-level cell-grid multigrid scratch, and CUDA graph
-chunk cache.
+device-resident double-buffered working-precision PCG scalar/flag banks,
+pinned host readback mirror, lazy Chebyshev/2-level cell-grid multigrid scratch,
+pointer-updatable CUDA graph cache, and optional Float32 defect-correction workspace for
+Float64 solves.
 """
 mutable struct PPEWorkspace{T<:AbstractFloat}
     b::CuVector{T}                # PPE RHS
@@ -288,9 +320,9 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     strain_rate::CuVector{T}      # |S| buffer for LaminarSPS (empty unless needed)
     raw_dev::CuVector{UInt8}      # Combined device scalar + flag bank
     raw_host::Vector{UInt8}       # Pinned host mirror for single-DMA chunk readbacks
-    pcg_scalars::CuVector{Float64}
+    pcg_scalars::CuVector{T}
     pcg_flags::CuVector{Int32}
-    pcg_scalars_host::Vector{Float64}
+    pcg_scalars_host::Vector{T}
     pcg_flags_host::Vector{Int32}
     cfl_red::ReductionWorkspace{SVector{2, T}}
     mg::Union{Nothing, CoarseGridWorkspace{2, T}, CoarseGridWorkspace{3, T}}
@@ -303,11 +335,14 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     nbr_kmax::Int
     nbr_total_entries::Int
     graphs::Dict{PCGGraphKey, CUDA.CuGraphExec}
+    graph_signatures::Dict{PCGGraphKey, Tuple}
     graph_generation::Int
     graph_prepared::Set{Tuple{Int, Int, Int, Bool, Bool, Bool, Bool, Int}}
+    pipeline_prepared::Set{PCGGraphKey}
     graph_batches::Int
     direct_batches::Int
     graph_capture_failures::Int
+    graph_capture_error::Union{Nothing, String}
     readbacks::Int
     total_pcg_iters::Int
     total_steps::Int
@@ -324,6 +359,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     wall_fluid_stamp_val::Int32
     coarse_assemblies::Int
     coarse_reuses::Int
+    mixed::Union{Nothing, MixedPPEWorkspace}
 end
 
 function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
@@ -334,9 +370,9 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
     catch
     end
     raw_dev = CuArray(raw_host)
-    pcg_scalars = unsafe_wrap(CuArray, CuPtr{Float64}(pointer(raw_dev)), PCG_NUM_SCALARS; own = false)
+    pcg_scalars = unsafe_wrap(CuArray, CuPtr{T}(pointer(raw_dev)), PCG_NUM_SCALARS; own = false)
     pcg_flags = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
-    pcg_scalars_host = unsafe_wrap(Vector{Float64}, Ptr{Float64}(pointer(raw_host)), PCG_NUM_SCALARS; own = false)
+    pcg_scalars_host = unsafe_wrap(Vector{T}, Ptr{T}(pointer(raw_host)), PCG_NUM_SCALARS; own = false)
     pcg_flags_host = unsafe_wrap(Vector{Int32}, Ptr{Int32}(pointer(raw_host, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
     return PPEWorkspace{T}(
         CUDA.zeros(T, n_int),
@@ -369,11 +405,14 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         0,
         Dict{PCGGraphKey, CUDA.CuGraphExec}(),
+        Dict{PCGGraphKey, Tuple}(),
         -1,
         Set{Tuple{Int, Int, Int, Bool, Bool, Bool, Bool, Int}}(),
+        Set{PCGGraphKey}(),
         0,
         0,
         0,
+        nothing,
         0,
         0,
         0,
@@ -390,7 +429,88 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         Int32(0),
         0,
         0,
+        nothing,
     )
+end
+
+function _ensure_mixed_ppe_workspace!(ws::PPEWorkspace{Float64}, n::Int)
+    mixed = ws.mixed
+    if !(mixed isa MixedPPEWorkspace{PPEWorkspace{Float32}}) ||
+       length(mixed.correction) != n || length(mixed.solver.b) != n
+        solver = PPEWorkspace{Float32}(n)
+        mixed = MixedPPEWorkspace{typeof(solver)}(solver, CUDA.zeros(Float32, n))
+        ws.mixed = mixed
+    end
+    return mixed::MixedPPEWorkspace{PPEWorkspace{Float32}}
+end
+
+@inline _pcg_graph_pointer(::Nothing) = zero(UInt)
+@inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
+@inline _pcg_graph_pointer(x::AbstractArray) = UInt(pointer(x))
+@inline _pcg_graph_pointer(x) = zero(UInt)
+
+function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
+    workspace_arrays = (
+        ws.b, ws.diag, ws.inv_diag, ws.r, ws.z, ws.d, ws.d_alt, ws.Ad,
+        ws.cheb_aux, ws.free_surface, ws.lambda_min, ws.fs_normal, ws.strain_rate,
+        ws.raw_dev, ws.pcg_scalars, ws.pcg_flags,
+        ws.nbr_count, ws.nbr_slice_width, ws.nbr_slice_ptr, ws.nbr_j,
+        ws.nbr_w, ws.nbr_w16, ws.wall_fluid_stamp,
+    )
+    mg_arrays = mg === nothing ? () : (
+        mg.coarse_id, mg.meta_dev, mg.diag, mg.inv_diag, mg.off,
+        mg.r_c, mg.u_c, mg.u_alt, mg.p_c,
+    )
+    return (
+        map(_pcg_graph_pointer, input_arrays)...,
+        map(_pcg_graph_pointer, workspace_arrays)...,
+        map(_pcg_graph_pointer, mg_arrays)...,
+    )
+end
+
+@noinline function _launch_or_update_pcg_graph!(
+    ws::PPEWorkspace, key::PCGGraphKey, signature::Tuple, enqueue,
+)
+    exec = get(ws.graphs, key, nothing)
+    old_signature = get(ws.graph_signatures, key, nothing)
+    if exec !== nothing && old_signature == signature
+        CUDA.launch(exec)
+        ws.graph_batches += 1
+        return true
+    end
+
+    capture_error = Ref{Union{Nothing, String}}(nothing)
+    graph = CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = false) do
+        try
+            enqueue()
+        catch err
+            capture_error[] = sprint(showerror, err)
+            rethrow()
+        end
+    end
+    if graph === nothing
+        delete!(ws.graph_signatures, key)
+        if ws.graph_capture_error === nothing
+            ws.graph_capture_error = something(
+                capture_error[],
+                "CUDA invalidated capture without exposing an underlying exception.",
+            )
+            @warn "PPE CUDA graph capture failed; this batch will use direct kernel launches." cause = ws.graph_capture_error graph_kind = key.kind
+        end
+        return false
+    end
+
+    if exec !== nothing && CUDA.update(exec, graph; throw_error = false)
+        ws.graph_signatures[key] = signature
+        CUDA.launch(exec)
+    else
+        exec = CUDA.instantiate(graph)
+        ws.graphs[key] = exec
+        ws.graph_signatures[key] = signature
+        CUDA.launch(exec)
+    end
+    ws.graph_batches += 1
+    return true
 end
 
 @inline function _advance_wall_stamp!(ws::PPEWorkspace, n::Int)
@@ -432,11 +552,20 @@ function pcg_telemetry_summary(ws::PPEWorkspace)
     )
 end
 
-function _readback_pcg_state!(ws::PPEWorkspace)
-    GC.@preserve ws begin
+function _readback_pcg_state!(ws::PPEWorkspace, dt_device = nothing, dt_host = nothing)
+    if (dt_device === nothing) != (dt_host === nothing)
+        throw(ArgumentError("ISPH timestep readback requires both device and host buffers"))
+    end
+    if dt_device !== nothing && (length(dt_device) != 1 || length(dt_host) != 1)
+        throw(DimensionMismatch("ISPH timestep readback buffers must both have length 1"))
+    end
+    GC.@preserve ws dt_device dt_host begin
         stream = CUDA.stream()
         try
             unsafe_copyto!(pointer(ws.raw_host), pointer(ws.raw_dev), PCG_RAW_BYTES; stream, async = true)
+            if dt_device !== nothing
+                unsafe_copyto!(pointer(dt_host), pointer(dt_device), 1; stream, async = true)
+            end
         finally
             CUDA.synchronize(stream)
         end
@@ -508,6 +637,24 @@ end
     return v
 end
 
+@inline function _block_sum_T(val::T) where {T<:Union{Float32, Float64}}
+    tid = threadIdx().x
+    lane = (tid - Int32(1)) & Int32(31)
+    warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
+    nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+    shmem = CuStaticSharedArray(T, 32)
+    v = _warp_sum_T(val)
+    if lane == Int32(0)
+        @inbounds shmem[warp] = v
+    end
+    sync_threads()
+    if warp == Int32(1)
+        v = lane < nwarps ? (@inbounds shmem[lane + Int32(1)]) : zero(T)
+        v = _warp_sum_T(v)
+    end
+    return v
+end
+
 @inline function _block_sum_2f64(v1::Float64, v2::Float64)
     tid = threadIdx().x
     lane = (tid - Int32(1)) & Int32(31)
@@ -531,16 +678,39 @@ end
     return s1, s2
 end
 
-@inline function _block_sum_rhs_stats(bsum::Float64, ndir::Int32, nfl::Int32, nfs::Int32)
+@inline function _block_sum_2T(v1::T, v2::T) where {T<:Union{Float32, Float64}}
     tid = threadIdx().x
     lane = (tid - Int32(1)) & Int32(31)
     warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
     nwarps = (blockDim().x + Int32(31)) >> Int32(5)
-    shb = CuStaticSharedArray(Float64, 32)
+    sh1 = CuStaticSharedArray(T, 32)
+    sh2 = CuStaticSharedArray(T, 32)
+    s1 = _warp_sum_T(v1)
+    s2 = _warp_sum_T(v2)
+    if lane == Int32(0)
+        @inbounds sh1[warp] = s1
+        @inbounds sh2[warp] = s2
+    end
+    sync_threads()
+    if warp == Int32(1)
+        s1 = lane < nwarps ? (@inbounds sh1[lane + Int32(1)]) : zero(T)
+        s2 = lane < nwarps ? (@inbounds sh2[lane + Int32(1)]) : zero(T)
+        s1 = _warp_sum_T(s1)
+        s2 = _warp_sum_T(s2)
+    end
+    return s1, s2
+end
+
+@inline function _block_sum_rhs_stats(bsum::T, ndir::Int32, nfl::Int32, nfs::Int32) where {T<:Union{Float32, Float64}}
+    tid = threadIdx().x
+    lane = (tid - Int32(1)) & Int32(31)
+    warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
+    nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+    shb = CuStaticSharedArray(T, 32)
     shd = CuStaticSharedArray(Int32, 32)
     shf = CuStaticSharedArray(Int32, 32)
     shs = CuStaticSharedArray(Int32, 32)
-    sb = _warp_sum_f64(bsum)
+    sb = _warp_sum_T(bsum)
     sd = _warp_sum_i32(ndir)
     sf = _warp_sum_i32(nfl)
     ss = _warp_sum_i32(nfs)
@@ -552,11 +722,11 @@ end
     end
     sync_threads()
     if warp == Int32(1)
-        sb = lane < nwarps ? (@inbounds shb[lane + Int32(1)]) : 0.0
+        sb = lane < nwarps ? (@inbounds shb[lane + Int32(1)]) : zero(T)
         sd = lane < nwarps ? (@inbounds shd[lane + Int32(1)]) : Int32(0)
         sf = lane < nwarps ? (@inbounds shf[lane + Int32(1)]) : Int32(0)
         ss = lane < nwarps ? (@inbounds shs[lane + Int32(1)]) : Int32(0)
-        sb = _warp_sum_f64(sb)
+        sb = _warp_sum_T(sb)
         sd = _warp_sum_i32(sd)
         sf = _warp_sum_i32(sf)
         ss = _warp_sum_i32(ss)
@@ -650,6 +820,9 @@ end
 
 # Bitwise finiteness check immune to fastmath nnan/ninf folding.
 @inline _f64_finite(x::Float64) = (reinterpret(UInt64, x) & UInt64(0x7ff0000000000000)) != UInt64(0x7ff0000000000000)
+@inline _f32_finite(x::Float32) = (reinterpret(UInt32, x) & UInt32(0x7f800000)) != UInt32(0x7f800000)
+@inline _pcg_finite(x::Float32) = _f32_finite(x)
+@inline _pcg_finite(x::Float64) = _f64_finite(x)
 
 @inline _warp_threads(threads::Int) = max(32, (threads ÷ 32) * 32)
 @inline _use_fastmath(fastmath::Bool, ::Type{T}) where {T} = fastmath && (T === Float32)
@@ -1211,12 +1384,12 @@ function isph_viscous_kernel!(
         rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -1262,8 +1435,8 @@ function isph_viscous_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -1289,12 +1462,12 @@ function isph_viscous_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -1338,12 +1511,17 @@ function isph_predictor_update_kernel!(
     GroupMarker,
     n_fluid_dev,
     dt::T,
+    device_dt,
     open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
     i <= n_lim || return nothing
+    dt_step = dt
+    if device_dt !== nothing
+        @inbounds dt_step = T(device_dt[1])
+    end
     @inbounds begin
         if n_fluid_dev === nothing || open_cfg !== nothing
             Int32(ParticleType[i]) == Int32(Fluid) || return nothing
@@ -1352,14 +1530,14 @@ function isph_predictor_update_kernel!(
         if _is_inlet_buffer(open_cfg, grpi)
             v_in = _inlet_velocity(open_cfg, Val(D), T)
             Velocity[i] = v_in
-            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_in), per)
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt_step * v_in), per)
         elseif _is_outlet_buffer(open_cfg, grpi)
             v_out = Velocity[i]
-            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_out), per)
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt_step * v_out), per)
         else
-            v_star = Velocity[i] + dt * Acc[i]
+            v_star = Velocity[i] + dt_step * Acc[i]
             Velocity[i] = v_star
-            x_new = Position[i] + SVector{D, TP}(dt * v_star)
+            x_new = Position[i] + SVector{D, TP}(dt_step * v_star)
             Position[i] = wrap_periodic_position(x_new, per)
         end
     end
@@ -1597,12 +1775,12 @@ function ppe_geometric_fs_step1_kernel!(
             rel_ok = use_clip ? _rel_finite(rel) : false
             dz_lo, dz_hi = D == 3 ? (Int32(-R), Int32(R)) : (Int32(0), Int32(0))
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -1630,12 +1808,12 @@ function ppe_geometric_fs_step1_kernel!(
                 if WallRowMask === nothing || per !== nothing || WallRowMask[c] != zero(WallRowMask[c])
                     wfz = WallStart[Int32(2)] + Int32(1)
                     for dz in dz_lo:dz_hi
-                        r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                         zoff = dz * ny
                         for dy in Int32(-R):Int32(R)
                             rowoff = (dy + zoff) * nx
                             if use_clip
-                                dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                                 dx_lo > dx_hi && continue
                                 wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                             else
@@ -1711,7 +1889,7 @@ function ppe_geometric_fs_step2_kernel!(
         i <= n_lim || return nothing
         @inbounds free_surface[i] == UInt8(3) || return nothing
     end
-    b_contrib = 0.0
+    b_contrib = zero(T)
     ndir_contrib = Int32(0)
     nfl_contrib = Int32(0)
     nfs_contrib = Int32(0)
@@ -1755,13 +1933,13 @@ function ppe_geometric_fs_step2_kernel!(
                 dz_lo, dz_hi = D == 3 ? (Int32(-R), Int32(R)) : (Int32(0), Int32(0))
                 for dz in dz_lo:dz_hi
                     blocked && break
-                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         blocked && break
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                             dx_lo > dx_hi && continue
                             jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -1789,13 +1967,13 @@ function ppe_geometric_fs_step2_kernel!(
                         wfz = WallStart[Int32(2)] + Int32(1)
                         for dz in dz_lo:dz_hi
                             blocked && break
-                            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                             zoff = dz * ny
                             for dy in Int32(-R):Int32(R)
                                 blocked && break
                                 rowoff = (dy + zoff) * nx
                                 if use_clip
-                                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                                     dx_lo > dx_hi && continue
                                     wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                 else
@@ -1821,7 +1999,7 @@ function ppe_geometric_fs_step2_kernel!(
             if blocked
                 free_surface[i] = UInt8(0)
                 if finalize_rhs
-                    b_contrib = Float64(b[i])
+                    b_contrib = b[i]
                     nfl_contrib = Int32(1)
                 end
             else
@@ -1839,7 +2017,7 @@ function ppe_geometric_fs_step2_kernel!(
     if finalize_rhs && stats_scalars !== nothing && stats_flags !== nothing
         sb, sd, sf, ss = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
         if threadIdx().x == Int32(1)
-            sb != 0.0 && _red_add_f64!(stats_scalars, SC_SUM, sb)
+            sb != zero(T) && _red_add_pcg!(stats_scalars, SC_SUM, sb)
             sd != Int32(0) && _red_add_i32!(stats_flags, FL_N_DIR, sd)
             sf != Int32(0) && _red_add_i32!(stats_flags, FL_N_FLUID, sf)
             ss != Int32(0) && _red_add_i32!(stats_flags, FL_N_FS, ss)
@@ -1895,14 +2073,21 @@ function ppe_rhs_kernel!(
     lambda_high::T = zero(T),
     wall_stamp = nothing,
     stamp_val::Int32 = Int32(0),
+    dt_device = nothing,
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
-    b_contrib = 0.0
+    b_contrib = zero(T)
     ndir_contrib = Int32(0)
     nfl_contrib = Int32(0)
     nfs_contrib = Int32(0)
+    dt_step = dt
+    inv_dt_step = inv_dt
+    if dt_device !== nothing
+        @inbounds dt_step = T(dt_device[1])
+        inv_dt_step = inv(dt_step)
+    end
 
     if i <= n_lim
         @inbounds begin
@@ -1961,12 +2146,12 @@ function ppe_rhs_kernel!(
 
                     # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
                     for dz in dz_lo:dz_hi
-                        r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                         zoff = dz * ny
                         for dy in Int32(-R):Int32(R)
                             rowoff = (dy + zoff) * nx
                             if use_clip
-                                dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                                 dx_lo > dx_hi && continue
                                 jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                             else
@@ -1994,9 +2179,9 @@ function ppe_rhs_kernel!(
                                     is_in_j = _is_inlet_buffer(open_cfg, grpj)
                                     is_out_j = _is_outlet_buffer(open_cfg, grpj)
                                     if is_in_j
-                                        vj = vj + dt * _inlet_tangential_grav(open_cfg, grav)
+                                        vj = vj + dt_step * _inlet_tangential_grav(open_cfg, grav)
                                     elseif is_out_j
-                                        vj = vj + dt * _outlet_tangential_grav(open_cfg, grav)
+                                        vj = vj + dt_step * _outlet_tangential_grav(open_cfg, grav)
                                     end
                                 end
                                 dv = vj - vi
@@ -2060,8 +2245,8 @@ function ppe_rhs_kernel!(
                                 wmask &= wmask - one(wmask)
                                 row = wall_mask_row(grid, bit)
                                 if use_clip
-                                    r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
-                                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                                    r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
                                     dx_lo > dx_hi && continue
                                     wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                                 else
@@ -2117,12 +2302,12 @@ function ppe_rhs_kernel!(
                             end
                         else
                             for dz in dz_lo:dz_hi
-                                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                                 zoff = dz * ny
                                 for dy in Int32(-R):Int32(R)
                                     rowoff = (dy + zoff) * nx
                                     if use_clip
-                                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                                         dx_lo > dx_hi && continue
                                         wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                     else
@@ -2196,16 +2381,16 @@ function ppe_rhs_kernel!(
                         if Renorm
                             div_v = _sym_renorm_div(B_renorm, G_renorm, renorm_min_eig)
                         end
-                        rhs = -(rho0 * inv_dt) * div_v + dirichlet_rhs
+                        rhs = -(rho0 * inv_dt_step) * div_v + dirichlet_rhs
                         if density_inv
                             rho_star = rho0 * w_sum
-                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt * inv_dt)
+                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt_step * inv_dt_step)
                         end
                         if lmin >= lambda_high
                             free_surface[i] = UInt8(0)
                             b[i] = rhs
                             diag[i] = d_ii > T(1e-12) ? d_ii : one(T)
-                            b_contrib = Float64(rhs)
+                            b_contrib = rhs
                             nfl_contrib = Int32(1)
                         else
                             n_raw = _ppe_sym_solve_normal(B_renorm, -grad_w)
@@ -2245,14 +2430,14 @@ function ppe_rhs_kernel!(
                         if Renorm
                             div_v = _sym_renorm_div(B_renorm, G_renorm, renorm_min_eig)
                         end
-                        rhs = -(rho0 * inv_dt) * div_v + dirichlet_rhs
+                        rhs = -(rho0 * inv_dt_step) * div_v + dirichlet_rhs
                         if density_inv
                             rho_star = rho0 * w_sum
-                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt * inv_dt)
+                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt_step * inv_dt_step)
                         end
                         b[i] = rhs
                         diag[i] = d_ii > T(1e-12) ? d_ii : one(T)
-                        b_contrib = Float64(rhs)
+                        b_contrib = rhs
                         nfl_contrib = Int32(1)
                     end
                 end
@@ -2263,7 +2448,7 @@ function ppe_rhs_kernel!(
     if stats_scalars !== nothing && stats_flags !== nothing
         sb, sd, sf, ss = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
         if threadIdx().x == Int32(1)
-            sb != 0.0 && _red_add_f64!(stats_scalars, SC_SUM, sb)
+            sb != zero(T) && _red_add_pcg!(stats_scalars, SC_SUM, sb)
             sd != Int32(0) && _red_add_i32!(stats_flags, FL_N_DIR, sd)
             sf != Int32(0) && _red_add_i32!(stats_flags, FL_N_FLUID, sf)
             ss != Int32(0) && _red_add_i32!(stats_flags, FL_N_FS, ss)
@@ -2340,12 +2525,12 @@ end
             end
             rel_ok = use_clip ? _rel_finite(rel) : false
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -2432,7 +2617,7 @@ function ppe_apply_dot_kernel!(
     neg2_vol0::T,
     open_cfg,
     per,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{CurBank},
     ::Val{Partitioned},
@@ -2454,14 +2639,14 @@ function ppe_apply_dot_kernel!(
             r2 = scalars[_bank_r2(Val(CurBank))]
             rz_new = scalars[_bank_rz(Val(CurBank))]
             rz_old = scalars[_bank_rz(prev)]
-            if !_f64_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
+            if !_pcg_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
                 if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                     scalars[SC_LAST_R2] = r2
-                    flags[FL_STATUS] = _f64_finite(r2) ? Int32(1) : Int32(2)
+                    flags[FL_STATUS] = _pcg_finite(r2) ? Int32(1) : Int32(2)
                 end
                 return nothing
             end
-            if !(rz_new > 0.0 && _f64_finite(rz_new) && rz_old > 0.0 && _f64_finite(rz_old))
+            if !(rz_new > zero(T) && _pcg_finite(rz_new) && rz_old > zero(T) && _pcg_finite(rz_old))
                 if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                     scalars[SC_LAST_R2] = r2
                     flags[FL_STATUS] = Int32(2)
@@ -2488,7 +2673,7 @@ function ppe_apply_dot_kernel!(
     end
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
-    contrib = 0.0
+    contrib = zero(T)
     if i <= n_lim
         @inbounds begin
             di = z[i] + beta * d_prev[i]
@@ -2503,63 +2688,49 @@ function ppe_apply_dot_kernel!(
                 Val(Partitioned), Val(SphClip), Val(true),
             )
             y[i] = yi
-            contrib = Float64(di) * Float64(yi)
+            contrib = di * yi
         end
     end
-    blk_sum = _block_sum_f64(contrib)
-    if threadIdx().x == Int32(1) && blk_sum != 0.0
-        _red_add_f64!(scalars, _bank_dad(Val(CurBank)), blk_sum)
+    blk_sum = _block_sum_T(contrib)
+    if threadIdx().x == Int32(1) && blk_sum != zero(T)
+        _red_add_pcg!(scalars, _bank_dad(Val(CurBank)), blk_sum)
     end
     return nothing
 end
 
 @inline function _ensure_ppe_cache_meta!(ws::PPEWorkspace{T}, n_rows::Int, kmax::Int) where {T}
     n_slices = cld(n_rows, 32)
-    reallocated = false
     if length(ws.nbr_count) < n_rows
         ws.nbr_count = CuVector{Int32}(undef, n_rows)
-        reallocated = true
     end
     if length(ws.nbr_slice_width) < n_slices
         ws.nbr_slice_width = CuVector{Int32}(undef, n_slices)
-        reallocated = true
     end
     if length(ws.nbr_slice_ptr) < n_slices + 1
         ws.nbr_slice_ptr = CuVector{Int32}(undef, n_slices + 1)
-        reallocated = true
     end
     ws.nbr_kmax = kmax
-    if reallocated && !isempty(ws.graphs)
-        empty!(ws.graphs)
-    end
     return n_slices
 end
 
 @inline function _ensure_ppe_cache_entries!(ws::PPEWorkspace{T}, max_entries::Int, use_fp16::Bool) where {T}
     req = max(1, max_entries)
-    reallocated = false
     if length(ws.nbr_j) < req
         cap = max(req, (5 * length(ws.nbr_j)) ÷ 4)
         ws.nbr_j = CUDA.zeros(Int32, cap)
-        reallocated = true
     end
     if use_fp16
         if length(ws.nbr_w16) < req
             cap = max(req, (5 * length(ws.nbr_w16)) ÷ 4)
             ws.nbr_w16 = CUDA.zeros(Float16, cap)
-            reallocated = true
         end
     else
         if length(ws.nbr_w) < req
             cap = max(req, (5 * length(ws.nbr_w)) ÷ 4)
             ws.nbr_w = CUDA.zeros(T, cap)
-            reallocated = true
         end
     end
     ws.nbr_total_entries = max_entries
-    if reallocated && !isempty(ws.graphs)
-        empty!(ws.graphs)
-    end
     return nothing
 end
 
@@ -2694,12 +2865,12 @@ function ppe_count_sell32_kernel!(
                         end
                         rel_ok = use_clip ? _rel_finite(rel) : false
                         for dz in dz_lo:dz_hi
-                            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                             zoff = dz * ny
                             for dy in Int32(-R):Int32(R)
                                 rowoff = (dy + zoff) * nx
                                 if use_clip
-                                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                                     dx_lo > dx_hi && continue
                                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                                 else
@@ -2814,12 +2985,12 @@ function ppe_fill_sell32_kernel!(
             end
             rel_ok = use_clip ? _rel_finite(rel) : false
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -2874,7 +3045,7 @@ function ppe_apply_cached_kernel!(
     neg2_vol0::T,
     open_cfg,
     per,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{Partitioned},
     ::Val{SphClip},
@@ -2943,7 +3114,7 @@ function ppe_apply_dot_cached_kernel!(
     neg2_vol0::T,
     open_cfg,
     per,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{CurBank},
     ::Val{Partitioned},
@@ -2965,14 +3136,14 @@ function ppe_apply_dot_cached_kernel!(
             r2 = scalars[_bank_r2(Val(CurBank))]
             rz_new = scalars[_bank_rz(Val(CurBank))]
             rz_old = scalars[_bank_rz(prev)]
-            if !_f64_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
+            if !_pcg_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
                 if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                     scalars[SC_LAST_R2] = r2
-                    flags[FL_STATUS] = _f64_finite(r2) ? Int32(1) : Int32(2)
+                    flags[FL_STATUS] = _pcg_finite(r2) ? Int32(1) : Int32(2)
                 end
                 return nothing
             end
-            if !(rz_new > 0.0 && _f64_finite(rz_new) && rz_old > 0.0 && _f64_finite(rz_old))
+            if !(rz_new > zero(T) && _pcg_finite(rz_new) && rz_old > zero(T) && _pcg_finite(rz_old))
                 if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                     scalars[SC_LAST_R2] = r2
                     flags[FL_STATUS] = Int32(2)
@@ -2999,7 +3170,7 @@ function ppe_apply_dot_cached_kernel!(
     end
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
-    contrib = 0.0
+    contrib = zero(T)
     if i <= n_lim
         @inbounds begin
             xi_val = z[i] + beta * d_prev[i]
@@ -3043,12 +3214,12 @@ function ppe_apply_dot_cached_kernel!(
                 )
             end
             y[i] = yi
-            contrib = Float64(xi_val) * Float64(yi)
+            contrib = xi_val * yi
         end
     end
-    blk_sum = _block_sum_f64(contrib)
-    if threadIdx().x == Int32(1) && blk_sum != 0.0
-        _red_add_f64!(scalars, _bank_dad(Val(CurBank)), blk_sum)
+    blk_sum = _block_sum_T(contrib)
+    if threadIdx().x == Int32(1) && blk_sum != zero(T)
+        _red_add_pcg!(scalars, _bank_dad(Val(CurBank)), blk_sum)
     end
     return nothing
 end
@@ -3059,12 +3230,12 @@ end
 # -----------------------------------------------------------------------------
 
 function ppe_reset_state_kernel!(
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     rtol2::Float64,
     gauge::Float64,
     maxiter::Int32,
-)
+) where {T<:Union{Float32, Float64}}
     @inbounds begin
         scalars[SC_B2]      = 0.0
         scalars[SC_LAST_R2] = 0.0
@@ -3104,7 +3275,7 @@ function ppe_prepare_kernel!(
     n_fluid_dev,
     open_cfg,
     gauge::T,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     mg_coarse_id = nothing,
     mg_meta_dev = nothing,
@@ -3120,12 +3291,12 @@ function ppe_prepare_kernel!(
         has_dir = flags[FL_N_DIR] > Int32(0)
         g_reg = has_dir ? zero(T) : gauge
         if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-            scalars[SC_GAUGE] = Float64(g_reg)
+            scalars[SC_GAUGE] = T(g_reg)
         end
         nfl = flags[FL_N_FLUID]
-        b_mean = (!has_dir && nfl > Int32(0)) ? T(scalars[SC_SUM] / Float64(nfl)) : zero(T)
+        b_mean = (!has_dir && nfl > Int32(0)) ? T(scalars[SC_SUM] / T(nfl)) : zero(T)
     end
-    b2_contrib = 0.0
+    b2_contrib = zero(T)
     if i <= n
         @inbounds begin
             if n_fluid_dev !== nothing && i > nf
@@ -3142,7 +3313,7 @@ function ppe_prepare_kernel!(
                 if is_int && !is_dir
                     bi = has_dir ? b[i] : (b[i] - b_mean)
                     b[i] = bi
-                    b2_contrib = Float64(bi) * Float64(bi)
+                    b2_contrib = bi * bi
                     inv_diag[i] = inv(diag[i] + g_reg)
                     if mg_coarse_id !== nothing
                         grid = load_grid(gridarg)
@@ -3162,9 +3333,91 @@ function ppe_prepare_kernel!(
             end
         end
     end
-    blk_b2 = _block_sum_f64(b2_contrib)
-    if threadIdx().x == Int32(1) && blk_b2 != 0.0
-        _red_add_f64!(scalars, SC_B2, blk_b2)
+    blk_b2 = _block_sum_T(b2_contrib)
+    if threadIdx().x == Int32(1) && blk_b2 != zero(T)
+        _red_add_pcg!(scalars, SC_B2, blk_b2)
+    end
+    return nothing
+end
+
+function ppe_load_rhs_override_kernel!(
+    b::CuDeviceVector{T},
+    diag::CuDeviceVector{T},
+    free_surface::CuDeviceVector{UInt8},
+    rhs::CuDeviceVector{TR},
+    diag_src::CuDeviceVector{TD},
+    free_surface_src::CuDeviceVector{UInt8},
+    flags_src::CuDeviceVector{Int32},
+    scalars::CuDeviceVector{T},
+    flags::CuDeviceVector{Int32},
+) where {T<:Union{Float32, Float64}, TR<:Union{Float32, Float64}, TD<:Union{Float32, Float64}}
+    i = _thread_id()
+    n = Int32(length(b))
+    if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+        @inbounds begin
+            flags[FL_N_DIR] = flags_src[FL_N_DIR]
+            flags[FL_N_FLUID] = flags_src[FL_N_FLUID]
+            flags[FL_N_FS] = flags_src[FL_N_FS]
+        end
+    end
+    contrib = zero(T)
+    if i <= n
+        @inbounds begin
+            bi = T(rhs[i])
+            b[i] = bi
+            diag[i] = T(diag_src[i])
+            free_surface[i] = free_surface_src[i]
+            contrib = bi
+        end
+    end
+    block_sum = _block_sum_T(contrib)
+    if threadIdx().x == Int32(1) && block_sum != zero(T)
+        _red_add_pcg!(scalars, SC_SUM, block_sum)
+    end
+    return nothing
+end
+
+function ppe_add_correction_kernel!(
+    Pressure::CuDeviceVector{Float64},
+    correction::CuDeviceVector{Float32},
+    n_fluid_dev,
+)
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    i <= n_lim || return nothing
+    @inbounds Pressure[i] += Float64(correction[i])
+    return nothing
+end
+
+function ppe_zero_last_r2_kernel!(scalars::CuDeviceVector{Float64})
+    @inbounds scalars[SC_LAST_R2] = 0.0
+    return nothing
+end
+
+function ppe_true_residual_dot_kernel!(
+    r::CuDeviceVector{T},
+    b::CuDeviceVector{T},
+    Ad::CuDeviceVector{T},
+    free_surface::CuDeviceVector{UInt8},
+    n_fluid_dev,
+    scalars::CuDeviceVector{T},
+) where {T<:Union{Float32, Float64}}
+    i = _thread_id()
+    n = Int32(length(r))
+    n_lim = _target_fluid_count(n_fluid_dev, n)
+    contrib = zero(T)
+    if i <= n_lim
+        @inbounds begin
+            ri = free_surface[i] == UInt8(0) ? (b[i] - Ad[i]) : zero(T)
+            r[i] = ri
+            contrib = ri * ri
+        end
+    elseif i <= n
+        @inbounds r[i] = zero(T)
+    end
+    block_sum = _block_sum_T(contrib)
+    if threadIdx().x == Int32(1) && block_sum != zero(T)
+        _red_add_pcg!(scalars, SC_LAST_R2, block_sum)
     end
     return nothing
 end
@@ -3180,14 +3433,14 @@ function pcg_init_rz_kernel!(
     d::CuDeviceVector{T},
     inv_diag::CuDeviceVector{T},
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{ZeroAd} = Val(false),
 ) where {T, ZeroAd}
     @inbounds b2 = scalars[SC_B2]
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
-    if !(b2 > 0.0 && _f64_finite(b2))
+    if !(b2 > zero(T) && _pcg_finite(b2))
         if i <= n_lim
             @inbounds Pressure[i] = zero(T)
         end
@@ -3196,8 +3449,8 @@ function pcg_init_rz_kernel!(
         end
         return nothing
     end
-    r2_c = 0.0
-    rz_c = 0.0
+    r2_c = zero(T)
+    rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
             ri = ZeroAd ? b[i] : (b[i] - Ad[i])
@@ -3205,15 +3458,14 @@ function pcg_init_rz_kernel!(
             r[i] = ri
             z[i] = zi
             d[i] = zi
-            rf = Float64(ri)
-            r2_c = rf * rf
-            rz_c = rf * Float64(zi)
+            r2_c = ri * ri
+            rz_c = ri * zi
         end
     end
-    s_r2, s_rz = _block_sum_2f64(r2_c, rz_c)
+    s_r2, s_rz = _block_sum_2T(r2_c, rz_c)
     if threadIdx().x == Int32(1)
-        s_r2 != 0.0 && _red_add_f64!(scalars, SC_LAST_R2, s_r2)
-        s_rz != 0.0 && _red_add_f64!(scalars, SC_B0_RZ, s_rz)
+        s_r2 != zero(T) && _red_add_pcg!(scalars, SC_LAST_R2, s_r2)
+        s_rz != zero(T) && _red_add_pcg!(scalars, SC_B0_RZ, s_rz)
     end
     return nothing
 end
@@ -3232,7 +3484,7 @@ function pcg_init_r_kernel!(
     r_c,
     inv_theta::T,
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{Mode},
     ::Val{ZeroAd} = Val(false),
@@ -3240,7 +3492,7 @@ function pcg_init_r_kernel!(
     @inbounds b2 = scalars[SC_B2]
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
-    if !(b2 > 0.0 && _f64_finite(b2))
+    if !(b2 > zero(T) && _pcg_finite(b2))
         if i <= n_lim
             @inbounds Pressure[i] = zero(T)
         end
@@ -3249,7 +3501,7 @@ function pcg_init_r_kernel!(
         end
         return nothing
     end
-    r2_c = 0.0
+    r2_c = zero(T)
     ri_val = zero(T)
     ci_val = Int32(0)
     if i <= n_lim
@@ -3257,7 +3509,7 @@ function pcg_init_r_kernel!(
             ri = ZeroAd ? b[i] : (b[i] - Ad[i])
             r[i] = ri
             ri_val = ri
-            r2_c = Float64(ri) * Float64(ri)
+            r2_c = ri * ri
             if Mode == 1
                 z1 = inv_theta * inv_diag[i] * ri
                 z[i] = z1
@@ -3272,9 +3524,9 @@ function pcg_init_r_kernel!(
     if Mode == 2
         _warp_add_coarse!(r_c, ci_val, ri_val)
     end
-    s_r2 = _block_sum_f64(r2_c)
-    if threadIdx().x == Int32(1) && s_r2 != 0.0
-        _red_add_f64!(scalars, SC_LAST_R2, s_r2)
+    s_r2 = _block_sum_T(r2_c)
+    if threadIdx().x == Int32(1) && s_r2 != zero(T)
+        _red_add_pcg!(scalars, SC_LAST_R2, s_r2)
     end
     return nothing
 end
@@ -3289,7 +3541,7 @@ function pcg_update_pr_z_kernel!(
     Ad::CuDeviceVector{T},
     inv_diag::CuDeviceVector{T},
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{CurBank},
 ) where {T, CurBank}
@@ -3297,7 +3549,7 @@ function pcg_update_pr_z_kernel!(
         flags[FL_STATUS] != Int32(0) && return nothing
         dAd = scalars[_bank_dad(Val(CurBank))]
         rz_old = scalars[_bank_rz(Val(CurBank))]
-        if !(dAd > 0.0 && _f64_finite(dAd) && rz_old > 0.0 && _f64_finite(rz_old))
+        if !(dAd > zero(T) && _pcg_finite(dAd) && rz_old > zero(T) && _pcg_finite(rz_old))
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                 flags[FL_STATUS] = Int32(2)
             end
@@ -3310,8 +3562,8 @@ function pcg_update_pr_z_kernel!(
     α = T(rz_old / dAd)
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
-    r2_c = 0.0
-    rz_c = 0.0
+    r2_c = zero(T)
+    rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
             Pressure[i] += α * d[i]
@@ -3319,16 +3571,15 @@ function pcg_update_pr_z_kernel!(
             r[i] = rn
             zn = rn * inv_diag[i]
             z[i] = zn
-            rf = Float64(rn)
-            r2_c = rf * rf
-            rz_c = rf * Float64(zn)
+            r2_c = rn * rn
+            rz_c = rn * zn
         end
     end
-    s_r2, s_rz = _block_sum_2f64(r2_c, rz_c)
+    s_r2, s_rz = _block_sum_2T(r2_c, rz_c)
     if threadIdx().x == Int32(1)
         nxt = _bank_next(Val(CurBank))
-        s_r2 != 0.0 && _red_add_f64!(scalars, _bank_r2(nxt), s_r2)
-        s_rz != 0.0 && _red_add_f64!(scalars, _bank_rz(nxt), s_rz)
+        s_r2 != zero(T) && _red_add_pcg!(scalars, _bank_r2(nxt), s_r2)
+        s_rz != zero(T) && _red_add_pcg!(scalars, _bank_rz(nxt), s_rz)
     end
     return nothing
 end
@@ -3347,7 +3598,7 @@ function pcg_update_pr_only_kernel!(
     r_c,
     inv_theta::T,
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{CurBank},
     ::Val{Mode},
@@ -3356,7 +3607,7 @@ function pcg_update_pr_only_kernel!(
         flags[FL_STATUS] != Int32(0) && return nothing
         dAd = scalars[_bank_dad(Val(CurBank))]
         rz_old = scalars[_bank_rz(Val(CurBank))]
-        if !(dAd > 0.0 && _f64_finite(dAd) && rz_old > 0.0 && _f64_finite(rz_old))
+        if !(dAd > zero(T) && _pcg_finite(dAd) && rz_old > zero(T) && _pcg_finite(rz_old))
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                 flags[FL_STATUS] = Int32(2)
             end
@@ -3369,7 +3620,7 @@ function pcg_update_pr_only_kernel!(
     α = T(rz_old / dAd)
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
-    r2_c = 0.0
+    r2_c = zero(T)
     rn_val = zero(T)
     ci_val = Int32(0)
     if i <= n_lim
@@ -3378,7 +3629,7 @@ function pcg_update_pr_only_kernel!(
             rn = r[i] - α * Ad[i]
             r[i] = rn
             rn_val = rn
-            r2_c = Float64(rn) * Float64(rn)
+            r2_c = rn * rn
             if Mode == 1
                 z1 = inv_theta * inv_diag[i] * rn
                 z[i] = z1
@@ -3393,9 +3644,9 @@ function pcg_update_pr_only_kernel!(
     if Mode == 2
         _warp_add_coarse!(r_c, ci_val, rn_val)
     end
-    s_r2 = _block_sum_f64(r2_c)
-    if threadIdx().x == Int32(1) && s_r2 != 0.0
-        _red_add_f64!(scalars, _bank_r2(_bank_next(Val(CurBank))), s_r2)
+    s_r2 = _block_sum_T(r2_c)
+    if threadIdx().x == Int32(1) && s_r2 != zero(T)
+        _red_add_pcg!(scalars, _bank_r2(_bank_next(Val(CurBank))), s_r2)
     end
     return nothing
 end
@@ -3434,7 +3685,7 @@ function cheb_step_final_dot_kernel!(
     γ::T,
     ω::T,
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{TargetBank},
     ::Val{InitD},
@@ -3442,7 +3693,7 @@ function cheb_step_final_dot_kernel!(
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
-    rz_c = 0.0
+    rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
             ri = r[i]
@@ -3452,12 +3703,12 @@ function cheb_step_final_dot_kernel!(
             if InitD
                 d[i] = zi
             end
-            rz_c = Float64(ri) * Float64(zi)
+            rz_c = ri * zi
         end
     end
-    s_rz = _block_sum_f64(rz_c)
-    if threadIdx().x == Int32(1) && s_rz != 0.0
-        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
+    s_rz = _block_sum_T(rz_c)
+    if threadIdx().x == Int32(1) && s_rz != zero(T)
+        _red_add_pcg!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -3467,7 +3718,7 @@ function pcg_update_d_kernel!(
     d::CuDeviceVector{T},
     z::CuDeviceVector{T},
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{CurBank},
 ) where {T, CurBank}
@@ -3479,14 +3730,14 @@ function pcg_update_d_kernel!(
         rz_old = scalars[_bank_rz(Val(CurBank))]
         b2 = scalars[SC_B2]
         rtol2 = scalars[SC_RTOL2]
-        if !_f64_finite(r2) || r2 <= rtol2 * b2
+        if !_pcg_finite(r2) || r2 <= rtol2 * b2
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                 scalars[SC_LAST_R2] = r2
-                flags[FL_STATUS] = _f64_finite(r2) ? Int32(1) : Int32(2)
+                flags[FL_STATUS] = _pcg_finite(r2) ? Int32(1) : Int32(2)
             end
             return nothing
         end
-        if !(rz_new > 0.0 && _f64_finite(rz_new) && rz_old > 0.0 && _f64_finite(rz_old))
+        if !(rz_new > zero(T) && _pcg_finite(rz_new) && rz_old > zero(T) && _pcg_finite(rz_old))
             if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
                 scalars[SC_LAST_R2] = r2
                 flags[FL_STATUS] = Int32(2)
@@ -3506,38 +3757,66 @@ function pcg_update_d_kernel!(
 end
 
 # Zero-sync closed-Neumann pressure mean removal (replaces allocating sum/broadcast)
+@inline function _ppe_pipeline_finished(flags::CuDeviceVector{Int32})
+    @inbounds begin
+        return flags[FL_STATUS] != Int32(0) || flags[FL_ITERS] >= flags[FL_MAXITER]
+    end
+end
+
+@inline function _ppe_pipeline_needs_mean_shift(flags::CuDeviceVector{Int32})
+    @inbounds begin
+        status = flags[FL_STATUS]
+        return _ppe_pipeline_finished(flags) &&
+               status != Int32(3) && flags[FL_N_DIR] == Int32(0)
+    end
+end
+
 function ppe_sum_fluid_kernel!(
     Pressure::CuDeviceVector{T},
     ParticleType::CuDeviceVector,
     GroupMarker,
     n_fluid_dev,
     open_cfg,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
+    flags = nothing,
+    guarded::Bool = false,
 ) where {T}
+    if guarded
+        flags === nothing && return nothing
+        _ppe_pipeline_needs_mean_shift(flags) || return nothing
+    end
     if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
         # Note: SC_SUM was zeroed before launch by caller or ppe_zero_sum_kernel!
     end
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
-    contrib = 0.0
+    contrib = zero(T)
     if i <= n_lim
         @inbounds begin
             pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
             grpi = _group_at(GroupMarker, i)
             if _is_interior_fluid(open_cfg, pti, grpi)
-                contrib = Float64(Pressure[i])
+                contrib = Pressure[i]
             end
         end
     end
-    s = _block_sum_f64(contrib)
-    if threadIdx().x == Int32(1) && s != 0.0
-        _red_add_f64!(scalars, SC_SUM, s)
+    s = _block_sum_T(contrib)
+    if threadIdx().x == Int32(1) && s != zero(T)
+        _red_add_pcg!(scalars, SC_SUM, s)
     end
     return nothing
 end
 
-function ppe_zero_sum_kernel!(scalars::CuDeviceVector{Float64})
-    @inbounds scalars[SC_SUM] = 0.0
+function ppe_zero_sum_kernel!(
+    scalars::CuDeviceVector{T},
+    flags = nothing,
+    guarded::Bool = false,
+) where {T<:Union{Float32, Float64}}
+    if guarded
+        flags === nothing && return nothing
+        _ppe_pipeline_needs_mean_shift(flags) || return nothing
+    end
+    @inbounds scalars[SC_SUM] = zero(T)
     return nothing
 end
 
@@ -3547,12 +3826,16 @@ function ppe_subtract_mean_kernel!(
     GroupMarker,
     n_fluid_dev,
     open_cfg,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
+    guarded::Bool = false,
 ) where {T}
+    if guarded
+        _ppe_pipeline_needs_mean_shift(flags) || return nothing
+    end
     @inbounds nfl = flags[FL_N_FLUID]
     nfl > Int32(0) || return nothing
-    @inbounds p_mean = T(scalars[SC_SUM] / Float64(nfl))
+    @inbounds p_mean = T(scalars[SC_SUM] / T(nfl))
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
     i <= n_lim || return nothing
@@ -3667,7 +3950,7 @@ function ppe_coarse_assemble_kernel!(
     neg2_vol0::T,
     open_cfg,
     per,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{Partitioned},
     ::Val{SphClip},
@@ -3730,12 +4013,12 @@ function ppe_coarse_assemble_kernel!(
                 rel_q_ok = false
             end
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel_q, rel_q_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel_q, rel_q_ok, s, SimKernel, dz) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel_q, rel_q_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel_q, rel_q_ok, s, SimKernel, dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, ci_q + rowoff, dx_lo, dx_hi)
                     else
@@ -4229,6 +4512,39 @@ function mg_cheb_step_p_kernel!(
     return nothing
 end
 
+function mg_cheb_step_fused_kernel!(
+    u_out::CuDeviceVector{T},
+    p_c::CuDeviceVector{T},
+    u_in::CuDeviceVector{T},
+    r_c::CuDeviceVector{T},
+    diag_c::CuDeviceVector{T},
+    inv_diag_c::CuDeviceVector{T},
+    off_c::CuDeviceVector{T},
+    meta_dev::CuDeviceVector{CoarseGridMeta{D}},
+    off_stride::Int32,
+    γ::T,
+    ω::T,
+    flags::CuDeviceVector{Int32},
+) where {D, T}
+    @inbounds flags[FL_STATUS] != Int32(0) && return nothing
+    c = _thread_id()
+    @inbounds meta = meta_dev[1]
+    c <= meta.ncoarse || return nothing
+    @inbounds begin
+        invd = inv_diag_c[c]
+        if invd != zero(T)
+            Au = _coarse_apply_at(u_in, c, meta, diag_c, off_c, off_stride, Val(D))
+            p_new = γ * p_c[c] + ω * invd * (r_c[c] - Au)
+            p_c[c] = p_new
+            u_out[c] = u_in[c] + p_new
+        else
+            p_c[c] = zero(T)
+            u_out[c] = zero(T)
+        end
+    end
+    return nothing
+end
+
 function mg_cheb_step_u_kernel!(
     u_c::CuDeviceVector{T},
     p_c::CuDeviceVector{T},
@@ -4301,7 +4617,7 @@ function mg_vcycle_postsmooth_dot_kernel!(
     inv_diag::CuDeviceVector{T},
     omega::T,
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{TargetBank},
     ::Val{InitD},
@@ -4309,7 +4625,7 @@ function mg_vcycle_postsmooth_dot_kernel!(
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
-    rz_c = 0.0
+    rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
             ri = r[i]
@@ -4318,12 +4634,12 @@ function mg_vcycle_postsmooth_dot_kernel!(
             if InitD
                 d[i] = zi
             end
-            rz_c = Float64(ri) * Float64(zi)
+            rz_c = ri * zi
         end
     end
-    s_rz = _block_sum_f64(rz_c)
-    if threadIdx().x == Int32(1) && s_rz != 0.0
-        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
+    s_rz = _block_sum_T(rz_c)
+    if threadIdx().x == Int32(1) && s_rz != zero(T)
+        _red_add_pcg!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -4338,7 +4654,7 @@ function pcg_mg_prolong_dot_kernel!(
     coarse_id::CuDeviceVector{Int32},
     u_c::CuDeviceVector{T},
     n_fluid_dev,
-    scalars::CuDeviceVector{Float64},
+    scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
     ::Val{TargetBank},
     ::Val{InitD},
@@ -4346,7 +4662,7 @@ function pcg_mg_prolong_dot_kernel!(
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
-    rz_c = 0.0
+    rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
             ri = r[i]
@@ -4357,12 +4673,12 @@ function pcg_mg_prolong_dot_kernel!(
             if InitD
                 d[i] = zi
             end
-            rz_c = Float64(ri) * Float64(zi)
+            rz_c = ri * zi
         end
     end
-    s_rz = _block_sum_f64(rz_c)
-    if threadIdx().x == Int32(1) && s_rz != 0.0
-        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
+    s_rz = _block_sum_T(rz_c)
+    if threadIdx().x == Int32(1) && s_rz != zero(T)
+        _red_add_pcg!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -4399,7 +4715,15 @@ function ppe_set_dirichlet_pressure_kernel!(
     rho0::T,
     g_scalar::T,
     incremental::Bool = false,
+    flags = nothing,
+    guarded::Bool = false,
 ) where {D, T, TP}
+    if guarded
+        flags === nothing && return nothing
+        @inbounds begin
+            (_ppe_pipeline_finished(flags) && flags[FL_N_DIR] > Int32(0)) || return nothing
+        end
+    end
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
     i <= n_lim || return nothing
@@ -4694,12 +5018,12 @@ function adami_wall_pressure_kernel!(
         end
         rel_ok = use_clip ? _rel_finite(rel) : false
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -4834,12 +5158,12 @@ function ppe_project_kernel!(
 
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -4894,8 +5218,8 @@ function ppe_project_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -4928,12 +5252,12 @@ function ppe_project_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -5235,12 +5559,12 @@ function isph_shift_kernel!(
         rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -5302,8 +5626,8 @@ function isph_shift_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), row.dz)
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -5353,12 +5677,12 @@ function isph_shift_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? sph_clip_dz_r2(rel, rel_ok, s, SimKernel.H, zero(T), dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, zero(T), dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -5565,6 +5889,82 @@ end
 @inline _effective_nu(v::MonaghanGingold, ::Any, ::Any) = Float64(v.ν₀)
 @inline _effective_nu(v::LaminarSPS, ::Any, ::Any) = Float64(v.ν₀)
 @inline _effective_nu(v::ArtificialViscosity, h, c0) = 0.125 * Float64(v.α) * Float64(h) * Float64(c0)
+
+function finish_isph_dt_kernel!(
+    out::CuDeviceVector{Float64},
+    partial::CuDeviceVector{SVector{2, T}},
+    nblocks::Int32,
+    dx::Float64,
+    h::Float64,
+    g::Float64,
+    nu_eff::Float64,
+    cfl_convective::Float64,
+    cfl_viscous::Float64,
+    cfl_force::Float64,
+    max_dt::Float64,
+    dt_limit::Float64,
+    fixed_dt::Float64,
+    controller,
+) where {T}
+    threadIdx().x == Int32(1) || return nothing
+    dt = if fixed_dt > 0.0
+        fixed_dt
+    else
+        mx = SVector{2, T}(zero(T), zero(T))
+        @inbounds for b in Int32(1):nblocks
+            mx = _cfl_max_op(mx, partial[b])
+        end
+        u_max = sqrt(Float64(mx[1]))
+        a_max = sqrt(Float64(mx[2]))
+        u_floor = max(u_max, g > 0.0 ? sqrt(g * h) : 1.0)
+        dt_conv = cfl_convective * dx / max(u_floor, 1e-6)
+        dt_visc = nu_eff > 0.0 ? cfl_viscous * h * h / nu_eff : Inf
+        a_eff = max(a_max, g)
+        dt_force = a_eff > 1e-12 ? cfl_force * sqrt(h / a_eff) : Inf
+        min(dt_conv, dt_visc, dt_force, max_dt)
+    end
+    if !(isfinite(dt) && dt > 0.0)
+        dt = 0.1 * dx
+    end
+    dt = min(dt, dt_limit)
+    if controller !== nothing
+        dt = Float64(controlled_timestep(controller, T(dt)))
+    end
+    @inbounds out[1] = dt
+    return nothing
+end
+
+function compute_isph_dt_device!(
+    ws::PPEWorkspace{T},
+    out::CuVector{Float64},
+    Velocity,
+    Acc,
+    ParticleType,
+    SimKernel::SPHKernelInstance,
+    SimConstants,
+    visc::SPHViscosity,
+    scheme;
+    dt_limit::Real = Inf,
+    timestep_controller = nothing,
+) where {T}
+    length(out) == 1 || throw(DimensionMismatch("ISPH device timestep output must have length 1"))
+    n = length(Velocity)
+    if scheme.fixed_dt === nothing
+        launch_reduce!(
+            ws.cfl_red, _cfl_norm_pair, _cfl_max_op, SVector{2, T}(zero(T), zero(T)), n,
+            Velocity, Acc, ParticleType,
+        )
+    end
+    fixed_dt = scheme.fixed_dt === nothing ? -1.0 : Float64(scheme.fixed_dt)
+    @cuda threads=1 blocks=1 finish_isph_dt_kernel!(
+        out, ws.cfl_red.partial, Int32(ws.cfl_red.nblocks),
+        Float64(SimConstants.dx), Float64(SimKernel.h), abs(Float64(SimConstants.g)),
+        _effective_nu(visc, SimKernel.h, SimConstants.c₀),
+        Float64(scheme.cfl_convective), Float64(scheme.cfl_viscous), Float64(scheme.cfl_force),
+        Float64(scheme.max_dt), Float64(dt_limit), fixed_dt, timestep_controller,
+    )
+    return out
+end
 
 function compute_isph_dt(
     ws::PPEWorkspace{T},
@@ -6053,14 +6453,14 @@ end
 function launch_isph_predictor_update!(
     Position, Velocity, Acc, ParticleType, dt::T;
     GroupMarker = nothing, open_boundary = nothing, periodicity = nothing,
-    n_fluid_dev = nothing, n_fluid::Int = -1, threads::Int = 128,
+    n_fluid_dev = nothing, n_fluid::Int = -1, device_dt = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
     launch_n = (n_fluid_dev !== nothing && 0 <= n_fluid <= n) ? n_fluid : n
     launch_n == 0 && return nothing
     open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(launch_n, threads) isph_predictor_update_kernel!(
-        Position, Velocity, Acc, ParticleType, GroupMarker, n_fluid_dev, dt, open_cfg, periodicity,
+        Position, Velocity, Acc, ParticleType, GroupMarker, n_fluid_dev, dt, device_dt, open_cfg, periodicity,
     )
     return nothing
 end
@@ -6144,6 +6544,7 @@ function launch_ppe_rhs!(
     lambda_high::Real = 0.75,
     wall_stamp = nothing,
     stamp_val::Int32 = Int32(0),
+    device_dt = nothing,
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -6160,6 +6561,8 @@ function launch_ppe_rhs!(
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
     renorm_val = Val(kernel_gradient_renormalization)
     min_eig_T = T(renormalization_min_eigenvalue)
+    dt_arg = device_dt === nothing ? dt : zero(T)
+    inv_dt_arg = device_dt === nothing ? inv(dt) : one(T)
     if geo_fs
         if length(ws.lambda_min) < n
             ws.lambda_min = CUDA.ones(T, n)
@@ -6171,7 +6574,7 @@ function launch_ppe_rhs!(
     @cuda always_inline=always_inline fastmath=fm threads=thr blocks=cld(launch_n, thr) ppe_rhs_kernel!(
         ws.b, ws.diag, ws.free_surface, Density, Position, Velocity, ParticleType, GroupMarker,
         CellStart, partitioned ? WallCellStart : nothing, partitioned ? WallRowMask : nothing,
-        CellID, partitioned ? n_fluid_dev : nothing, grid, SimKernel, m0, rho0, dt, inv(dt),
+        CellID, partitioned ? n_fluid_dev : nothing, grid, SimKernel, m0, rho0, dt_arg, inv_dt_arg,
         g_T, grav, free_surface, precomputed_fs, T(free_surface_threshold), density_invariant,
         T(density_relaxation), update_density, open_cfg, periodicity,
         accumulate_stats ? ws.pcg_scalars : nothing,
@@ -6183,6 +6586,7 @@ function launch_ppe_rhs!(
         geo_fs ? T(lambda_low) : zero(T),
         geo_fs ? T(lambda_high) : zero(T),
         wall_stamp, stamp_val,
+        device_dt,
     )
     return nothing
 end
@@ -6598,21 +7002,23 @@ function _enqueue_mg_coarse_solve!(
         inv_theta = inv(theta)
         sigma1 = theta / delta
         rho_prev = inv(sigma1)
+        steps = max(0, mg_coarse_iters - 1)
+        start_alt = isodd(steps)
+        u_cur = start_alt ? mg.u_alt : mg.u_c
+        u_nxt = start_alt ? mg.u_c : mg.u_alt
         @cuda threads=128 blocks=mg_blocks mg_cheb_init_kernel!(
-            mg.u_c, mg.p_c, mg.r_c, mg.inv_diag, mg.meta_dev, inv_theta, flags,
+            u_cur, mg.p_c, mg.r_c, mg.inv_diag, mg.meta_dev, inv_theta, flags,
         )
-        for _ in 1:(mg_coarse_iters - 1)
+        for _ in 1:steps
             rho_k = inv(T(2) * sigma1 - rho_prev)
             γ = rho_k * rho_prev
             ω = T(2) * rho_k / delta
             rho_prev = rho_k
-            @cuda always_inline=true fastmath=fm threads=128 blocks=mg_blocks mg_cheb_step_p_kernel!(
-                mg.p_c, mg.u_c, mg.r_c, mg.diag, mg.inv_diag, mg.off, mg.meta_dev, off_stride,
+            @cuda always_inline=true fastmath=fm threads=128 blocks=mg_blocks mg_cheb_step_fused_kernel!(
+                u_nxt, mg.p_c, u_cur, mg.r_c, mg.diag, mg.inv_diag, mg.off, mg.meta_dev, off_stride,
                 γ, ω, flags,
             )
-            @cuda threads=128 blocks=mg_blocks mg_cheb_step_u_kernel!(
-                mg.u_c, mg.p_c, mg.meta_dev, flags,
-            )
+            u_cur, u_nxt = u_nxt, u_cur
         end
     end
     return nothing
@@ -6808,6 +7214,310 @@ function _enqueue_pcg_chunk!(
     return nothing
 end
 
+@noinline function _enqueue_ppe_initial_pipeline!(plan)
+    (;
+        Pressure, ws, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID,
+        grid, SimKernel, m0, rho0, g_T, dt_T, device_dt, Density, open_cfg, periodicity,
+        partitioned, WallCellStart, WallRowMask, nf_dev, launch_nf, free_surface,
+        use_geo_fs, free_surface_threshold, density_invariant, density_relaxation,
+        kernel_gradient_renormalization, renormalization_min_eigenvalue, update_density,
+        incremental, use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr,
+        stamp_val, thr, fblocks, all_blocks, precond_id, gauge_T, mg,
+        mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
+        cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val,
+        clip_val, cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
+        zero_ad_val, _rhs_override, _diag_override, _free_surface_override, _flags_override,
+    ) = plan
+
+    @cuda threads=1 blocks=1 ppe_reset_state_kernel!(
+        ws.pcg_scalars, ws.pcg_flags, Float64(plan.rtol)^2, Float64(plan.gauge), Int32(max(0, plan.maxiter)),
+    )
+    if store_mg_meta
+        @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
+    end
+
+    if _rhs_override !== nothing
+        @cuda threads=thr blocks=all_blocks ppe_load_rhs_override_kernel!(
+            ws.b, ws.diag, ws.free_surface,
+            _rhs_override, _diag_override, _free_surface_override, _flags_override,
+            ws.pcg_scalars, ws.pcg_flags,
+        )
+    elseif use_geo_fs
+        launch_ppe_rhs!(
+            ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
+            Density, free_surface = true, precomputed_fs = false,
+            free_surface_threshold, density_invariant, density_relaxation,
+            kernel_gradient_renormalization, renormalization_min_eigenvalue,
+            update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity,
+            WallCellStart = partitioned ? WallCellStart : nothing,
+            WallRowMask = partitioned ? WallRowMask : nothing,
+            CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
+            sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
+            incremental, geo_fs = true,
+            lambda_low = plan.free_surface_lambda_low, lambda_high = plan.free_surface_lambda_high,
+            wall_stamp = stamp_arr, stamp_val, threads = thr,
+            device_dt,
+        )
+        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_geometric_fs_step2_kernel!(
+            ws.free_surface, ws.fs_normal, Position, ParticleType,
+            CellStart, partitioned ? WallCellStart : nothing,
+            partitioned ? WallRowMask : nothing, CellID, nf_dev, grid,
+            SimKernel, periodicity, clip_val,
+            ws.b, ws.diag, ws.pcg_scalars, ws.pcg_flags,
+        )
+    else
+        launch_ppe_rhs!(
+            ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
+            Density, free_surface, precomputed_fs = false,
+            free_surface_threshold, density_invariant, density_relaxation,
+            kernel_gradient_renormalization, renormalization_min_eigenvalue,
+            update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity,
+            WallCellStart = partitioned ? WallCellStart : nothing,
+            WallRowMask = partitioned ? WallRowMask : nothing,
+            CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
+            sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
+            incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
+            device_dt,
+        )
+    end
+
+    if mg !== nothing
+        TP = eltype(eltype(Position))
+        @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
+            Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
+            nf_dev, open_cfg, gauge_T, ws.pcg_scalars, ws.pcg_flags,
+            mg.coarse_id, mg.meta_dev, Position, CellID, grid, TP(SimKernel.H⁻¹),
+        )
+        if need_assemble
+            @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
+                mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
+            )
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
+                mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+            @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
+                mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
+            )
+        else
+            @cuda threads=128 blocks=c_init_blocks mg_zero_rc_kernel!(
+                mg.r_c, mg.meta_dev, ws.pcg_flags,
+            )
+        end
+    else
+        @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
+            Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
+            nf_dev, open_cfg, gauge_T, ws.pcg_scalars, ws.pcg_flags,
+        )
+    end
+
+    if cache_mode != Int32(0) && launch_nf > 0
+        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
+            ws.nbr_count, ws.nbr_slice_width, Int32(n_slices), Int32(kmax),
+            ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+            nf_dev, grid, SimKernel, open_cfg, periodicity, ws.pcg_flags,
+            part_val, clip_val,
+        )
+        @cuda threads=256 blocks=1 ppe_sell32_prefix_sum_kernel!(
+            ws.nbr_slice_ptr, ws.nbr_slice_width, Int32(n_slices),
+        )
+        if cache_mode == Int32(2)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
+                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, inv_w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
+                part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
+                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, inv_w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
+                part_val, clip_val,
+            )
+        end
+    end
+
+    zero_incremental_guess = incremental && plan.incremental_guess_is_zero
+    if !zero_incremental_guess
+        if cache_mode == Int32(1)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, Pressure, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        elseif cache_mode == Int32(2)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, Pressure, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, Pressure, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(typeof(m0)), false, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        end
+    end
+    if precond_id == 1
+        @cuda threads=thr blocks=fblocks pcg_init_rz_kernel!(
+            Pressure, ws.b, ws.Ad, ws.r, ws.z, ws.d, ws.inv_diag, nf_dev,
+            ws.pcg_scalars, ws.pcg_flags, zero_ad_val,
+        )
+    elseif precond_id == 2
+        inv_theta = inv(typeof(m0)(0.5) * (cheb_beta + cheb_alpha))
+        @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
+            Pressure, ws.b, ws.Ad, ws.r, ws.z, ws.cheb_aux, ws.inv_diag,
+            nothing, nothing, inv_theta, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(1), zero_ad_val,
+        )
+        _enqueue_chebyshev_apply!(
+            ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+            nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+            ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true), part_val, clip_val,
+            fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
+        )
+    else
+        omega = typeof(m0)(2) / typeof(m0)(3)
+        @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
+            Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
+            nothing, nothing, omega, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(3), zero_ad_val,
+        )
+        if cache_mode == Int32(1)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        elseif cache_mode == Int32(2)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(typeof(m0)), false, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_restrict_kernel!(
+            mg.r_c, ws.r, ws.Ad, mg.coarse_id, nf_dev, ws.pcg_flags,
+        )
+        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
+        @cuda threads=thr blocks=fblocks mg_vcycle_prolong_kernel!(
+            ws.z, mg.coarse_id, mg.u_c, nf_dev, ws.pcg_flags,
+        )
+        if cache_mode == Int32(1)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        elseif cache_mode == Int32(2)
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
+                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
+                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, zero(typeof(m0)), false, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
+            )
+        end
+        @cuda threads=thr blocks=fblocks mg_vcycle_postsmooth_dot_kernel!(
+            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
+            nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
+        )
+    end
+    return nothing
+end
+
+function _enqueue_ppe_graph_finalization!(
+    Pressure::CuVector{T}, ws::PPEWorkspace{T}, Position, ParticleType, GroupMarker,
+    nf_dev, open_cfg, rho0::T, g_scalar::T, incremental::Bool, thr::Int, fblocks::Int,
+) where {T}
+    # Device guards defer final pressure handling until the captured PCG chunk completes.
+    @cuda threads=1 blocks=1 ppe_zero_sum_kernel!(ws.pcg_scalars, ws.pcg_flags, true)
+    @cuda threads=thr blocks=fblocks ppe_sum_fluid_kernel!(
+        Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags, true,
+    )
+    @cuda threads=thr blocks=fblocks ppe_subtract_mean_kernel!(
+        Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags, true,
+    )
+    @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
+        Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
+        open_cfg, rho0, g_scalar, incremental, ws.pcg_flags, true,
+    )
+    return nothing
+end
+
+function _prewarm_ppe_graph_pipeline!(plan, Pressure::CuVector)
+    # Compile setup/finalization kernels outside capture without changing the caller's pressure or aliased RHS input.
+    warm_pressure = copy(Pressure)
+    restore_density = plan.Density === plan.ws.b ? copy(plan.ws.b) : nothing
+    warm_density = copy(plan.Density)
+    warm_stamp = plan.stamp_arr === nothing ? nothing : copy(plan.stamp_arr)
+    warm_plan = merge(
+        plan,
+        (; Pressure = warm_pressure, Density = warm_density, stamp_arr = warm_stamp),
+    )
+    _enqueue_ppe_initial_pipeline!(warm_plan)
+    _enqueue_ppe_graph_finalization!(
+        warm_pressure, plan.ws, plan.Position, plan.ParticleType, plan.GroupMarker,
+        plan.nf_dev, plan.open_cfg, plan.rho0, plan.g_T, plan.incremental,
+        plan.thr, plan.fblocks,
+    )
+    CUDA.synchronize()
+    if restore_density !== nothing
+        copyto!(plan.ws.b, restore_density)
+        CUDA.synchronize()
+    end
+    return nothing
+end
+
+@inline function _first_pcg_chunk(use_graph::Bool, last_iters::Int, base_chunk::Int, maxiter::Int)
+    maxiter <= 0 && return 0
+    if use_graph && last_iters > 0
+        target = min(last_iters, maxiter)
+        target += min(2, maxiter - target)
+        target < maxiter && isodd(target) && (target += 1)
+        return max(base_chunk, target)
+    end
+    return base_chunk
+end
+
+function _update_pcg_host_status!(ws::PPEWorkspace)
+    device_status = ws.pcg_flags_host[FL_STATUS]
+    status = device_status
+    iters_done = Int(ws.pcg_flags_host[FL_ITERS])
+    if status == Int32(0) && iters_done > 0
+        end_bank = mod(iters_done, 3)
+        r2_end = end_bank == 0 ? ws.pcg_scalars_host[SC_B0_R2] :
+                 end_bank == 1 ? ws.pcg_scalars_host[SC_B1_R2] :
+                                 ws.pcg_scalars_host[SC_B2_R2]
+        b2_h = ws.pcg_scalars_host[SC_B2]
+        rtol2_h = ws.pcg_scalars_host[SC_RTOL2]
+        if !isfinite(r2_end) || r2_end <= rtol2_h * b2_h
+            ws.pcg_scalars_host[SC_LAST_R2] = r2_end
+            status = isfinite(r2_end) ? Int32(1) : Int32(2)
+            ws.pcg_flags_host[FL_STATUS] = status
+        end
+    end
+    return status, iters_done, device_status
+end
+
 """
     solve_ppe!(Pressure, ws, Position, Velocity, ParticleType, CellStart, grid,
                SimKernel, SimConstants, dt;
@@ -6825,6 +7535,8 @@ end
                use_graph = false, graph_generation = 0,
                preconditioner = :jacobi, check_every = 8,
                cheb_degree = 4, mg_stride = 0, mg_coarse_iters = 16,
+               incremental_guess_is_zero = true,
+               mixed_precision = false,
                threads = 128)
 
 Solve the ISPH Pressure Poisson Equation on the GPU using warm-started
@@ -6833,6 +7545,15 @@ device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
 preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`).
+With `use_graph = true`, the reset/RHS/preconditioner setup, adaptive first PCG
+chunk, and guarded pressure finalization are replayed together; later PCG
+chunks use cached graphs until convergence is read back.
+For incremental solves, `incremental_guess_is_zero = false` applies the PPE
+operator to a supplied nonzero initial increment; the default preserves the
+zero-increment fast path.
+For Float64 solves, `mixed_precision = true` enables up to two Float32
+defect-correction solves with Float64 residual checks and a strict Float64
+fallback if the requested tolerance is not reached.
 Returns `(iterations, rel_residual)`.
 """
 function solve_ppe!(
@@ -6880,8 +7601,17 @@ function solve_ppe!(
     mg_stride::Int = 0,
     mg_coarse_iters::Int = 0,
     incremental::Bool = false,
+    incremental_guess_is_zero::Bool = true,
     cache_weights::Union{Nothing, Bool} = nothing,
     cache_weights_fp16::Bool = false,
+    stamp_walls::Bool = true,
+    mixed_precision::Bool = false,
+    device_dt = nothing,
+    dt_readback_host = nothing,
+    _rhs_override = nothing,
+    _diag_override = nothing,
+    _free_surface_override = nothing,
+    _flags_override = nothing,
     reassemble_coarse::Bool = true,
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
@@ -6895,13 +7625,56 @@ function solve_ppe!(
         throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, or :multigrid"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))
+    (device_dt === nothing) == (dt_readback_host === nothing) ||
+        throw(ArgumentError("ISPH device timestep requires a paired host readback buffer"))
+    device_dt === nothing || length(device_dt) == 1 ||
+        throw(DimensionMismatch("ISPH device timestep buffer must have length 1"))
+    dt_readback_host === nothing || length(dt_readback_host) == 1 ||
+        throw(DimensionMismatch("ISPH timestep readback buffer must have length 1"))
+
+    has_rhs_override = _rhs_override !== nothing
+    has_diag_override = _diag_override !== nothing
+    has_fs_override = _free_surface_override !== nothing
+    has_flags_override = _flags_override !== nothing
+    if any((has_rhs_override, has_diag_override, has_fs_override, has_flags_override)) &&
+       !all((has_rhs_override, has_diag_override, has_fs_override, has_flags_override))
+        throw(ArgumentError("PPE RHS override requires RHS, diagonal, free-surface, and PCG-flag buffers"))
+    end
+
+    n = length(Position)
+    n == 0 && return (0, 0.0)
+    if mixed_precision && T === Float64 && maxiter > 0 && _rhs_override === nothing
+        options = (;
+            rtol, maxiter, gauge, free_surface, free_surface_detection, free_surface_threshold,
+            free_surface_lambda_low, free_surface_lambda_high, density_invariant,
+            density_relaxation, kernel_gradient_renormalization, renormalization_min_eigenvalue,
+            Density, update_density, GroupMarker, open_boundary, periodicity, WallCellStart,
+            WallRowMask, CellID, n_fluid_dev, n_fluid, host_grid, sph_clip, fastmath,
+            always_inline, use_graph, graph_generation, preconditioner, check_every,
+            cheb_degree, mg_stride, mg_coarse_iters, incremental, incremental_guess_is_zero,
+            cache_weights, cache_weights_fp16, stamp_walls, reassemble_coarse, threads,
+        )
+        return _solve_ppe_mixed!(
+            Pressure, ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel,
+            SimConstants, dt, options,
+        )
+    end
+
+    if has_rhs_override
+        n == length(_rhs_override) ||
+            throw(DimensionMismatch("PPE RHS override length ($(length(_rhs_override))) must match particle count ($n)"))
+        n == length(_diag_override) ||
+            throw(DimensionMismatch("PPE diagonal override length ($(length(_diag_override))) must match particle count ($n)"))
+        n == length(_free_surface_override) ||
+            throw(DimensionMismatch("PPE free-surface override length ($(length(_free_surface_override))) must match particle count ($n)"))
+        length(_flags_override) >= PCG_NUM_FLAGS ||
+            throw(DimensionMismatch("PPE PCG flags override must contain at least $PCG_NUM_FLAGS entries"))
+    end
 
     m0 = T(SimConstants.m₀)
     rho0 = T(SimConstants.ρ₀)
     g_T = T(SimConstants.g)
     dt_T = T(dt)
-    n = length(Position)
-    n == 0 && return (0, 0.0)
     thr = _warp_threads(threads)
     partitioned = WallCellStart !== nothing && n_fluid_dev !== nothing
     nf_dev = partitioned ? n_fluid_dev : nothing
@@ -6915,65 +7688,25 @@ function solve_ppe!(
     part_val = Val(partitioned)
     clip_val = Val(use_clip)
 
-    # Invalidate cached CUDA graphs if cell-list backing buffers reallocated
-    if ws.graph_generation != graph_generation
-        empty!(ws.graphs)
-        ws.graph_generation = graph_generation
-    end
-
-    # 1. Reset device PCG state & assemble RHS + Jacobi diagonal + fused stats
-    @cuda threads=1 blocks=1 ppe_reset_state_kernel!(
-        ws.pcg_scalars, ws.pcg_flags, Float64(rtol)^2, Float64(gauge), Int32(max(0, maxiter)),
-    )
+    ws.graph_generation = graph_generation
     use_geo_fs = free_surface && (free_surface_detection === :geometric)
     if free_surface && !use_geo_fs && free_surface_detection !== :kernel_sum
         throw(ArgumentError("Unsupported free_surface_detection :$free_surface_detection; expected :kernel_sum or :geometric"))
     end
-    use_wall_stamp = partitioned && (open_cfg === nothing) && (periodicity === nothing)
+    use_wall_stamp = stamp_walls && partitioned && (open_cfg === nothing) && (periodicity === nothing)
     stamp_val = use_wall_stamp ? _advance_wall_stamp!(ws, n) : Int32(0)
     stamp_arr = use_wall_stamp ? ws.wall_fluid_stamp : nothing
     if use_geo_fs
-        launch_ppe_rhs!(
-            ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
-            Density, free_surface = true, precomputed_fs = false,
-            free_surface_threshold, density_invariant, density_relaxation,
-            kernel_gradient_renormalization, renormalization_min_eigenvalue,
-            update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity,
-            WallCellStart = partitioned ? WallCellStart : nothing,
-            WallRowMask = partitioned ? WallRowMask : nothing,
-            CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
-            sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
-            incremental, geo_fs = true,
-            lambda_low = free_surface_lambda_low, lambda_high = free_surface_lambda_high,
-            wall_stamp = stamp_arr, stamp_val,
-            threads = thr,
-        )
-        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_geometric_fs_step2_kernel!(
-            ws.free_surface, ws.fs_normal, Position, ParticleType,
-            CellStart, partitioned ? WallCellStart : nothing,
-            partitioned ? WallRowMask : nothing, CellID, nf_dev, grid,
-            SimKernel, periodicity, clip_val,
-            ws.b, ws.diag, ws.pcg_scalars, ws.pcg_flags,
-        )
-    else
-        launch_ppe_rhs!(
-            ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
-            Density, free_surface, precomputed_fs = false,
-            free_surface_threshold, density_invariant, density_relaxation,
-            kernel_gradient_renormalization, renormalization_min_eigenvalue,
-            update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity,
-            WallCellStart = partitioned ? WallCellStart : nothing,
-            WallRowMask = partitioned ? WallRowMask : nothing,
-            CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
-            sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
-            incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
-        )
+        length(ws.lambda_min) < n && (ws.lambda_min = CUDA.ones(T, n))
+        length(ws.fs_normal) < D * n && (ws.fs_normal = CUDA.zeros(T, D * n))
     end
 
     # Preconditioner metadata setup (before prepare so :multigrid coarse IDs fuse into ppe_prepare_kernel!)
     cheb_alpha = T(0.05)
     cheb_beta = T(2.0)
     mg = nothing
+    cmeta = nothing
+    store_mg_meta = false
     mg_single_block = false
     mg_blocks = 0
     c_init_blocks = 0
@@ -6989,8 +7722,7 @@ function solve_ppe!(
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
         if !mg.meta_loaded || mg.meta != cmeta
             mg.meta = cmeta
-            @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
-            mg.meta_loaded = true
+            store_mg_meta = true
         end
         # In 3D with >512 coarse cells, multi-block spreads the 26-neighbor stencil
         # across all SMs; for <=512 (3D) or <=sb_cap (2D), single-block shared-mem wins.
@@ -7000,52 +7732,13 @@ function solve_ppe!(
         c_init_blocks = cld(ncoarse, 128)
     end
 
-    # 2. Zero-sync device prepare: Neumann mean-shift of b, post-shift ‖b‖²,
-    #    Pressure masking, precomputed inv_diag = (diag + g_reg)^{-1}, and fused MG coarse_id.
-    if mg !== nothing
-        TP = eltype(eltype(Position))
-        @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
-            Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
-            nf_dev, open_cfg, T(gauge), ws.pcg_scalars, ws.pcg_flags,
-            mg.coarse_id, mg.meta_dev, Position, CellID, grid, TP(SimKernel.H⁻¹),
-        )
-    else
-        @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
-            Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
-            nf_dev, open_cfg, T(gauge), ws.pcg_scalars, ws.pcg_flags,
-        )
-    end
-
     # 3. Multigrid coarse operator assembly (reassembled on rebuilds or metadata changes;
     #    reused as a preconditioner between cell-list rebuilds while keeping the fine solve exact)
+    mg_akey = nothing
+    need_assemble = false
     if mg !== nothing
-        akey = (graph_generation, mg.generation, launch_nf, free_surface, open_cfg !== nothing, Float64(gauge), Float64(neg2_vol0))
-        need_assemble = reassemble_coarse || !mg.assembled || mg.assembled_key != akey || mg.assembled_meta != cmeta
-        if need_assemble
-            @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
-                mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
-            )
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
-                mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-            @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
-                mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
-            )
-            mg.assembled = true
-            mg.assembled_key = akey
-            mg.assembled_meta = cmeta
-            mg.steps_since_assemble = 0
-            ws.coarse_assemblies += 1
-        else
-            @cuda threads=128 blocks=c_init_blocks mg_zero_rc_kernel!(
-                mg.r_c, mg.meta_dev, ws.pcg_flags,
-            )
-            mg.steps_since_assemble += 1
-            ws.coarse_reuses += 1
-        end
+        mg_akey = (graph_generation, mg.generation, launch_nf, free_surface, open_cfg !== nothing, Float64(gauge), Float64(neg2_vol0))
+        need_assemble = reassemble_coarse || !mg.assembled || mg.assembled_key != mg_akey || mg.assembled_meta != cmeta
     end
 
     # 3b. L2-size-gated per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache
@@ -7065,207 +7758,216 @@ function solve_ppe!(
     cache_mode = Int32(0)
     w_scale = cache_weights_fp16 ? (SimKernel.h⁻¹ * SimKernel.h⁻¹) : one(T)
     inv_w_scale = cache_weights_fp16 ? (SimKernel.h * SimKernel.h) : one(T)
+    n_slices = 0
     if use_cache && launch_nf > 0
         n_slices = _ensure_ppe_cache_meta!(ws, launch_nf, kmax)
         # Preallocate to the guaranteed upper bound so count -> scan -> fill runs
         # completely sync-free on-device (SpMV still reads only compacted slice_ptr ranges).
         max_entries = n_slices * 32 * kmax
         _ensure_ppe_cache_entries!(ws, max_entries, cache_weights_fp16)
-        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
-            ws.nbr_count, ws.nbr_slice_width, Int32(n_slices), Int32(kmax),
-            ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-            nf_dev, grid, SimKernel, open_cfg, periodicity, ws.pcg_flags,
-            part_val, clip_val,
-        )
-        @cuda threads=256 blocks=1 ppe_sell32_prefix_sum_kernel!(
-            ws.nbr_slice_ptr, ws.nbr_slice_width, Int32(n_slices),
-        )
         cache_mode = cache_weights_fp16 ? Int32(2) : Int32(1)
-        if cache_weights_fp16
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
-                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, inv_w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
-                part_val, clip_val,
-            )
-        else
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
-                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, inv_w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
-                part_val, clip_val,
-            )
-        end
     end
 
-    # 4. Initial residual r_0 = b - A p_0 (or b directly when incremental p_0 = 0)
+    # 4. Initial residual r_0 = b - A p_0 (or b directly for a zero incremental guess)
     #    and initial preconditioned direction d_0 = M^{-1} r_0
-    if !incremental
-        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
-            ws.Ad, Pressure, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-            nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
-            ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-        )
-    end
-    zero_ad_val = incremental ? Val(true) : Val(false)
-    if precond_id == 1
-        @cuda threads=thr blocks=fblocks pcg_init_rz_kernel!(
-            Pressure, ws.b, ws.Ad, ws.r, ws.z, ws.d, ws.inv_diag, nf_dev,
-            ws.pcg_scalars, ws.pcg_flags, zero_ad_val,
-        )
-    elseif precond_id == 2
-        inv_theta = inv(T(0.5) * (cheb_beta + cheb_alpha))
-        @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
-            Pressure, ws.b, ws.Ad, ws.r, ws.z, ws.cheb_aux, ws.inv_diag,
-            nothing, nothing, inv_theta, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(1), zero_ad_val,
-        )
-        _enqueue_chebyshev_apply!(
-            ws, Position, ParticleType, GroupMarker, CellStart, CellID,
-            nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-            ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true), part_val, clip_val,
-            fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
-        )
-    else
-        omega = T(2) / T(3)
-        @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
-            Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
-            nothing, nothing, omega, nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(3), zero_ad_val,
-        )
-        if cache_mode == Int32(1)
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
-                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        elseif cache_mode == Int32(2)
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
-                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        else
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
-                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        end
-        @cuda threads=thr blocks=fblocks mg_vcycle_restrict_kernel!(
-            mg.r_c, ws.r, ws.Ad, mg.coarse_id, nf_dev, ws.pcg_flags,
-        )
-        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
-        @cuda threads=thr blocks=fblocks mg_vcycle_prolong_kernel!(
-            ws.z, mg.coarse_id, mg.u_c, nf_dev, ws.pcg_flags,
-        )
-        if cache_mode == Int32(1)
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
-                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        elseif cache_mode == Int32(2)
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
-                ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, w_scale,
-                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        else
-            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_kernel!(
-                ws.Ad, ws.z, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                nf_dev, grid, SimKernel, neg2_vol0, zero(T), false, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
-            )
-        end
-        @cuda threads=thr blocks=fblocks mg_vcycle_postsmooth_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.Ad, ws.inv_diag, omega,
-            nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
-        )
-    end
+    zero_incremental_guess = incremental && incremental_guess_is_zero
+    zero_ad_val = Val(zero_incremental_guess)
+    pipeline_plan = (;
+        Pressure, ws, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID, grid, SimKernel,
+        m0, rho0, g_T, dt_T, device_dt, Density, open_cfg, periodicity,
+        partitioned, WallCellStart, WallRowMask, nf_dev, launch_nf, free_surface, use_geo_fs,
+        free_surface_threshold, free_surface_lambda_low, free_surface_lambda_high,
+        density_invariant, density_relaxation, kernel_gradient_renormalization,
+        renormalization_min_eigenvalue, update_density, incremental, incremental_guess_is_zero,
+        use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr, stamp_val,
+        thr, fblocks, all_blocks, precond_id, rtol, gauge_T = T(gauge), gauge, maxiter,
+        mg, mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
+        cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val, clip_val,
+        cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta, zero_ad_val,
+        _rhs_override, _diag_override, _free_surface_override, _flags_override,
+    )
 
     # 5. Pipelined chunked PCG loop (with optional CUDA graph replay)
+    base_chunk = maxiter > 0 ? min(check_every, maxiter) : 0
+    first_chunk = _first_pcg_chunk(use_graph, ws.last_pcg_iters, base_chunk, maxiter)
+    mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
+    precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
+    pipeline_finalized = false
+    pcg_done = false
+    enqueued = 0
+
     if maxiter <= 0
-        _readback_pcg_state!(ws)
-    else
-        base_chunk = min(check_every, maxiter)
-        # Adaptive first chunk: size the first graph replay to the previous step's
-        # iteration count (+2 margin, rounded up to a multiple of 4) so most steps
-        # converge in a single graph launch with a single host readback.
-        first_chunk = if use_graph && ws.last_pcg_iters > 0
-            min(maxiter, max(base_chunk, cld(ws.last_pcg_iters + 2, 4) * 4))
-        else
-            base_chunk
-        end
-        mg_gen = mg === nothing ? 0 : mg.generation
-        mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
-        precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
-        cache_w_ptr = cache_mode == Int32(2) ? UInt(pointer(ws.nbr_w16)) : UInt(pointer(ws.nbr_w))
-        enqueued = 0
-        while enqueued < maxiter
-            chunk_size = enqueued == 0 ? first_chunk : min(base_chunk, maxiter - enqueued)
-            start_phase = mod(enqueued, 6)
-            if use_graph
-                gkey = (
-                    UInt(pointer(Position)), UInt(pointer(Pressure)), UInt(pointer(CellStart)),
-                    graph_generation, launch_nf, chunk_size, precond_id, start_phase,
-                    mg_gen, mg_key_blocks, precond_param, cache_mode, cache_w_ptr,
+        _enqueue_ppe_initial_pipeline!(pipeline_plan)
+        ws.direct_batches += 1
+        _readback_pcg_state!(ws, device_dt, dt_readback_host)
+    elseif use_graph
+        # Reset and initial preconditioning in this graph establish bank and direction parity 0.
+        start_phase = 0
+        prep_key = (precond_id, first_chunk, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
+        if !(prep_key in ws.graph_prepared)
+            stopped_flags = CUDA.fill(Int32(1), PCG_NUM_FLAGS)
+            try
+                _enqueue_pcg_chunk!(
+                    Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                    nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                    ws.pcg_scalars, stopped_flags, first_chunk, start_phase,
+                    part_val, clip_val, fastmath, always_inline, thr, fblocks,
+                    precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                    mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
                 )
-                exec = get(ws.graphs, gkey, nothing)
-                if exec === nothing
-                    prep_key = (precond_id, chunk_size, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
-                    if !(prep_key in ws.graph_prepared)
-                        stopped_flags = CUDA.fill(Int32(1), PCG_NUM_FLAGS)
-                        try
-                            _enqueue_pcg_chunk!(
-                                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
-                                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                                ws.pcg_scalars, stopped_flags, chunk_size, start_phase,
-                                part_val, clip_val, fastmath, always_inline, thr, fblocks,
-                                precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                                mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
-                            )
-                        finally
-                            CUDA.synchronize()
-                            CUDA.unsafe_free!(stopped_flags)
-                        end
-                        push!(ws.graph_prepared, prep_key)
-                    end
-                    graph = CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = false) do
-                        _enqueue_pcg_chunk!(
-                            Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
-                            nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
-                            part_val, clip_val, fastmath, always_inline, thr, fblocks,
-                            precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                            mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
-                        )
-                    end
-                    if graph === nothing
-                        ws.graph_capture_failures += 1
-                        ws.direct_batches += 1
-                        _enqueue_pcg_chunk!(
-                            Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
-                            nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                            ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
-                            part_val, clip_val, fastmath, always_inline, thr, fblocks,
-                            precond_id, cheb_degree, cheb_alpha, cheb_beta,
-                            mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
-                        )
-                    else
-                        exec = CUDA.instantiate(graph)
-                        ws.graphs[gkey] = exec
-                        CUDA.launch(exec)
-                        ws.graph_batches += 1
-                    end
-                else
-                    CUDA.launch(exec)
-                    ws.graph_batches += 1
+            finally
+                CUDA.synchronize()
+                CUDA.unsafe_free!(stopped_flags)
+            end
+            push!(ws.graph_prepared, prep_key)
+        end
+
+        pipeline_key = (
+            kind = :solve_pipeline,
+            n, launch_nf, chunk_size = first_chunk, precond_id, start_phase,
+            mg_key_blocks, precond_param, cache_mode, partitioned, use_clip,
+            fastmath, always_inline, threads = thr, use_geo_fs, use_wall_stamp,
+            incremental, zero_incremental_guess, has_rhs_override,
+            need_assemble, store_mg_meta,
+            kernel_gradient_renormalization,
+            type_signature = (
+                D, typeof(Pressure), typeof(Position), typeof(Velocity), typeof(ParticleType),
+                typeof(GroupMarker), typeof(CellStart), typeof(CellID), typeof(grid), typeof(nf_dev),
+                typeof(Density), typeof(WallCellStart), typeof(WallRowMask), typeof(stamp_arr),
+                typeof(_rhs_override), typeof(_diag_override), typeof(_free_surface_override),
+                typeof(_flags_override), typeof(device_dt), typeof(SimKernel), typeof(open_cfg), typeof(periodicity),
+            ),
+        )
+        pipeline_prep_key = (
+            kind = :pipeline_warmup,
+            n, launch_nf, precond_id, mg_key_blocks, precond_param, cache_mode,
+            partitioned, use_clip, fastmath, always_inline, threads = thr,
+            use_geo_fs, use_wall_stamp, incremental, zero_incremental_guess,
+            has_rhs_override, need_assemble, store_mg_meta, kernel_gradient_renormalization,
+            type_signature = pipeline_key.type_signature,
+        )
+        if !(pipeline_prep_key in ws.pipeline_prepared)
+            _prewarm_ppe_graph_pipeline!(pipeline_plan, Pressure)
+            push!(ws.pipeline_prepared, pipeline_prep_key)
+        end
+        pipeline_pointers = _pcg_graph_pointer_signature(
+            ws,
+            (
+                Pressure, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, Density, partitioned ? WallCellStart : nothing,
+                partitioned ? WallRowMask : nothing, stamp_arr,
+                _rhs_override, _diag_override, _free_surface_override, _flags_override, device_dt,
+            ),
+            mg,
+        )
+        pipeline_signature = (
+            pipeline_pointers,
+            (
+                SimKernel, m0, rho0, g_T, dt_T, rtol, gauge, maxiter,
+                free_surface, free_surface_detection, free_surface_threshold,
+                free_surface_lambda_low, free_surface_lambda_high, density_invariant,
+                density_relaxation, kernel_gradient_renormalization,
+                renormalization_min_eigenvalue, update_density, incremental,
+                incremental_guess_is_zero, has_rhs_override, open_cfg, periodicity, stamp_val,
+                need_assemble, store_mg_meta, cmeta, mg === nothing ? 0 : mg.capacity,
+                cache_weights_fp16, kmax, n_slices, w_scale, inv_w_scale,
+                cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
+            ),
+        )
+        enqueue_first_pipeline = () -> begin
+            _enqueue_ppe_initial_pipeline!(pipeline_plan)
+            _enqueue_pcg_chunk!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, first_chunk, start_phase,
+                part_val, clip_val, fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
+            )
+            _enqueue_ppe_graph_finalization!(
+                Pressure, ws, Position, ParticleType, GroupMarker,
+                nf_dev, open_cfg, rho0, g_T, incremental, thr, fblocks,
+            )
+        end
+        if !_launch_or_update_pcg_graph!(ws, pipeline_key, pipeline_signature, enqueue_first_pipeline)
+            ws.graph_capture_failures += 1
+            ws.direct_batches += 1
+            enqueue_first_pipeline()
+        end
+        enqueued = first_chunk
+        _readback_pcg_state!(ws, device_dt, dt_readback_host)
+        status, iters_done, device_status = _update_pcg_host_status!(ws)
+        pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
+        pcg_done = status != Int32(0) || iters_done >= maxiter
+    else
+        _enqueue_ppe_initial_pipeline!(pipeline_plan)
+        ws.direct_batches += 1
+    end
+
+    if mg !== nothing
+        if store_mg_meta
+            mg.meta_loaded = true
+        end
+        if need_assemble
+            mg.assembled = true
+            mg.assembled_key = mg_akey
+            mg.assembled_meta = cmeta
+            mg.steps_since_assemble = 0
+            ws.coarse_assemblies += 1
+        else
+            mg.steps_since_assemble += 1
+            ws.coarse_reuses += 1
+        end
+    end
+
+    while enqueued < maxiter && !pcg_done
+        chunk_size = enqueued == 0 ? first_chunk : min(base_chunk, maxiter - enqueued)
+        start_phase = mod(enqueued, 6)
+        if use_graph
+            prep_key = (precond_id, chunk_size, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
+            if !(prep_key in ws.graph_prepared)
+                stopped_flags = CUDA.fill(Int32(1), PCG_NUM_FLAGS)
+                try
+                    _enqueue_pcg_chunk!(
+                        Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                        nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                        ws.pcg_scalars, stopped_flags, chunk_size, start_phase,
+                        part_val, clip_val, fastmath, always_inline, thr, fblocks,
+                        precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                        mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
+                    )
+                finally
+                    CUDA.synchronize()
+                    CUDA.unsafe_free!(stopped_flags)
                 end
-            else
-                ws.direct_batches += 1
+                push!(ws.graph_prepared, prep_key)
+            end
+            chunk_key = (
+                kind = :pcg_chunk,
+                n, launch_nf, chunk_size, precond_id, start_phase,
+                mg_key_blocks, precond_param, cache_mode, partitioned, use_clip,
+                fastmath, always_inline, threads = thr, finalizes = true,
+                type_signature = (
+                    typeof(Pressure), typeof(Position), typeof(ParticleType), typeof(GroupMarker),
+                    typeof(CellStart), typeof(CellID), typeof(nf_dev), typeof(grid),
+                    typeof(SimKernel), typeof(open_cfg), typeof(periodicity),
+                ),
+            )
+            chunk_pointers = _pcg_graph_pointer_signature(
+                ws,
+                (Pressure, Position, ParticleType, GroupMarker, CellStart, CellID, nf_dev, grid),
+                mg,
+            )
+            chunk_signature = (
+                chunk_pointers,
+                (
+                    SimKernel, neg2_vol0, open_cfg, periodicity, precond_id,
+                    cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters,
+                    mg_alpha, mg_beta, mg_blocks, cache_mode, w_scale,
+                    mg === nothing ? 0 : mg.capacity, rho0, g_T, incremental,
+                ),
+            )
+            enqueue_chunk = () -> begin
                 _enqueue_pcg_chunk!(
                     Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                     nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
@@ -7274,26 +7976,34 @@ function solve_ppe!(
                     precond_id, cheb_degree, cheb_alpha, cheb_beta,
                     mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
                 )
+                _enqueue_ppe_graph_finalization!(
+                    Pressure, ws, Position, ParticleType, GroupMarker,
+                    nf_dev, open_cfg, rho0, g_T, incremental, thr, fblocks,
+                )
             end
-            enqueued += chunk_size
-            _readback_pcg_state!(ws)
-            status = ws.pcg_flags_host[FL_STATUS]
-            iters_done = Int(ws.pcg_flags_host[FL_ITERS])
-            if status == Int32(0) && iters_done > 0
-                end_bank = mod(iters_done, 3)
-                r2_end = end_bank == 0 ? ws.pcg_scalars_host[SC_B0_R2] :
-                         end_bank == 1 ? ws.pcg_scalars_host[SC_B1_R2] :
-                                         ws.pcg_scalars_host[SC_B2_R2]
-                b2_h = ws.pcg_scalars_host[SC_B2]
-                rtol2_h = ws.pcg_scalars_host[SC_RTOL2]
-                if !isfinite(r2_end) || r2_end <= rtol2_h * b2_h
-                    ws.pcg_scalars_host[SC_LAST_R2] = r2_end
-                    status = isfinite(r2_end) ? Int32(1) : Int32(2)
-                    ws.pcg_flags_host[FL_STATUS] = status
-                end
+            if !_launch_or_update_pcg_graph!(ws, chunk_key, chunk_signature, enqueue_chunk)
+                ws.graph_capture_failures += 1
+                ws.direct_batches += 1
+                enqueue_chunk()
             end
-            (status != Int32(0) || iters_done >= maxiter) && break
+        else
+            ws.direct_batches += 1
+            _enqueue_pcg_chunk!(
+                Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
+                ws.pcg_scalars, ws.pcg_flags, chunk_size, start_phase,
+                part_val, clip_val, fastmath, always_inline, thr, fblocks,
+                precond_id, cheb_degree, cheb_alpha, cheb_beta,
+                mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
+            )
         end
+        enqueued += chunk_size
+        _readback_pcg_state!(ws, device_dt, dt_readback_host)
+        status, iters_done, device_status = _update_pcg_host_status!(ws)
+        if use_graph
+            pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
+        end
+        pcg_done = status != Int32(0) || iters_done >= maxiter
     end
 
     status = ws.pcg_flags_host[FL_STATUS]
@@ -7304,7 +8014,7 @@ function solve_ppe!(
     r2 = ws.pcg_scalars_host[SC_LAST_R2]
 
     if status == Int32(3)
-        if has_dirichlet
+        if has_dirichlet && !pipeline_finalized
             @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
                 Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
                 open_cfg, rho0, g_T, incremental,
@@ -7320,21 +8030,23 @@ function solve_ppe!(
         return (0, 0.0)
     end
 
-    if has_dirichlet
-        # Preserve Dirichlet p = 0 on free surface and p = p_out on outlet buffers
-        @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
-            Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
-            open_cfg, rho0, g_T, incremental,
-        )
-    else
-        # Zero-sync closed-Neumann pressure mean removal
-        @cuda threads=1 blocks=1 ppe_zero_sum_kernel!(ws.pcg_scalars)
-        @cuda threads=thr blocks=fblocks ppe_sum_fluid_kernel!(
-            Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars,
-        )
-        @cuda threads=thr blocks=fblocks ppe_subtract_mean_kernel!(
-            Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags,
-        )
+    if !pipeline_finalized
+        if has_dirichlet
+            # Preserve Dirichlet p = 0 on free surface and p = p_out on outlet buffers
+            @cuda threads=thr blocks=fblocks ppe_set_dirichlet_pressure_kernel!(
+                Pressure, ws.free_surface, Position, ParticleType, GroupMarker, nf_dev,
+                open_cfg, rho0, g_T, incremental,
+            )
+        else
+            # Zero-sync closed-Neumann pressure mean removal
+            @cuda threads=1 blocks=1 ppe_zero_sum_kernel!(ws.pcg_scalars)
+            @cuda threads=thr blocks=fblocks ppe_sum_fluid_kernel!(
+                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars,
+            )
+            @cuda threads=thr blocks=fblocks ppe_subtract_mean_kernel!(
+                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags,
+            )
+        end
     end
 
     rel = (b2 > 0.0 && isfinite(b2) && isfinite(r2)) ? sqrt(max(0.0, r2) / b2) : 0.0
@@ -7350,6 +8062,213 @@ function solve_ppe!(
     ws.interval_steps += 1
     ws.interval_max_rel_res = max(ws.interval_max_rel_res, rel)
     return (iter, rel)
+end
+
+@inline _mixed_sph_kernel(kernel::CubicSpline) =
+    CubicSpline{Float32}(Float32(kernel.eps))
+@inline _mixed_sph_kernel(kernel) = kernel
+
+@inline function _ppe_true_residual_relative(ws::PPEWorkspace{Float64})
+    b2 = ws.pcg_scalars_host[SC_B2]
+    r2 = ws.pcg_scalars_host[SC_LAST_R2]
+    return (b2 > 0.0 && isfinite(b2) && isfinite(r2)) ? sqrt(max(0.0, r2) / b2) : 0.0
+end
+
+@inline function _ppe_true_residual_converged(ws::PPEWorkspace{Float64}, rtol::Real)
+    ws.pcg_flags_host[FL_STATUS] == Int32(3) && return true
+    b2 = ws.pcg_scalars_host[SC_B2]
+    r2 = ws.pcg_scalars_host[SC_LAST_R2]
+    return b2 > 0.0 && isfinite(b2) && isfinite(r2) &&
+           sqrt(max(0.0, r2) / b2) <= abs(Float64(rtol))
+end
+
+function _ppe_update_true_residual!(
+    Pressure::CuVector{Float64},
+    ws::PPEWorkspace{Float64},
+    Position,
+    ParticleType,
+    CellStart,
+    grid,
+    SimKernel::SPHKernelInstance{<:Any, D, Float64},
+    SimConstants,
+    options::NamedTuple,
+) where {D}
+    n = length(Position)
+    m0 = Float64(SimConstants.m₀)
+    rho0 = Float64(SimConstants.ρ₀)
+    partitioned = options.WallCellStart !== nothing && options.n_fluid_dev !== nothing
+    nf_dev = partitioned ? options.n_fluid_dev : nothing
+    launch_nf = (partitioned && 0 <= options.n_fluid <= n) ? options.n_fluid : n
+    threads = _warp_threads(options.threads)
+    blocks = max(1, cld(launch_nf, threads))
+    open_cfg = options.open_boundary === nothing ? nothing :
+        (hasproperty(options.open_boundary, :configuration) ? options.open_boundary.configuration : options.open_boundary)
+
+    @cuda threads=1 blocks=1 ppe_zero_last_r2_kernel!(ws.pcg_scalars)
+    launch_ppe_apply!(
+        ws.Ad, Pressure, ws, Position, ParticleType, CellStart, grid, SimKernel, m0, rho0;
+        gauge = Float64(options.gauge),
+        free_surface = options.free_surface,
+        GroupMarker = options.GroupMarker,
+        open_boundary = open_cfg,
+        periodicity = options.periodicity,
+        CellID = options.CellID,
+        n_fluid_dev = nf_dev,
+        n_fluid = launch_nf,
+        partitioned,
+        sph_clip = options.sph_clip,
+        fastmath = options.fastmath,
+        always_inline = options.always_inline,
+        use_device_state = true,
+        threads,
+    )
+    @cuda threads=threads blocks=blocks ppe_true_residual_dot_kernel!(
+        ws.r, ws.b, ws.Ad, ws.free_surface, nf_dev, ws.pcg_scalars,
+    )
+    _readback_pcg_state!(ws)
+    return _ppe_true_residual_relative(ws)
+end
+
+function _solve_ppe_mixed!(
+    Pressure::CuVector{Float64},
+    ws::PPEWorkspace{Float64},
+    Position,
+    Velocity,
+    ParticleType,
+    CellStart,
+    grid,
+    SimKernel::SPHKernelInstance{<:Any, D, Float64},
+    SimConstants,
+    dt::Real,
+    options::NamedTuple,
+) where {D}
+    n = length(Position)
+    base_total_iters = ws.total_pcg_iters
+    base_total_steps = ws.total_steps
+    base_max_rel_res = ws.max_rel_res
+    base_total_fs = ws.total_free_surface_count
+    base_max_fs = ws.max_free_surface_count
+    base_interval_iters = ws.interval_pcg_iters
+    base_interval_steps = ws.interval_steps
+    base_interval_max_rel = ws.interval_max_rel_res
+    mixed = nothing
+    inner = nothing
+    inner_graph_batches = 0
+    inner_direct_batches = 0
+    inner_graph_failures = 0
+    inner_readbacks = 0
+    inner_coarse_assemblies = 0
+    inner_coarse_reuses = 0
+
+    prep_options = merge(options, (;
+        maxiter = 0,
+        preconditioner = :jacobi,
+        use_graph = false,
+        cache_weights = false,
+        cache_weights_fp16 = false,
+    ))
+    solve_ppe!(
+        Pressure, ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel,
+        SimConstants, dt; prep_options..., mixed_precision = false,
+    )
+    rel = if ws.pcg_flags_host[FL_STATUS] == Int32(3)
+        0.0
+    else
+        _ppe_update_true_residual!(
+            Pressure, ws, Position, ParticleType, CellStart, grid, SimKernel,
+            SimConstants, options,
+        )
+    end
+    total_iters = 0
+    strict_fallback = false
+
+    if !_ppe_true_residual_converged(ws, options.rtol)
+        mixed = _ensure_mixed_ppe_workspace!(ws, n)
+        inner = mixed.solver
+        inner_graph_batches = inner.graph_batches
+        inner_direct_batches = inner.direct_batches
+        inner_graph_failures = inner.graph_capture_failures
+        inner_readbacks = inner.readbacks
+        inner_coarse_assemblies = inner.coarse_assemblies
+        inner_coarse_reuses = inner.coarse_reuses
+        kernel32 = SPHKernelInstance{D, Float32}(
+            _mixed_sph_kernel(SimKernel.kernel);
+            h = Float32(SimKernel.h),
+            k = Float32(SimKernel.k),
+            sph_clip_padding = Float32(SimKernel.sph_clip_H - SimKernel.H),
+        )
+        inner_rtol = max(abs(Float64(options.rtol)), Float64(sqrt(eps(Float32))))
+        inner_options = merge(options, (;
+            rtol = inner_rtol,
+            incremental = true,
+            incremental_guess_is_zero = true,
+            _rhs_override = ws.r,
+            _diag_override = ws.diag,
+            _free_surface_override = ws.free_surface,
+            _flags_override = ws.pcg_flags,
+        ))
+        threads = _warp_threads(options.threads)
+        blocks = max(1, cld(n, threads))
+        nf_dev = options.WallCellStart !== nothing && options.n_fluid_dev !== nothing ?
+                 options.n_fluid_dev : nothing
+
+        for pass in 1:2
+            _ppe_true_residual_converged(ws, options.rtol) && break
+            fill!(mixed.correction, zero(Float32))
+            pass_options = pass == 1 ? inner_options :
+                          merge(inner_options, (; reassemble_coarse = false))
+            iter, _ = solve_ppe!(
+                mixed.correction, inner, Position, Velocity, ParticleType, CellStart, grid,
+                kernel32, SimConstants, dt; pass_options...,
+            )
+            total_iters += iter
+            @cuda threads=threads blocks=blocks ppe_add_correction_kernel!(
+                Pressure, mixed.correction, nf_dev,
+            )
+            rel = _ppe_update_true_residual!(
+                Pressure, ws, Position, ParticleType, CellStart, grid, SimKernel,
+                SimConstants, options,
+            )
+        end
+    end
+
+    if !_ppe_true_residual_converged(ws, options.rtol) && options.maxiter > 0
+        strict_fallback = true
+        exact_options = merge(options, (; mixed_precision = false))
+        iter, rel = solve_ppe!(
+            Pressure, ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel,
+            SimConstants, dt; exact_options...,
+        )
+        total_iters += iter
+    end
+
+    n_fs = ws.last_free_surface_count
+    if !strict_fallback && ws.pcg_flags_host[FL_STATUS] != Int32(3)
+        ws.pcg_flags_host[FL_STATUS] = Int32(1)
+    end
+    ws.pcg_flags_host[FL_ITERS] = Int32(total_iters)
+    ws.pcg_flags_host[FL_MAXITER] = Int32(options.maxiter)
+    ws.last_pcg_iters = total_iters
+    ws.last_rel_res = rel
+    ws.total_pcg_iters = base_total_iters + total_iters
+    ws.total_steps = base_total_steps + 1
+    ws.max_rel_res = max(base_max_rel_res, rel)
+    ws.last_free_surface_count = n_fs
+    ws.total_free_surface_count = base_total_fs + n_fs
+    ws.max_free_surface_count = max(base_max_fs, n_fs)
+    ws.interval_pcg_iters = base_interval_iters + total_iters
+    ws.interval_steps = base_interval_steps + 1
+    ws.interval_max_rel_res = max(base_interval_max_rel, rel)
+    if inner !== nothing
+        ws.graph_batches += inner.graph_batches - inner_graph_batches
+        ws.direct_batches += inner.direct_batches - inner_direct_batches
+        ws.graph_capture_failures += inner.graph_capture_failures - inner_graph_failures
+        ws.graph_capture_error === nothing && (ws.graph_capture_error = inner.graph_capture_error)
+        ws.readbacks += inner.readbacks - inner_readbacks
+        ws.coarse_assemblies += inner.coarse_assemblies - inner_coarse_assemblies
+        ws.coarse_reuses += inner.coarse_reuses - inner_coarse_reuses
+    end
+    return (total_iters, rel)
 end
 
 end

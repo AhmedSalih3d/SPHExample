@@ -11,6 +11,34 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 @testset "GPU Matrix-Free PPE & ISPHTimeStepping" begin
     @test CUDA.functional()
 
+    @testset "ISPH timestep reduction finalizes on a device scalar" begin
+        T = Float32
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(0.1))
+        constants = SimulationConstants{T}(2; dx = T(0.05), c₀ = T(20), g = T(9.81))
+        velocity = CuArray(SVector{2, T}[SVector(T(0.2), T(0.1)), SVector(T(-0.4), T(0.3)), zero(SVector{2, T})])
+        acceleration = CuArray(SVector{2, T}[SVector(T(0.5), T(-0.3)), SVector(T(0.1), T(0.2)), zero(SVector{2, T})])
+        particle_type = CuArray(Int32[Int32(Fluid), Int32(Fluid), Int32(Fixed)])
+        viscosity = Laminar(ν₀ = 0.01)
+        scheme = ISPHTimeStepping()
+        ws = SPHExampleGPU.GPUPPE.PPEWorkspace{T}(length(velocity))
+        dt_device = CUDA.zeros(Float64, 1)
+
+        expected = SPHExampleGPU.GPUPPE.compute_isph_dt(
+            ws, velocity, acceleration, particle_type, kernel, constants, viscosity, scheme,
+        )
+        SPHExampleGPU.GPUPPE.compute_isph_dt_device!(
+            ws, dt_device, velocity, acceleration, particle_type, kernel, constants, viscosity, scheme,
+        )
+        @test only(Array(dt_device)) ≈ expected rtol = 2e-7
+
+        fixed_scheme = ISPHTimeStepping(fixed_dt = T(0.002))
+        SPHExampleGPU.GPUPPE.compute_isph_dt_device!(
+            ws, dt_device, velocity, acceleration, particle_type, kernel, constants, viscosity, fixed_scheme;
+            dt_limit = 0.001,
+        )
+        @test only(Array(dt_device)) == 0.001
+    end
+
     @testset "Low-level PCG divergence projection (2D closed box)" begin
         dx = 0.05f0
         h = 1.5f0 * dx
@@ -54,6 +82,26 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test iters > 0
         @test rel_res <= 1e-4
 
+        d_inc_zero = CUDA.zeros(Float32, n)
+        ws_inc_zero = PPEWorkspace{Float32}(n)
+        inc_iters, inc_rel_res = solve_ppe!(
+            d_inc_zero, ws_inc_zero, d_pos, d_vel, d_ptype, grid_ws.CellStart, grid_ws.grid_dev,
+            kernel, consts, dt; rtol = 1e-4, maxiter = 300, incremental = true,
+        )
+        @test inc_iters > 0
+        @test inc_rel_res <= 1e-4
+
+        d_inc_warm = copy(d_inc_zero)
+        ws_inc_warm = PPEWorkspace{Float32}(n)
+        warm_iters, warm_rel_res = solve_ppe!(
+            d_inc_warm, ws_inc_warm, d_pos, d_vel, d_ptype, grid_ws.CellStart, grid_ws.grid_dev,
+            kernel, consts, dt; rtol = 1e-4, maxiter = 300,
+            incremental = true, incremental_guess_is_zero = false,
+        )
+        @test warm_iters < inc_iters
+        @test warm_rel_res <= 1e-4
+        @test Array(d_inc_warm) ≈ Array(d_inc_zero) rtol = 2e-4 atol = 2e-5
+
         div_before = sqrt(Float64(sum(abs2, ws.b)))
         launch_ppe_project!(d_acc, d_p, d_pos, d_ptype, grid_ws.CellStart, grid_ws.grid_dev, kernel, consts.m₀, consts.ρ₀)
         @. d_vel = d_vel + dt * d_acc
@@ -62,6 +110,56 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
         @info "GPU PPE projection test" iters rel_res div_before div_after reduction = div_before / div_after
         @test div_after < 0.25 * div_before
+    end
+
+    @testset "ISPH temporal pressure guesses and adaptive tolerances" begin
+        driver = SPHExampleGPU.SPHCellList
+        tag_type = driver.ISPHParticleHistoryTag{Int32, UInt32}
+        n = 3
+        d_pressure = CuArray(Float32[10, -5, 2])
+        d_history = CuArray(Float32[8, -10, 5])
+        d_guess = CUDA.zeros(Float32, n)
+        d_id = CuArray(Int32[1, 2, 3])
+        d_type = CuArray([Fluid, Fluid, Fluid])
+        d_group = CuArray(UInt32[1, 2, 3])
+        d_tags = CuArray(tag_type[
+            tag_type(Int32(1), Fluid, UInt32(1)),
+            tag_type(Int32(2), Fluid, UInt32(99)),
+            tag_type(Int32(30), Fluid, UInt32(3)),
+        ])
+
+        @cuda threads=32 blocks=1 driver._isph_full_pressure_guess_kernel!(
+            d_guess, d_pressure, d_history, d_tags, d_id, d_type, d_group,
+            0.5f0, true, true, Int32(n),
+        )
+        @test Array(d_guess) ≈ Float32[11, 0, 2]
+        @test Array(d_history) == Float32[10, -5, 2]
+        tags_after = Array(d_tags)
+        @test tags_after[2].group_marker == UInt32(2)
+        @test tags_after[3].id == Int32(3)
+
+        d_increment_history = CuArray(Float32[4, -2, 10])
+        d_increment_guess = CUDA.zeros(Float32, n)
+        @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
+            d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
+            0.5f0, true, Int32(n),
+        )
+        @test Array(d_increment_guess) ≈ Float32[2, -1, 5]
+
+        @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
+            d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
+            0.5f0, false, Int32(n),
+        )
+        @test all(iszero, Array(d_increment_guess))
+
+        adaptive_rtol = driver._isph_effective_rtol
+        base_rtol = 1e-4
+        relaxed_rtol = 10 * base_rtol
+        @test adaptive_rtol(base_rtol, NaN, 0, 0.5, 1.0) ≈ relaxed_rtol
+        @test adaptive_rtol(base_rtol, 5e-4, 3, 0.5, 1.0) ≈ relaxed_rtol
+        steady_rtol = adaptive_rtol(base_rtol, 5e-4, 3, 1.0, 1.0)
+        @test base_rtol < steady_rtol < relaxed_rtol
+        @test adaptive_rtol(base_rtol, 2e-3, 3, 1.0, 1.0) == base_rtol
     end
 
     @testset "WCSPH zero-overhead Pressure buffer check" begin
@@ -1270,6 +1368,86 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 ws.wall_fluid_stamp_val = typemax(Int32)
                 @test P._advance_wall_stamp!(ws, n) == Int32(1)
                 @test all(iszero, Array(ws.wall_fluid_stamp))
+                ws_nostamp = PPEWorkspace{T}(n)
+                dp_ns = CUDA.zeros(T, n)
+                solve_ppe!(dp_ns, ws_nostamp, d_p, d_v, d_t, cl.CellStart, cl.grid_dev, kernel, consts, T(0.004);
+                    free_surface = true, free_surface_detection = :geometric, density_invariant = true,
+                    WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = d_cid,
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                    sph_clip = (D == 3), preconditioner = :multigrid, rtol = (T === Float32 ? 1e-4 : 1e-7),
+                    maxiter = 200, stamp_walls = false)
+                @test isempty(ws_nostamp.wall_fluid_stamp)
+                @test ws_nostamp.wall_fluid_stamp_val == Int32(0)
+            end
+        end
+    end
+
+    @testset "ISPH :neumann does not run Adami wall pressure extrapolation" begin
+        mktempdir() do tmpdir
+            dx = 0.05
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 20.0, CFL = 0.2)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+            nx, ny = 8, 8
+            walls = SVector{2, Float64}[]
+            fluid = SVector{2, Float64}[]
+            for j in -2:(ny - 1), i in -2:(nx + 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if 0 <= i < nx && 0 <= j < ny
+                    push!(fluid, p)
+                elseif j < ny
+                    push!(walls, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(walls; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, Float32}(fluid; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+            ]
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "NeumannWallZero",
+                SaveLocation = tmpdir,
+                SimulationTime = 0.004,
+                OutputTimes = 0.004,
+                OutputVariables = ["Pressure", "Type"],
+                GPUDoublePosition = false,
+                GPUClipTimeStepToOutput = true,
+                ExportSingleVTKHDF = true,
+                VisualizeInParaview = false,
+                TimeSteppingMode = ISPHTimeStepping(
+                    rtol = 1e-4, maxiter = 150,
+                    free_surface = true, boundary_pressure_bc = :neumann,
+                    fixed_dt = 0.002,
+                ),
+            )
+            logger = SimulationLogger(tmpdir)
+            parts = AllocateDataStructures(geoms, meta)
+            RunSimulation(
+                SimGeometry = geoms,
+                SimMetaData = meta,
+                SimConstants = consts,
+                SimLogger = logger,
+                SimParticles = parts,
+                SimKernel = kernel,
+                SimViscosity = Laminar(ν₀ = 1e-3),
+                SimDensityDiffusion = ZeroDensityDiffusion(),
+                SimTimeStepping = meta.TimeSteppingMode,
+            )
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            vtk_path = joinpath(tmpdir, "NeumannWallZero.vtkhdf")
+            @test isfile(vtk_path)
+            h5open(vtk_path, "r") do f
+                root = haskey(f, "VTKHDF/Particles") ? f["VTKHDF/Particles"] : f["VTKHDF"]
+                p_all = read(root["PointData/Pressure"])
+                t_all = read(root["PointData/Type"])
+                n_last = Int(read(root["NumberOfPoints"])[end])
+                off = Int(read(root["Steps/PointOffsets"])[end])
+                cols = (off + 1):(off + n_last)
+                p_last = p_all[cols]
+                t_last = t_all[cols]
+                wall_idx = findall(==(Int(Fixed)), t_last)
+                fluid_idx = findall(==(Int(Fluid)), t_last)
+                @test !isempty(wall_idx)
+                @test all(iszero, p_last[wall_idx])
+                @test maximum(p_last[fluid_idx]) > 0.0f0
             end
         end
     end
@@ -1897,6 +2075,12 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
         CL = SPHExampleGPU.SPHCellList
+        P = SPHExampleGPU.GPUPPE
+        @test P._first_pcg_chunk(true, 11, 8, 400) == 14
+        @test P._first_pcg_chunk(true, 11, 8, 13) == 13
+        @test P._first_pcg_chunk(true, 0, 8, 400) == 8
+        @test P._first_pcg_chunk(false, 11, 8, 400) == 8
+        @test P._first_pcg_chunk(true, 11, 8, 0) == 0
 
         # 1. Pipelined chunk sizes (even & odd), exact early exits (zero-RHS, warm-start iter-0, maxiter=0/1),
         #    and SPD preconditioner equivalence (:jacobi, :chebyshev, :multigrid) across 2D/3D and Float32/Float64
@@ -1942,6 +2126,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             nf = Int(only(Array(cl.n_fluid_dev)))
             @test nf == count(==(Fluid), ptype)
             ws = PPEWorkspace{T}(n)
+            @test eltype(ws.pcg_scalars) === T
             dt = T(0.005)
             rtol = T === Float32 ? 1e-4 : 1e-7
             common = (;
@@ -1974,6 +2159,31 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             end
             @test ws.graph_batches > 0
             @test ws.graph_capture_failures == 0
+            if D == 2 && T === Float32
+                ws.last_pcg_iters = 11
+                p_a = CUDA.zeros(T, n)
+                it_a, res_a = solve_ppe!(
+                    p_a, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; common..., preconditioner = :jacobi, check_every = 8,
+                )
+                @test it_a > 0
+                @test res_a <= rtol
+                graph_count = length(ws.graphs)
+                pipeline_key = only(filter(
+                    key -> key.kind === :solve_pipeline && key.chunk_size == 14,
+                    collect(keys(ws.graphs)),
+                ))
+                p_b = CUDA.zeros(T, n)
+                ws.last_pcg_iters = 11
+                it_b, res_b = solve_ppe!(
+                    p_b, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; common..., preconditioner = :jacobi, check_every = 8,
+                )
+                @test it_b == it_a
+                @test res_b <= rtol
+                @test length(ws.graphs) == graph_count
+                @test ws.graph_signatures[pipeline_key][1][1] == UInt(pointer(p_b))
+            end
 
             # Warm-start iter-0 early exit & maxiter=0 / maxiter=1 / zero-RHS edge cases
             it_warm, res_warm = solve_ppe!(p_ref, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -2007,6 +2217,77 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             # 2-level cell-grid multigrid must cut PCG iterations significantly vs Jacobi
             @test it_mg <= (D == 2 ? (it_ref ÷ 2) : floor(Int, 0.75 * it_ref))
             @test sqrt(mean(abs2, Array(p_mg)[1:nf] .- hp_ref[1:nf])) / p_scale < (T === Float32 ? 2e-3 : 1e-6)
+
+            if D == 2 && T === Float64
+                p_zero_mixed = CUDA.zeros(Float64, n)
+                mixed_common = merge(common, (; rtol = 1e-4, use_graph = false))
+                it_zero_mixed, res_zero_mixed = solve_ppe!(
+                    p_zero_mixed, ws, d_pos, CUDA.zeros(SVector{D, T}, n), d_pt,
+                    cl.CellStart, cl.grid_dev, kernel, consts, dt;
+                    mixed_common..., preconditioner = :multigrid, check_every = 8,
+                    mixed_precision = true,
+                )
+                @test it_zero_mixed == 0 && res_zero_mixed == 0.0
+                @test ws.mixed === nothing
+
+                p_mixed = CUDA.zeros(Float64, n)
+                it_mixed, res_mixed = solve_ppe!(
+                    p_mixed, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt;
+                    mixed_common..., preconditioner = :multigrid, check_every = 8,
+                    mixed_precision = true,
+                )
+                @test it_mixed > 0
+                @test res_mixed <= 1e-4
+                @test isapprox(Array(p_mixed)[1:nf], hp_ref[1:nf]; rtol = 2e-3, atol = 1e-5)
+                @test ws.mixed !== nothing
+                @test eltype(ws.mixed.solver.pcg_scalars) === Float32
+            end
+        end
+
+        # Float64 residual checks must exclude the copied free-surface Dirichlet rows.
+        let
+            T = Float64
+            dx = 0.05
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); h = 1.5 * dx)
+            constants = SimulationConstants{T}(2; dx)
+            positions = SVector{2, T}[]
+            velocities = SVector{2, T}[]
+            types = ParticleType[]
+            for j in -2:9, i in -2:13
+                p = SVector{2, T}((i + 0.5) * dx, (j + 0.5) * dx)
+                fluid = 0 <= i < 12 && 0 <= j < 10
+                wall = (j < 0 || i < 0 || i >= 12) && j < 10
+                (fluid || wall) || continue
+                push!(positions, p)
+                push!(velocities, fluid ? SVector{2, T}(0.01 * sin(p[1]), 0.02 * cos(p[2])) : zero(SVector{2, T}))
+                push!(types, fluid ? Fluid : Fixed)
+            end
+            n = length(positions)
+            n_fluid = count(==(Fluid), types)
+            d_pos = CuArray(positions); d_vel = CuArray(velocities); d_type = CuArray(types)
+            d_pos_s = similar(d_pos); d_vel_s = similar(d_vel); d_type_s = similar(d_type)
+            cells = CellListWorkspace{2, T}(n)
+            update_cell_list!(cells, d_pos, inv(kernel.H), (d_pos, d_vel, d_type), (d_pos_s, d_vel_s, d_type_s))
+            p_strict = CUDA.zeros(T, n); p_mixed = CUDA.zeros(T, n)
+            ws_strict = PPEWorkspace{T}(n); ws_mixed = PPEWorkspace{T}(n)
+            common = (;
+                rtol = 1e-3, maxiter = 150, use_graph = false, preconditioner = :multigrid,
+                host_grid = cells.grid, free_surface = true, free_surface_detection = :kernel_sum,
+                free_surface_threshold = 0.9,
+            )
+            _, res_strict = solve_ppe!(
+                p_strict, ws_strict, d_pos_s, d_vel_s, d_type_s, cells.CellStart, cells.grid_dev,
+                kernel, constants, 0.005; common...,
+            )
+            _, res_mixed = solve_ppe!(
+                p_mixed, ws_mixed, d_pos_s, d_vel_s, d_type_s, cells.CellStart, cells.grid_dev,
+                kernel, constants, 0.005; common..., mixed_precision = true,
+            )
+            fs = Array(ws_mixed.free_surface)
+            @test res_strict <= 1e-3 && res_mixed <= 1e-3
+            @test any(==(UInt8(1)), fs)
+            @test isapprox(Array(p_mixed)[1:n_fluid], Array(p_strict)[1:n_fluid]; rtol = 2e-3, atol = 1e-5)
         end
 
         # 2. Invalid preconditioner and pcg_check_every validation
@@ -2041,6 +2322,12 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             end
             consts = SimulationConstants{Float32}(3; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
             kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(h))
+            T = Float32
+            constants = consts
+            geoms = [
+                SPHGeometry{3, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{3, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            ]
             function run_3d_opt(; part::Bool, ug::Bool, prec::Symbol, fm::Bool)
                 geoms = [
                     SPHGeometry{3, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
@@ -2096,21 +2383,21 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test maximum(norm(p1.Velocity[o1[k]] - p2.Velocity[o2[k]]) for k in fl) < 5e-3
             @test sqrt(mean(abs2, p1.Pressure[o1[k]] - p2.Pressure[o2[k]] for k in fl)) < 15.0
 
-            # GPURebuildSkin > 0 skips per-step rebuild_cell_list! while overflow < skin * H
-            r_skin = begin
+            # Compare skin-reused graphs against direct per-step rebuilds with identical time integration.
+            function run_skin_case(; skin::Float64, use_graph::Bool)
                 dir = mktempdir()
                 meta = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
-                    SimulationName = "ISPH_3D_Skin",
+                    SimulationName = use_graph ? "ISPH_3D_Skin" : "ISPH_3D_SkinReference",
                     SaveLocation = dir,
                     SimulationTime = 0.015,
                     OutputTimes = 0.015,
                     VisualizeInParaview = false,
                     OpenLogFile = false,
-                    GPUUseGraph = true,
+                    GPUUseGraph = use_graph,
                     GPUCellSubdivision = 2,
                     GPUPartitionedCellList = true,
-                    GPUSphericalRowClip = true,
-                    GPURebuildSkin = 0.04,
+                    GPUSphericalRowClip = false,
+                    GPURebuildSkin = skin,
                     GPUInteractionFastMath = true,
                     GPUInteractionAlwaysInline = true,
                     GPUAsyncOutput = false,
@@ -2141,16 +2428,23 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 end
                 isopen(logger.LoggerIo) && close(logger.LoggerIo)
                 rm(dir; force = true, recursive = true)
-                res
+                return res
             end
-            @test r_skin.performance.steps == r_ref.performance.steps
-            @test r_skin.diagnostics.cell_list_rebuilds < r_ref.diagnostics.cell_list_rebuilds
+            r_skin_ref = run_skin_case(; skin = 0.0, use_graph = false)
+            r_skin = run_skin_case(; skin = 0.04, use_graph = true)
+            @test r_skin.performance.steps == r_skin_ref.performance.steps
+            @test r_skin.diagnostics.cell_list_rebuilds < r_skin_ref.diagnostics.cell_list_rebuilds
+            @test r_skin.diagnostics.captured_graphs >= 3
+            @test r_skin.configuration.execution.graph_capture_failures == 0
             @test r_skin.configuration.effective.rebuild_skin == 0.04
-            p3 = r_skin.final_state.particles
-            o3 = sortperm(p3.ID)
-            @test maximum(norm(p1.Position[o1[k]] - p3.Position[o3[k]]) for k in fl) < 1e-4
-            @test maximum(norm(p1.Velocity[o1[k]] - p3.Velocity[o3[k]]) for k in fl) < 5e-3
-            @test sqrt(mean(abs2, p1.Pressure[o1[k]] - p3.Pressure[o3[k]] for k in fl)) < 15.0
+            p_ref_skin = r_skin_ref.final_state.particles
+            p_skin = r_skin.final_state.particles
+            o_ref_skin = sortperm(p_ref_skin.ID)
+            o_skin = sortperm(p_skin.ID)
+            fl_skin = [k for k in eachindex(o_ref_skin) if p_ref_skin.Type[o_ref_skin[k]] == Fluid]
+            @test maximum(norm(p_ref_skin.Position[o_ref_skin[k]] - p_skin.Position[o_skin[k]]) for k in fl_skin) < 1e-4
+            @test maximum(norm(p_ref_skin.Velocity[o_ref_skin[k]] - p_skin.Velocity[o_skin[k]]) for k in fl_skin) < 5e-3
+            @test sqrt(mean(abs2, p_ref_skin.Pressure[o_ref_skin[k]] - p_skin.Pressure[o_skin[k]] for k in fl_skin)) < 15.0
         end
     end
 

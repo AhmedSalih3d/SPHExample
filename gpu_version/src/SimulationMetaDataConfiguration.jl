@@ -286,7 +286,10 @@ with ISPH CFL limits and per-step PCG telemetry), `SimulationLogger` and
 PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 
 # Keywords
-- `rtol = 1e-3`: Relative PCG residual tolerance `‖r‖₂ / ‖b‖₂`.
+- `rtol = 1e-3`: Base relative PCG residual tolerance `‖r‖₂ / ‖b‖₂`. The
+  single-GPU ISPH driver uses an Eisenstat-Walker-style forcing tolerance,
+  relaxing by up to 10× during its first solves or output-clipped substeps and
+  returning to `rtol` when the previous relative residual exceeds that cap.
 - `maxiter = 150`: Maximum PCG iterations per timestep.
 - `gauge = 1e-6`: Small SPD diagonal shift for closed all-Neumann domains.
 - `free_surface = false`: Enable Dirichlet `p = 0` free-surface detection
@@ -335,6 +338,10 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   diagonal scaling, `:chebyshev` polynomial preconditioner using the exact
   Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
   Galerkin `A_c = Pᵀ A P` preconditioner).
+- `mixed_precision = false`: For Float64 single-GPU uniform-grid PPE solves,
+  use Float32 PCG defect corrections with Float64 residual checks and a strict
+  Float64 fallback if the requested tolerance is not reached. Not supported by
+  DualGPU or variable-resolution ISPH.
 - `pcg_check_every = 8`: Pipelined PCG convergence-check interval and CUDA
   graph replay chunk size when `GPUUseGraph = true`. Checks convergence/breakdown
   once per chunk instead of synchronizing CPU↔GPU every iteration while
@@ -348,10 +355,15 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `renormalization_min_eigenvalue = 0.25`: Minimum eigenvalue threshold for
   `Bᵢ` below which Bonet & Lok kernel-gradient renormalization falls back to
   the unrenormalized kernel gradient (`Lᵢ = I`), bounding `‖Lᵢ‖₂ ≤ 1 / λ_min`.
+- Single-GPU temporal pressure warm-start: full-pressure solves extrapolate
+  `p_guess = pⁿ + (Δtₙ / Δtₙ₋₁) (pⁿ - pⁿ⁻¹)`. Free-surface guesses are clamped
+  nonnegative, and changed particle IDs/types/groups fall back to the current
+  pressure.
 - `pressure_incremental = false`: Enable Van Kan (1986) 2nd-order
   pressure-incremental projection. Includes `-∇pⁿ / ρ₀` in the viscous
   predictor, solves the PPE only for the small pressure increment
-  `δp = pⁿ⁺¹ - pⁿ` (starting from zero initial guess), updates
+  `δp = pⁿ⁺¹ - pⁿ` (starting from zero on the first solve, then extrapolating
+  `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹`; changed particle IDs/types/groups reset to zero), updates
   `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with `-∇(δp) / ρ₀` while
   evaluating wall/floating pressure forces from the full `pⁿ⁺¹`.
 """
@@ -376,6 +388,7 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     pressure_gradient::Symbol = :symmetric
     boundary_pressure_bc::Symbol = :neumann
     preconditioner::Symbol = :jacobi
+    mixed_precision::Bool = false
     pcg_check_every::Int = 8
     kernel_gradient_renormalization::Bool = false
     renormalization_min_eigenvalue::Float64 = 0.25

@@ -15,7 +15,7 @@ let
     Dimensions = 2
     FloatType = Float32
 
-    Re = parse(Float64, get(ENV, "SPH_RE", "100.0")) # Reynolds number (e.g. 100.0, 1000.0, or Inf for inviscid)
+    Re = parse(Float64, get(ENV, "SPH_RE", "1000.0")) # Reynolds number (e.g. 100.0, 1000.0, or Inf for inviscid)
     Ma = parse(Float64, get(ENV, "SPH_MA", "0.1"))   # Mach number U₀ / c₀ (ε = Ma²)
     N = 100                        # Particles per side on [0, 1]² (dx = 1 / N)
     N = parse(Int, get(ENV, "SPH_N", string(N)))
@@ -286,7 +286,7 @@ let
         GPUTensileInstabilityControl = use_tic,
         GPUCacheInteractionFields = use_cp,
         ExportSingleVTKHDF = true,
-        VisualizeInParaview = false,
+        VisualizeInParaview = true,
         OpenLogFile = open_paraview,
     )
     custom_out_dir = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
