@@ -144,12 +144,46 @@ end
     return nothing
 end
 
+@inline function _red_add_f64_ptr!(ptr::UInt64, val::Float64)
+    Base.llvmcall(
+        ("""
+         define void @entry(i64 %p, double %v) alwaysinline {
+             call void asm sideeffect "red.relaxed.gpu.global.add.f64 [\$0], \$1;", "l,d"(i64 %p, double %v)
+             ret void
+         }
+         """, "entry"),
+        Nothing, Tuple{UInt64, Float64}, ptr, val)
+    return nothing
+end
+
+@inline function _red_add_i32_ptr!(ptr::UInt64, val::Int32)
+    Base.llvmcall(
+        ("""
+         define void @entry(i64 %p, i32 %v) alwaysinline {
+             call void asm sideeffect "red.relaxed.gpu.global.add.s32 [\$0], \$1;", "l,r"(i64 %p, i32 %v)
+             ret void
+         }
+         """, "entry"),
+        Nothing, Tuple{UInt64, Int32}, ptr, val)
+    return nothing
+end
+
+@inline function _red_add_f64!(arr::CuDeviceVector{Float64}, idx::Int32, val::Float64)
+    _red_add_f64_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
+    return nothing
+end
+
+@inline function _red_add_i32!(arr::CuDeviceVector{Int32}, idx::Int32, val::Int32)
+    _red_add_i32_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
+    return nothing
+end
+
 @inline function _mg_atomic_add!(arr::CuDeviceVector{Float32}, idx::Int32, val::Float32)
     _red_add_f32_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
     return nothing
 end
 @inline function _mg_atomic_add!(arr::CuDeviceVector{Float64}, idx::Int32, val::Float64)
-    CUDA.atomic_add!(pointer(arr, idx), val)
+    _red_add_f64_ptr!(UInt64(reinterpret(UInt, pointer(arr, idx))), val)
     return nothing
 end
 
@@ -1771,10 +1805,10 @@ function ppe_geometric_fs_step2_kernel!(
     if finalize_rhs && stats_scalars !== nothing && stats_flags !== nothing
         sb, sd, sf, ss = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
         if threadIdx().x == Int32(1)
-            sb != 0.0 && CUDA.atomic_add!(pointer(stats_scalars, SC_SUM), sb)
-            sd != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_DIR), sd)
-            sf != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FLUID), sf)
-            ss != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FS), ss)
+            sb != 0.0 && _red_add_f64!(stats_scalars, SC_SUM, sb)
+            sd != Int32(0) && _red_add_i32!(stats_flags, FL_N_DIR, sd)
+            sf != Int32(0) && _red_add_i32!(stats_flags, FL_N_FLUID, sf)
+            ss != Int32(0) && _red_add_i32!(stats_flags, FL_N_FS, ss)
         end
     end
     return nothing
@@ -2187,10 +2221,10 @@ function ppe_rhs_kernel!(
     if stats_scalars !== nothing && stats_flags !== nothing
         sb, sd, sf, ss = _block_sum_rhs_stats(b_contrib, ndir_contrib, nfl_contrib, nfs_contrib)
         if threadIdx().x == Int32(1)
-            sb != 0.0 && CUDA.atomic_add!(pointer(stats_scalars, SC_SUM), sb)
-            sd != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_DIR), sd)
-            sf != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FLUID), sf)
-            ss != Int32(0) && CUDA.atomic_add!(pointer(stats_flags, FL_N_FS), ss)
+            sb != 0.0 && _red_add_f64!(stats_scalars, SC_SUM, sb)
+            sd != Int32(0) && _red_add_i32!(stats_flags, FL_N_DIR, sd)
+            sf != Int32(0) && _red_add_i32!(stats_flags, FL_N_FLUID, sf)
+            ss != Int32(0) && _red_add_i32!(stats_flags, FL_N_FS, ss)
         end
     end
     return nothing
@@ -2432,7 +2466,7 @@ function ppe_apply_dot_kernel!(
     end
     blk_sum = _block_sum_f64(contrib)
     if threadIdx().x == Int32(1) && blk_sum != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_dad(Val(CurBank))), blk_sum)
+        _red_add_f64!(scalars, _bank_dad(Val(CurBank)), blk_sum)
     end
     return nothing
 end
@@ -2972,7 +3006,7 @@ function ppe_apply_dot_cached_kernel!(
     end
     blk_sum = _block_sum_f64(contrib)
     if threadIdx().x == Int32(1) && blk_sum != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_dad(Val(CurBank))), blk_sum)
+        _red_add_f64!(scalars, _bank_dad(Val(CurBank)), blk_sum)
     end
     return nothing
 end
@@ -3088,7 +3122,7 @@ function ppe_prepare_kernel!(
     end
     blk_b2 = _block_sum_f64(b2_contrib)
     if threadIdx().x == Int32(1) && blk_b2 != 0.0
-        CUDA.atomic_add!(pointer(scalars, SC_B2), blk_b2)
+        _red_add_f64!(scalars, SC_B2, blk_b2)
     end
     return nothing
 end
@@ -3136,8 +3170,8 @@ function pcg_init_rz_kernel!(
     end
     s_r2, s_rz = _block_sum_2f64(r2_c, rz_c)
     if threadIdx().x == Int32(1)
-        s_r2 != 0.0 && CUDA.atomic_add!(pointer(scalars, SC_LAST_R2), s_r2)
-        s_rz != 0.0 && CUDA.atomic_add!(pointer(scalars, SC_B0_RZ), s_rz)
+        s_r2 != 0.0 && _red_add_f64!(scalars, SC_LAST_R2, s_r2)
+        s_rz != 0.0 && _red_add_f64!(scalars, SC_B0_RZ, s_rz)
     end
     return nothing
 end
@@ -3198,7 +3232,7 @@ function pcg_init_r_kernel!(
     end
     s_r2 = _block_sum_f64(r2_c)
     if threadIdx().x == Int32(1) && s_r2 != 0.0
-        CUDA.atomic_add!(pointer(scalars, SC_LAST_R2), s_r2)
+        _red_add_f64!(scalars, SC_LAST_R2, s_r2)
     end
     return nothing
 end
@@ -3251,8 +3285,8 @@ function pcg_update_pr_z_kernel!(
     s_r2, s_rz = _block_sum_2f64(r2_c, rz_c)
     if threadIdx().x == Int32(1)
         nxt = _bank_next(Val(CurBank))
-        s_r2 != 0.0 && CUDA.atomic_add!(pointer(scalars, _bank_r2(nxt)), s_r2)
-        s_rz != 0.0 && CUDA.atomic_add!(pointer(scalars, _bank_rz(nxt)), s_rz)
+        s_r2 != 0.0 && _red_add_f64!(scalars, _bank_r2(nxt), s_r2)
+        s_rz != 0.0 && _red_add_f64!(scalars, _bank_rz(nxt), s_rz)
     end
     return nothing
 end
@@ -3319,7 +3353,7 @@ function pcg_update_pr_only_kernel!(
     end
     s_r2 = _block_sum_f64(r2_c)
     if threadIdx().x == Int32(1) && s_r2 != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_r2(_bank_next(Val(CurBank)))), s_r2)
+        _red_add_f64!(scalars, _bank_r2(_bank_next(Val(CurBank))), s_r2)
     end
     return nothing
 end
@@ -3381,7 +3415,7 @@ function cheb_step_final_dot_kernel!(
     end
     s_rz = _block_sum_f64(rz_c)
     if threadIdx().x == Int32(1) && s_rz != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_rz(Val(TargetBank))), s_rz)
+        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -3455,7 +3489,7 @@ function ppe_sum_fluid_kernel!(
     end
     s = _block_sum_f64(contrib)
     if threadIdx().x == Int32(1) && s != 0.0
-        CUDA.atomic_add!(pointer(scalars, SC_SUM), s)
+        _red_add_f64!(scalars, SC_SUM, s)
     end
     return nothing
 end
@@ -4247,7 +4281,7 @@ function mg_vcycle_postsmooth_dot_kernel!(
     end
     s_rz = _block_sum_f64(rz_c)
     if threadIdx().x == Int32(1) && s_rz != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_rz(Val(TargetBank))), s_rz)
+        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -4286,7 +4320,7 @@ function pcg_mg_prolong_dot_kernel!(
     end
     s_rz = _block_sum_f64(rz_c)
     if threadIdx().x == Int32(1) && s_rz != 0.0
-        CUDA.atomic_add!(pointer(scalars, _bank_rz(Val(TargetBank))), s_rz)
+        _red_add_f64!(scalars, _bank_rz(Val(TargetBank)), s_rz)
     end
     return nothing
 end
@@ -6162,7 +6196,8 @@ function launch_isph_open_inlet_pressure!(
     launch_n == 0 && return nothing
     g_T = T(SimConstants.g)
     grav = _gravity_vec(Val(D), T, g_T)
-    @cuda always_inline=always_inline threads=threads blocks=cld(launch_n, threads) isph_open_inlet_pressure_kernel!(
+    fm = _use_fastmath(fastmath, T)
+    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_n, threads) isph_open_inlet_pressure_kernel!(
         Pressure, Position, ParticleType, GroupMarker, CellStart,
         partitioned ? n_fluid_dev : nothing, grid, SimKernel,
         T(SimConstants.ρ₀), g_T, grav, clamp_negative, flow, Val(partitioned),
@@ -6179,7 +6214,8 @@ function launch_isph_open_boundary_values!(
     open_boundary === nothing && return nothing
     flow = hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary
     n = length(Position)
-    @cuda always_inline=always_inline threads=threads blocks=cld(n, threads) isph_open_boundary_values_kernel!(
+    fm = _use_fastmath(fastmath, T)
+    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n, threads) isph_open_boundary_values_kernel!(
         Velocity, Pressure, Position, ParticleType, GroupMarker, CellStart, grid, SimKernel,
         T(SimConstants.ρ₀), T(SimConstants.g), flow, Val(partitioned),
     )
@@ -6218,7 +6254,8 @@ function launch_adami_wall_pressure!(
     eff_step = (step === nothing && floating_state !== nothing) ? HostStep(zero(T), 0.0) : step
     grav = _gravity_vec(Val(D), T, T(SimConstants.g))
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
-    @cuda always_inline=always_inline threads=threads blocks=cld(launch_n, threads) adami_wall_pressure_kernel!(
+    fm = _use_fastmath(fastmath, T)
+    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(launch_n, threads) adami_wall_pressure_kernel!(
         Pressure, Position, ParticleType, CellStart, CellID,
         partitioned ? n_fluid_dev : nothing, grid, SimKernel,
         T(SimConstants.ρ₀), grav, clamp_negative,
