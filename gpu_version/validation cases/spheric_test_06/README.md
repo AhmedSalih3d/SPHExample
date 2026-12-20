@@ -21,9 +21,10 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 ## Key settings in `MovingSquare.jl`
 
+- `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner; set it to `false` to run the WCSPH comparison.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
-- `SPH_BOUNDARY_MODE`: `SalihBC` (default for WCSPH), `NoMDBC` (default for ISPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
+- `SPH_BOUNDARY_MODE`: `NoMDBC` (default for ISPH), `SalihBC` (default for WCSPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
 - `SPH_CP_SALIH_CONSISTENCY`: enable the consistent SalihBC pressure and shear operators (default `1` for SalihBC; set `0` for the previous formulation).
 - `SPH_CP_VISC`: conservative viscous stress blend. The example uses `0.5` for the consistent SalihBC formulation at `dx <= 0.025`, and `0.25` at coarser spacing or with the previous formulation.
 - `SPH_CP_VEL_FILTER`: compact (`r < min(h, 1.8 dx)` with compact `r_g = min(H, 2.85 dx)` gradient) 4th-order conservative high-pass velocity filter gain (default `0.10` with consistent SalihBC; `0.0` otherwise) that suppresses particle-scale velocity jitter while preserving linear/quadratic shear, thin separation bubbles, and wake flow.
@@ -31,6 +32,16 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_CP_ITERS` / `SPH_CP_PPE_EVERY`: CP Block-PCG iterations (default `3`) and Helmholtz PPE cadence `M` (default `4`).
 - `SPH_C0`: sound-speed override in m/s. Set it to `40` to reproduce the Re = 100 SalihBC formulation comparisons.
 - `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official finite-difference reference curves. Set to `false` for headless runs.
+
+## Speed and accuracy
+
+On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration
+`Re = 100`, `dx = 0.025 m` run took **38.33 s** end-to-end with the default
+ISPH + multigrid path, versus **174.79 s** with `SPH_ISPH=false` (**4.56×**
+faster). The simulation logger reported 35.07 s and 171.29 s, respectively.
+ParaView launching was disabled for both runs; simulation output and drag
+post-processing remained enabled. The default ISPH drag history had **1.19%**
+total NRMSE against the official reference at the 0.02 s output times.
 
 ## Force post-processing
 

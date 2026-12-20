@@ -18,7 +18,7 @@ let
     reynolds = parse(Int, get(ENV, "SPH_RE", "100"))           # Benchmark Reynolds number: 50, 100, or 150
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
-    use_isph = get(ENV, "SPH_ISPH", "false") == "true"         # Matrix-free GPU ISPH (PPE) vs WCSPH
+    use_isph = get(ENV, "SPH_ISPH", "true") == "true"          # Matrix-free GPU ISPH (PPE) vs WCSPH
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))
@@ -166,7 +166,8 @@ let
     ppe_tag = cp_ppe > 0.0 ? "_ppe" : ""
     visc_tag = cp_visc > 0.0 ? "_cvisc" : ""
     c0_tag = isempty(c0_override) ? "" : "_c$(round(Int, c0_val))"
-    default_run_name = "Re$(reynolds)_dx$(dx)" * (use_isph ? "" : (use_cp ? cp_tag * shift_tag * bc_tag * ppe_tag * visc_tag * c0_tag : "_wcsph" * bc_tag * c0_tag))
+    default_run_name = use_isph ? "Re$(reynolds)_dx$(dx)_isph" :
+        "Re$(reynolds)_dx$(dx)" * (use_cp ? cp_tag * shift_tag * bc_tag * ppe_tag * visc_tag * c0_tag : "_wcsph" * bc_tag * c0_tag)
     save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
         isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
     end
@@ -205,7 +206,13 @@ let
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
-    SimTimeStepping = use_isph ? ISPHTimeStepping(rtol = 1e-3, maxiter = 150, shifting_strength = 0.5, max_shift_fraction = 0.05) : SymplecticTimeStepping()
+    SimTimeStepping = use_isph ? ISPHTimeStepping(
+        rtol = 1e-3,
+        maxiter = 150,
+        shifting_strength = 0.5,
+        max_shift_fraction = 0.05,
+        preconditioner = :multigrid,
+    ) : SymplecticTimeStepping()
 
     try
         RunSimulation(
