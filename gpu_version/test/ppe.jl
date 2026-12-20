@@ -3095,6 +3095,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 cache_weights = false)
 
             p_f32 = CUDA.zeros(T, n)
+            CUDA.allowscalar(false)
             it_f32, _ = solve_ppe!(p_f32, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
                 kernel, consts, dt;
                 WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
@@ -3102,19 +3103,25 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true,
                 cache_weights = true, cache_weights_fp16 = false)
 
-            # Fluid-only allocation and SELL-32 compaction vs uniform ELLPACK
+            # Fluid-only allocation, upper-bound capacity, and SELL-32 compaction vs uniform ELLPACK
             @test length(ws.nbr_count) == nf
             @test length(ws.nbr_slice_ptr) == cld(nf, 32) + 1
-            @test ws.nbr_total_entries > 0
-            @test ws.nbr_total_entries < n * kmax ÷ 2
+            actual_entries = Int(only(Array(@view(ws.nbr_slice_ptr[end:end]))))
+            @test actual_entries > 0
+            @test actual_entries < n * kmax ÷ 2
+            @test ws.nbr_total_entries == cld(nf, 32) * 32 * kmax
+            @test length(ws.nbr_w) >= ws.nbr_total_entries
 
             h_ref = Array(p_ref)[1:nf]
             h_f32 = Array(p_f32)[1:nf]
             @test all(isfinite, h_f32)
             @test norm(h_f32 .- h_ref) / max(norm(h_ref), eps(T)) < 5e-3
 
-            # Optional Float16 weights: h^2-normalized so small dx never overflows Float16
+            # Dirty pooled memory must never leak NaN/Inf into SELL-32 Float16 padding slots
+            dirty = CUDA.fill(UInt16(0x7e00), ws.nbr_total_entries)
+            CUDA.unsafe_free!(dirty)
             p_f16 = CUDA.zeros(T, n)
+            CUDA.allowscalar(false)
             solve_ppe!(p_f16, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
                 kernel, consts, dt;
                 WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
@@ -3123,8 +3130,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 cache_weights = true, cache_weights_fp16 = true)
             h_f16 = Array(p_f16)[1:nf]
             @test length(ws.nbr_w16) >= ws.nbr_total_entries
-            @test all(isfinite, Array(@view(ws.nbr_w16[1:ws.nbr_total_entries])))
+            @test all(isfinite, Array(@view(ws.nbr_w16[1:actual_entries])))
             @test all(isfinite, h_f16)
+            @test norm(h_f16 .- h_ref) / max(norm(h_ref), eps(T)) < 5e-2
         end
     end
 end

@@ -2459,30 +2459,85 @@ end
     return n_slices
 end
 
-@inline function _ensure_ppe_cache_entries!(ws::PPEWorkspace{T}, total_entries::Int, use_fp16::Bool) where {T}
-    req = max(1, total_entries)
+@inline function _ensure_ppe_cache_entries!(ws::PPEWorkspace{T}, max_entries::Int, use_fp16::Bool) where {T}
+    req = max(1, max_entries)
     reallocated = false
     if length(ws.nbr_j) < req
         cap = max(req, (5 * length(ws.nbr_j)) ÷ 4)
-        ws.nbr_j = CuVector{Int32}(undef, cap)
+        ws.nbr_j = CUDA.zeros(Int32, cap)
         reallocated = true
     end
     if use_fp16
         if length(ws.nbr_w16) < req
             cap = max(req, (5 * length(ws.nbr_w16)) ÷ 4)
-            ws.nbr_w16 = CuVector{Float16}(undef, cap)
+            ws.nbr_w16 = CUDA.zeros(Float16, cap)
             reallocated = true
         end
     else
         if length(ws.nbr_w) < req
             cap = max(req, (5 * length(ws.nbr_w)) ÷ 4)
-            ws.nbr_w = CuVector{T}(undef, cap)
+            ws.nbr_w = CUDA.zeros(T, cap)
             reallocated = true
         end
     end
-    ws.nbr_total_entries = total_entries
+    ws.nbr_total_entries = max_entries
     if reallocated && !isempty(ws.graphs)
         empty!(ws.graphs)
+    end
+    return nothing
+end
+
+# Single-block, zero-allocation, sync-free exclusive prefix sum for SELL-32 slice offsets:
+# sets slice_ptr[1] = 0 and slice_ptr[k + 1] = sum(slice_width[1:k]) for k = 1:n_slices.
+function ppe_sell32_prefix_sum_kernel!(
+    slice_ptr::CuDeviceVector{Int32},
+    slice_width::CuDeviceVector{Int32},
+    n_slices::Int32,
+)
+    tid = threadIdx().x
+    lane = (tid - Int32(1)) & Int32(31)
+    warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
+    sh_warp = CuStaticSharedArray(Int32, 8)
+    carry = Int32(0)
+    if tid == Int32(1)
+        @inbounds slice_ptr[Int32(1)] = Int32(0)
+    end
+    base = Int32(0)
+    while base < n_slices
+        idx = base + tid
+        val = idx <= n_slices ? (@inbounds slice_width[idx]) : Int32(0)
+        inc = val
+        for offset in (Int32(1), Int32(2), Int32(4), Int32(8), Int32(16))
+            up = CUDA.shfl_up_sync(0xffffffff, inc, offset)
+            if lane >= offset
+                inc += up
+            end
+        end
+        if lane == Int32(31)
+            @inbounds sh_warp[warp] = inc
+        end
+        sync_threads()
+        if warp == Int32(1)
+            wval = lane < Int32(8) ? (@inbounds sh_warp[lane + Int32(1)]) : Int32(0)
+            winc = wval
+            for offset in (Int32(1), Int32(2), Int32(4))
+                up = CUDA.shfl_up_sync(0xffffffff, winc, offset)
+                if lane >= offset
+                    winc += up
+                end
+            end
+            if lane < Int32(8)
+                @inbounds sh_warp[lane + Int32(1)] = winc
+            end
+        end
+        sync_threads()
+        warp_off = warp > Int32(1) ? (@inbounds sh_warp[warp - Int32(1)]) : Int32(0)
+        if idx <= n_slices
+            @inbounds slice_ptr[idx + Int32(1)] = carry + warp_off + inc
+        end
+        carry += @inbounds sh_warp[Int32(8)]
+        sync_threads()
+        base += Int32(256)
     end
     return nothing
 end
@@ -2756,15 +2811,25 @@ function ppe_apply_cached_kernel!(
         cnt = nbr_count[i]
         if cnt >= Int32(0)
             g_reg = T(scalars[SC_GAUGE])
+            use_dir = flags[FL_N_DIR] > Int32(0)
             s_idx = ((i - Int32(1)) >> Int32(5)) + Int32(1)
             lane = (i - Int32(1)) & Int32(31)
             base = slice_ptr[s_idx] + lane + Int32(1)
+            xi = x[i]
             acc_nbr = zero(T)
-            for k in Int32(0):(cnt - Int32(1))
-                idx = base + (k << Int32(5))
-                acc_nbr += T(nbr_w[idx]) * x[nbr_j[idx]]
+            if use_dir
+                for k in Int32(0):(cnt - Int32(1))
+                    idx = base + (k << Int32(5))
+                    acc_nbr += T(nbr_w[idx]) * x[nbr_j[idx]]
+                end
+                y[i] = diag[i] * xi - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
+            else
+                for k in Int32(0):(cnt - Int32(1))
+                    idx = base + (k << Int32(5))
+                    acc_nbr += T(nbr_w[idx]) * (xi - x[nbr_j[idx]])
+                end
+                y[i] = (TW === Float16 ? w_scale * acc_nbr : acc_nbr) + g_reg * xi
             end
-            y[i] = (diag[i] + g_reg) * x[i] - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
         else
             grid = load_grid(gridarg)
             use_dir = flags[FL_N_DIR] > Int32(0)
@@ -2866,16 +2931,26 @@ function ppe_apply_dot_cached_kernel!(
             cnt = nbr_count[i]
             if cnt >= Int32(0)
                 g_reg = T(scalars[SC_GAUGE])
+                use_dir = flags[FL_N_DIR] > Int32(0)
                 s_idx = ((i - Int32(1)) >> Int32(5)) + Int32(1)
                 lane = (i - Int32(1)) & Int32(31)
                 base = slice_ptr[s_idx] + lane + Int32(1)
                 acc_nbr = zero(T)
-                for k in Int32(0):(cnt - Int32(1))
-                    idx = base + (k << Int32(5))
-                    jj = nbr_j[idx]
-                    acc_nbr += T(nbr_w[idx]) * (z[jj] + beta * d_prev[jj])
+                if use_dir
+                    for k in Int32(0):(cnt - Int32(1))
+                        idx = base + (k << Int32(5))
+                        jj = nbr_j[idx]
+                        acc_nbr += T(nbr_w[idx]) * (z[jj] + beta * d_prev[jj])
+                    end
+                    yi = diag[i] * xi_val - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
+                else
+                    for k in Int32(0):(cnt - Int32(1))
+                        idx = base + (k << Int32(5))
+                        jj = nbr_j[idx]
+                        acc_nbr += T(nbr_w[idx]) * (xi_val - (z[jj] + beta * d_prev[jj]))
+                    end
+                    yi = (TW === Float16 ? w_scale * acc_nbr : acc_nbr) + g_reg * xi_val
                 end
-                yi = (diag[i] + g_reg) * xi_val - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
             elseif cnt == Int32(-2)
                 yi = xi_val
             elseif cnt == Int32(-3)
@@ -6874,33 +6949,34 @@ function solve_ppe!(
     inv_w_scale = cache_weights_fp16 ? (SimKernel.h * SimKernel.h) : one(T)
     if use_cache && launch_nf > 0
         n_slices = _ensure_ppe_cache_meta!(ws, launch_nf, kmax)
+        # Preallocate to the guaranteed upper bound so count -> scan -> fill runs
+        # completely sync-free on-device (SpMV still reads only compacted slice_ptr ranges).
+        max_entries = n_slices * 32 * kmax
+        _ensure_ppe_cache_entries!(ws, max_entries, cache_weights_fp16)
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
             ws.nbr_count, ws.nbr_slice_width, Int32(n_slices), Int32(kmax),
             ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
             nf_dev, grid, SimKernel, open_cfg, periodicity, ws.pcg_flags,
             part_val, clip_val,
         )
-        CUDA.@allowscalar ws.nbr_slice_ptr[1] = Int32(0)
-        CUDA.accumulate!(+, @view(ws.nbr_slice_ptr[2:(n_slices + 1)]), @view(ws.nbr_slice_width[1:n_slices]))
-        total_entries = CUDA.@allowscalar Int(ws.nbr_slice_ptr[n_slices + 1])
-        _ensure_ppe_cache_entries!(ws, total_entries, cache_weights_fp16)
+        @cuda threads=256 blocks=1 ppe_sell32_prefix_sum_kernel!(
+            ws.nbr_slice_ptr, ws.nbr_slice_width, Int32(n_slices),
+        )
         cache_mode = cache_weights_fp16 ? Int32(2) : Int32(1)
-        if total_entries > 0
-            if cache_weights_fp16
-                @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
-                    ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, inv_w_scale,
-                    ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                    nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
-                    part_val, clip_val,
-                )
-            else
-                @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
-                    ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, inv_w_scale,
-                    ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                    nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
-                    part_val, clip_val,
-                )
-            end
+        if cache_weights_fp16
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
+                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w16, inv_w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
+                part_val, clip_val,
+            )
+        else
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_fill_sell32_kernel!(
+                ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, inv_w_scale,
+                ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
+                nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity, ws.pcg_flags,
+                part_val, clip_val,
+            )
         end
     end
 
