@@ -495,11 +495,14 @@ function dual_isph_subtract_mean_pressure_kernel!(
     return nothing
 end
 
-function dual_isph_clamp_negative_pressure_kernel!(Pressure::CuDeviceVector{T}, n_total::Int32) where {T}
-    i = thread_index()
-    i <= n_total || return nothing
-    @inbounds if Pressure[i] < zero(T)
-        Pressure[i] = zero(T)
+function dual_isph_clamp_negative_pressure_kernel!(Pressure::CuDeviceVector{T}, owned_indices, n_owned::Int32) where {T}
+    k = thread_index()
+    k <= n_owned || return nothing
+    @inbounds begin
+        i = Int(owned_indices[k])
+        if Pressure[i] < zero(T)
+            Pressure[i] = zero(T)
+        end
     end
     return nothing
 end
@@ -683,10 +686,11 @@ function dual_isph_dot_owned_kernel!(out::CuDeviceVector{Float64}, x, y,
     return nothing
 end
 
-function dual_isph_add_p_inc_kernel!(p_new, p_old, fs_mask, clamp_fs::Bool, n::Int32)
-    i = thread_index()
-    i > n && return nothing
+function dual_isph_add_p_inc_kernel!(p_new, p_old, fs_mask, owned_indices, clamp_fs::Bool, n_owned::Int32)
+    k = thread_index()
+    k > n_owned && return nothing
     @inbounds begin
+        i = Int(owned_indices[k])
         if clamp_fs && fs_mask[i] == UInt8(1)
             p_new[i] = zero(eltype(p_new))
         else
@@ -1435,22 +1439,22 @@ function _run_dual_gpu_isph_loop!(
                         # Accumulate p^{n+1} = p^n + δp into r.sup.dρdtI before inlet/wall BCs (Van Kan 1986)
                         for r_idx in 1:2
                             r = ranks[r_idx]
-                            r.n_total == 0 && continue
+                            r.n_owned == 0 && continue
                             CUDA.device!(r.dev) do
                                 CUDA.stream!(r.compute_stream) do
-                                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_add_p_inc_kernel!(
-                                        r.sup.dρdtI, p_old_bufs[r_idx], istates[r_idx].ppe.free_surface, scheme.free_surface, Int32(r.n_total))
+                                    @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_add_p_inc_kernel!(
+                                        r.sup.dρdtI, p_old_bufs[r_idx], istates[r_idx].ppe.free_surface, r.owned_indices, scheme.free_surface, Int32(r.n_owned))
                                 end
                             end
                         end
                     elseif scheme.free_surface
                         for r_idx in 1:2
                             r = ranks[r_idx]
-                            r.n_total == 0 && continue
+                            r.n_owned == 0 && continue
                             CUDA.device!(r.dev) do
                                 CUDA.stream!(r.compute_stream) do
-                                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_clamp_negative_pressure_kernel!(
-                                        r.sup.dρdtI, Int32(r.n_total),
+                                    @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_clamp_negative_pressure_kernel!(
+                                        r.sup.dρdtI, r.owned_indices, Int32(r.n_owned),
                                     )
                                 end
                             end

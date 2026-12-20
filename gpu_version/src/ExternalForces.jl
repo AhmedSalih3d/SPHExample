@@ -226,10 +226,14 @@ function prepare_external_forces(forces, particles, ::Val{D}, ::Type{T}; sample_
     end
 end
 
-function external_force_kernel!(acceleration, position, velocity, types, groups, force, step, g, time_fraction, n)
+@inline _ext_force_target(target_indices::Nothing, k::Int32) = k
+@inline _ext_force_target(target_indices, k::Int32) = @inbounds target_indices[k]
+
+function external_force_kernel!(acceleration, position, velocity, types, groups, force, step, g, time_fraction, n, target_indices = nothing)
     step_active(step) || return nothing
-    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    if i <= n
+    k = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if k <= n
+        i = _ext_force_target(target_indices, k)
         @inbounds if types[i] == Fluid && groups[i] == force.group_marker
             time = step_time(step) + typeof(step_time(step))(time_fraction) * step_dt(step)
             acceleration[i] += external_acceleration(force, position[i], velocity[i], time, g)
@@ -245,11 +249,14 @@ function force_sample_kernel!(sample, force, step, time_fraction, sample_slot)
     return nothing
 end
 
-function sampled_force_kernel!(acceleration, position, velocity, types, groups, force, sample, step, g, sample_slot, n)
+function sampled_force_kernel!(acceleration, position, velocity, types, groups, force, sample, step, g, sample_slot, n, target_indices = nothing)
     step_active(step) || return nothing
-    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    @inbounds if i <= n && types[i] == Fluid && groups[i] == force.group_marker
-        acceleration[i] += sampled_acceleration(force, position[i], velocity[i], sample[sample_slot], g)
+    k = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if k <= n
+        i = _ext_force_target(target_indices, k)
+        @inbounds if types[i] == Fluid && groups[i] == force.group_marker
+            acceleration[i] += sampled_acceleration(force, position[i], velocity[i], sample[sample_slot], g)
+        end
     end
     return nothing
 end
@@ -257,29 +264,30 @@ end
 @inline _force_sample_slot(time_fraction::Float64) =
     time_fraction == 0.0 ? 1 : (time_fraction == 0.5 ? 2 : 3)
 
-function launch_external_force!(force::ExternalForce, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared)
+function launch_external_force!(force::ExternalForce, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared, target_indices = nothing)
     @cuda threads=256 blocks=cld(n, 256) external_force_kernel!(
-        acceleration, position, velocity, types, groups, force, step, g, time_fraction, n)
+        acceleration, position, velocity, types, groups, force, step, g, time_fraction, n, target_indices)
     return nothing
 end
 
-function launch_external_force!(force::NamedTuple, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared)
+function launch_external_force!(force::NamedTuple, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared, target_indices = nothing)
     (; history, sample) = force
     slot = _force_sample_slot(time_fraction)
     if !prepared
         @cuda threads=1 blocks=1 force_sample_kernel!(sample, history, step, time_fraction, slot)
     end
     @cuda threads=256 blocks=cld(n, 256) sampled_force_kernel!(
-        acceleration, position, velocity, types, groups, history, sample, step, g, slot, n)
+        acceleration, position, velocity, types, groups, history, sample, step, g, slot, n, target_indices)
     return nothing
 end
 
 function launch_external_forces!(forces::Tuple, acceleration, position, velocity, types, groups, step, g;
-                                 half_time = false, time_fraction::Float64 = half_time ? 0.5 : 0.0, prepared::Bool = false)
-    n = length(position)
+                                 half_time = false, time_fraction::Float64 = half_time ? 0.5 : 0.0, prepared::Bool = false,
+                                 target_indices = nothing)
+    n = target_indices === nothing ? length(position) : length(target_indices)
     n == 0 && return nothing
     for force in forces
-        launch_external_force!(force, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared)
+        launch_external_force!(force, acceleration, position, velocity, types, groups, step, g, time_fraction, n, prepared, target_indices)
     end
     return nothing
 end
