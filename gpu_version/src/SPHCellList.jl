@@ -2454,14 +2454,28 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         # zone stay strictly undisturbed Sym SPH.
         fs_mask = icfg.free_surface_masks === nothing ? nothing : icfg.free_surface_masks[2]
         nu0_cp = hasproperty(icfg.SimViscosity, :ν₀) ? icfg.SimViscosity.ν₀ : 0.0
+        cp_pos = images === nothing ? icfg.Position : position
+        cp_rho = images === nothing ? icfg.Density : density
+        cp_vel = images === nothing ? icfg.Velocity : velocity
+        cp_type = images === nothing ? icfg.ParticleType : gpu.Type
+        cp_starts = images === nothing ? icfg.CellStart : cl.CellStart
+        cp_wall_starts = images === nothing ? icfg.wall_cell_start : (cl.partitioned ? wall_cell_start(cl) : nothing)
+        cp_grid = images === nothing ? icfg.grid : kernel_grid(cl)
+        cp_n_fluid = images === nothing ? icfg.n_fluid : (cl.partitioned && open_boundary === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
+        cp_inv_rho = images === nothing ? icfg.inverse_density : nothing
+        cp_press = images === nothing ? icfg.pressure : nothing
+        cp_cells = images === nothing ? icfg.CellID : gpu.CellID
+        cp_periodicity = cl.periodicity
+        cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
         launch_conservative_pressure_delta!(
-            cp_state, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
-            icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
+            cp_state, icfg.Acceleration, cp_pos, cp_rho, cp_type,
+            cp_starts, cp_wall_starts, cp_grid, icfg.SimKernel, icfg.SimConstants, cp_n_fluid;
             free_surface_mask = fs_mask, boundary_data = icfg.boundary_data,
-            dρdtI = icfg.dρdtI, Velocity = icfg.Velocity, Pressure = icfg.pressure, InvDensity = icfg.inverse_density,
-            CellID = icfg.CellID, cell_overflow = icfg.cell_overflow, spherical_row_clip = icfg.spherical_row_clip,
+            dρdtI = icfg.dρdtI, Velocity = cp_vel, Pressure = cp_press, InvDensity = cp_inv_rho,
+            CellID = cp_cells, cell_overflow = icfg.cell_overflow, spherical_row_clip = cp_sph_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
-            GroupMarker = gpu.GroupMarker, floating = floating, nu0 = nu0_cp, step = icfg.step)
+            GroupMarker = gpu.GroupMarker, floating = floating, nu0 = nu0_cp, step = icfg.step,
+            periodicity = cp_periodicity)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2687,19 +2701,22 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
     fs_mask = (cp.cfg.free_surface_threshold > zero(cp.cfg.free_surface_threshold) && sup.FreeSurfaceMasks !== nothing) ?
         sup.FreeSurfaceMasks[2] : nothing
     floating = get(ctx, :floating, nothing)
+    cp_periodicity = cl.periodicity
+    cp_sph_clip = cp_periodicity === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false)
     launch_conservative_pressure_projection!(
         cp, gpu.Position, gpu.Velocity, gpu.Density, gpu.Type,
         CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
         free_surface_mask = fs_mask,
         boundary_data = sup.boundary_data,
-        InvDensity = cache_final ? sup.InvDensity : nothing,
-        Pressure = cache_final ? sup.Pressure : nothing,
+        InvDensity = (cache_final && sup.PeriodicImages === nothing) ? sup.InvDensity : nothing,
+        Pressure = (cache_final && sup.PeriodicImages === nothing) ? sup.Pressure : nothing,
         vel_rho = vel_rho,
         cell_overflow = get(ctx, :cell_overflow, nothing),
-        spherical_row_clip = get(ctx, :spherical_row_clip, Val(false)),
+        spherical_row_clip = cp_sph_clip,
         GroupMarker = gpu.GroupMarker,
         floating = floating,
-        step = state)
+        step = state,
+        periodicity = cp_periodicity)
     return nothing
 end
 

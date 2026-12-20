@@ -29,6 +29,7 @@ using StaticArrays
 using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ, radial_gradient_factor, kernel_value_and_radial_factor, has_radial_gradient
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Frozen, Floating
+using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 using ..GPUStepState: step_active, I_ITER, F_DT
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      local_coords, global_coords, cell_size, cell_anchor,
@@ -1108,12 +1109,63 @@ end
 
 # Pass 1: Compute active interior mask, r_i = s_i ε (M_w + ε I)^{-1} (F_i^corr - F_i^SPH),
 # optional K=1 continuity residual r_mu[i], and optional zero-shear bulk pressure p_bulk[i] & si*B_i^{-1}.
+@inline _cp_periodic_shift_count(::Nothing) = Int32(1)
+@inline _cp_periodic_shift_count(::PeriodicBoundary) = Int32(3)
+@inline _cp_periodic_shift_count(::PeriodicBox{2}) = Int32(9)
+@inline _cp_periodic_shift_count(::PeriodicBox{3}) = Int32(27)
+
+@inline _cp_periodic_shift(xi::SVector{D, TP}, H::TP, ::Nothing, img::Int32) where {D, TP} =
+    (img == Int32(1), zero(SVector{D, TP}))
+
+@inline function _cp_periodic_shift(xi::SVector{D, TP}, H::TP, per::PeriodicBoundary{D}, img::Int32) where {D, TP}
+    img == Int32(1) && return (true, zero(SVector{D, TP}))
+    ax = per.axis
+    lo = TP(per.lower)
+    hi = TP(per.upper)
+    margin = TP(1.5) * H
+    tr = SVector{D, TP}(per.translation)
+    if img == Int32(2)
+        return xi[ax] - lo <= margin ? (true, -tr) : (false, zero(SVector{D, TP}))
+    else
+        return hi - xi[ax] <= margin ? (true, tr) : (false, zero(SVector{D, TP}))
+    end
+end
+
+@inline function _cp_periodic_shift(xi::SVector{2, TP}, H::TP, per::PeriodicBox{2}, img::Int32) where {TP}
+    img == Int32(1) && return (true, zero(SVector{2, TP}))
+    k = img - Int32(1)
+    idx = k >= Int32(5) ? k : k - Int32(1)
+    ox = (idx % Int32(3)) - Int32(1)
+    oy = (idx ÷ Int32(3)) - Int32(1)
+    margin = TP(1.5) * H
+    ok_x = ox == Int32(0) || (ox == Int32(1) && xi[1] - TP(per.lower[1]) <= margin) || (ox == Int32(-1) && TP(per.upper[1]) - xi[1] <= margin)
+    ok_y = oy == Int32(0) || (oy == Int32(1) && xi[2] - TP(per.lower[2]) <= margin) || (oy == Int32(-1) && TP(per.upper[2]) - xi[2] <= margin)
+    (ok_x && ok_y) || return (false, zero(SVector{2, TP}))
+    return (true, SVector{2, TP}(TP(ox) * TP(per.lengths[1]), TP(oy) * TP(per.lengths[2])))
+end
+
+@inline function _cp_periodic_shift(xi::SVector{3, TP}, H::TP, per::PeriodicBox{3}, img::Int32) where {TP}
+    img == Int32(1) && return (true, zero(SVector{3, TP}))
+    k = img - Int32(1)
+    idx = k >= Int32(14) ? k : k - Int32(1)
+    ox = (idx % Int32(3)) - Int32(1)
+    rem1 = idx ÷ Int32(3)
+    oy = (rem1 % Int32(3)) - Int32(1)
+    oz = (rem1 ÷ Int32(3)) - Int32(1)
+    margin = TP(1.5) * H
+    ok_x = ox == Int32(0) || (ox == Int32(1) && xi[1] - TP(per.lower[1]) <= margin) || (ox == Int32(-1) && TP(per.upper[1]) - xi[1] <= margin)
+    ok_y = oy == Int32(0) || (oy == Int32(1) && xi[2] - TP(per.lower[2]) <= margin) || (oy == Int32(-1) && TP(per.upper[2]) - xi[2] <= margin)
+    ok_z = oz == Int32(0) || (oz == Int32(1) && xi[3] - TP(per.lower[3]) <= margin) || (oz == Int32(-1) && TP(per.upper[3]) - xi[3] <= margin)
+    (ok_x && ok_y && ok_z) || return (false, zero(SVector{3, TP}))
+    return (true, SVector{3, TP}(TP(ox) * TP(per.lengths[1]), TP(oy) * TP(per.lengths[2]), TP(oz) * TP(per.lengths[3])))
+end
+
 function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv_out,
                               active, scalars, free_surface_mask,
                               Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T, p_shift::T, shift_damp::T,
-                              n_active::Int32, step,
+                              n_active::Int32, step, periodicity,
                               ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{ApplyDensity},
                               ::Val{UseBulk}, ::Val{WarmStart}, ::Val{HasDirections}, ::Val{ConsistentWall},
                               ::Val{SphClip}, ::Val{FastMath}, ::Val{ShiftMode}) where {T, Partitioned, CheckTypes, ApplyDensity, UseBulk, WarmStart, HasDirections, ConsistentWall, SphClip, FastMath, ShiftMode}
@@ -1160,13 +1212,14 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     use_proj_shift = ShiftMode !== :none && ShiftMode !== :kernel_potential
     use_sdamp = use_proj_shift && (shift_damp > zero(T)) && (Velocity !== nothing)
     need_vel = ApplyDensity || UseBulk || use_sdamp
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
@@ -1189,40 +1242,44 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
         J_raw = (ApplyDensity || UseBulk) ? zero(SMatrix{D, D, T, L}) : nothing
         dri_sph = zero(T)
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (CheckTypes && Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
         wall_directions = (CheckTypes && HasDirections) ? _cp_wall_directions(boundary_data, Val(ConsistentWall)) : nothing
         slots = (CheckTypes && HasDirections) ? _cp_boundary_slots(boundary_data) : nothing
         near_fs = false
         has_wall = false
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov
-            r_z² = zero(T)
-            ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                if ok_dz && r_z² > H²
-                    continue
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    if ok_dz && r_z² > H²
+                        continue
+                    end
                 end
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
-                end
-                j = jlo
-                while j <= jhi
-                    if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        xij = SVector{D, T}(xi - Position[j])
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            xij = SVector{D, T}(xq - Position[j])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
                             is_fluid_j = !CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
@@ -1297,7 +1354,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                     widx = wlo
                     while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
+                        xij = SVector{D, T}(xq - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
                             has_wall = true
@@ -1357,6 +1414,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     end
                 end
             end
+        end
         end
         si = zero(T)
         if !near_fs
@@ -1459,7 +1517,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                                p_bulk, binv, active, scalars,
                                r_c, dmat_c, off_c, cdims, shifts,
                                Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, gridarg, cell_overflow,
-                               SimKernel, m₀::T, n_active::Int32, step,
+                               SimKernel, m₀::T, n_active::Int32, step, periodicity,
                                ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{NeumannFS},
                                ::Val{ApplyDensity}, ::Val{UseBulk}, ::Val{WarmStart},
                                ::Val{SphClip}, ::Val{FastMath}, ::Val{TrackRef}, ::Val{CoarseGrid},
@@ -1500,10 +1558,11 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
             dz_lo = D == 3 ? -R : Int32(0)
             dz_hi = D == 3 ? R : Int32(0)
             inv_s = bin_scale(grid, TP(H⁻¹))
-            use_clip = SphClip && grid isa CellGrid
+            use_clip = SphClip && periodicity === nothing && grid isa CellGrid
             s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
             s_clip = use_clip ? cell_size(grid, H) : zero(T)
             δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+            n_img = _cp_periodic_shift_count(periodicity)
             @inbounds begin
                 xi = Position[i]
                 Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
@@ -1514,44 +1573,49 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                 off_mu = zero(T)
                 p_bi = UseBulk ? p_bulk[i] : zero(T)
                 gb = zero(SVector{D, T})
-                c = linear_cell(grid, cell_coords(xi, inv_s))
-                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts, cdims) : nothing
+                c0 = CoarseGrid ? linear_cell(grid, cell_coords(xi, inv_s)) : Int32(0)
+                cci = CoarseGrid ? _cp_coarse_coords(grid, c0, shifts, cdims) : nothing
                 Ci = CoarseGrid ? _cp_coarse_lin(cci, cdims) : Int32(0)
                 Dc_loc = CoarseGrid ? zero(SVector{S, T}) : nothing
-                relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-                rel_ok = use_clip ? _rel_finite(relᵢ) : false
                 WallStart = (CheckTypes && Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-                for dz in dz_lo:dz_hi
-                    δ_dz = δ_ov
-                    r_z² = zero(T)
-                    ok_dz = rel_ok
-                    if use_clip && D == 3
-                        δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                        if ok_dz && r_z² > H²
-                            continue
+                for img in Int32(1):n_img
+                    active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                    active_img || continue
+                    xq = xi + shift
+                    c = linear_cell(grid, cell_coords(xq, inv_s))
+                    relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                    rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                    for dz in dz_lo:dz_hi
+                        δ_dz = δ_ov
+                        r_z² = zero(T)
+                        ok_dz = rel_ok
+                        if use_clip && D == 3
+                            δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                            r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                            if ok_dz && r_z² > H²
+                                continue
+                            end
                         end
-                    end
-                    zoff = dz * ny
-                    for dy in -R:R
-                        rowoff = (dy + zoff) * nx
-                        dx_lo = Int32(0); dx_hi = Int32(-1)
-                        if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                            dx_lo > dx_hi && continue
-                            jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                        else
-                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
-                        end
-                        j = jlo
-                        while j <= jhi
-                            if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                                is_fluid_j = !CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                                act_j = is_fluid_j && active[j] != UInt8(0)
-                                include_j = !NeumannFS || !is_fluid_j || act_j
-                                need_bulk_j = UseBulk && is_fluid_j
-                                if include_j || need_bulk_j
-                                    xij = SVector{D, T}(xi - Position[j])
+                        zoff = dz * ny
+                        for dy in -R:R
+                            rowoff = (dy + zoff) * nx
+                            dx_lo = Int32(0); dx_hi = Int32(-1)
+                            if use_clip
+                                dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                                dx_lo > dx_hi && continue
+                                jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                            else
+                                jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                            end
+                            j = jlo
+                            while j <= jhi
+                                if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                                    is_fluid_j = !CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                    act_j = is_fluid_j && active[j] != UInt8(0)
+                                    include_j = !NeumannFS || !is_fluid_j || act_j
+                                    need_bulk_j = UseBulk && is_fluid_j
+                                    if include_j || need_bulk_j
+                                        xij = SVector{D, T}(xq - Position[j])
                                     r2 = dot(xij, xij)
                                     if r2 <= H² && r2 > zero(T)
                                         inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -1623,7 +1687,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                             wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                             widx = wlo
                             while widx <= whi
-                                xij = SVector{D, T}(xi - Position[widx])
+                                xij = SVector{D, T}(xq - Position[widx])
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -1639,6 +1703,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                             end
                         end
                     end
+                end
                 end
                 okD, Dreg, Dinv = _reg_sym_inv(Di)
                 if okD
@@ -1759,7 +1824,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                           active, scalars,
                           Position, GridPosition, Density, InvDensity, ParticleType,
                           CellStart, gridarg, cell_overflow, SimKernel,
-                          m₀::T, n_active::Int32, cur::Int32, nxt::Int32, tol_sq::Float64, step,
+                          m₀::T, n_active::Int32, cur::Int32, nxt::Int32, tol_sq::Float64, step, periodicity,
                           ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{SolveMu},
                           ::Val{SphClip}, ::Val{FastMath}, ::Val{UseTol}, ::Val{EdgeWeight}) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight}
     _cp_step_active(step) || return nothing
@@ -1790,10 +1855,11 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
             dz_lo = D == 3 ? -R : Int32(0)
             dz_hi = D == 3 ? R : Int32(0)
             inv_s = bin_scale(grid, TP(H⁻¹))
-            use_clip = SphClip && grid isa CellGrid
+            use_clip = SphClip && periodicity === nothing && grid isa CellGrid
             s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
             s_clip = use_clip ? cell_size(grid, H) : zero(T)
             δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+            n_img = _cp_periodic_shift_count(periodicity)
             xi = Position[i]
             Vi_m0 = (m₀ * _cp_inv_rho(InvDensity, Density, i, T)) * m₀
             pi_vec = p_in[i]
@@ -1801,53 +1867,59 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
             pmi = SolveMu ? p_mu_in[i] : zero(T)
             acc_mu = SolveMu ? d_mu[i] * pmi : zero(T)
             xi_grid = GridPosition === nothing ? xi : GridPosition[i]
-            c = linear_cell(grid, cell_coords(xi_grid, inv_s))
-            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi_grid, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-            rel_ok = use_clip ? _rel_finite(relᵢ) : false
-            for dz in dz_lo:dz_hi
-                δ_dz = δ_ov
-                r_z² = zero(T)
-                ok_dz = rel_ok
-                if use_clip && D == 3
-                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                    if ok_dz && r_z² > H²
-                        continue
+            for img in Int32(1):n_img
+                active_img, shift_g = _cp_periodic_shift(xi_grid, TP(H), periodicity, img)
+                active_img || continue
+                xq_grid = xi_grid + shift_g
+                xq = xi + SVector{D, eltype(xi)}(shift_g)
+                c = linear_cell(grid, cell_coords(xq_grid, inv_s))
+                relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq_grid, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                for dz in dz_lo:dz_hi
+                    δ_dz = δ_ov
+                    r_z² = zero(T)
+                    ok_dz = rel_ok
+                    if use_clip && D == 3
+                        δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                        if ok_dz && r_z² > H²
+                            continue
+                        end
                     end
-                end
-                zoff = dz * ny
-                for dy in -R:R
-                    rowoff = (dy + zoff) * nx
-                    if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                        dx_lo > dx_hi && continue
-                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                    else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
-                    end
-                    j = jlo
-                    while j <= jhi
-                        if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
-                            if active[j] != UInt8(0)
-                                xij = SVector{D, T}(xi - Position[j])
-                                r2 = dot(xij, xij)
-                                if r2 <= H² && r2 > zero(T)
-                                    inv_d = _cp_inv_d(r2, Val(FastMath))
-                                    d = r2 * inv_d
-                                    q = d * h⁻¹
-                                    ViVj = Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T)
-                                    if SolveMu
-                                        cij, wij = _cp_gl_c_and_w(SimKernel, q, xij, d, inv_d, ViVj, Val(EdgeWeight))
-                                        accL -= (cij * dot(xij, p_in[j])) * xij
-                                        acc_mu -= wij * p_mu_in[j]
-                                    else
-                                        cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, ViVj, Val(EdgeWeight))
-                                        accL -= (cij * dot(xij, p_in[j])) * xij
+                    zoff = dz * ny
+                    for dy in -R:R
+                        rowoff = (dy + zoff) * nx
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                        else
+                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        end
+                        j = jlo
+                        while j <= jhi
+                            if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                                if active[j] != UInt8(0)
+                                    xij = SVector{D, T}(xq - Position[j])
+                                    r2 = dot(xij, xij)
+                                    if r2 <= H² && r2 > zero(T)
+                                        inv_d = _cp_inv_d(r2, Val(FastMath))
+                                        d = r2 * inv_d
+                                        q = d * h⁻¹
+                                        ViVj = Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T)
+                                        if SolveMu
+                                            cij, wij = _cp_gl_c_and_w(SimKernel, q, xij, d, inv_d, ViVj, Val(EdgeWeight))
+                                            accL -= (cij * dot(xij, p_in[j])) * xij
+                                            acc_mu -= wij * p_mu_in[j]
+                                        else
+                                            cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, ViVj, Val(EdgeWeight))
+                                            accL -= (cij * dot(xij, p_in[j])) * xij
+                                        end
                                     end
                                 end
                             end
+                            j += Int32(1)
                         end
-                        j += Int32(1)
                     end
                 end
             end
@@ -2218,18 +2290,20 @@ end
 
 # Standalone full acceleration kernel: a_i = (F_i^SPH + ∑_j ΔF_ij) / m_0
 function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressure, CellStart, gridarg,
-                           SimKernel, m₀::T, beta::T, n::Int32, ::Val{EdgeWeight}) where {T, EdgeWeight}
+                           SimKernel, m₀::T, beta::T, n::Int32, periodicity, ::Val{EdgeWeight}) where {T, EdgeWeight}
     i = thread_index()
     i > n && return nothing
     grid = load_grid(gridarg)
     D = length(eltype(Position))
-    (; h⁻¹, H⁻¹, H²) = SimKernel
+    TP = eltype(eltype(Position))
+    (; h⁻¹, H, H⁻¹, H²) = SimKernel
     R = Int32(reach(grid))
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
-    inv_s = bin_scale(grid, H⁻¹)
+    inv_s = bin_scale(grid, TP(H⁻¹))
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ / Density[i]
@@ -2237,39 +2311,44 @@ function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressur
         li = lam[i]
         act_i = active[i] != UInt8(0)
         f_acc = zero(SVector{D, T})
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        for dz in dz_lo:dz_hi
-            zoff = dz * ny
-            for dy in -R:R
-                jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
-                j = jlo
-                while j <= jhi
-                    if j != i
-                        xij = xi - Position[j]
-                        r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
-                            d = sqrt(r2)
-                            inv_d = inv(d)
-                            q = d * h⁻¹
-                            Vj = m₀ / Density[j]
-                            pj = Pressure[j]
-                            g = ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            Asph = (Vi * Vj) * g
-                            f_acc -= (pi + pj) * Asph
-                            if act_i || active[j] != UInt8(0)
-                                e = xij * inv_d
-                                wij_sph = abs(dot(Asph, e))
-                                wij_gl = EdgeWeight === :kernel ? wij_sph : (_cp_gl_c(SimKernel, q, xij, d, inv_d, Vi * Vj, Val(EdgeWeight)) * r2)
-                                df_mag = wij_gl * dot(li - lam[j], e)
-                                if isfinite(beta)
-                                    lim = beta * abs(pi + pj) * wij_sph
-                                    df_mag = clamp(df_mag, -lim, lim)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            for dz in dz_lo:dz_hi
+                zoff = dz * ny
+                for dy in -R:R
+                    jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                    j = jlo
+                    while j <= jhi
+                        if j != i
+                            xij = SVector{D, T}(xq - Position[j])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                d = sqrt(r2)
+                                inv_d = inv(d)
+                                q = d * h⁻¹
+                                Vj = m₀ / Density[j]
+                                pj = Pressure[j]
+                                g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                Asph = (Vi * Vj) * g
+                                f_acc -= (pi + pj) * Asph
+                                if act_i || active[j] != UInt8(0)
+                                    e = xij * inv_d
+                                    wij_sph = abs(dot(Asph, e))
+                                    wij_gl = EdgeWeight === :kernel ? wij_sph : (_cp_gl_c(SimKernel, q, xij, d, inv_d, Vi * Vj, Val(EdgeWeight)) * r2)
+                                    df_mag = wij_gl * dot(li - lam[j], e)
+                                    if isfinite(beta)
+                                        lim = beta * abs(pi + pj) * wij_sph
+                                        df_mag = clamp(df_mag, -lim, lim)
+                                    end
+                                    f_acc += df_mag * e
                                 end
-                                f_acc += df_mag * e
                             end
                         end
+                        j += Int32(1)
                     end
-                    j += Int32(1)
                 end
             end
         end
@@ -2304,7 +2383,7 @@ end
 # fixed geometry, and the pair forces are antisymmetric.
 function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
                               CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
-                              m₀::T, nu0::T, fs_thresh::T, r_g_inv::T, n_total::Int32, step,
+                              m₀::T, nu0::T, fs_thresh::T, r_g_inv::T, n_total::Int32, step, periodicity,
                               ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath},
                               ::Val{ConsistentWall}, ::Val{UseVisc} = Val(true),
                               ::Val{UseVelFilter} = Val(false)) where {T, Partitioned, SphClip, FastMath, ConsistentWall, UseVisc, UseVelFilter}
@@ -2351,11 +2430,12 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     need_w = is_fluid_i && (fs_thresh > zero(T))
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
@@ -2369,32 +2449,36 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
         Jv_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
         w_sum = need_w ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
         near_fs = false
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                ok_dz && r_z² > H² && continue
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    ok_dz && r_z² > H² && continue
                 end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        xij = SVector{D, T}(xi - Position[j])
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            xij = SVector{D, T}(xq - Position[j])
                         r2 = dot(xij, xij)
                         if r2 <= H² && r2 > zero(T)
                             is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
@@ -2441,7 +2525,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                     widx = wlo
                     while widx <= whi
                         if widx != i
-                            xij = SVector{D, T}(xi - Position[widx])
+                            xij = SVector{D, T}(xq - Position[widx])
                             r2 = dot(xij, xij)
                             if r2 <= H² && r2 > zero(T)
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -2482,6 +2566,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                 end
             end
         end
+        end
         si = one(T)
         if is_fluid_i
             if near_fs
@@ -2519,7 +2604,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                         CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                                         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T, p_shift_lim::T, p_shift_pot::T,
                                         r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T, nu_hp::T, r_hp_inv::T,
-                                        n_active::Int32, step, ::Val{Partitioned}, ::Val{ApplyDensity},
+                                        n_active::Int32, step, periodicity, ::Val{Partitioned}, ::Val{ApplyDensity},
                                         ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
                                         ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall},
                                         ::Val{UseVelFilter} = Val(false)) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall, UseVelFilter}
@@ -2543,10 +2628,11 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         ρi = (ApplyDensity || UseVisc || UseVelFilter) ? Density[i] : zero(T)
@@ -2560,40 +2646,44 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
         G_i = (UseVelFilter && act_i) ? vel_grad[i] : zero(eltype(vel_grad))
         df_acc = zero(SVector{D, T})
         dQ_acc = zero(T)
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov
-            r_z² = zero(T)
-            ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                if ok_dz && r_z² > H²
-                    continue
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    if ok_dz && r_z² > H²
+                        continue
+                    end
                 end
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
-                end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                        act_j = is_fluid_j && active[j] != UInt8(0)
-                        do_cp = act_i && (!is_fluid_j || act_j)
-                        if do_cp || UseReg
-                            xij = SVector{D, T}(xi - Position[j])
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                            act_j = is_fluid_j && active[j] != UInt8(0)
+                            do_cp = act_i && (!is_fluid_j || act_j)
+                            if do_cp || UseReg
+                                xij = SVector{D, T}(xq - Position[j])
                             r2 = dot(xij, xij)
                             if r2 > zero(T) && ((do_cp && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -2654,7 +2744,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                     wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                     widx = wlo
                     while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
+                        xij = SVector{D, T}(xq - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && ((act_i && r2 <= H²) || (UseReg && r2 < r0_sq))
                             inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -2698,6 +2788,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                 end
             end
         end
+        end
         Acceleration[i] += df_acc / m₀
         if ApplyDensity && act_i
             dρdtI[i] += (ρi / Vi) * dQ_acc
@@ -2714,7 +2805,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                               CellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                                               m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, beta::T, p_shift_lim::T, p_shift_pot::T,
                                               r0_sq::T, r0_inv::T, k_el::T, k_damp::T, alpha_v::T, nu0::T,
-                                              n_floating::Int32, step, ::Val{Partitioned},
+                                              n_floating::Int32, step, periodicity, ::Val{Partitioned},
                                               ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
                                               ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall}) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall}
     _cp_step_active(step) || return nothing
@@ -2734,10 +2825,11 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xw = Position[w]
         ρw = UseVisc ? Density[w] : zero(T)
@@ -2747,37 +2839,41 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
         vw_v = (UseVisc && Velocity !== nothing) ? _cp_wall_visc_vel(boundary_data, Velocity, w) : zero(SVector{D, T})
         tau_w = UseVisc ? tau[w] : zero(eltype(tau))
         df_w = zero(SVector{D, T})
-        c = linear_cell(grid, cell_coords(xw, inv_s))
-        relw, lzw = use_clip ? _cp_pair_rel_and_lz(xw, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relw) : false
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov
-            r_z² = zero(T)
-            ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzw + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relw, rel_ok, s_clip, H, δ_dz, dz)
-                if ok_dz && r_z² > H²
-                    continue
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xw, TP(H), periodicity, img)
+            active_img || continue
+            xqw = xw + shift
+            c = linear_cell(grid, cell_coords(xqw, inv_s))
+            relw, lzw = use_clip ? _cp_pair_rel_and_lz(xqw, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relw) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzw + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relw, rel_ok, s_clip, H, δ_dz, dz)
+                    if ok_dz && r_z² > H²
+                        continue
+                    end
                 end
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relw, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
-                end
-                j = jlo
-                while j <= jhi
-                    if j != w && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
-                        act_j = active[j] != UInt8(0)
-                        if act_j || UseReg
-                            # Exact opposite of fluid j's fluid-wall term: x_jw = x_j - x_w
-                            xjw = SVector{D, T}(Position[j] - xw)
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relw, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != w && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                            act_j = active[j] != UInt8(0)
+                            if act_j || UseReg
+                                # Exact opposite of fluid j's fluid-wall term: x_jw = x_j - x_w
+                                xjw = SVector{D, T}(Position[j] - xqw)
                             r2 = dot(xjw, xjw)
                             if r2 > zero(T) && ((act_j && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -2821,6 +2917,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                 end
             end
         end
+        end
         mw = floating_masses === nothing ? m₀ : floating_masses[GroupMarker[w]]
         Acceleration[w] += df_w / mw
     end
@@ -2862,7 +2959,8 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                          sph_clip::Val{SphClip}, ew_val::Val{EdgeWeight}, shift_val::Val{ShiftMode};
                          fastmath::Bool = false,
                          coarse_grid::Bool = false,
-                         mixed_precision::Bool = false, consistent_wall::Val = Val(false)) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight, ShiftMode}
+                         mixed_precision::Bool = false, consistent_wall::Val = Val(false),
+                         periodicity = nothing) where {D, T, S, Partitioned, CheckTypes, ApplyDensity, UseBulk, NeumannFS, WarmStart, SphClip, EdgeWeight, ShiftMode}
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
     n_total = Int32(length(Position))
@@ -2870,7 +2968,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
     has_directions = Val(CheckTypes && _cp_wall_directions(boundary_data, consistent_wall) !== nothing)
     fm_val = Val(fastmath)
     use_tol = Val(tol_sq > 0.0)
-    use_coarse = coarse_grid && _cp_is_dense_cellgrid(grid) && iterations > 0
+    use_coarse = coarse_grid && periodicity === nothing && _cp_is_dense_cellgrid(grid) && iterations > 0
     coarse_val = Val(use_coarse)
     cws = use_coarse ? _ensure_coarse_workspace!(ws, grid) : nothing
     r_c_arg = cws === nothing ? nothing : cws.r_c
@@ -2891,7 +2989,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step, periodicity,
             part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
@@ -2899,14 +2997,14 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val)
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val)
     else
         @cuda threads=_CP_THREADS blocks=blocks _cp_rhs_mask_kernel!(
             ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step, periodicity,
             part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val)
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
@@ -2914,7 +3012,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val)
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val)
     end
 
     # Optional 2-level cell-aggregate Galerkin coarse-grid warm-start (A_c = P^T A P, fused into diag_init!)
@@ -2944,7 +3042,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
             ws.active, ws.scalars,
             Position, nothing, Density, InvDensity, ParticleType, CellStart, grid, cell_overflow, SimKernel,
-            m₀, n_active, Int32(1), Int32(0), 0.0, step, part_val, check_types, Val(false), sph_clip, fm_val, Val(false), ew_val)
+            m₀, n_active, Int32(1), Int32(0), 0.0, step, periodicity, part_val, check_types, Val(false), sph_clip, fm_val, Val(false), ew_val)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_coarse_refresh_r_kernel!(
             ws.r, ws.z, ws.p, ws.Ap, ws.dinv, ws.active, ws.scalars, n_active, step)
     end
@@ -2968,7 +3066,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 mx.Ap32, mx.p32, mx.dmat32, mx.Ap_mu32, mx.p_mu32, mx.d_mu32,
                 ws.active, ws.scalars,
                 mx.pos32, Position, Density, mx.inv_rho32, ParticleType, CellStart, grid, cell_overflow, kern32,
-                m₀_32, n_active, cur, nxt, tol_sq, step, part_val, check_types, solve_mu_k, sph_clip, Val(true), use_tol, ew_val)
+                m₀_32, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, Val(true), use_tol, ew_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 mx.lam32, mx.r32, mx.z32, mx.p32, mx.Ap32, mx.dinv32,
                 mx.mu32, mx.r_mu32, mx.z_mu32, mx.p_mu32, mx.Ap_mu32, mx.d_mu32,
@@ -2993,7 +3091,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, step, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val)
+                m₀, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
@@ -3008,7 +3106,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, step, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val)
+                m₀, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
@@ -3030,7 +3128,8 @@ Compute the 1st-order strictly-central force projection multipliers `λ ∈ R^D`
 in `ws` using `cfg.iterations` Block-PCG sweeps. Returns `ws.lambda`.
 """
 function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D, T}, Position, Density, Pressure,
-                                             CellStart, grid, SimKernel, m₀, cfg::ConservativePressure) where {D, T}
+                                             CellStart, grid, SimKernel, m₀, cfg::ConservativePressure;
+                                             periodicity = nothing) where {D, T}
     n = Int32(length(Position))
     n == 0 && return ws.lambda
     eff_tol = cfg.tolerance < zero(cfg.tolerance) ? 0.0 : Float64(cfg.tolerance)
@@ -3040,7 +3139,7 @@ function solve_conservative_pressure_lambda!(ws::ConservativePressureWorkspace{D
                            T(m₀), zero(T), one(T), one(T), zero(T), T(cfg.free_surface_threshold), zero(T), zero(T), zero(T),
                            cfg.iterations, cfg.mu_iterations, tol_sq, n, nothing, nothing,
                            Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), Val(false), ew_val, Val(:none);
-                           fastmath = false, coarse_grid = cfg.coarse_grid, mixed_precision = cfg.mixed_precision)
+                           fastmath = false, coarse_grid = cfg.coarse_grid, mixed_precision = cfg.mixed_precision, periodicity)
 end
 
 """
@@ -3052,14 +3151,15 @@ strictly-central, 1st-order conservative pressure acceleration into `Acceleratio
 """
 function launch_conservative_pressure_acceleration!(Acceleration, ws::ConservativePressureWorkspace{D, T},
                                                     Position, Density, Pressure, CellStart, grid,
-                                                    SimKernel, m₀, cfg::ConservativePressure) where {D, T}
+                                                    SimKernel, m₀, cfg::ConservativePressure;
+                                                    periodicity = nothing) where {D, T}
     n = Int32(length(Position))
     n == 0 && return nothing
-    lam = solve_conservative_pressure_lambda!(ws, Position, Density, Pressure, CellStart, grid, SimKernel, m₀, cfg)
+    lam = solve_conservative_pressure_lambda!(ws, Position, Density, Pressure, CellStart, grid, SimKernel, m₀, cfg; periodicity)
     blocks = cld(Int(n), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks _cp_accel_kernel!(
         Acceleration, lam, ws.active, Position, Density, Pressure, CellStart, grid, SimKernel,
-        T(m₀), T(cfg.max_correction_ratio), n, _cp_ew_val(cfg.edge_weight))
+        T(m₀), T(cfg.max_correction_ratio), n, periodicity, _cp_ew_val(cfg.edge_weight))
     return nothing
 end
 
@@ -3073,7 +3173,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                                        Position, Density, InvDensity, ParticleType,
                                        CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
                                        m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, dx::T, alpha_tv::T,
-                                       n_active::Int32, step, ::Val{Partitioned}, ::Val{SphClip},
+                                       n_active::Int32, step, periodicity, ::Val{Partitioned}, ::Val{SphClip},
                                        ::Val{FastMath}, ::Val{ConsistentWall}, ::Val{VarMass}) where {T, Partitioned, SphClip, FastMath, ConsistentWall, VarMass}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -3097,13 +3197,14 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     wall_dirs = _cp_wall_directions(boundary_data, Val(ConsistentWall))
     wall_slots = _cp_boundary_slots(boundary_data)
     has_dirs = wall_dirs !== nothing
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         V0 = m₀ * ρ₀⁻¹
@@ -3112,35 +3213,39 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
         w_wall_sum = zero(T)
         Mw_acc = zero(SMatrix{D, D, T, L})
         has_wall = false
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov
-            r_z² = zero(T)
-            ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                ok_dz && r_z² > H² && continue
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    ok_dz && r_z² > H² && continue
                 end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                        xij = SVector{D, T}(xi - Position[j])
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                            xij = SVector{D, T}(xq - Position[j])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && r2 <= H²
                             inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -3182,7 +3287,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                     wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                     widx = wlo
                     while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
+                        xij = SVector{D, T}(xq - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && r2 <= H²
                             has_wall = true
@@ -3214,6 +3319,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                 end
             end
         end
+        end
         g_tan = grad_C
         if has_wall
             Mw = if has_dirs
@@ -3244,7 +3350,7 @@ end
 function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                                   Position, Density, InvDensity, Velocity, ParticleType,
                                   CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
-                                  m₀::T, n_active::Int32, step,
+                                  m₀::T, n_active::Int32, step, periodicity,
                                   ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}, ::Val{VarMass}) where {T, Partitioned, SphClip, FastMath, VarMass}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -3265,10 +3371,11 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         ρi = Density[i]
@@ -3279,35 +3386,39 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
         f_acc = zero(SVector{D, T})
         drho_acc = zero(T)
         dm_acc = zero(T)
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov
-            r_z² = zero(T)
-            ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                ok_dz && r_z² > H² && continue
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    ok_dz && r_z² > H² && continue
                 end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                        xij = SVector{D, T}(xi - Position[j])
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                            xij = SVector{D, T}(xq - Position[j])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && r2 <= H²
                             inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -3354,7 +3465,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                     wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                     widx = wlo
                     while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
+                        xij = SVector{D, T}(xq - Position[widx])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && r2 <= H²
                             inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -3369,6 +3480,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                     end
                 end
             end
+        end
         end
         Acceleration[i] += f_acc / mi
         if dρdtI !== nothing
@@ -3464,7 +3576,8 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              is_predictor::Bool = false,
                                              GroupMarker = nothing, floating = nothing,
                                              nu0::Real = zero(T),
-                                             step = nothing) where {D, T}
+                                             step = nothing,
+                                             periodicity = nothing) where {D, T}
     (; cfg, ws) = state
     consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     nu0_t = T(nu0)
@@ -3517,7 +3630,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                               eff_iters, eff_mu, tol_sq, n_active, free_surface_mask, solve_step,
                               part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), Val(true),
                               spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
-                              mixed_precision = cfg.mixed_precision, consistent_wall)
+                              mixed_precision = cfg.mixed_precision, consistent_wall, periodicity)
     else
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
         lam = ws.lambda
@@ -3532,7 +3645,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         @cuda threads=_CP_THREADS blocks=blocks_v fastmath=true _cp_visc_tau_kernel!(
             ws.tau, ws.vel_grad, free_surface_mask, Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step, part_val, spherical_row_clip, Val(true),
+            m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step, periodicity, part_val, spherical_row_clip, Val(true),
             consistent_wall, Val(use_visc), Val(use_vfilt))
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
@@ -3550,7 +3663,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
-        n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt))
+        n_active, step, periodicity, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt))
     if use_advect_shift
         alpha_tv = T(2) * p_shift * ρ₀⁻¹ / (c₀ * c₀)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
@@ -3558,12 +3671,12 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
-            n_active, step, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas))
+            n_active, step, periodicity, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas))
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_apply_tv_ale_kernel!(
             Acceleration, dρdtI, ws.dm_dt, ws.shift_vel, ws.pmass,
             Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, part_val, spherical_row_clip, Val(true), Val(use_vmas))
+            m₀, n_active, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_vmas))
     end
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
@@ -3575,7 +3688,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 CellStart, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
                 p_shift_lim, p_shift_pot,
                 r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
-                n_fl, step, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
+                n_fl, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
         end
     end
     return nothing
@@ -3609,7 +3722,7 @@ end
 
 function _cp_ppe_mark_fs_kernel!(active_out, free_surface_mask, Position, Density, InvDensity, ParticleType,
                                  CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
-                                 m₀::T, fs_thresh::T, n_active::Int32, step,
+                                 m₀::T, fs_thresh::T, n_active::Int32, step, periodicity,
                                  ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, SphClip, FastMath}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -3629,64 +3742,70 @@ function _cp_ppe_mark_fs_kernel!(active_out, free_surface_mask, Position, Densit
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
         w_sum = Vi * Wᵢⱼ(SimKernel, zero(T))
         near_fs = false
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                ok_dz && r_z² > H² && continue
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    ok_dz && r_z² > H² && continue
                 end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        xij = SVector{D, T}(xi - Position[j])
-                        r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
-                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                            if is_fluid_j && free_surface_mask !== nothing && free_surface_mask[j] != UInt8(0)
-                                near_fs = true
-                            end
-                            d = r2 * _cp_inv_d(r2, Val(FastMath))
-                            w_sum += (m₀ * _cp_inv_rho(InvDensity, Density, j, T)) * Wᵢⱼ(SimKernel, d * h⁻¹)
-                        end
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
                     end
-                    j += Int32(1)
-                end
-                if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
-                    widx = wlo
-                    while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
-                        r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
-                            d = r2 * _cp_inv_d(r2, Val(FastMath))
-                            w_sum += (m₀ * _cp_inv_rho(InvDensity, Density, widx, T)) * Wᵢⱼ(SimKernel, d * h⁻¹)
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            xij = SVector{D, T}(xq - Position[j])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                if is_fluid_j && free_surface_mask !== nothing && free_surface_mask[j] != UInt8(0)
+                                    near_fs = true
+                                end
+                                d = r2 * _cp_inv_d(r2, Val(FastMath))
+                                w_sum += (m₀ * _cp_inv_rho(InvDensity, Density, j, T)) * Wᵢⱼ(SimKernel, d * h⁻¹)
+                            end
                         end
-                        widx += Int32(1)
+                        j += Int32(1)
+                    end
+                    if WallStart !== nothing
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        widx = wlo
+                        while widx <= whi
+                            xij = SVector{D, T}(xq - Position[widx])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                d = r2 * _cp_inv_d(r2, Val(FastMath))
+                                w_sum += (m₀ * _cp_inv_rho(InvDensity, Density, widx, T)) * Wᵢⱼ(SimKernel, d * h⁻¹)
+                            end
+                            widx += Int32(1)
+                        end
                     end
                 end
             end
@@ -3743,7 +3862,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                                   r_c, d_c, cnt_c, off_c, cdims, shifts,
                                   Position, Density, InvDensity, Velocity, ParticleType,
                                   CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
-                                  m₀::T, tau_fixed::T, inv_ell2::T, dt_scale::T, dt_fb::T, n_active::Int32, step,
+                                  m₀::T, tau_fixed::T, inv_ell2::T, dt_scale::T, dt_fb::T, n_active::Int32, step, periodicity,
                                   ::Val{Partitioned}, ::Val{HasFS}, ::Val{SphClip},
                                   ::Val{FastMath}, ::Val{CoarseGrid}) where {T, Partitioned, HasFS, SphClip, FastMath, CoarseGrid}
     _cp_step_active(step) || return nothing
@@ -3774,12 +3893,13 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                 dz_lo = D == 3 ? -R : Int32(0)
                 dz_hi = D == 3 ? R : Int32(0)
                 inv_s = bin_scale(grid, TP(H⁻¹))
-                use_clip = SphClip && grid isa CellGrid
+                use_clip = SphClip && periodicity === nothing && grid isa CellGrid
                 s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
                 s_clip = use_clip ? cell_size(grid, H) : zero(T)
                 δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
                 dt = tau_fixed > zero(T) ? tau_fixed : (dt_scale * _cp_step_dt(step, dt_fb))
                 inv_dt = dt > zero(T) ? inv(dt) : zero(T)
+                n_img = _cp_periodic_shift_count(periodicity)
 
                 xi = Position[i]
                 Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
@@ -3790,36 +3910,41 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                 J_visc = zero(SMatrix{D, D, T, L})
                 div_sph = zero(T)
                 Di = zero(T)
-                c = linear_cell(grid, cell_coords(xi, inv_s))
-                relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-                rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                c0 = CoarseGrid ? linear_cell(grid, cell_coords(xi, inv_s)) : Int32(0)
                 WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts, cdims) : ntuple(_ -> Int32(0), Val(D))
+                cci = CoarseGrid ? _cp_coarse_coords(grid, c0, shifts, cdims) : ntuple(_ -> Int32(0), Val(D))
                 Ci = CoarseGrid ? _cp_coarse_lin(cci, cdims) : Int32(0)
                 dc_loc = zero(T)
 
-                for dz in dz_lo:dz_hi
-                    δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
-                    if use_clip && D == 3
-                        δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                        ok_dz && r_z² > H² && continue
-                    end
-                    zoff = dz * ny
-                    for dy in -R:R
-                        rowoff = (dy + zoff) * nx
-                        dx_lo = Int32(0); dx_hi = Int32(-1)
-                        if use_clip
-                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                            dx_lo > dx_hi && continue
-                            jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                        else
-                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                for img in Int32(1):n_img
+                    active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                    active_img || continue
+                    xq = xi + shift
+                    c = linear_cell(grid, cell_coords(xq, inv_s))
+                    relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                    rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                    for dz in dz_lo:dz_hi
+                        δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                        if use_clip && D == 3
+                            δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                            r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                            ok_dz && r_z² > H² && continue
                         end
-                        j = jlo
-                        while j <= jhi
-                            if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                                xij = SVector{D, T}(xi - Position[j])
+                        zoff = dz * ny
+                        for dy in -R:R
+                            rowoff = (dy + zoff) * nx
+                            dx_lo = Int32(0); dx_hi = Int32(-1)
+                            if use_clip
+                                dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                                dx_lo > dx_hi && continue
+                                jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                            else
+                                jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                            end
+                            j = jlo
+                            while j <= jhi
+                                if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                                    xij = SVector{D, T}(xq - Position[j])
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -3864,7 +3989,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                             wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
                             widx = wlo
                             while widx <= whi
-                                xij = SVector{D, T}(xi - Position[widx])
+                                xij = SVector{D, T}(xq - Position[widx])
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -3881,6 +4006,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                             end
                         end
                     end
+                end
                 end
                 d_min = T(0.05) * Vi * (h⁻¹ * h⁻¹)
                 if Di > d_min
@@ -4119,7 +4245,7 @@ end
 function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
                               Position, Density, InvDensity, ParticleType,
                               CellStart, gridarg, cell_overflow, SimKernel,
-                              m₀::T, n_active::Int32, cur::Int32, nxt::Int32, step,
+                              m₀::T, n_active::Int32, cur::Int32, nxt::Int32, step, periodicity,
                               ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, SphClip, FastMath}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -4141,49 +4267,55 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
             dz_lo = D == 3 ? -R : Int32(0)
             dz_hi = D == 3 ? R : Int32(0)
             inv_s = bin_scale(grid, TP(H⁻¹))
-            use_clip = SphClip && grid isa CellGrid
+            use_clip = SphClip && periodicity === nothing && grid isa CellGrid
             s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
             s_clip = use_clip ? cell_size(grid, H) : zero(T)
             δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+            n_img = _cp_periodic_shift_count(periodicity)
             xi = Position[i]
             Vi_m0 = (m₀ * _cp_inv_rho(InvDensity, Density, i, T)) * m₀
             pi = p_in[i]
             acc = d_in[i] * pi
-            c = linear_cell(grid, cell_coords(xi, inv_s))
-            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-            rel_ok = use_clip ? _rel_finite(relᵢ) : false
-            for dz in dz_lo:dz_hi
-                δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
-                if use_clip && D == 3
-                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                    ok_dz && r_z² > H² && continue
-                end
-                zoff = dz * ny
-                for dy in -R:R
-                    rowoff = (dy + zoff) * nx
-                    if use_clip
-                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                        dx_lo > dx_hi && continue
-                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                    else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+            for img in Int32(1):n_img
+                active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                active_img || continue
+                xq = xi + shift
+                c = linear_cell(grid, cell_coords(xq, inv_s))
+                relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                for dz in dz_lo:dz_hi
+                    δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                    if use_clip && D == 3
+                        δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                        ok_dz && r_z² > H² && continue
                     end
-                    j = jlo
-                    while j <= jhi
-                        if j != i && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
-                            if active[j] != UInt8(0)
-                                xij = SVector{D, T}(xi - Position[j])
-                                r2 = dot(xij, xij)
-                                if r2 <= H² && r2 > zero(T)
-                                    inv_d = _cp_inv_d(r2, Val(FastMath))
-                                    d = r2 * inv_d
-                                    aij = _cp_ppe_weight(SimKernel, d * h⁻¹, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T))
-                                    acc -= aij * p_in[j]
+                    zoff = dz * ny
+                    for dy in -R:R
+                        rowoff = (dy + zoff) * nx
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                        else
+                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        end
+                        j = jlo
+                        while j <= jhi
+                            if j != i && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                                if active[j] != UInt8(0)
+                                    xij = SVector{D, T}(xq - Position[j])
+                                    r2 = dot(xij, xij)
+                                    if r2 <= H² && r2 > zero(T)
+                                        inv_d = _cp_inv_d(r2, Val(FastMath))
+                                        d = r2 * inv_d
+                                        aij = _cp_ppe_weight(SimKernel, d * h⁻¹, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, j, T))
+                                        acc -= aij * p_in[j]
+                                    end
                                 end
                             end
+                            j += Int32(1)
                         end
-                        j += Int32(1)
                     end
                 end
             end
@@ -4271,7 +4403,7 @@ end
 function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                                Position, Density, InvDensity, ParticleType,
                                CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
-                               m₀::T, c₀::T, ρ₀::T, omega::T, tau_fixed::T, dt_scale::T, dt_fb::T, n_active::Int32, step,
+                               m₀::T, c₀::T, ρ₀::T, omega::T, tau_fixed::T, dt_scale::T, dt_fb::T, n_active::Int32, step, periodicity,
                                ::Val{Partitioned}, ::Val{PureNeumann}, ::Val{SphClip}, ::Val{FastMath},
                                ::Val{ConsistentWall}) where {T, Partitioned, PureNeumann, SphClip, FastMath, ConsistentWall}
     _cp_step_active(step) || return nothing
@@ -4292,10 +4424,11 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
     dz_lo = D == 3 ? -R : Int32(0)
     dz_hi = D == 3 ? R : Int32(0)
     inv_s = bin_scale(grid, TP(H⁻¹))
-    use_clip = SphClip && grid isa CellGrid
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
     s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
     s_clip = use_clip ? cell_size(grid, H) : zero(T)
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
         dt_step = dt_scale * _cp_step_dt(step, dt_fb)
         use_helm = tau_fixed > zero(T)
@@ -4315,69 +4448,74 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
         inv_ρi = _cp_inv_rho(InvDensity, Density, i, T)
         gp_diff = zero(SVector{D, T})
         Bi = zero(SMatrix{D, D, T, L})
-        c = linear_cell(grid, cell_coords(xi, inv_s))
-        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
-        rel_ok = use_clip ? _rel_finite(relᵢ) : false
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        for dz in dz_lo:dz_hi
-            δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
-            if use_clip && D == 3
-                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
-                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                ok_dz && r_z² > H² && continue
-            end
-            zoff = dz * ny
-            for dy in -R:R
-                rowoff = (dy + zoff) * nx
-                dx_lo = Int32(0); dx_hi = Int32(-1)
-                if use_clip
-                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
-                else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = linear_cell(grid, cell_coords(xq, inv_s))
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                    ok_dz && r_z² > H² && continue
                 end
-                j = jlo
-                while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                        xij = SVector{D, T}(xi - Position[j])
-                        r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
-                            inv_d = _cp_inv_d(r2, Val(FastMath))
-                            d = r2 * inv_d
-                            q = d * h⁻¹
-                            Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
-                            g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                            if is_fluid_j
-                                Bi += -Vj * (xij * g')
-                                dpj = active[j] != UInt8(0) ? (dp[j] - dp_mean) : zero(T)
-                                gp_diff += (Vj * (dpj - dpi)) * g
-                            elseif ConsistentWall
-                                Bi += _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
-                            else
-                                Bi += -Vj * (xij * g')
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            xij = SVector{D, T}(xq - Position[j])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                d = r2 * inv_d
+                                q = d * h⁻¹
+                                Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
+                                g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                if is_fluid_j
+                                    Bi += -Vj * (xij * g')
+                                    dpj = active[j] != UInt8(0) ? (dp[j] - dp_mean) : zero(T)
+                                    gp_diff += (Vj * (dpj - dpi)) * g
+                                elseif ConsistentWall
+                                    Bi += _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
+                                else
+                                    Bi += -Vj * (xij * g')
+                                end
                             end
                         end
+                        j += Int32(1)
                     end
-                    j += Int32(1)
-                end
-                if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
-                    widx = wlo
-                    while widx <= whi
-                        xij = SVector{D, T}(xi - Position[widx])
-                        r2 = dot(xij, xij)
-                        if r2 <= H² && r2 > zero(T)
-                            inv_d = _cp_inv_d(r2, Val(FastMath))
-                            d = r2 * inv_d
-                            q = d * h⁻¹
-                            Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
-                            g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            Bi += ConsistentWall ? _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw) :
-                                -Vw * (xij * g')
+                    if WallStart !== nothing
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        widx = wlo
+                        while widx <= whi
+                            xij = SVector{D, T}(xq - Position[widx])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                d = r2 * inv_d
+                                q = d * h⁻¹
+                                Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                                g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                Bi += ConsistentWall ? _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw) :
+                                    -Vw * (xij * g')
+                            end
+                            widx += Int32(1)
                         end
-                        widx += Int32(1)
                     end
                 end
             end
@@ -4532,7 +4670,8 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
                                                   GroupMarker = nothing,
                                                   floating = nothing,
                                                   step = nothing,
-                                                  dt::Real = 0.0) where {D, T}
+                                                  dt::Real = 0.0,
+                                                  periodicity = nothing) where {D, T}
     (; cfg, ws) = state
     consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     omega = cfg.pressure_projection
@@ -4560,10 +4699,10 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_mark_fs_kernel!(
             ppe.active, free_surface_mask, Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-            m₀, cfg.free_surface_threshold, n_active, proj_step, part_val, spherical_row_clip, fm_val)
+            m₀, cfg.free_surface_threshold, n_active, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
     end
 
-    use_coarse = cfg.pressure_projection_coarse && _cp_is_dense_cellgrid(grid)
+    use_coarse = cfg.pressure_projection_coarse && periodicity === nothing && _cp_is_dense_cellgrid(grid)
     cws = use_coarse ? _ensure_coarse_ppe_workspace!(ppe, grid) : nothing
     r_c_arg = cws === nothing ? nothing : cws.r_c
     d_c_arg = cws === nothing ? nothing : cws.d_c
@@ -4594,7 +4733,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         r_c_arg, d_c_arg, cnt_c_arg, off_c_arg, cdims_arg, shifts_arg,
         Position, Density, InvDensity, Velocity, ParticleType,
         CellStart, WallCellStart, grid, cell_overflow, SimKernel,
-        m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, part_val, Val(has_fs), spherical_row_clip, fm_val, Val(use_coarse))
+        m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val, Val(has_fs), spherical_row_clip, fm_val, Val(use_coarse))
 
     if use_coarse
         nc = cws.n_coarse
@@ -4622,7 +4761,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
             @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_spmv_kernel!(
                 ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
                 Position, Density, InvDensity, ParticleType, CellStart, grid, cell_overflow, SimKernel,
-                m₀, n_active, Int32(1), Int32(0), proj_step, part_val, spherical_row_clip, fm_val)
+                m₀, n_active, Int32(1), Int32(0), proj_step, periodicity, part_val, spherical_row_clip, fm_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
                 ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, proj_step, Val(T), Val(solve_neumann), Val(true))
         end
@@ -4638,7 +4777,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_spmv_kernel!(
             ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
             Position, Density, InvDensity, ParticleType, CellStart, grid, cell_overflow, SimKernel,
-            m₀, n_active, cur, nxt, proj_step, part_val, spherical_row_clip, fm_val)
+            m₀, n_active, cur, nxt, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_update_kernel!(
             ppe.dp, ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T))
         if k < fine_iters
@@ -4655,7 +4794,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
     @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_apply_kernel!(
         Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
         Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
-        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, part_val, Val(pure_neumann), spherical_row_clip, fm_val, consistent_wall)
+        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val, Val(pure_neumann), spherical_row_clip, fm_val, consistent_wall)
 
     @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_commit_density_kernel!(
         Density, InvDensity, Pressure, vel_rho, Velocity, ppe.Ap, ppe.active,

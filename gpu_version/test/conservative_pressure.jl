@@ -1111,6 +1111,79 @@ end
                     @test Int32(1) <= lin <= prod(cdims2)
                 end
             end
+
+            # (e) PeriodicBox linear momentum conservation and CUDA-graph RunSimulation integration
+            let L_p = 1.0, N_p = 16, dx_p = L_p / N_p
+                pbox = PeriodicBox{2}((0.0, 0.0), (L_p, L_p))
+                kern_p = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx_p)
+                m0_p = 1000.0 * dx_p^2
+                pts_p = SVector{2, Float64}[]
+                rho_p = Float64[]
+                prs_p = Float64[]
+                for j in 0:N_p-1, i in 0:N_p-1
+                    x = mod((i + 0.5) * dx_p + 0.12 * dx_p * sin(3.1 * i + 1.7 * j), L_p)
+                    y = mod((j + 0.5) * dx_p + 0.12 * dx_p * cos(2.3 * i - 2.9 * j), L_p)
+                    push!(pts_p, SVector(x, y))
+                    p_val = 500.0 + 200.0 * cos(2π * x) * cos(2π * y)
+                    push!(prs_p, p_val)
+                    push!(rho_p, 1000.0 + p_val / 100.0)
+                end
+                n_p = length(pts_p)
+                host_p = AllocateDataStructures([SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_p, 1000.0; Density = rho_p), GroupMarker = 1, Type = Fluid)],
+                    SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "CP_Periodic_Unit", SaveLocation = tempdir(), SimulationTime = 0.01,
+                        VisualizeInParaview = false, OpenLogFile = false))
+                parts_p = upload_particles(host_p; position_type = Float64)
+                acc_p = CUDA.zeros(SVector{2, Float64}, n_p)
+                acc_np = CUDA.zeros(SVector{2, Float64}, n_p)
+                cl_p = CellListWorkspace{2, Float64}(n_p; reach = 1, x_reach = 1, deterministic = true, periodicity = pbox)
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(parts_p, cl_p, kern_p.H⁻¹)
+                prs_sorted = CuArray([500.0 + 200.0 * cos(2π * p[1]) * cos(2π * p[2]) for p in Array(parts_p.Position)])
+                cfg_p = ConservativePressure(; iterations = 8, free_surface_threshold = 0.0,
+                    max_correction_ratio = 0.5, coarse_grid = false)
+                ws_p = ConservativePressureWorkspace{2, Float64}(n_p)
+                launch_conservative_pressure_acceleration!(acc_p, ws_p, parts_p.Position, parts_p.Density, prs_sorted,
+                    cl_p.CellStart, cl_p.grid, kern_p, m0_p, cfg_p; periodicity = pbox)
+                launch_conservative_pressure_acceleration!(acc_np, ws_p, parts_p.Position, parts_p.Density, prs_sorted,
+                    cl_p.CellStart, cl_p.grid, kern_p, m0_p, cfg_p; periodicity = nothing)
+                acc_p_h = Array(acc_p)
+                acc_np_h = Array(acc_np)
+                @test all(a -> all(isfinite, a), acc_p_h)
+                @test norm(sum(acc_p_h)) / (sum(norm, acc_p_h) + 1e-30) < 1e-13
+                @test maximum(norm, acc_p_h .- acc_np_h) > 1e-2
+
+                # Symplectic CUDA-graph RunSimulation on PeriodicBox with GPUDoublePosition = true
+                mktempdir() do out_dir
+                    pts32 = [SVector{2, Float64}(p[1], p[2]) for p in pts_p]
+                    vels32 = [SVector{2, Float32}(sin(2π * p[1]) * cos(2π * p[2]), -cos(2π * p[1]) * sin(2π * p[2])) for p in pts_p]
+                    consts_p = SimulationConstants{Float32}(2; dx = dx_p, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, δᵩ = 0.1, CFL = 0.2)
+                    kern32_p = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(2.0 * sqrt(2.0) * dx_p))
+                    geom_p = [SPHGeometry{2, Float32}(Particles = particle_struct_array(pts32, consts_p.ρ₀; Velocity = vels32), GroupMarker = 1, Type = Fluid)]
+                    meta_p = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "CP_PeriodicBox", SaveLocation = out_dir, SimulationTime = 0.02, OutputTimes = [0.02],
+                        Periodicity = pbox, GPUDoublePosition = true, GPUPreloadInteractionTypes = false,
+                        GPUCacheInteractionFields = true, VisualizeInParaview = false,
+                        ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false)
+                    logger_p = SimulationLogger(out_dir)
+                    sim_parts_p = AllocateDataStructures(geom_p, meta_p)
+                    res_p = try
+                        RunSimulation(SimGeometry = geom_p, SimMetaData = meta_p, SimConstants = consts_p, SimKernel = kern32_p,
+                            SimLogger = logger_p, SimParticles = sim_parts_p,
+                            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(),
+                            SimConservativePressure = ConservativePressure(; iterations = 3, free_surface_threshold = 0.0,
+                                bulk_viscosity = 0.15, shifting_pressure_coeff = 0.001875,
+                                shifting_mode = :wall_tangential, velocity_filter = 0.10,
+                                pressure_projection = 2.0, pressure_projection_every = 2,
+                                pressure_projection_coarse = false))
+                    finally
+                        isopen(logger_p.LoggerIo) && close(logger_p.LoggerIo)
+                    end
+                    @test res_p.configuration.execution.path == :cuda_graph
+                    @test all(isfinite, sim_parts_p.Density)
+                    @test all(p -> all(isfinite, p), sim_parts_p.Position)
+                end
+            end
         end
     end
 end
