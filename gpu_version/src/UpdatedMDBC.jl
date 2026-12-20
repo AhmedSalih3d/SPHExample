@@ -7,9 +7,11 @@ struct UpdatedMDBCRHS{D, N, T}
 end
 @inline Base.zero(::Type{UpdatedMDBCRHS{D, N, T}}) where {D, N, T} =
     UpdatedMDBCRHS{D, N, T}(zero(SVector{N, T}), SVector{D, SVector{N, T}}(ntuple(_ -> zero(SVector{N, T}), Val(D))))
-@inline lanes_sum(rhs::UpdatedMDBCRHS{D, N, T}, ::Val{K}) where {D, N, T, K} =
-    UpdatedMDBCRHS{D, N, T}(lanes_sum(rhs.density, Val(K)),
+@inline function lanes_sum(rhs::UpdatedMDBCRHS{D, N, T}, ::Val{K}) where {D, N, T, K}
+    K == 1 && return rhs
+    return UpdatedMDBCRHS{D, N, T}(lanes_sum(rhs.density, Val(K)),
         SVector{D, SVector{N, T}}(ntuple(c -> lanes_sum(rhs.velocity[c], Val(K)), Val(D))))
+end
 
 @inline function mdbc_accumulate(b::SVector{N, T}, mass, W, grad, VW, V, velocity, j) where {N, T}
     return b + SVector{N, T}(mass * W, (mass * grad)...)
@@ -604,13 +606,16 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
         ndyn = length(ghost_cache.dynamic_owners)
         CUDA.record(wall_dispatch.fork, s1)
         CUDA.wait(wall_dispatch.fork, s2)
-        with_l2_window(s1, l2_win) do
+        l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+        try
             @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
                 Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
                 Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
                 spherical_row_clip, ghost_cache, nothing, Val(free_slip))
+        finally
+            l2_win === nothing || reset_stream_access_policy!(s1)
         end
         dyn_raw_args = (Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
@@ -619,14 +624,19 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             spherical_row_clip, nothing, ghost_cache.dynamic_owners, Val(free_slip))
         dyn_dev_args = map(CUDA.cudaconvert, dyn_raw_args)
         k_dyn = @cuda launch=false updated_mdbc_kernel!(dyn_dev_args...)
-        with_l2_window(s2, l2_win) do
+        l2_win === nothing || set_stream_access_policy!(s2, l2_win)
+        try
             GC.@preserve dyn_raw_args k_dyn(dyn_dev_args...; threads = threads, blocks = cld(ndyn * K, threads), stream = s2)
+        finally
+            l2_win === nothing || reset_stream_access_policy!(s2)
         end
         CUDA.record(wall_dispatch.join, s2)
         CUDA.wait(wall_dispatch.join, s1)
         return nothing
     end
-    with_l2_window(CUDA.stream(), l2_win) do
+    s1 = CUDA.stream()
+    l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+    try
         @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
             Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
@@ -642,6 +652,8 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                 Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
                 spherical_row_clip, nothing, ghost_cache.dynamic_owners, Val(free_slip))
         end
+    finally
+        l2_win === nothing || reset_stream_access_policy!(s1)
     end
     return nothing
 end

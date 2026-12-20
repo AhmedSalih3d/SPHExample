@@ -176,9 +176,13 @@ function choose_lanes(n::Integer, ::Val{D}; target::Integer = 4 * CUDA.attribute
     return choose_lanes(n; target = cld(target, scale))
 end
 
+@inline _flag_bool(x::Bool) = x
+@inline _flag_bool(::Val{B}) where {B} = Bool(B)
+
 # Warp shuffle reduction of the `K` consecutive lanes of a particle. All
 # lanes of the warp must execute this (no early return before it).
 @inline function lanes_sum(x::T, ::Val{K}) where {T <: Real, K}
+    K == 1 && return x
     s = K ÷ 2
     while s >= 1
         x += CUDA.shfl_down_sync(FULL_MASK, x, s, K)
@@ -188,14 +192,14 @@ end
 end
 
 @inline function lanes_sum(x::SVector{N, T}, ::Val{K}) where {N, T, K}
+    K == 1 && return x
     return SVector{N, T}(ntuple(k -> lanes_sum(x[k], Val(K)), Val(N)))
 end
 
 @inline function lanes_sum(x::SMatrix{N, M, T, L}, ::Val{K}) where {N, M, T, L, K}
+    K == 1 && return x
     return SMatrix{N, M, T, L}(ntuple(k -> lanes_sum(x[k], Val(K)), Val(L)))
 end
-
-@inline lanes_sum(x, ::Val{1}) = x
 
 #---------------------------------------------------------------
 # Free-surface detection and normal projection for ConsistentShifting
@@ -312,6 +316,7 @@ end
 end
 
 @inline function lanes_sum(acc::_FreeSurfaceShiftAcc{D, T, M}, ::Val{K}) where {D, T, M, K}
+    K == 1 && return acc
     return _FreeSurfaceShiftAcc(
         lanes_sum(acc.grad, Val(K)),
         lanes_sum(acc.grad_plain, Val(K)),
@@ -849,7 +854,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                              ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{BoundaryForces}, ::Val{K},
                              boundary_data, InvDensity, Pressure, n::Int32, ::Val{Radial} = Val(false), ::Val{ScalarSPS} = Val(false),
-                             ::Val{FrozenParticles} = Val(true), ::Val{IncludeGravity} = Val(false), periodicity = nothing,
+                             ::Val{FrozenParticles} = Val(true), include_gravity = false, periodicity = nothing,
                              periodic_bounds = nothing, viscous_dt = nothing, ::Val{FastMath}=Val(false), target_indices=nothing, pair_order=nothing,
                              ::Val{NativeRigid}=Val(false), interaction_mass=nothing,
                              ::Val{PreloadTypes}=Val(false), ρ₀⁻¹ = inv(SimConstants.ρ₀), predictor_output = nothing,
@@ -862,7 +867,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ShiftVelocity = nothing,
                              DensityGradient = nothing,
                              ::Val{InplaceTargets} = Val(false),
-                             FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC, InplaceTargets}
+                             FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1376,7 +1381,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
             dρdt += inner_diffusion
         end
-        if IncludeGravity
+        if _flag_bool(include_gravity)
             # Gravity belongs to the particle, not to each neighbor-gather lane.
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
@@ -1919,7 +1924,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                                ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{K},
                                                boundary_data, InvDensity, Pressure,
-                                               ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, ::Val{IncludeGravity},
+                                               ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, include_gravity,
                                                interaction_mass, ρ₀⁻¹, predictor_output, ::Val{FuseReferenceForces},
                                                cleaning, pair_signal, ::Val{ShortRowBitWalk},
                                                vel_rho = nothing, cell_overflow = nothing,
@@ -1934,7 +1939,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ShiftVelocity = nothing,
                                                DensityGradient = nothing,
                                                ::Val{InplaceTargets} = Val(false),
-                                               FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
+                                               FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -2409,7 +2414,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
             dρdt += inner_diffusion
         end
-        if IncludeGravity
+        if _flag_bool(include_gravity)
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
         end
         grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift), in_fs_zone) : nothing
@@ -2445,7 +2450,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                               ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{BoundaryForces}, ::Val{K},
                                               boundary_data, InvDensity, Pressure, n::Int32,
-                                              ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, ::Val{IncludeGravity},
+                                              ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, include_gravity,
                                               interaction_mass, ρ₀⁻¹, predictor_output, ::Val{FuseReferenceForces},
                                               cleaning, pair_signal, pair_block_offset,
                                               ::Val{SkipWallWall},
@@ -2456,7 +2461,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
                                               ::Val{NativeRigid} = Val(false),
                                               corrector_output = nothing,
-                                              ::Val{InplaceTargets} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid, InplaceTargets}
+                                              ::Val{InplaceTargets} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -2735,7 +2740,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
             cleaning_derivative!(cleaning, out_i, ParticleType[source_i], zero(T), pressure_i, density_i, c₀, SimKernel.h)
             predictor_output === nothing || cleaning_predict!(cleaning, out_i, ParticleType[source_i], step_dt(step))
         end
-        if IncludeGravity
+        if _flag_bool(include_gravity)
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, out_i, acc, dρdt, step, SimConstants)
@@ -2878,7 +2883,7 @@ function unified_partitioned_interaction_kernel!(
         FluidCellStart, WallCellStart, WallRowMask, n_fluid_dev, CellID, gridarg, step,
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         ::Val{FlagShift}, ::Val{K}, InvDensity, Pressure, n::Int32, fluid_blocks::Int32,
-        ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, ::Val{IncludeGravity},
+        ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, include_gravity,
         interaction_mass, ρ₀⁻¹, predictor_output, ::Val{FuseReferenceForces},
         pair_signal, ::Val{ShortRowBitWalk},
         vel_rho = nothing, cell_overflow = nothing,
@@ -2888,7 +2893,7 @@ function unified_partitioned_interaction_kernel!(
         ::Val{TIC} = Val(false),
         ShiftVelocity = nothing,
         DensityGradient = nothing,
-        FreeSurfaceMasks = nothing) where {D, T, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
+        FreeSurfaceMasks = nothing) where {D, T, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     bid = blockIdx().x
@@ -3343,7 +3348,7 @@ function unified_partitioned_interaction_kernel!(
                 dρdt *= scale
                 acc *= scale
             end
-            if IncludeGravity
+            if _flag_bool(include_gravity)
                 acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
             end
             known_state = reuse_epilogue_state ? (Pairs === Position ? pᵢ_pos : nothing, vᵢ_saved, ρᵢ_saved) : nothing
@@ -3974,9 +3979,10 @@ end
         n == 0 && return nothing
     end
     K = typeof(lanes).parameters[1]
+    include_gravity_flag = _flag_bool(include_gravity)
     if predictor_output !== nothing
         periodicity === nothing &&
-            include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires nonperiodic or periodic-image targets without included gravity"))
+            !include_gravity_flag || throw(ArgumentError("Fused prediction requires nonperiodic or periodic-image targets without included gravity"))
         vr_out = get(predictor_output, :vel_rho, nothing)
         canonical_out = vel_rho_pair(predictor_output.velocity, predictor_output.density)
         if vr_out === nothing
@@ -4009,7 +4015,7 @@ end
     if corrector_output !== nothing
         predictor_output === nothing || throw(ArgumentError("Fused predictor and fused corrector are mutually exclusive"))
         periodicity === nothing &&
-            include_gravity isa Val{false} && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
+            !include_gravity_flag && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
             throw(ArgumentError("Fused corrector requires nonperiodic or periodic-image targets without classic/planar shifting, cleaning, or included gravity"))
         expected_out_n = inplace_targets isa Val{true} ? length(Position) : n
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
@@ -4140,7 +4146,7 @@ end
                     CellStart, wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                     FlagShift, lanes, inverse_density, pressure, Int32(n), Int32(fluid_blocks),
-                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity_flag,
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
@@ -4167,7 +4173,7 @@ end
                     CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                     FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
-                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity_flag,
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
@@ -4182,7 +4188,7 @@ end
                 CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
                 SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                 FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n),
-                use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                use_radial, use_scalar_sps, frozen_particles, include_gravity_flag,
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
@@ -4210,7 +4216,7 @@ end
                     CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                     FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
-                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity_flag,
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
@@ -4250,7 +4256,7 @@ end
                     CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                     FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n),
-                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity_flag,
                     interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                     cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                     vel_rho, cell_overflow, spherical_row_clip,
@@ -4274,7 +4280,7 @@ end
             Pairs, Position, Density, Velocity, ParticleType, SimParticles,
             CellStart, CellID, grid, step,
             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-            FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
+            FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity_flag, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
             vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity, density_gradient, inplace_targets, free_surface_masks)
     finally
         l2_win === nothing || reset_stream_access_policy!(s1)
@@ -4304,6 +4310,7 @@ end
     MDBCSymMatrix{D, S, T}(zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(SVector{S, T}))
 
 @inline function lanes_sum(A::MDBCSymMatrix{D, S, T}, ::Val{K}) where {D, S, T, K}
+    K == 1 && return A
     return MDBCSymMatrix{D, S, T}(
         lanes_sum(A.a11, Val(K)),
         lanes_sum(A.row1, Val(K)),
@@ -5046,14 +5053,45 @@ The uniform simulation driver supplies `floating_pose` for the accepted or
 predictor rigid orientation; without a pose the displacement is unrotated.
 This keeps translation and rotation on the GPU, including graph replay.
 """
-@noinline function launch_mdbc!(@nospecialize(Density), @nospecialize(Position), @nospecialize(GhostPoints), @nospecialize(GhostIndex), @nospecialize(ParticleType), @nospecialize(CellStart), @nospecialize(grid), @nospecialize(step),
-                      @nospecialize(SimKernel), @nospecialize(SimConstants); threads::Integer = 128, @nospecialize(lanes::Val = Val(1)), @nospecialize(pos_cells = nothing),
-                      @nospecialize(compact_ghosts::Val = Val(false)), @nospecialize(inverse_density = nothing), @nospecialize(pressure = nothing), @nospecialize(periodicity = nothing),
-                      @nospecialize(ghost_normals = nothing), @nospecialize(periodic_bounds = nothing), @nospecialize(reset_dry::Val = Val(false)), @nospecialize(floating_pose = nothing),
-                      @nospecialize(fluid_only::Val = Val(false)), @nospecialize(vel_rho = nothing), @nospecialize(Velocity = nothing),
-                      @nospecialize(cell_overflow = nothing), @nospecialize(spherical_row_clip::Val = Val(false)), @nospecialize(ghost_cache = nothing),
-                      @nospecialize(hybrid_ghost_cache::Val = Val(false)), @nospecialize(l2_policy = nothing),
-                      @nospecialize(wall_dispatch = nothing))
+mutable struct _MdbcLaunchCfg
+    Density::Any; Position::Any; GhostPoints::Any; GhostIndex::Any; ParticleType::Any
+    CellStart::Any; grid::Any; step::Any; SimKernel::Any; SimConstants::Any
+    threads::Int; lanes::Any; pos_cells::Any; compact_ghosts::Any
+    inverse_density::Any; pressure::Any; periodicity::Any; ghost_normals::Any
+    periodic_bounds::Any; reset_dry::Any; floating_pose::Any; fluid_only::Any
+    vel_rho::Any; Velocity::Any; cell_overflow::Any; spherical_row_clip::Any
+    ghost_cache::Any; hybrid_ghost_cache::Any; l2_policy::Any; wall_dispatch::Any
+    _MdbcLaunchCfg() = new()
+end
+
+function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+                      SimKernel, SimConstants; threads::Integer = 128, lanes::Val = Val(1), pos_cells = nothing,
+                      compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing, periodicity = nothing,
+                      ghost_normals = nothing, periodic_bounds = nothing, reset_dry::Val = Val(false), floating_pose = nothing,
+                      fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
+                      cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing,
+                      hybrid_ghost_cache::Val = Val(false), l2_policy = nothing,
+                      wall_dispatch = nothing)
+    cfg = _MdbcLaunchCfg()
+    cfg.Density = Density; cfg.Position = Position; cfg.GhostPoints = GhostPoints; cfg.GhostIndex = GhostIndex
+    cfg.ParticleType = ParticleType; cfg.CellStart = CellStart; cfg.grid = grid; cfg.step = step
+    cfg.SimKernel = SimKernel; cfg.SimConstants = SimConstants; cfg.threads = Int(threads); cfg.lanes = lanes
+    cfg.pos_cells = pos_cells; cfg.compact_ghosts = compact_ghosts; cfg.inverse_density = inverse_density
+    cfg.pressure = pressure; cfg.periodicity = periodicity; cfg.ghost_normals = ghost_normals
+    cfg.periodic_bounds = periodic_bounds; cfg.reset_dry = reset_dry; cfg.floating_pose = floating_pose
+    cfg.fluid_only = fluid_only; cfg.vel_rho = vel_rho; cfg.Velocity = Velocity
+    cfg.cell_overflow = cell_overflow; cfg.spherical_row_clip = spherical_row_clip
+    cfg.ghost_cache = ghost_cache; cfg.hybrid_ghost_cache = hybrid_ghost_cache
+    cfg.l2_policy = l2_policy; cfg.wall_dispatch = wall_dispatch
+    return _launch_mdbc_impl!(cfg)
+end
+
+@noinline function _launch_mdbc_impl!(cfg::_MdbcLaunchCfg)
+    (; Density, Position, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+       SimKernel, SimConstants, threads, lanes, pos_cells, compact_ghosts,
+       inverse_density, pressure, periodicity, ghost_normals, periodic_bounds, reset_dry,
+       floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip,
+       ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch) = cfg
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
@@ -6013,18 +6051,51 @@ reciprocal and pressure.
 corrector or a startup/rebuild interaction with `include_gravity = Val(true)`.
 The default expects interaction acceleration and adds gravity once.
 """
-@noinline function launch_half_step!(@nospecialize(Positionₙ⁺), @nospecialize(Velocityₙ⁺), @nospecialize(ρₙ⁺),
-                           @nospecialize(Position), @nospecialize(Velocity), @nospecialize(Acceleration), @nospecialize(Density), @nospecialize(dρdtI),
-                           @nospecialize(ParticleType), @nospecialize(GroupMarker), @nospecialize(motion), @nospecialize(step), @nospecialize(SimConstants);
-                           @nospecialize(pos_cells = nothing), @nospecialize(CellID = nothing), @nospecialize(grid = nothing), @nospecialize(SimKernel = nothing),
-                           @nospecialize(boundary_mode = SimpleMDBC()), first_motion::Bool = false, reuse_predictors::Bool = false,
-                           @nospecialize(inverse_density = nothing), @nospecialize(pressure = nothing), carried::Bool = false, @nospecialize(cleaning = nothing),
-                           @nospecialize(vel_rho_half = nothing), @nospecialize(cell_overflow = nothing),
-                           @nospecialize(acc_source = nothing), clear_rate::Bool = false,
-                           @nospecialize(shift_velocity = nothing), @nospecialize(∇Cᵢ = nothing),
-                           @nospecialize(flag_shift::Val = Val(false)),
-                           @nospecialize(shift_velocity_out = nothing),
-                           @nospecialize(target_indices = nothing))
+mutable struct _HalfStepLaunchCfg
+    Positionₙ⁺::Any; Velocityₙ⁺::Any; ρₙ⁺::Any
+    Position::Any; Velocity::Any; Acceleration::Any; Density::Any; dρdtI::Any
+    ParticleType::Any; GroupMarker::Any; motion::Any; step::Any; SimConstants::Any
+    pos_cells::Any; CellID::Any; grid::Any; SimKernel::Any; boundary_mode::Any
+    first_motion::Bool; reuse_predictors::Bool; inverse_density::Any; pressure::Any
+    carried::Bool; cleaning::Any; vel_rho_half::Any; cell_overflow::Any
+    acc_source::Any; clear_rate::Bool; shift_velocity::Any; ∇Cᵢ::Any
+    flag_shift::Any; shift_velocity_out::Any; target_indices::Any
+    _HalfStepLaunchCfg() = new()
+end
+
+function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
+                           Position, Velocity, Acceleration, Density, dρdtI,
+                           ParticleType, GroupMarker, motion, step, SimConstants;
+                           pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
+                           boundary_mode = SimpleMDBC(), first_motion::Bool = false, reuse_predictors::Bool = false,
+                           inverse_density = nothing, pressure = nothing, carried::Bool = false, cleaning = nothing,
+                           vel_rho_half = nothing, cell_overflow = nothing,
+                           acc_source = nothing, clear_rate::Bool = false,
+                           shift_velocity = nothing, ∇Cᵢ = nothing,
+                           flag_shift::Val = Val(false),
+                           shift_velocity_out = nothing,
+                           target_indices = nothing)
+    cfg = _HalfStepLaunchCfg()
+    cfg.Positionₙ⁺ = Positionₙ⁺; cfg.Velocityₙ⁺ = Velocityₙ⁺; cfg.ρₙ⁺ = ρₙ⁺
+    cfg.Position = Position; cfg.Velocity = Velocity; cfg.Acceleration = Acceleration
+    cfg.Density = Density; cfg.dρdtI = dρdtI; cfg.ParticleType = ParticleType
+    cfg.GroupMarker = GroupMarker; cfg.motion = motion; cfg.step = step; cfg.SimConstants = SimConstants
+    cfg.pos_cells = pos_cells; cfg.CellID = CellID; cfg.grid = grid; cfg.SimKernel = SimKernel
+    cfg.boundary_mode = boundary_mode; cfg.first_motion = first_motion; cfg.reuse_predictors = reuse_predictors
+    cfg.inverse_density = inverse_density; cfg.pressure = pressure; cfg.carried = carried
+    cfg.cleaning = cleaning; cfg.vel_rho_half = vel_rho_half; cfg.cell_overflow = cell_overflow
+    cfg.acc_source = acc_source; cfg.clear_rate = clear_rate; cfg.shift_velocity = shift_velocity
+    cfg.∇Cᵢ = ∇Cᵢ; cfg.flag_shift = flag_shift; cfg.shift_velocity_out = shift_velocity_out
+    cfg.target_indices = target_indices
+    return _launch_half_step_impl!(cfg)
+end
+
+@noinline function _launch_half_step_impl!(cfg::_HalfStepLaunchCfg)
+    (; Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Acceleration, Density, dρdtI,
+       ParticleType, GroupMarker, motion, step, SimConstants, pos_cells, CellID, grid,
+       SimKernel, boundary_mode, first_motion, reuse_predictors, inverse_density, pressure,
+       carried, cleaning, vel_rho_half, cell_overflow, acc_source, clear_rate,
+       shift_velocity, ∇Cᵢ, flag_shift, shift_velocity_out, target_indices) = cfg
     n = target_indices === nothing ? length(Position) : length(target_indices)
     n == 0 && return nothing
     canonical_dst = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)

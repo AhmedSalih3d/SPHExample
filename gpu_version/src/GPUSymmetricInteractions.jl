@@ -1520,7 +1520,9 @@ function launch_symmetric_interactions!(
         end
 
         if fluid_blocks > 0
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fluid_blocks symmetric_partitioned_ff_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     CellStart, n_fluid_dev, CellID, grid, step,
@@ -1530,10 +1532,14 @@ function launch_symmetric_interactions!(
                     ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                     inverse_density, pressure, vel_rho,
                     frozen_particles, pair_signal, has_bg, group_size)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
         end
         if run_fw
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fluid_blocks symmetric_partitioned_fw_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
@@ -1544,10 +1550,14 @@ function launch_symmetric_interactions!(
                     inverse_density, pressure, vel_rho,
                     boundary_forces, frozen_particles,
                     fw_pair_signal, fw_pair_offset, boundary_visc_factor, unit_bvisc, has_bg, group_size)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
         end
         if run_walls
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=wall_blocks symmetric_partitioned_wall_wall_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     wall_cell_start, n_fluid_dev, CellID, grid, step,
@@ -1558,6 +1568,8 @@ function launch_symmetric_interactions!(
                     inverse_density, pressure, vel_rho, cell_overflow, Int32(n),
                     frozen_particles, spherical_row_clip,
                     wall_pair_signal, wall_pair_offset, boundary_visc_factor, unit_bvisc, has_bg, group_size)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
         end
         return nothing
@@ -1568,7 +1580,9 @@ function launch_symmetric_interactions!(
         throw(ArgumentError("Pair signal partials require at least $blocks slots for symmetric interactions"))
     end
     l2_win = resolve_l2_window(l2_policy, Position, Velocity, vel_rho, CellStart, AccOut, dρdtI)
-    with_l2_window(CUDA.stream(), l2_win) do
+    s1 = CUDA.stream()
+    l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+    try
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=blocks symmetric_interaction_kernel!(
             AccOut, dρdtI, Position, Density, Velocity, ParticleType,
             CellStart, CellID, grid, step,
@@ -1578,6 +1592,8 @@ function launch_symmetric_interactions!(
             ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
             inverse_density, pressure, vel_rho, Int32(n),
             boundary_forces, frozen_particles, pair_signal, boundary_visc_factor, unit_bvisc, has_bg, group_size)
+    finally
+        l2_win === nothing || reset_stream_access_policy!(s1)
     end
     return nothing
 end
