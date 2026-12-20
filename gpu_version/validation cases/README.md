@@ -4,6 +4,11 @@ Self-contained GPU validation scripts for SPHERIC benchmarks. Each script is
 directly runnable from the repository root with `julia --project=gpu_version`,
 following the same flat layout as [example/DucklingMDBC.jl](../example/DucklingMDBC.jl).
 
+For the complete 14-figure visual comparison atlas covering `SalihBC` and
+`ConservativePressure` across SPHERIC Tests 03, 05, 06, 10, 14, and the combined
+Square-in-Cavity Galilean-invariance litmus test, see
+[docs/salih_bc_validation.md](../docs/salih_bc_validation.md).
+
 | Benchmark | Script(s) | Description |
 | --- | --- | --- |
 | [SPHERIC Test 02](spheric_test_02/README.md) | [DamBreak3DObstacle.jl](spheric_test_02/DamBreak3DObstacle.jl) | 3D dam break impacting a box obstacle vs MARIN / Kleefsman et al. (2005) |
