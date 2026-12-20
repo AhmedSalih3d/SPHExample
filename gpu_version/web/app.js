@@ -2329,11 +2329,17 @@ function trackPreviewDraw(owner) {
   owner.device.queue.onSubmittedWorkDone().then(complete, complete);
 }
 
+let _fpsCapTimerId = 0;
+
 function requestRender(markLines = false) {
   if (markLines) appState.linesDirty = true;
   appState.dirty = true;
   if (appState.renderMode === "telemetry-only") return;
   if (!appState.rafScheduled && renderer.pendingDraws < MAX_PENDING_DRAWS) {
+    if (_fpsCapTimerId) {
+      clearTimeout(_fpsCapTimerId);
+      _fpsCapTimerId = 0;
+    }
     appState.rafScheduled = true;
     requestAnimationFrame(renderTick);
   }
@@ -2344,14 +2350,23 @@ function renderTick(ts, capture = false) {
   if (!renderer.ready || appState.renderMode === "telemetry-only") return;
   if (!appState.dirty && !capture) return;
 
-  // Respect FPS cap when in Eco/Balanced/Smooth capped mode (user drag bypasses via dirty flag)
+  // Respect FPS cap when in Eco/Balanced/Smooth capped mode without spinning rAF at 144Hz
   if (appState.renderMode !== "on-frame" && !capture) {
     const cap = Number(appState.renderMode);
     if (Number.isFinite(cap) && cap > 0) {
       const minMs = 1000 / cap;
-      if (ts - appState.lastRenderTimestamp < minMs) {
-        appState.rafScheduled = true;
-        requestAnimationFrame(renderTick);
+      const elapsed = ts - appState.lastRenderTimestamp;
+      if (elapsed < minMs) {
+        if (!_fpsCapTimerId) {
+          const waitMs = Math.max(1, Math.ceil(minMs - elapsed));
+          _fpsCapTimerId = setTimeout(() => {
+            _fpsCapTimerId = 0;
+            if (appState.dirty && !appState.rafScheduled && renderer.pendingDraws < MAX_PENDING_DRAWS) {
+              appState.rafScheduled = true;
+              requestAnimationFrame(renderTick);
+            }
+          }, waitMs);
+        }
         return;
       }
     }
@@ -2952,7 +2967,10 @@ function computeOccupiedCellsFromFrame(frame, cellEdge) {
     const cx = mapFloorCell(px, invEdge);
     const cy = mapFloorCell(py, invEdge);
     const cz = is3D ? mapFloorCell(pz, invEdge) : 0;
-    const key = is3D ? `${cx},${cy},${cz}` : `${cx},${cy}`;
+    const inRange = cx > -65536 && cx < 65536 && cy > -65536 && cy < 65536 && (!is3D || (cz > -65536 && cz < 65536));
+    const key = inRange
+      ? (is3D ? ((cx + 65536) + (cy + 65536) * 131072 + (cz + 65536) * 17179869184) : ((cx + 65536) + (cy + 65536) * 131072))
+      : (is3D ? `${cx},${cy},${cz}` : `${cx},${cy}`);
     if (!seen.has(key)) {
       seen.add(key);
       centers.push(cx * cellEdge, cy * cellEdge, cz * cellEdge, 0);
@@ -3778,18 +3796,29 @@ function bindUI() {
 
   // Live / Scrub timeline
   const setLiveFollow = (live) => {
+    const changed = appState.liveFollow !== live;
     appState.liveFollow = live;
     $("btnLiveFollow").classList.toggle("active", live);
     $("btnLiveFollow").textContent = live ? "● LIVE" : "❚❚ PAUSED";
-    sendServerConfig();
+    if (changed) sendServerConfig();
     if (live && appState.frames.length > 0) {
       displayFrame(appState.frames.length - 1);
     }
   };
   $("btnLiveFollow").addEventListener("click", () => setLiveFollow(!appState.liveFollow));
+  let _liveScrubRaf = 0;
+  let _liveScrubIdx = -1;
   $("sldTimeline").addEventListener("input", (e) => {
     setLiveFollow(false);
-    displayFrame(Number(e.target.value));
+    _liveScrubIdx = Number(e.target.value);
+    if (!_liveScrubRaf) {
+      _liveScrubRaf = requestAnimationFrame(() => {
+        _liveScrubRaf = 0;
+        const idx = _liveScrubIdx;
+        _liveScrubIdx = -1;
+        if (idx >= 0) displayFrame(idx);
+      });
+    }
   });
   $("btnStepPrev").addEventListener("click", () => {
     setLiveFollow(false);

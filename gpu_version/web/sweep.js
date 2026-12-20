@@ -60,11 +60,15 @@ async function start() {
   const times = [...new Set(runs.flatMap(r => r.player.session.times))].sort((a,b) => a-b);
   slider.max = times.length - 1;
   slider.disabled = play.disabled = times.length < 2;
-  let playing = false, generation = 0;
+  let playing = false, generation = 0, playTimer = null;
   function pause() {
     playing = false;
     play.textContent = "Play";
     generation++;
+    if (playTimer !== null) {
+      clearTimeout(playTimer);
+      playTimer = null;
+    }
   }
   async function show(index, exporting = false) {
     const request = ++generation;
@@ -79,7 +83,8 @@ async function start() {
     }));
     if (request !== generation || !playing) return;
     if (index === times.length - 1) return pause();
-    setTimeout(() => {
+    playTimer = setTimeout(() => {
+      playTimer = null;
       if (generation === request) show(index + 1);
     }, Math.max(16, 1000 * (times[index + 1] - t)));
   }

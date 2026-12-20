@@ -375,7 +375,7 @@
     canvas.width = Math.round(viewWidth * dpr);
     canvas.height = Math.round(viewHeight * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderCanvas();
+    renderCanvasNow();
   }
 
   function activeViewMode() {
@@ -1853,14 +1853,41 @@
     return visibleRegion(s) && !s.locked && !layerOf(s)?.locked;
   }
 
+  // Cache visibility-filtered arrays when static (no motion tracks) so panning/zooming
+  // with hidden regions never copies 80k-element arrays on every frame.
+  const _visiblePointsCache = new WeakMap();
+
   // Owners refer to the region order at discretization, not mutable group markers.
   function displayPoints(data, summaries, visible, tracks, frame, ghosts = false) {
     if (!data?.owner?.length) return data;
     const ids = summaries.map(s => s.id);
-    const keep = [], poses = ids.map(id => tracks?.[id]?.[frame]);
     const include = ids.map(id => visible.has(id));
     const allVisible = include.every(Boolean);
     if (allVisible && !tracks) return data;
+
+    if (!tracks) {
+      const visKey = include.map(v => (v ? "1" : "0")).join("") + ":" + (data.completeness ? "1" : "0") + ":" + data.owner.length;
+      let entry = _visiblePointsCache.get(data);
+      if (entry && entry.key === visKey) return entry.result;
+      const keep = [];
+      for (let i = 0; i < data.owner.length; i++) {
+        if (include[data.owner[i] - 1]) keep.push(i);
+      }
+      const result = {};
+      for (const [k, v] of Object.entries(data)) {
+        if (!Array.isArray(v)) result[k] = v;
+        else {
+          const out = new Array(keep.length);
+          for (let j = 0; j < keep.length; j++) out[j] = v[keep[j]];
+          result[k] = out;
+        }
+      }
+      _visiblePointsCache.set(data, { key: visKey, result });
+      return result;
+    }
+
+    const poses = ids.map(id => tracks?.[id]?.[frame]);
+    const keep = [];
     if (!allVisible) {
       for (let i = 0; i < data.owner.length; i++) {
         if (include[data.owner[i]-1]) keep.push(i);
@@ -1869,10 +1896,13 @@
     const result = {};
     for (const [k,v] of Object.entries(data)) {
       if (!Array.isArray(v)) result[k] = v;
-      else if (!allVisible) result[k] = keep.map(i => v[i]);
+      else if (!allVisible) {
+        const out = new Array(keep.length);
+        for (let j = 0; j < keep.length; j++) out[j] = v[keep[j]];
+        result[k] = out;
+      }
       else result[k] = /^[pg]?[xyz]$/.test(k) ? v.slice() : v;
     }
-    if (!tracks) return result;
     for (const prefix of ghosts ? ["p","g"] : [""]) {
       const xs = result[prefix+"x"], ys = result[prefix+"y"], zs = result[prefix+"z"];
       for (let i = 0; i < result.owner.length; i++) {
@@ -1892,13 +1922,53 @@
     return result;
   }
 
+  let _renderRafId = 0;
+  let _inspectorRafId = 0;
+  let _pendingProbeListSync = false;
+  let _supportRafId = 0;
+  let _pendingSupportArgs = null;
+
   function renderCanvas() {
+    if (_renderRafId) return;
+    _renderRafId = requestAnimationFrame(() => {
+      _renderRafId = 0;
+      renderCanvasNow();
+    });
+  }
+
+  function scheduleInspectorRender(withProbes = false) {
+    if (withProbes) _pendingProbeListSync = true;
+    if (_inspectorRafId) return;
+    _inspectorRafId = requestAnimationFrame(() => {
+      _inspectorRafId = 0;
+      const doProbes = _pendingProbeListSync;
+      _pendingProbeListSync = false;
+      if (doProbes) renderProbeList();
+      renderInspector();
+    });
+  }
+
+  function scheduleInspectSupport(pos, world) {
+    _pendingSupportArgs = { pos, world };
+    if (_supportRafId) return;
+    _supportRafId = requestAnimationFrame(() => {
+      _supportRafId = 0;
+      const args = _pendingSupportArgs;
+      _pendingSupportArgs = null;
+      if (args && state.colorMode === "completeness") {
+        inspectSupport(args.pos, args.world);
+      }
+    });
+  }
+
+  function renderCanvasNow() {
     const { spec, discretization:d } = state;
     const tracks = timeline.active ? timeline.tracks : null;
     if (!tracks && spec.shapes.every(visibleRegion)) return renderScene();
     const shapes = spec.shapes.filter(visibleRegion);
     const visible = new Set(shapes.map(s => s.id));
-    const frame = Math.round(600*timeline.time/spec.simulationTime);
+    const simT = Number(spec.simulationTime);
+    const frame = simT > 0 ? Math.max(0, Math.min(600, Math.round(600 * timeline.time / simT))) : 0;
     try {
       // During playback the moving particle cloud replaces its initial outline.
       state.spec = { ...spec, shapes:shapes.filter(s => !tracks?.[s.id]) };
@@ -2270,90 +2340,122 @@
     if ($("supportHover").textContent !== label) $("supportHover").textContent = label;
   }
 
-  function drawDiscretizedParticles(pts) {
-    const xs = pts.x || [];
-    const ys = pts.y || [];
-    const types = pts.type || [];
-    const groups = pts.group || [];
-    const pressures = pts.pressure || [];
-    const n = xs.length;
-    if (n === 0) return;
+  // WeakMap-backed color bucket cache shared by XY, XZ, YZ, and 3D Orbit panes.
+  // Eliminates per-frame Map allocations, pressure min/max scans, and per-particle
+  // ctx.fillStyle string parsing.
+  const _particleBucketCache = new WeakMap();
 
-    const r = state.dotSize;
-    const half = r * 0.5;
-    const { ox, oy } = plotCenter();
-    const cx = state.cam.cx, cy = state.cam.cy, sc = state.cam.scale;
+  function getParticleBuckets(pts, colorMode, stride = 1) {
+    const xs = pts.x;
+    const n = xs ? xs.length : 0;
+    if (n === 0) return null;
+    const hasComp = Boolean(pts.completeness && pts.completeness.length === n);
+    if (colorMode === "completeness" && !hasComp) return null;
 
-    if (state.colorMode === "type" || state.colorMode === "completeness") {
-      if (state.colorMode === "completeness" && !pts.completeness) return;
-      const buckets = new Map();
-      for (let i = 0; i < n; i++) {
-        const col = state.colorMode === "completeness" ? supportColor(pts.completeness[i]) :
-          TYPE_CODE_TO_COLOR[types[i]] || "#cbd5e1";
-        let arr = buckets.get(col);
-        if (!arr) { arr = []; buckets.set(col, arr); }
+    const key = `${colorMode}:${stride}:${hasComp ? 1 : 0}:${n}`;
+    let map = _particleBucketCache.get(pts);
+    if (!map) {
+      map = new Map();
+      _particleBucketCache.set(pts, map);
+    }
+    const hit = map.get(key);
+    if (hit) return hit;
+
+    const buckets = [];
+    let pMin = 0, pMax = 1;
+
+    if (colorMode === "type" || colorMode === "completeness") {
+      const types = pts.type || [];
+      const comp = pts.completeness;
+      const tmp = new Map();
+      for (let i = 0; i < n; i += stride) {
+        const col = colorMode === "completeness"
+          ? supportColor(comp[i])
+          : (TYPE_CODE_TO_COLOR[types[i]] || "#cbd5e1");
+        let arr = tmp.get(col);
+        if (!arr) { arr = []; tmp.set(col, arr); }
         arr.push(i);
       }
-      for (const [col, idxs] of buckets) {
-        ctx.fillStyle = col;
-        for (let k = 0; k < idxs.length; k++) {
-          const i = idxs[k];
-          const sx = ox + (xs[i] - cx) * sc;
-          const sy = oy - (ys[i] - cy) * sc;
-          if (sx < RULER_LEFT - r || sx > viewWidth + r || sy < -r || sy > viewHeight) continue;
-          ctx.fillRect(sx - half, sy - half, r, r);
-        }
+      for (const [color, arr] of tmp) {
+        buckets.push({ color, indices: Int32Array.from(arr) });
       }
-    } else if (state.colorMode === "group") {
-      const buckets = new Map();
-      for (let i = 0; i < n; i++) {
+    } else if (colorMode === "group") {
+      const groups = pts.group || [];
+      const tmp = new Map();
+      for (let i = 0; i < n; i += stride) {
         const g = Math.abs(groups[i] || 0) % GROUP_PALETTE.length;
         const col = GROUP_PALETTE[g];
-        let arr = buckets.get(col);
-        if (!arr) { arr = []; buckets.set(col, arr); }
+        let arr = tmp.get(col);
+        if (!arr) { arr = []; tmp.set(col, arr); }
         arr.push(i);
       }
-      for (const [col, idxs] of buckets) {
-        ctx.fillStyle = col;
-        for (let k = 0; k < idxs.length; k++) {
-          const i = idxs[k];
-          const sx = ox + (xs[i] - cx) * sc;
-          const sy = oy - (ys[i] - cy) * sc;
-          if (sx < RULER_LEFT - r || sx > viewWidth + r || sy < -r || sy > viewHeight) continue;
-          ctx.fillRect(sx - half, sy - half, r, r);
-        }
+      for (const [color, arr] of tmp) {
+        buckets.push({ color, indices: Int32Array.from(arr) });
       }
-    } else if (state.colorMode === "pressure") {
-      let pMin = Infinity, pMax = -Infinity;
+    } else if (colorMode === "pressure") {
+      const pressures = pts.pressure || [];
+      pMin = Infinity; pMax = -Infinity;
       for (let i = 0; i < n; i++) {
         const p = pressures[i];
         if (p < pMin) pMin = p;
         if (p > pMax) pMax = p;
       }
       if (!Number.isFinite(pMin) || pMax <= pMin + 1e-9) { pMin = 0; pMax = 1; }
-      $("pLegMax").textContent = pMax >= 1000 ? `${(pMax / 1000).toFixed(1)}k` : pMax.toFixed(0);
-      $("pLegMid").textContent = ((pMin + pMax) * 0.5) >= 1000 ? `${((pMin + pMax) * 0.0005).toFixed(1)}k` : ((pMin + pMax) * 0.5).toFixed(0);
-      $("pLegMin").textContent = pMin.toFixed(0);
-
-      // Quantize into 24 color buckets for fast Canvas2D fillRect batching
       const BINS = 24;
-      const buckets = Array.from({ length: BINS }, () => []);
+      const tmp = Array.from({ length: BINS }, () => []);
       const invSpan = 1 / (pMax - pMin);
-      for (let i = 0; i < n; i++) {
+      for (let i = 0; i < n; i += stride) {
         const b = Math.max(0, Math.min(BINS - 1, Math.floor((pressures[i] - pMin) * invSpan * (BINS - 1))));
-        buckets[b].push(i);
+        tmp[b].push(i);
       }
       for (let b = 0; b < BINS; b++) {
-        const idxs = buckets[b];
-        if (!idxs.length) continue;
-        ctx.fillStyle = turboColor(b / (BINS - 1));
-        for (let k = 0; k < idxs.length; k++) {
-          const i = idxs[k];
-          const sx = ox + (xs[i] - cx) * sc;
-          const sy = oy - (ys[i] - cy) * sc;
-          if (sx < RULER_LEFT - r || sx > viewWidth + r || sy < -r || sy > viewHeight) continue;
-          ctx.fillRect(sx - half, sy - half, r, r);
+        if (tmp[b].length) {
+          buckets.push({ color: turboColor(b / (BINS - 1)), indices: Int32Array.from(tmp[b]) });
         }
+      }
+    }
+
+    const entry = { buckets, pMin, pMax };
+    map.set(key, entry);
+    return entry;
+  }
+
+  function drawDiscretizedParticles(pts) {
+    const xs = pts.x || [];
+    const ys = pts.y || [];
+    const n = xs.length;
+    if (n === 0) return;
+
+    const cached = getParticleBuckets(pts, state.colorMode, 1);
+    if (!cached) return;
+
+    if (state.colorMode === "pressure") {
+      const { pMin, pMax } = cached;
+      const maxTxt = pMax >= 1000 ? `${(pMax / 1000).toFixed(1)}k` : pMax.toFixed(0);
+      const midVal = (pMin + pMax) * 0.5;
+      const midTxt = midVal >= 1000 ? `${(midVal * 0.001).toFixed(1)}k` : midVal.toFixed(0);
+      const minTxt = pMin.toFixed(0);
+      if ($("pLegMax").textContent !== maxTxt) $("pLegMax").textContent = maxTxt;
+      if ($("pLegMid").textContent !== midTxt) $("pLegMid").textContent = midTxt;
+      if ($("pLegMin").textContent !== minTxt) $("pLegMin").textContent = minTxt;
+    }
+
+    const r = state.dotSize;
+    const half = r * 0.5;
+    const { ox, oy } = plotCenter();
+    const cx = state.cam.cx, cy = state.cam.cy, sc = state.cam.scale;
+    const minSx = RULER_LEFT - r, maxSx = viewWidth + r, minSy = -r, maxSy = viewHeight;
+
+    for (let b = 0; b < cached.buckets.length; b++) {
+      const bucket = cached.buckets[b];
+      const idxs = bucket.indices;
+      ctx.fillStyle = bucket.color;
+      for (let k = 0; k < idxs.length; k++) {
+        const i = idxs[k];
+        const sx = ox + (xs[i] - cx) * sc;
+        const sy = oy - (ys[i] - cy) * sc;
+        if (sx < minSx || sx > maxSx || sy < minSy || sy > maxSy) continue;
+        ctx.fillRect(sx - half, sy - half, r, r);
       }
     }
   }
@@ -2912,46 +3014,41 @@
     ctx.moveTo(z0.x, pane.y); ctx.lineTo(z0.x, pane.y + plotH);
     ctx.stroke();
 
-    // Projected particles
+    // Projected particles (bucketed by color, zero per-particle object allocations)
     if (state.showParticles && state.discretization && state.discretization.particles) {
       const pts = state.discretization.particles;
       const hs = axisH === "x" ? pts.x : pts.y;
       const zs = pts.z;
-      const types = pts.type;
-      const groups = pts.group;
-      const pressures = pts.pressure;
       const n = hs ? hs.length : 0;
       if (n > 0 && zs && zs.length === n) {
-        let pMin = Infinity, pMax = -Infinity;
-        if (state.colorMode === "pressure" && pressures) {
-          for (let i = 0; i < n; i++) {
-            const p = pressures[i];
-            if (p < pMin) pMin = p;
-            if (p > pMax) pMax = p;
+        const cached = getParticleBuckets(pts, state.colorMode, 1);
+        if (cached) {
+          const r = Math.max(1.2, state.dotSize * 0.72);
+          const half = r * 0.5;
+          const ox = pane.x + RULER_LEFT + plotW * 0.5;
+          const oy = pane.y + plotH * 0.5;
+          const cx = cam.cx, cy = cam.cy, sc = cam.scale;
+          const minSx = pane.x + RULER_LEFT - r, maxSx = pane.x + pane.w + r;
+          const minSy = pane.y - r, maxSy = pane.y + plotH + r;
+          if (state.highlightShapes) {
+            ctx.save();
+            ctx.globalAlpha = 0.22;
           }
-          if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
-        }
-        const r = Math.max(1.2, state.dotSize * 0.72);
-        if (state.highlightShapes) {
-          ctx.save();
-          ctx.globalAlpha = 0.22;
-        }
-        for (let i = 0; i < n; i++) {
-          const sp = elevWorldToScreen(pane, axisH, hs[i], zs[i]);
-          if (sp.x < pane.x + RULER_LEFT - r || sp.x > pane.x + pane.w + r || sp.y < pane.y - r || sp.y > pane.y + plotH + r) continue;
-          let col = "#38bdf8";
-          if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
-          else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
-          else if (state.colorMode === "completeness") {
-            if (!pts.completeness) continue;
-            col = supportColor(pts.completeness[i]);
+          for (let b = 0; b < cached.buckets.length; b++) {
+            const bucket = cached.buckets[b];
+            const idxs = bucket.indices;
+            ctx.fillStyle = bucket.color;
+            for (let k = 0; k < idxs.length; k++) {
+              const i = idxs[k];
+              const sx = ox + (hs[i] - cx) * sc;
+              const sy = oy - (zs[i] - cy) * sc;
+              if (sx < minSx || sx > maxSx || sy < minSy || sy > maxSy) continue;
+              ctx.fillRect(sx - half, sy - half, r, r);
+            }
           }
-          else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
-          ctx.fillStyle = col;
-          ctx.fillRect(sp.x - r * 0.5, sp.y - r * 0.5, r, r);
-        }
-        if (state.highlightShapes) {
-          ctx.restore();
+          if (state.highlightShapes) {
+            ctx.restore();
+          }
         }
       }
     }
@@ -3311,37 +3408,41 @@
       if (!(state.showParticles && state.discretization && state.discretization.particles)) return;
       const pts = state.discretization.particles;
       const xs = pts.x, ys = pts.y, zs = pts.z;
-      const types = pts.type, groups = pts.group, pressures = pts.pressure;
       const n = xs ? xs.length : 0;
       if (n > 0 && zs && zs.length === n) {
-        let pMin = Infinity, pMax = -Infinity;
-        if (state.colorMode === "pressure" && pressures) {
-          for (let i = 0; i < n; i++) {
-            const p = pressures[i];
-            if (p < pMin) pMin = p;
-            if (p > pMax) pMax = p;
-          }
-          if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
-        }
         const stride = n > 12000 ? Math.ceil(n / 12000) : 1;
+        const cached = getParticleBuckets(pts, state.colorMode, stride);
+        if (!cached) return;
         const baseR = Math.max(1.3, state.dotSize * 0.72);
+        const half = baseR * 0.5;
+        const ex = basis.eye[0], ey = basis.eye[1], ez = basis.eye[2];
+        const Fx = basis.F[0], Fy = basis.F[1], Fz = basis.F[2];
+        const Rx = basis.R[0], Ry = basis.R[1], Rz = basis.R[2];
+        const Ux = basis.U[0], Uy = basis.U[1], Uz = basis.U[2];
+        const f = (pane.h * 0.5) / Math.tan((state.orbit.fov * Math.PI) / 360);
+        const midX = pane.x + pane.w * 0.5;
+        const midY = pane.y + pane.h * 0.5;
+        const minX = pane.x, maxX = pane.x + pane.w;
+        const minY = pane.y, maxY = pane.y + pane.h;
         if (state.highlightShapes) {
           ctx.save();
           ctx.globalAlpha = 0.22;
         }
-        for (let i = 0; i < n; i += stride) {
-          const sp = project3D(pane, basis, xs[i], ys[i], zs[i]);
-          if (!sp || sp.x < pane.x || sp.x > pane.x + pane.w || sp.y < pane.y || sp.y > pane.y + pane.h) continue;
-          let col = "#38bdf8";
-          if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
-          else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
-          else if (state.colorMode === "completeness") {
-            if (!pts.completeness) continue;
-            col = supportColor(pts.completeness[i]);
+        for (let b = 0; b < cached.buckets.length; b++) {
+          const bucket = cached.buckets[b];
+          const idxs = bucket.indices;
+          ctx.fillStyle = bucket.color;
+          for (let k = 0; k < idxs.length; k++) {
+            const i = idxs[k];
+            const dx = xs[i] - ex, dy = ys[i] - ey, dz = zs[i] - ez;
+            const cz = dx * Fx + dy * Fy + dz * Fz;
+            if (cz <= 0.02) continue;
+            const invZ = f / cz;
+            const sx = midX + (dx * Rx + dy * Ry + dz * Rz) * invZ;
+            const sy = midY - (dx * Ux + dy * Uy + dz * Uz) * invZ;
+            if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
+            ctx.fillRect(sx - half, sy - half, baseR, baseR);
           }
-          else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
-          ctx.fillStyle = col;
-          ctx.fillRect(sp.x - baseR * 0.5, sp.y - baseR * 0.5, baseR, baseR);
         }
         if (state.highlightShapes) {
           ctx.restore();
@@ -3867,7 +3968,7 @@
     const inside = pos.x >= 0 && pos.x <= viewWidth && pos.y >= 0 && pos.y <= viewHeight;
     state.cursorInCanvas = inside;
     const w = screenToWorld(pos.x, pos.y);
-    if (state.colorMode === "completeness") inspectSupport(pos, w);
+    if (state.colorMode === "completeness") scheduleInspectSupport(pos, w);
     const sw = drawingPoint(w, ev.altKey);
     state.cursorWorld = w;
     state.cursorSnapped = sw;
@@ -3922,7 +4023,7 @@
         } else {
           ed.shape.zMin = Math.min(roundCoord(ed.origZMax - minThick), nz);
         }
-        renderInspector();
+        scheduleInspectorRender();
         renderCanvas();
         return;
       }
@@ -3942,7 +4043,7 @@
           ed.shape.waterLevel = ed.shape.zMax;
         }
         ed.moved = Math.abs(dh) > 1e-9 || Math.abs(dz) > 1e-9;
-        renderInspector();
+        scheduleInspectorRender();
         renderCanvas();
         return;
       }
@@ -3953,8 +4054,7 @@
         else ed.probe.y = roundCoord(ed.origH + dh);
         ed.probe.z = roundCoord(ed.origZ + dz);
         ed.moved = Math.abs(dh) > 1e-9 || Math.abs(dz) > 1e-9;
-        renderProbeList();
-        renderInspector();
+        scheduleInspectorRender(true);
         renderCanvas();
         return;
       }
@@ -4000,13 +4100,12 @@
           Object.assign(s, op.originals[i]);
           translateShape(s, dx, dy);
         });
-        renderInspector();
+        scheduleInspectorRender();
         renderCanvas();
       } else if (op.kind === "move_probe") {
         op.probe.x = sw.x;
         op.probe.y = sw.y;
-        renderInspector();
-        renderProbeList();
+        scheduleInspectorRender(true);
         renderCanvas();
       } else if (op.kind === "handle") {
         const s = op.shape;
@@ -4025,7 +4124,7 @@
         } else if (s.kind === "polyline") {
           s.points[op.handle.idx] = [sw.x, sw.y];
         }
-        renderInspector();
+        scheduleInspectorRender();
         renderCanvas();
       }
       return;
@@ -5024,7 +5123,9 @@
   }
 
   function showFrame(t) {
-    timeline.time = Math.min(t, Number(state.spec.simulationTime));
+    const simT = Number(state.spec.simulationTime);
+    const maxT = Number.isFinite(simT) && simT > 0 ? simT : 0;
+    timeline.time = Math.max(0, Math.min(Number.isFinite(t) ? t : 0, maxT));
     timeline.active = true;
     $("motionTime").value = timeline.time;
     $("motionClock").textContent = timeline.time.toFixed(2)+" s";
@@ -5033,9 +5134,16 @@
 
   function playFrame(now) {
     if (!timeline.playing) return;
-    showFrame(timeline.time + (now-timeline.last)/1000 * Number($("motionSpeed").value));
+    const simT = Number(state.spec.simulationTime);
+    if (!(simT > 0)) {
+      stopTimeline();
+      return;
+    }
+    const speed = Number($("motionSpeed").value) || 1;
+    const dtSec = timeline.last ? Math.max(0, Math.min((now - timeline.last) / 1000, 0.25)) : 0;
+    showFrame(timeline.time + dtSec * speed);
     timeline.last = now;
-    if (timeline.time >= state.spec.simulationTime) {
+    if (timeline.time >= simT) {
       timeline.playing = false;
       $("motionPlay").textContent = "Replay";
     } else timeline.frame = requestAnimationFrame(playFrame);

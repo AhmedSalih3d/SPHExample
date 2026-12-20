@@ -282,17 +282,25 @@ export class ForceDiagramPanel {
       }
     }
 
-    // Chart hover crosshair & click-to-seek
+    // Chart hover crosshair & click-to-seek (rAF-coalesced hover redraws)
     if (this.chartCanvas) {
       this.chartCanvas.style.cursor = "crosshair";
+      this._hoverRafId = 0;
+      const scheduleChartRedraw = () => {
+        if (this._hoverRafId) return;
+        this._hoverRafId = requestAnimationFrame(() => {
+          this._hoverRafId = 0;
+          this.renderChart();
+        });
+      };
       this.chartCanvas.addEventListener("mousemove", (e) => {
         const rect = this.chartCanvas.getBoundingClientRect();
         this._hoverFrac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-        this.renderChart();
+        scheduleChartRedraw();
       });
       this.chartCanvas.addEventListener("mouseleave", () => {
         this._hoverFrac = null;
-        this.renderChart();
+        scheduleChartRedraw();
       });
       this.chartCanvas.addEventListener("click", (e) => {
         const obj = this._getSelected();

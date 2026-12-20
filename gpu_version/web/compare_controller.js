@@ -21,6 +21,11 @@ export class CompareController {
     this.currentIdx = -1;
     this.currentFrame = null;
     this._seekSeq = 0;
+    this._cacheGen = 0;
+    this._seekAbort = null;
+    this._seekAbortKey = null;
+    this._scrubRafId = 0;
+    this._pendingScrubIdx = -1;
 
     // LRU cache for Simulation B frames
     this.cache = new Map();
@@ -69,7 +74,15 @@ export class CompareController {
           if (chkSync) chkSync.checked = false;
           this._updateControlsVisibility();
         }
-        this.seekFrame(Number(e.target.value));
+        this._pendingScrubIdx = Number(e.target.value);
+        if (!this._scrubRafId) {
+          this._scrubRafId = requestAnimationFrame(() => {
+            this._scrubRafId = 0;
+            const target = this._pendingScrubIdx;
+            this._pendingScrubIdx = -1;
+            if (target >= 0) this.seekFrame(target);
+          });
+        }
       });
     }
 
@@ -207,13 +220,57 @@ export class CompareController {
   }
 
   async seekFrame(idx) {
-    if (!this.active || !this.session) return;
+    if (!this.active || !this.session) return false;
     const maxIdx = Math.max(0, (this.session.frameCount || 1) - 1);
     const clamped = Math.max(0, Math.min(maxIdx, idx | 0));
     const seq = ++this._seekSeq;
 
+    const sid = this.session.sessionId;
+    const maxP = this.getMaxParticles ? (this.getMaxParticles() || 0) : 0;
+    const seekKey = `${sid}:${clamped}:${maxP}:${this._cacheGen}`;
+
+    // Reuse an identical in-flight fetch instead of duplicating HTTP requests or orphaning AbortControllers
+    const existing = this.inFlight.get(seekKey);
+    if (existing) {
+      if (this._seekAbort && this._seekAbortKey !== seekKey) {
+        try { this._seekAbort.abort(); } catch {}
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
+      try {
+        const frame = await existing;
+        if (!this.active || seq !== this._seekSeq || !frame) return false;
+        this.currentIdx = clamped;
+        this.currentFrame = frame;
+        const sldB = document.getElementById("sldCompareB");
+        if (sldB) sldB.value = String(clamped);
+        const lblB = document.getElementById("lblCompareBFrame");
+        if (lblB) lblB.textContent = `${clamped + 1}/${this.session.frameCount}`;
+        if (this.onFrameBReady) this.onFrameBReady(frame, clamped, this.session);
+        return true;
+      } catch (err) {
+        if (err && err.name !== "AbortError") {
+          console.warn("Compare B frame fetch failed:", err);
+        }
+        return false;
+      }
+    }
+
+    if (this._seekAbort) {
+      try { this._seekAbort.abort(); } catch {}
+      this._seekAbort = null;
+      this._seekAbortKey = null;
+    }
+
+    const ac = new AbortController();
+    this._seekAbort = ac;
+    this._seekAbortKey = seekKey;
     try {
-      const frame = await this._fetchFrame(clamped);
+      const frame = await this._fetchFrame(clamped, ac.signal);
+      if (this._seekAbort === ac) {
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
       if (!this.active || seq !== this._seekSeq || !frame) return false;
       this.currentIdx = clamped;
       this.currentFrame = frame;
@@ -224,12 +281,18 @@ export class CompareController {
       if (this.onFrameBReady) this.onFrameBReady(frame, clamped, this.session);
       return true;
     } catch (err) {
-      console.warn("Compare B frame fetch failed:", err);
+      if (this._seekAbort === ac) {
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
+      if (err && err.name !== "AbortError") {
+        console.warn("Compare B frame fetch failed:", err);
+      }
       return false;
     }
   }
 
-  async _fetchFrame(idx) {
+  async _fetchFrame(idx, signal = null) {
     if (!this.session) return null;
     const cached = this.cache.get(idx);
     if (cached) {
@@ -239,24 +302,27 @@ export class CompareController {
     }
 
     const sid = this.session.sessionId;
-    const key = `${sid}:${idx}`;
+    const maxP = this.getMaxParticles ? (this.getMaxParticles() || 0) : 0;
+    const gen = this._cacheGen;
+    const key = `${sid}:${idx}:${maxP}:${gen}`;
     if (this.inFlight.has(key)) return this.inFlight.get(key);
 
-    const maxP = this.getMaxParticles ? (this.getMaxParticles() || 0) : 0;
     const url = `/api/vtkhdf/frame?id=${encodeURIComponent(sid)}&frame=${idx}&maxParticles=${maxP}`;
 
     const promise = (async () => {
-      const resp = await fetch(url, { cache: "no-store" });
+      const resp = await fetch(url, signal ? { cache: "no-store", signal } : { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
       const frame = this.parseBinaryFrame(buf);
       if (!frame) throw new Error("Invalid SPHV frame");
-      if (this.session && this.session.sessionId === sid) {
+      if (this.session && this.session.sessionId === sid && this._cacheGen === gen) {
         this._putCache(idx, frame, buf.byteLength);
       }
       return frame;
     })().finally(() => {
-      this.inFlight.delete(key);
+      if (this.inFlight.get(key) === promise) {
+        this.inFlight.delete(key);
+      }
     });
 
     this.inFlight.set(key, promise);
@@ -280,6 +346,12 @@ export class CompareController {
   }
 
   _clearCache() {
+    this._cacheGen++;
+    if (this._seekAbort) {
+      try { this._seekAbort.abort(); } catch {}
+      this._seekAbort = null;
+      this._seekAbortKey = null;
+    }
     this.cache.clear();
     this.cacheBytes = 0;
     this.inFlight.clear();

@@ -52,11 +52,16 @@ export class VtkhdfPlayer {
     this.speed = 1; // 0.25 | 0.5 | 1 | 2 | 4 | "max"
     this._playTimer = null;
     this._seekSeq = 0;
+    this._cacheGen = 0;
+    this._seekAbort = null;
+    this._seekAbortKey = null;
+    this._scrubRafId = 0;
+    this._pendingScrubIdx = -1;
 
     // LRU frame cache
     this.cache = new Map(); // idx -> { frame, bytes }
     this.cacheBytes = 0;
-    this.inFlight = new Map(); // `${sessionId}:${idx}` -> Promise<frame>
+    this.inFlight = new Map(); // `${sessionId}:${idx}:${maxP}:${gen}` -> Promise<frame>
 
     // GPU-resident front-loaded frames (lightweight metadata only; particle bytes live in VRAM)
     this.gpuMeta = new Map(); // idx -> metadata frame object (gpuResident: true)
@@ -176,7 +181,15 @@ export class VtkhdfPlayer {
     if (scrubber) {
       scrubber.addEventListener("input", (e) => {
         this.pause();
-        this.seekFrame(Number(e.target.value));
+        this._pendingScrubIdx = Number(e.target.value);
+        if (!this._scrubRafId) {
+          this._scrubRafId = requestAnimationFrame(() => {
+            this._scrubRafId = 0;
+            const target = this._pendingScrubIdx;
+            this._pendingScrubIdx = -1;
+            if (target >= 0) this.seekFrame(target);
+          });
+        }
       });
     }
 
@@ -470,6 +483,12 @@ export class VtkhdfPlayer {
   }
 
   _clearCache() {
+    this._cacheGen++;
+    if (this._seekAbort) {
+      try { this._seekAbort.abort(); } catch {}
+      this._seekAbort = null;
+      this._seekAbortKey = null;
+    }
     this.cache.clear();
     this.cacheBytes = 0;
     this.inFlight.clear();
@@ -743,7 +762,7 @@ export class VtkhdfPlayer {
     }
   }
 
-  async fetchFrame(idx) {
+  async fetchFrame(idx, { signal = null } = {}) {
     if (!this.active || !this.session) return null;
     const count = this.session.frameCount;
     if (idx < 0 || idx >= count) return null;
@@ -752,13 +771,14 @@ export class VtkhdfPlayer {
     if (cached) return cached;
 
     const sid = this.session.sessionId;
-    const key = `${sid}:${idx}`;
+    const maxP = typeof this.getMaxParticles === "function" ? (this.getMaxParticles() || 0) : 0;
+    const gen = this._cacheGen;
+    const key = `${sid}:${idx}:${maxP}:${gen}`;
     if (this.inFlight.has(key)) return this.inFlight.get(key);
 
-    const maxP = typeof this.getMaxParticles === "function" ? (this.getMaxParticles() || 0) : 0;
     const url = `/api/vtkhdf/frame?id=${encodeURIComponent(sid)}&frame=${idx}&maxParticles=${maxP}`;
 
-    const promise = fetch(url, { cache: "no-store" })
+    const promise = fetch(url, signal ? { cache: "no-store", signal } : { cache: "no-store" })
       .then((resp) => {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         return resp.arrayBuffer();
@@ -766,13 +786,15 @@ export class VtkhdfPlayer {
       .then((buf) => {
         const frame = this.parseBinaryFrame(buf);
         if (!frame) throw new Error("Invalid SPHV binary frame");
-        if (this.session && this.session.sessionId === sid) {
+        if (this.session && this.session.sessionId === sid && this._cacheGen === gen) {
           this._cachePut(idx, frame);
         }
         return frame;
       })
       .finally(() => {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(key) === promise) {
+          this.inFlight.delete(key);
+        }
       });
 
     this.inFlight.set(key, promise);
@@ -789,14 +811,14 @@ export class VtkhdfPlayer {
         if (!this.loop) continue;
         nextIdx %= n;
       }
-      if (!this.cache.has(nextIdx)) {
+      if (!this.cache.has(nextIdx) && !this.gpuMeta.has(nextIdx)) {
         this.fetchFrame(nextIdx).catch(() => {});
       }
     }
   }
 
   async seekFrame(idx) {
-    if (!this.active || !this.session || this.session.frameCount === 0) return;
+    if (!this.active || !this.session || this.session.frameCount === 0) return false;
     const clamped = Math.max(0, Math.min(this.session.frameCount - 1, Math.round(idx)));
     const seq = ++this._seekSeq;
     this.currentIdx = clamped;
@@ -804,6 +826,11 @@ export class VtkhdfPlayer {
     // Instant zero-copy fast path when frame is resident in GPU VRAM
     const gpuFrame = this.gpuMeta.get(clamped);
     if (gpuFrame) {
+      if (this._seekAbort) {
+        try { this._seekAbort.abort(); } catch {}
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
       this.currentFrame = gpuFrame;
       this._setLoading(false);
       this._syncTimelineReadout();
@@ -813,12 +840,74 @@ export class VtkhdfPlayer {
       return true;
     }
 
+    const cached = this._cacheGet(clamped);
+    if (cached) {
+      if (this._seekAbort) {
+        try { this._seekAbort.abort(); } catch {}
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
+      this.currentFrame = cached;
+      this._setLoading(false);
+      this._syncTimelineReadout();
+      if (typeof this.onFrameReady === "function") {
+        this.onFrameReady(cached, clamped, this.session);
+      }
+      this._prefetchAround(clamped);
+      return true;
+    }
+
+    const sid = this.session.sessionId;
+    const maxP = typeof this.getMaxParticles === "function" ? (this.getMaxParticles() || 0) : 0;
+    const seekKey = `${sid}:${clamped}:${maxP}:${this._cacheGen}`;
+
     this._setLoading(true);
     this._syncTimelineReadout();
 
+    // Reuse an in-flight prefetch or identical active seek without issuing a duplicate fetch
+    const existing = this.inFlight.get(seekKey);
+    if (existing) {
+      if (this._seekAbort && this._seekAbortKey !== seekKey) {
+        try { this._seekAbort.abort(); } catch {}
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
+      try {
+        const frame = await existing;
+        if (!this.active || !this.session || seq !== this._seekSeq || !frame) return false;
+        this.currentFrame = frame;
+        this._setLoading(false);
+        this._syncTimelineReadout();
+        if (typeof this.onFrameReady === "function") {
+          this.onFrameReady(frame, clamped, this.session);
+        }
+        this._prefetchAround(clamped);
+        return true;
+      } catch (err) {
+        if (seq === this._seekSeq) this._setLoading(false);
+        if (err && err.name !== "AbortError") {
+          console.warn("VTKHDF frame seek failed:", err);
+        }
+        return false;
+      }
+    }
+
+    if (this._seekAbort) {
+      try { this._seekAbort.abort(); } catch {}
+      this._seekAbort = null;
+      this._seekAbortKey = null;
+    }
+
+    const ac = new AbortController();
+    this._seekAbort = ac;
+    this._seekAbortKey = seekKey;
     try {
-      const frame = await this.fetchFrame(clamped);
-      if (!this.active || !this.session || seq !== this._seekSeq || !frame) return;
+      const frame = await this.fetchFrame(clamped, { signal: ac.signal });
+      if (this._seekAbort === ac) {
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
+      if (!this.active || !this.session || seq !== this._seekSeq || !frame) return false;
       this.currentFrame = frame;
       this._setLoading(false);
       this._syncTimelineReadout();
@@ -827,8 +916,15 @@ export class VtkhdfPlayer {
       }
       this._prefetchAround(clamped);
       return true;
-    } catch {
+    } catch (err) {
+      if (this._seekAbort === ac) {
+        this._seekAbort = null;
+        this._seekAbortKey = null;
+      }
       if (seq === this._seekSeq) this._setLoading(false);
+      if (err && err.name !== "AbortError") {
+        console.warn("VTKHDF frame seek failed:", err);
+      }
       return false;
     }
   }
@@ -947,8 +1043,12 @@ export class VtkhdfPlayer {
     this._playTimer = setTimeout(async () => {
       this._playTimer = null;
       if (!this.playing || !this.active || !this.session) return;
-      await this.seekFrame(nextIdx);
+      const ok = await this.seekFrame(nextIdx);
       if (!this.playing || !this.active) return;
+      if (!ok) {
+        this.pause();
+        return;
+      }
       if (this.speed === "max") {
         requestAnimationFrame(() => this._scheduleNextPlaybackTick());
       } else {
