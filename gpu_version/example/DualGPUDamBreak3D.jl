@@ -57,9 +57,14 @@ function run_dual_gpu_dambreak_3d(;
         output_times = 0.02,
         save_location = joinpath(tempdir(), "DualGPU_DamBreak3D"),
         devices = _parse_env_devices(),
+        split_axis = :auto,
         transfer_mode::Symbol = :auto,
         overlap_communication::Bool = true,
         rebalance_every::Int = 8,
+        halo_skin_factor::Real = 1.5,
+        dt_sync_every::Int = 1,
+        dt_sync_margin::Real = 0.95,
+        zero_copy_stats::Bool = true,
         visualize::Bool = false,
         open_log_file::Bool = false)
 
@@ -106,8 +111,10 @@ function run_dual_gpu_dambreak_3d(;
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimGeometry, SimMetaData)
     dual_cfg = devices === nothing ?
-        DualGPU(:auto; split_axis = :auto, transfer_mode, overlap_communication, rebalance_every) :
-        DualGPU(devices...; split_axis = :auto, transfer_mode, overlap_communication, rebalance_every)
+        DualGPU(:auto; split_axis, transfer_mode, overlap_communication, rebalance_every,
+            halo_skin_factor, dt_sync_every, dt_sync_margin, zero_copy_stats) :
+        DualGPU(devices...; split_axis, transfer_mode, overlap_communication, rebalance_every,
+            halo_skin_factor, dt_sync_every, dt_sync_margin, zero_copy_stats)
 
     result = try
         RunSimulation(
@@ -127,10 +134,10 @@ function run_dual_gpu_dambreak_3d(;
     end
 
     dg = result.diagnostics.dual_gpu
-    @info "Dual-GPU 3D DamBreak completed" steps = result.performance.steps wall_s = round(result.performance.wall_time_seconds; digits = 3) ms_per_step = round(result.performance.milliseconds_per_step; digits = 3) mp_steps_per_s = round(result.performance.mparticle_steps_per_second; digits = 2) transfer_mode = dg.transfer_mode owned = dg.final_owned_counts halo = dg.final_halo_counts migrated = dg.total_migrated_particles rebalances = dg.rebalances halo_MB = round(dg.total_halo_bytes / 1024^2; digits = 2) vram_per_gpu_MB = map(b -> round(b / 1024^2; digits = 2), dg.device_memory_bytes)
+    @info "Dual-GPU 3D DamBreak completed" steps = result.performance.steps wall_s = round(result.performance.wall_time_seconds; digits = 3) ms_per_step = round(result.performance.milliseconds_per_step; digits = 3) mp_steps_per_s = round(result.performance.mparticle_steps_per_second; digits = 2) transfer_mode = dg.transfer_mode zero_copy_stats = dg.zero_copy_stats contiguous_interior = dg.contiguous_interior graph_updates = dg.graph_updates graph_instantiations = dg.graph_instantiations owned = dg.final_owned_counts halo = dg.final_halo_counts migrated = dg.total_migrated_particles rebalances = dg.rebalances halo_MB = round(dg.total_halo_bytes / 1024^2; digits = 2) vram_per_gpu_MB = map(b -> round(b / 1024^2; digits = 2), dg.device_memory_bytes)
     return result
 end
 
-# if abspath(PROGRAM_FILE) == @__FILE__
+if abspath(PROGRAM_FILE) == @__FILE__
     run_dual_gpu_dambreak_3d()
-# end
+end

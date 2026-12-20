@@ -1703,7 +1703,7 @@ function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
     return nothing
 end
 
-function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, support, kernel, sorted_slots)
+function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, support, kernel, sorted_slots; grid_override = nothing)
     n = length(gpu)
     n == 0 && return nothing
     reuse_predictors = support !== nothing && support.ReusePredictors
@@ -1712,10 +1712,11 @@ function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, supp
     pos_cells = support !== nothing && uses_pos_cells(support) ? support.PosCells : nothing
     sorted_slots === nothing && position_half === nothing && pos_cells === nothing && return nothing
     H = kernel === nothing ? zero(eltype(gpu.Density)) : kernel.H
+    gdev = grid_override === nothing ? kernel_grid(cl) : grid_override[1]
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) rebuild_epilogue_kernel!(
         gpu.BoundarySlot, gpu.GhostIndex, sorted_slots,
         position_half, velocity_half, vel_rho_half, pos_cells,
-        gpu.Position, gpu.Velocity, accepted_vel_rho(gpu), gpu.Type, gpu.CellID, kernel_grid(cl), H, Int32(n))
+        gpu.Position, gpu.Velocity, accepted_vel_rho(gpu), gpu.Type, gpu.CellID, gdev, H, Int32(n))
     return nothing
 end
 
@@ -1750,7 +1751,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
                             @nospecialize(conservative_pressure = nothing),
                             @nospecialize(constants = nothing), @nospecialize(boundary_mode = NoMDBC()), discard_acceleration::Bool = false,
                             preserve_pressure::Bool = false, @nospecialize(kernel = nothing),
-                            @nospecialize(logger = nothing), time = 0, iteration = 0, sort_inactive::Bool = true, inactive_particles::Bool = false)
+                            @nospecialize(logger = nothing), time = 0, iteration = 0, sort_inactive::Bool = true, inactive_particles::Bool = false,
+                            @nospecialize(grid_override = nothing), @nospecialize(brick_zone_split = nothing))
     support !== nothing && uses_pos_cells(support) && kernel === nothing &&
         throw(ArgumentError("Rebuilding with cell relative positions requires the SPH kernel."))
     if cl.periodicity !== nothing && cl.nrebuilds == 0 && floating === nothing
@@ -1785,7 +1787,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         (canonical_ar ? (s.AccRate,) : ())...,
         (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
 
-    grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type)
+    grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type,
+        grid_override, brick_zone_split)
 
     # Swap the two sets of persistent arrays.
     gpu.scratch = (
@@ -1867,7 +1870,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     # order. Their number never changes, so the list keeps its length and
     # device pointer, and captured graphs stay valid.
     compact_ghosts || isempty(gpu.GhostIndex) || compact_nonzero!(cl, gpu.GhostPoints, gpu.GhostIndex)
-    launch_rebuild_epilogue!(gpu, cl, support, kernel, compact_ghosts ? s.BoundarySlot : nothing)
+    launch_rebuild_epilogue!(gpu, cl, support, kernel, compact_ghosts ? s.BoundarySlot : nothing; grid_override)
 
     return grid
 end

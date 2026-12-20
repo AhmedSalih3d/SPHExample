@@ -24,7 +24,7 @@ function _dual_rk4_stage_update!(ranks::Tuple{DualRankState, DualRankState},
                     pos_s, vel_s, rho_s,
                     r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration, r.gpu.Density, r.sup.dρdtI,
                     r.gpu.Type, r.gpu.GroupMarker, r.motion, r.step_state, SimConstants, stage;
-                    pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                    pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                     SimKernel, boundary_mode,
                     inverse_density = r.sup.InvDensityₙ⁺, pressure = r.sup.Pressureₙ⁺,
                     cleaning = cln, psi_sum = r.rk4_psi_sum,
@@ -82,7 +82,7 @@ function _dual_rk4_floating_stage!(ranks::Tuple{DualRankState, DualRankState},
                 if final
                     launch_floating_particles!(r.floating, r.gpu.Position, r.gpu.Velocity, r.gpu.Position,
                         r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], true;
-                        pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                        pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                         H = SimKernel.H, particle_ids = r.gpu.ID,
                         vel_rho = accepted_vel_rho(r.gpu), Density = r.gpu.Density, cell_overflow = cell_ov)
                     if use_mdbc && !is_salih
@@ -94,7 +94,7 @@ function _dual_rk4_floating_stage!(ranks::Tuple{DualRankState, DualRankState},
                     vr_s = predictor_vel_rho(r.sup, r.gpu)
                     launch_floating_particles!(r.floating, pos_s, vel_s, r.gpu.Position,
                         r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], false;
-                        pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                        pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                         H = SimKernel.H, particle_ids = r.gpu.ID,
                         vel_rho = vr_s, Density = rho_s, cell_overflow = cell_ov)
                 end
@@ -143,7 +143,7 @@ function _dual_enqueue_one_rk4_step!(ranks::Tuple{DualRankState{D, T}, DualRankS
                 CUDA.stream!(r.compute_stream) do
                     launch_motion!(r.gpu.Position, r.gpu.Velocity, r.gpu.Type, r.gpu.GroupMarker,
                         r.motion, r.step_state; pos_cells = r.sup.PosCells, CellID = r.gpu.CellID,
-                        grid = kernel_grid(r.cl), H = SimKernel.H,
+                        grid = _rank_kernel_grid(r), H = SimKernel.H,
                         vel_rho = accepted_vel_rho(r.gpu), Density = r.gpu.Density,
                         cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing,
                         target_indices = r.owned_indices)
@@ -225,7 +225,7 @@ function _dual_enqueue_one_rk4_step!(ranks::Tuple{DualRankState{D, T}, DualRankS
                     ghost_points = isempty(r.gpu.GhostPoints) ? nothing : r.gpu.GhostPoints,
                     ghost_normals = isempty(r.gpu.GhostNormals) ? nothing : r.gpu.GhostNormals,
                     boundary_slots = r.gpu.BoundarySlot,
-                    pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                    pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                     commit_step = false,
                     next_inverse_density = cache_final ? r.sup.InvDensity : nothing,
                     next_pressure = cache_final ? r.sup.Pressure : nothing,

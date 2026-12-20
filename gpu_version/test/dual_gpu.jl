@@ -922,12 +922,104 @@ end
         end
     end
 
+    @testset "Throughput levers: zero-copy stats, relaxed dt sync, contiguous interior & cuGraphExecUpdate" begin
+        # Config defaults & validation
+        c_def = DualGPUConfig()
+        @test c_def.halo_skin_factor == 1.5
+        @test c_def.dt_sync_every == 1
+        @test c_def.dt_sync_margin == 0.95
+        @test c_def.zero_copy_stats == true
+        @test_throws ArgumentError DualGPUConfig(dt_sync_every = 0)
+        @test_throws ArgumentError DualGPUConfig(dt_sync_margin = 0.4)
+        @test_throws ArgumentError DualGPUConfig(dt_sync_margin = 1.1)
+
+        # Enhanced PCIe unidirectional + 24B stats round-trip link diagnostic
+        link = benchmark_dual_gpu_link(; devices = (0, 0), bytes = 1024^2, rounds = 2)
+        @test all(isfinite, link.unidirectional_h2d_gb_s) && all(>(0), link.unidirectional_h2d_gb_s)
+        @test all(isfinite, link.unidirectional_d2h_gb_s) && all(>(0), link.unidirectional_d2h_gb_s)
+        @test isfinite(link.host_staged_stats_latency_us) && link.host_staged_stats_latency_us > 0
+        if all(link.can_map_host_memory)
+            @test isfinite(link.mapped_stats_latency_us) && link.mapped_stats_latency_us > 0
+        end
+
+        # 2D :x (SplitXCellGrid) & :y (CellGrid) with unified kernel (GPUBoundaryForces = false) + multi-rebuild cuGraphExecUpdate
+        r2_ref, p2_ref, _ = _dual_run_case(_make_2d_dambreak_generated, Float32;
+            simtime = 0.14, output_each = 0.07,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUBoundaryForces = false,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true)
+
+        r2_zc, p2_zc, _ = _dual_run_case(_make_2d_dambreak_generated, Float32;
+            simtime = 0.14, output_each = 0.07,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUBoundaryForces = false,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true,
+            sim_dual = DualGPU(0, 0; split_axis = :x, transfer_mode = :host_staged, zero_copy_stats = true))
+        r2_nozc, p2_nozc, _ = _dual_run_case(_make_2d_dambreak_generated, Float32;
+            simtime = 0.14, output_each = 0.07,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUBoundaryForces = false,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true,
+            sim_dual = DualGPU(0, 0; split_axis = :x, transfer_mode = :host_staged, zero_copy_stats = false))
+
+        @test r2_zc.diagnostics.dual_gpu.contiguous_interior == (true, true)
+        @test r2_zc.diagnostics.dual_gpu.zero_copy_stats == all(link.can_map_host_memory)
+        @test r2_nozc.diagnostics.dual_gpu.zero_copy_stats == false
+        @test r2_zc.diagnostics.dual_gpu.graph_updates > 0
+        @test r2_zc.configuration.execution.graph_updates == r2_zc.diagnostics.dual_gpu.graph_updates
+        @test r2_zc.configuration.execution.graph_capture_failures == 0
+        @test maximum(norm.(p2_ref.Position .- p2_zc.Position)) < 5f-4
+        @test maximum(abs.(p2_ref.Density .- p2_zc.Density)) < 5f-1
+        # Zero-copy mapped stats matches host-staged DMA bit-for-bit!
+        @test p2_zc.Position == p2_nozc.Position
+        @test p2_zc.Density == p2_nozc.Density
+
+        # Relaxed dt_sync_every = 4 with conservative dt_sync_margin = 0.95 across output & rebuild boundaries
+        r2_rel, p2_rel, _ = _dual_run_case(_make_2d_dambreak_generated, Float32;
+            simtime = 0.14, output_each = 0.07,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUBoundaryForces = false,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true,
+            sim_dual = DualGPU(0, 0; split_axis = :x, transfer_mode = :host_staged,
+                dt_sync_every = 4, dt_sync_margin = 0.95))
+        @test r2_rel.final_state.complete
+        @test r2_rel.diagnostics.dual_gpu.dt_sync_every == 4
+        @test r2_rel.diagnostics.dual_gpu.graph_updates > 0
+        @test r2_rel.configuration.execution.graph_capture_failures == 0
+        @test maximum(norm.(p2_ref.Position .- p2_rel.Position)) < 2f-3
+        @test maximum(abs.(p2_ref.Density .- p2_rel.Density)) < 1.5f0
+
+        # 3D contiguous interior across :y (YMajorCellGrid), :x (SplitXCellGrid), :z (CellGrid) & GPUSparseGrid
+        r3_ref, p3_ref, _ = _dual_run_case(dambreak_3d, Float32;
+            simtime = 0.02, output_each = 0.02,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUBoundaryForces = false,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true)
+        for (ax, sp) in ((:y, false), (:x, false), (:z, false), (:x, true))
+            r3, p3, _ = _dual_run_case(dambreak_3d, Float32;
+                simtime = 0.02, output_each = 0.02,
+                GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+                GPUUseGraph = true, GPUBoundaryForces = false,
+                GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true,
+                GPUSparseGrid = sp,
+                sim_dual = DualGPU(0, 0; split_axis = ax, transfer_mode = :host_staged))
+            @test r3.final_state.complete
+            @test r3.diagnostics.dual_gpu.contiguous_interior == (true, true)
+            @test r3.configuration.execution.graph_capture_failures == 0
+            @test p3_ref.ID == p3.ID
+            @test maximum(norm.(p3_ref.Position .- p3.Position)) < 5f-5
+            @test maximum(abs.(p3_ref.Density .- p3.Density)) < 1f-1
+        end
+    end
+
     if length(CUDA.devices()) >= 2
         @testset "Real Dual-GPU hardware (devices = (0, 1))" begin
             link_hw = benchmark_dual_gpu_link(; devices = (0, 1), bytes = 4 * 1024^2, rounds = 3)
             @test !link_hw.same_device
             @test link_hw.devices == (0, 1)
             @test isfinite(link_hw.bidirectional_host_staged_gb_s)
+            @test all(isfinite, link_hw.unidirectional_h2d_gb_s)
+            @test all(isfinite, link_hw.unidirectional_d2h_gb_s)
 
             res1, p1, _ = _dual_run_case(dambreak_3d, Float32;
                 simtime = 0.02, output_each = 0.02,
@@ -943,6 +1035,7 @@ end
                     sim_dual = DualGPUConfig(devices = nothing, transfer_mode = tmode))
                 @test res2.diagnostics.dual_gpu.devices == (0, 1)
                 @test !res2.diagnostics.dual_gpu.same_device
+                @test res2.diagnostics.dual_gpu.contiguous_interior == (true, true)
                 @test res2.configuration.effective.fuse_predictor == true
                 @test res2.configuration.effective.fuse_corrector == true
                 @test res2.configuration.effective.use_graph == true

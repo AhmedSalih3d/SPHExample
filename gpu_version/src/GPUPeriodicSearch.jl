@@ -278,7 +278,7 @@ end
     return local_difference + anchor_difference
 end
 
-@inline _grid_origin(g::CellGrid) = g.origin
+@inline _grid_origin(g::Union{CellGrid, YMajorCellGrid, SplitXCellGrid}) = g.origin
 @inline _grid_origin(g::LoadedBrickGrid) = g.meta.origin
 
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,

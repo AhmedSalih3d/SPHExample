@@ -439,7 +439,7 @@ function _dual_launch_rotation!(ranks::Tuple{DualRankState, DualRankState},
                 cell_ov = use_cell_overflow ? r.cl.cell_overflow : nothing
                 @cuda threads=256 blocks=cld(r.n_owned, 256) dual_apply_rotation_kernel!(
                     pos, vel, rho, vr, r.gpu.Type, r.ref_pos, r.owned_indices, r.rotation,
-                    step_pair[r_idx], pc, r.gpu.CellID, kernel_grid(r.cl), SimKernel.H, cell_ov,
+                    step_pair[r_idx], pc, r.gpu.CellID, _rank_kernel_grid(r), SimKernel.H, cell_ov,
                     Int32(coeff_slot), ov_slot, Int32(r.n_owned))
             end
         end
@@ -739,7 +739,7 @@ function _dual_floating_update_and_place!(ranks::Tuple{DualRankState, DualRankSt
                     if final
                         launch_floating_particles!(r.floating, r.gpu.Position, r.gpu.Velocity, r.gpu.Position,
                             r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], true;
-                            pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                            pos_cells = r.sup.PosCells, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                             H = SimKernel.H, particle_ids = r.gpu.ID,
                             vel_rho = accepted_vel_rho(r.gpu), Density = r.gpu.Density, cell_overflow = cell_ov)
                         if use_mdbc && !is_salih
@@ -751,7 +751,7 @@ function _dual_floating_update_and_place!(ranks::Tuple{DualRankState, DualRankSt
                         vr_h = predictor_vel_rho(r.sup, r.gpu)
                         launch_floating_particles!(r.floating, pos_h, vel_h, r.gpu.Position,
                             r.gpu.Type, r.gpu.GroupMarker, step_pair[r_idx], false;
-                            pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = kernel_grid(r.cl),
+                            pos_cells = r.sup.PosCellsₙ⁺, CellID = r.gpu.CellID, grid = _rank_kernel_grid(r),
                             H = SimKernel.H, particle_ids = r.gpu.ID,
                             vel_rho = vr_h, Density = rho_h, cell_overflow = cell_ov)
                     end

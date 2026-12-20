@@ -47,12 +47,13 @@ using ..SimulationGeometry: Fluid, Fixed, Moving, Frozen, Floating
 using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC_IMAGES,
                       I_GRID_STATUS, I_GRID_ORIGIN, I_GRID_DIMS, I_GRID_NCELLS, I_GRID_FROZEN
 
-export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGrid, SparseHostGrid, BrickNeighborhood,
+export AbstractCellGrid, CellGrid, YMajorCellGrid, SplitXCellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGrid, SparseHostGrid, BrickNeighborhood,
        CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
        OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!, gpu_occupied_cells_valid,
        occupied_cells_host_bitmask!, HOST_GRID_OCCUPANCY_MAX_PARTICLES, DIRECT_BITMASK_MAX_WORDS,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
+       row_stride_y, row_stride_z,
        kernel_grid, wall_cell_start, wall_row_mask, wall_mask_row, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
        row_neighborhood, max_row_piece, row_active_bricks, row_piece_range,
        row_has_fluid_bricks, row_has_wall_bricks,
@@ -142,6 +143,67 @@ struct CellGrid{D, R, Rx} <: AbstractCellGrid{D, R, Rx}
     end
 end
 
+"""
+Dense 3D cell grid with `y` as the slowest-varying linear axis
+(`1 + l1 + dims[1] * (l3 + dims[3] * l2)`), keeping `x` as the contiguous row
+axis while making `y`-slab Dual-GPU partitions `[interior | interface | halo]`
+strictly contiguous in particle memory.
+"""
+struct YMajorCellGrid{R, Rx} <: AbstractCellGrid{3, R, Rx}
+    origin::NTuple{3, Int32}
+    dims::NTuple{3, Int32}
+    ncells::Int32
+    inv_dims::NTuple{2, FastU32Div} # (1/dims[1], 1/dims[3])
+    @inline function YMajorCellGrid{R, Rx}(origin::NTuple{3, Int32}, dims::NTuple{3, Int32}, ncells::Int32) where {R, Rx}
+        d1 = fast_u32_div(reinterpret(UInt32, max(dims[1], Int32(1))))
+        d3 = fast_u32_div(reinterpret(UInt32, max(dims[3], Int32(1))))
+        return new{R, Rx}(origin, dims, ncells, (d1, d3))
+    end
+end
+YMajorCellGrid(g::CellGrid{3, R, Rx}) where {R, Rx} = YMajorCellGrid{R, Rx}(g.origin, g.dims, g.ncells)
+
+"""
+Two-zone dense cell grid split along `x` at local column `split_lx`:
+Zone 0 (`1:ncells0`) packs all strictly interior `x`-columns contiguously ahead
+of Zone 1 (`(ncells0+1):ncells`, interface + halo) while preserving contiguous
+`x`-rows inside each zone via 2-piece `row_piece_range` dispatch.
+"""
+struct SplitXCellGrid{D, R, Rx} <: AbstractCellGrid{D, R, Rx}
+    origin::NTuple{D, Int32}
+    dims::NTuple{D, Int32}
+    ncells::Int32
+    split_lx::Int32
+    is_left::Bool
+    w0::Int32
+    w1::Int32
+    ncells0::Int32
+    inv_w0::FastU32Div
+    inv_w1::FastU32Div
+    inv_d2::FastU32Div
+    @inline function SplitXCellGrid{D, R, Rx}(origin::NTuple{D, Int32}, dims::NTuple{D, Int32},
+                                              ncells::Int32, split_lx::Int32, is_left::Bool) where {D, R, Rx}
+        w0 = is_left ? split_lx : (dims[1] - split_lx)
+        w1 = dims[1] - w0
+        plane = D == 3 ? dims[2] * dims[3] : dims[2]
+        ncells0 = w0 * plane
+        iw0 = fast_u32_div(reinterpret(UInt32, max(w0, Int32(1))))
+        iw1 = fast_u32_div(reinterpret(UInt32, max(w1, Int32(1))))
+        id2 = D >= 3 ? fast_u32_div(reinterpret(UInt32, max(dims[2], Int32(1)))) : FastU32Div(UInt32(0x80000000), UInt32(31))
+        return new{D, R, Rx}(origin, dims, ncells, split_lx, is_left, w0, w1, ncells0, iw0, iw1, id2)
+    end
+end
+SplitXCellGrid(g::CellGrid{D, R, Rx}, split_lx::Integer, is_left::Bool) where {D, R, Rx} =
+    SplitXCellGrid{D, R, Rx}(g.origin, g.dims, g.ncells, Int32(split_lx), is_left)
+
+@inline row_stride_y(g::CellGrid{2}) = g.dims[1]
+@inline row_stride_z(::CellGrid{2}) = Int32(0)
+@inline row_stride_y(g::CellGrid{3}) = g.dims[1]
+@inline row_stride_z(g::CellGrid{3}) = g.dims[1] * g.dims[2]
+@inline row_stride_y(g::YMajorCellGrid) = g.dims[1] * g.dims[3]
+@inline row_stride_z(g::YMajorCellGrid) = g.dims[1]
+@inline row_stride_y(::AbstractCellGrid) = Int32(0)
+@inline row_stride_z(::AbstractCellGrid) = Int32(0)
+
 # The grid is built on the device. Simulations return this header through the
 # timestep state; standalone rebuilds copy it separately. Bounding-box partials
 # stay on the device. GRID_NOT_NEEDED marks skipped conditional preparation.
@@ -227,7 +289,7 @@ element of a device vector (`CellListWorkspace.grid_dev`), or a
 the grid of the latest cell list rebuild without changing launch arguments.
 """
 @inline load_grid(g::AbstractCellGrid) = g
-@inline load_grid(v::AbstractVector{<:CellGrid}) = @inbounds v[1]
+@inline load_grid(v::AbstractVector{<:AbstractCellGrid}) = @inbounds v[1]
 
 #---------------------------------------------------------------
 # Sparse 2-Level Brick Grid (3D coarse directory + compact Morton-ordered bricks)
@@ -485,22 +547,37 @@ end
     return jlo, jhi, rowcell
 end
 
-# Unified row-piece dispatch so dense `CellGrid` compiles with zero loop overhead
-# while `LoadedBrickGrid` shares the exact same inner pair-loop body.
-@inline row_neighborhood(::CellGrid, ::Int32) = nothing
+# Unified row-piece dispatch so dense `CellGrid` / `YMajorCellGrid` compile with
+# zero loop overhead while `SplitXCellGrid` and `LoadedBrickGrid` share the exact
+# same 2-piece inner pair-loop body.
+@inline row_neighborhood(::Union{CellGrid, YMajorCellGrid}, ::Int32) = nothing
+@inline row_neighborhood(grid::SplitXCellGrid, c::Int32) = local_coords(grid, c)
 @inline row_neighborhood(grid::LoadedBrickGrid{3}, c::Int32) = brick_neighborhood(grid, c)
-@inline max_row_piece(::CellGrid) = Int32(0)
-@inline max_row_piece(::LoadedBrickGrid) = Int32(1)
-# For dense `CellGrid`, `-1` has both BRICK_FLUID_BIT and BRICK_WALL_BIT set so
-# partition-presence checks constant-fold to `true` with zero emitted instructions.
-@inline row_active_bricks(::CellGrid, nb, row) = (Int32(-1), Int32(0), Int32(0))
-@inline row_active_bricks(::CellGrid, nb, row, dx_lo::Int32, dx_hi::Int32) = (Int32(-1), Int32(0), Int32(0))
+@inline max_row_piece(::Union{CellGrid, YMajorCellGrid}) = Int32(0)
+@inline max_row_piece(::Union{SplitXCellGrid, LoadedBrickGrid}) = Int32(1)
+# For dense `CellGrid` / `YMajorCellGrid`, `-1` has both BRICK_FLUID_BIT and BRICK_WALL_BIT
+# set so partition-presence checks constant-fold to `true` with zero emitted instructions.
+@inline row_active_bricks(::Union{CellGrid, YMajorCellGrid}, nb, row) = (Int32(-1), Int32(0), Int32(0))
+@inline row_active_bricks(::Union{CellGrid, YMajorCellGrid}, nb, row, dx_lo::Int32, dx_hi::Int32) = (Int32(-1), Int32(0), Int32(0))
+@inline function row_active_bricks(grid::SplitXCellGrid{D, R, Rx}, nb, row,
+                                   dx_lo::Int32 = -Int32(Rx), dx_hi::Int32 = Int32(Rx)) where {D, R, Rx}
+    l1 = nb[1]
+    xlo = l1 + dx_lo
+    xhi = l1 + dx_hi
+    z0_lo = grid.is_left ? Int32(0) : grid.split_lx
+    z0_hi = grid.is_left ? (grid.split_lx - Int32(1)) : (grid.dims[1] - Int32(1))
+    z1_lo = grid.is_left ? grid.split_lx : Int32(0)
+    z1_hi = grid.is_left ? (grid.dims[1] - Int32(1)) : (grid.split_lx - Int32(1))
+    has0 = max(xlo, z0_lo) <= min(xhi, z0_hi)
+    has1 = max(xlo, z1_lo) <= min(xhi, z1_hi)
+    return ifelse(has0, Int32(-1), Int32(0)), ifelse(has1, Int32(-1), Int32(0)), Int32(0)
+end
 @inline row_active_bricks(grid::LoadedBrickGrid{3}, nb, row) = brick_row_bricks(grid, nb, row)
 @inline row_active_bricks(grid::LoadedBrickGrid{3}, nb, row, dx_lo::Int32, dx_hi::Int32) = brick_row_bricks(grid, nb, row, dx_lo, dx_hi)
 @inline row_has_fluid_bricks(b0::Int32, b1::Int32) = ((b0 | b1) & BRICK_FLUID_BIT) != Int32(0)
 @inline row_has_wall_bricks(b0::Int32, b1::Int32) = (b0 | b1) < Int32(0)
 
-@inline function row_piece_range(grid::CellGrid, CellStart, c::Int32, nb, row,
+@inline function row_piece_range(grid::Union{CellGrid, YMajorCellGrid}, CellStart, c::Int32, nb, row,
                                  b0::Int32, b1::Int32, row_local_off::Int32,
                                  dx_lo::Int32, dx_hi::Int32, piece::Int32, ::Val{UseClip},
                                  ::Val{PartKind} = Val(0)) where {UseClip, PartKind}
@@ -509,6 +586,42 @@ end
         clipped_row_range(CellStart, rowcell, dx_lo, dx_hi) :
         row_range(grid, CellStart, c, row)
     return jlo, jhi, rowcell
+end
+
+@inline function row_piece_range(grid::SplitXCellGrid{D, R, Rx}, CellStart, c::Int32, nb, row,
+                                 b0::Int32, b1::Int32, row_local_off::Int32,
+                                 dx_lo::Int32, dx_hi::Int32, piece::Int32, ::Val{UseClip},
+                                 ::Val{PartKind} = Val(0)) where {D, R, Rx, UseClip, PartKind}
+    b_flag = ifelse(piece == Int32(0), b0, b1)
+    b_flag == Int32(0) && return Int32(1), Int32(0), Int32(0)
+    l1 = nb[1]
+    xlo = l1 + (UseClip ? dx_lo : -Int32(Rx))
+    xhi = l1 + (UseClip ? dx_hi : Int32(Rx))
+    ny = nb[2] + row.dy
+    row_idx = D == 3 ? (ny + grid.dims[2] * (nb[3] + row.dz)) : ny
+    if piece == Int32(0)
+        z_lo = grid.is_left ? Int32(0) : grid.split_lx
+        z_hi = grid.is_left ? (grid.split_lx - Int32(1)) : (grid.dims[1] - Int32(1))
+        a = max(xlo, z_lo)
+        e = min(xhi, z_hi)
+        a > e && return Int32(1), Int32(0), Int32(0)
+        base = Int32(1) + grid.w0 * row_idx
+        @inbounds jlo = CellStart[base + (a - z_lo)] + Int32(1)
+        @inbounds jhi = CellStart[base + (e - z_lo) + Int32(1)]
+        rowcell = base + (l1 - z_lo)
+        return jlo, jhi, rowcell
+    else
+        z_lo = grid.is_left ? grid.split_lx : Int32(0)
+        z_hi = grid.is_left ? (grid.dims[1] - Int32(1)) : (grid.split_lx - Int32(1))
+        a = max(xlo, z_lo)
+        e = min(xhi, z_hi)
+        a > e && return Int32(1), Int32(0), Int32(0)
+        base = grid.ncells0 + Int32(1) + grid.w1 * row_idx
+        @inbounds jlo = CellStart[base + (a - z_lo)] + Int32(1)
+        @inbounds jhi = CellStart[base + (e - z_lo) + Int32(1)]
+        rowcell = base + (l1 - z_lo)
+        return jlo, jhi, rowcell
+    end
 end
 
 @inline function row_piece_range(grid::LoadedBrickGrid{3}, CellStart, c::Int32, nb, row,
@@ -576,9 +689,17 @@ end
     return ntuple(d -> map_floor(pos[d], @inbounds(InverseCutOff[d])), Val(D))
 end
 
-@inline function in_grid(grid::CellGrid{D}, c::NTuple{D, Int32}) where {D}
+@inline function in_grid(grid::Union{CellGrid{D}, SplitXCellGrid{D}}, c::NTuple{D, Int32}) where {D}
     ok = true
     for d in 1:D
+        l = c[d] - grid.origin[d]
+        ok &= (l >= Int32(0)) & (l < grid.dims[d])
+    end
+    return ok
+end
+@inline function in_grid(grid::YMajorCellGrid, c::NTuple{3, Int32})
+    ok = true
+    for d in 1:3
         l = c[d] - grid.origin[d]
         ok &= (l >= Int32(0)) & (l < grid.dims[d])
     end
@@ -604,11 +725,45 @@ end
     return Int32(1) + l1 + grid.dims[1] * (l2 + grid.dims[2] * l3)
 end
 
+@inline function linear_cell(grid::YMajorCellGrid{R, Rx}, c::NTuple{3, Int32}) where {R, Rx}
+    l1 = clamp(c[1] - grid.origin[1], Int32(Rx), grid.dims[1] - Int32(Rx + 1))
+    l2 = clamp(c[2] - grid.origin[2], Int32(R), grid.dims[2] - Int32(R + 1))
+    l3 = clamp(c[3] - grid.origin[3], Int32(R), grid.dims[3] - Int32(R + 1))
+    return Int32(1) + l1 + grid.dims[1] * (l3 + grid.dims[3] * l2)
+end
+
+@inline function linear_cell(grid::SplitXCellGrid{2, R, Rx}, c::NTuple{2, Int32}) where {R, Rx}
+    l1 = clamp(c[1] - grid.origin[1], Int32(Rx), grid.dims[1] - Int32(Rx + 1))
+    l2 = clamp(c[2] - grid.origin[2], Int32(R), grid.dims[2] - Int32(R + 1))
+    if grid.is_left ? (l1 < grid.split_lx) : (l1 >= grid.split_lx)
+        lx0 = grid.is_left ? l1 : (l1 - grid.split_lx)
+        return Int32(1) + lx0 + grid.w0 * l2
+    else
+        lx1 = grid.is_left ? (l1 - grid.split_lx) : l1
+        return grid.ncells0 + Int32(1) + lx1 + grid.w1 * l2
+    end
+end
+
+@inline function linear_cell(grid::SplitXCellGrid{3, R, Rx}, c::NTuple{3, Int32}) where {R, Rx}
+    l1 = clamp(c[1] - grid.origin[1], Int32(Rx), grid.dims[1] - Int32(Rx + 1))
+    l2 = clamp(c[2] - grid.origin[2], Int32(R), grid.dims[2] - Int32(R + 1))
+    l3 = clamp(c[3] - grid.origin[3], Int32(R), grid.dims[3] - Int32(R + 1))
+    row_idx = l2 + grid.dims[2] * l3
+    if grid.is_left ? (l1 < grid.split_lx) : (l1 >= grid.split_lx)
+        lx0 = grid.is_left ? l1 : (l1 - grid.split_lx)
+        return Int32(1) + lx0 + grid.w0 * row_idx
+    else
+        lx1 = grid.is_left ? (l1 - grid.split_lx) : l1
+        return grid.ncells0 + Int32(1) + lx1 + grid.w1 * row_idx
+    end
+end
+
 """
 Linear index from local (0-based, unclamped) coordinates.
 """
 @inline linear_local(grid::CellGrid{2}, l::NTuple{2, Int32}) = Int32(1) + l[1] + grid.dims[1] * l[2]
 @inline linear_local(grid::CellGrid{3}, l::NTuple{3, Int32}) = Int32(1) + l[1] + grid.dims[1] * (l[2] + grid.dims[2] * l[3])
+@inline linear_local(grid::YMajorCellGrid, l::NTuple{3, Int32}) = Int32(1) + l[1] + grid.dims[1] * (l[3] + grid.dims[3] * l[2])
 
 """
 Local (0-based) coordinates of linear cell index `c`.
@@ -632,12 +787,65 @@ end
     return (reinterpret(Int32, l1), reinterpret(Int32, l2), reinterpret(Int32, l3))
 end
 
+@inline function local_coords(grid::YMajorCellGrid, c::Int32)
+    c0 = reinterpret(UInt32, c - Int32(1))
+    n1 = reinterpret(UInt32, grid.dims[1])
+    n3 = reinterpret(UInt32, grid.dims[3])
+    t  = fast_udiv(c0, grid.inv_dims[1])
+    l1 = c0 - t * n1
+    l2 = fast_udiv(t, grid.inv_dims[2])
+    l3 = t - l2 * n3
+    return (reinterpret(Int32, l1), reinterpret(Int32, l2), reinterpret(Int32, l3))
+end
+
+@inline function local_coords(grid::SplitXCellGrid{2}, c::Int32)
+    if c <= grid.ncells0
+        c0 = reinterpret(UInt32, c - Int32(1))
+        w = reinterpret(UInt32, grid.w0)
+        l2 = fast_udiv(c0, grid.inv_w0)
+        lx = reinterpret(Int32, c0 - l2 * w)
+        l1 = grid.is_left ? lx : (lx + grid.split_lx)
+        return (l1, reinterpret(Int32, l2))
+    else
+        c0 = reinterpret(UInt32, c - grid.ncells0 - Int32(1))
+        w = reinterpret(UInt32, grid.w1)
+        l2 = fast_udiv(c0, grid.inv_w1)
+        lx = reinterpret(Int32, c0 - l2 * w)
+        l1 = grid.is_left ? (lx + grid.split_lx) : lx
+        return (l1, reinterpret(Int32, l2))
+    end
+end
+
+@inline function local_coords(grid::SplitXCellGrid{3}, c::Int32)
+    if c <= grid.ncells0
+        c0 = reinterpret(UInt32, c - Int32(1))
+        w = reinterpret(UInt32, grid.w0)
+        t = fast_udiv(c0, grid.inv_w0)
+        lx = reinterpret(Int32, c0 - t * w)
+        l1 = grid.is_left ? lx : (lx + grid.split_lx)
+    else
+        c0 = reinterpret(UInt32, c - grid.ncells0 - Int32(1))
+        w = reinterpret(UInt32, grid.w1)
+        t = fast_udiv(c0, grid.inv_w1)
+        lx = reinterpret(Int32, c0 - t * w)
+        l1 = grid.is_left ? (lx + grid.split_lx) : lx
+    end
+    n2 = reinterpret(UInt32, grid.dims[2])
+    l3 = fast_udiv(t, grid.inv_d2)
+    l2 = t - l3 * n2
+    return (l1, reinterpret(Int32, l2), reinterpret(Int32, l3))
+end
+
 """
 Global cell coordinates of linear cell index `c`.
 """
-@inline function global_coords(grid::CellGrid{D}, c::Int32) where {D}
+@inline function global_coords(grid::Union{CellGrid{D}, SplitXCellGrid{D}}, c::Int32) where {D}
     l = local_coords(grid, c)
     return ntuple(d -> l[d] + grid.origin[d], Val(D))
+end
+@inline function global_coords(grid::YMajorCellGrid, c::Int32)
+    l = local_coords(grid, c)
+    return (l[1] + grid.origin[1], l[2] + grid.origin[2], l[3] + grid.origin[3])
 end
 
 """
@@ -718,6 +926,8 @@ end
 end
 
 @inline cell_rows(grid::CellGrid{D, R}) where {D, R} = CellRows{D, R}(grid.dims[1], grid.dims[1] * grid.dims[2])
+@inline cell_rows(grid::YMajorCellGrid{R}) where {R} = CellRows{3, R}(grid.dims[1] * grid.dims[3], grid.dims[1])
+@inline cell_rows(::SplitXCellGrid{D, R}) where {D, R} = CellRows{D, R}(Int32(0), Int32(0))
 
 @inline function wall_row_mask_type(D::Int, R::Int)
     nrows = (2 * R + 1)^(D - 1)
@@ -750,7 +960,23 @@ end
     return CellRow(dy * n1 + dz * n12, dy, dz)
 end
 
-@inline function wall_mask_row(::LoadedBrickGrid{3, R}, bit::Int32) where {R}
+@inline function wall_mask_row(grid::YMajorCellGrid{R}, bit::Int32) where {R}
+    W = UInt32(2R + 1)
+    u = reinterpret(UInt32, bit)
+    dz_u = Base.udiv_int(u, W)
+    dy_u = u - dz_u * W
+    dy = reinterpret(Int32, dy_u) - Int32(R)
+    dz = reinterpret(Int32, dz_u) - Int32(R)
+    n1 = grid.dims[1]
+    n13 = n1 * grid.dims[3]
+    return CellRow(dy * n13 + dz * n1, dy, dz)
+end
+
+@inline function wall_mask_row(::SplitXCellGrid{2, R}, bit::Int32) where {R}
+    return CellRow(Int32(0), bit - Int32(R), Int32(0))
+end
+
+@inline function wall_mask_row(::Union{LoadedBrickGrid{3, R}, SplitXCellGrid{3, R}}, bit::Int32) where {R}
     W = UInt32(2R + 1)
     u = reinterpret(UInt32, bit)
     dz_u = Base.udiv_int(u, W)
@@ -782,8 +1008,14 @@ centred on cell `c + off`, where `off` is one of `row_offsets(grid)` or a
     @inbounds jhi = CellStart[row0 + Int32(2Rx + 1)]
     return jlo, jhi
 end
+@inline function row_range(grid::YMajorCellGrid{R, Rx}, CellStart, c::Int32, off::Int32) where {R, Rx}
+    row0 = c + off - Int32(Rx)
+    @inbounds jlo = CellStart[row0] + Int32(1)
+    @inbounds jhi = CellStart[row0 + Int32(2Rx + 1)]
+    return jlo, jhi
+end
 
-@inline row_range(grid::CellGrid, CellStart, c::Int32, row::CellRow) = row_range(grid, CellStart, c, row.off)
+@inline row_range(grid::Union{CellGrid, YMajorCellGrid}, CellStart, c::Int32, row::CellRow) = row_range(grid, CellStart, c, row.off)
 
 # Bitwise finiteness check that LLVM fastmath (nnan/ninf) cannot fold away.
 @inline _is_finite_bits(x::Float32) = (reinterpret(UInt32, x) & UInt32(0x7f800000)) != UInt32(0x7f800000)
@@ -954,11 +1186,16 @@ const CELL_OVERFLOW_SLABS = Int32(64)
 const CELL_OVERFLOW_SLAB_LEN = 2 + 2 * Int(CELL_OVERFLOW_SLABS)
 
 @inline cell_local_z(grid::CellGrid{2}, c::Int32) = Int32(0)
+@inline cell_local_z(grid::SplitXCellGrid{2}, c::Int32) = Int32(0)
 @inline function cell_local_z(grid::CellGrid{3}, c::Int32)
     c <= Int32(1) && return Int32(0)
     c0 = reinterpret(UInt32, c - Int32(1))
     t = fast_udiv(c0, grid.inv_dims[1])
     return reinterpret(Int32, fast_udiv(t, grid.inv_dims[2]))
+end
+@inline function cell_local_z(grid::Union{YMajorCellGrid, SplitXCellGrid{3}}, c::Int32)
+    c <= Int32(1) && return Int32(0)
+    return local_coords(grid, c)[3]
 end
 @inline function cell_local_z(grid::LoadedBrickGrid{3}, c::Int32)
     c <= Int32(1) && return Int32(0)
@@ -2109,7 +2346,7 @@ function Base.Array(v::SubArray{Int32, 1, <:WallCellStartView{<:CuVector{Int32}}
     return Array(view(w.data, (nc + first(r)):(nc + last(r))))
 end
 
-@inline resolve_wall_cell_start(w::WallCellStartView, grid::CellGrid) = OffsetCellStart(w.data, grid.ncells)
+@inline resolve_wall_cell_start(w::WallCellStartView, grid::Union{CellGrid, YMajorCellGrid, SplitXCellGrid}) = OffsetCellStart(w.data, grid.ncells)
 @inline resolve_wall_cell_start(w::WallCellStartView, grid::LoadedBrickGrid) = OffsetCellStart(w.data, grid.meta.ncells)
 @inline resolve_wall_cell_start(w, grid::AbstractCellGrid) = w
 
@@ -3392,10 +3629,11 @@ of buffers holding the sorted output (`(keys_a, vals_a)` or `(keys_b, vals_b)`).
 function morton_radix_sort!(keys_a::CuVector{UInt64}, vals_a::CuVector{Int32},
                             keys_b::CuVector{UInt64}, vals_b::CuVector{Int32},
                             block_hist::CuVector{Int32}, block_offsets::CuVector{Int32},
-                            scan_ws::IntScanWorkspace, n::Int, max_dim::Int)
+                            scan_ws::IntScanWorkspace, n::Int, max_dim::Int;
+                            extra_bits::Int = 0)
     n <= 1 && return keys_a, vals_a
     axis_bits = max_dim <= 1 ? 1 : (32 - leading_zeros(UInt32(max_dim - 1)))
-    total_bits = min(63, 3 * axis_bits)
+    total_bits = min(63, 3 * axis_bits + extra_bits)
     n_passes = cld(total_bits, 8)
     nblocks = cld(n, SORT_THREADS)
     hist_len = 256 * nblocks
@@ -3462,7 +3700,9 @@ function dir_occupied_flags_kernel!(dir_ranks, dir, n_dir::Int32)
 end
 
 function compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks,
-                                       bdims::NTuple{3, Int32}, n_dir::Int32)
+                                       bdims::NTuple{3, Int32}, n_dir::Int32,
+                                       borig::NTuple{3, Int32} = (Int32(0), Int32(0), Int32(0)),
+                                       zone_split = nothing)
     d_idx = thread_index()
     d_idx > n_dir && return nothing
     @inbounds begin
@@ -3476,7 +3716,20 @@ function compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks,
             lbx = c0 - t * bd1
             lbz = Base.udiv_int(t, bd2)
             lby = t - lbz * bd2
-            keys_out[rank] = morton3d_u64(lbx, lby, lbz)
+            mkey = morton3d_u64(lbx, lby, lbz)
+            if zone_split !== nothing
+                axis_z, is_left_z, int_lim, halo_lim, zshift = zone_split
+                lb = axis_z == Int32(1) ? reinterpret(Int32, lbx) :
+                     (axis_z == Int32(2) ? reinterpret(Int32, lby) : reinterpret(Int32, lbz))
+                bc = borig[axis_z] + lb
+                zone = if is_left_z
+                    bc < int_lim ? UInt64(0) : (bc <= halo_lim ? UInt64(1) : UInt64(2))
+                else
+                    bc > int_lim ? UInt64(0) : (bc >= halo_lim ? UInt64(1) : UInt64(2))
+                end
+                mkey = (zone << zshift) | mkey
+            end
+            keys_out[rank] = mkey
             vals_out[rank] = (flags << Int32(28)) | d_idx
         end
     end
@@ -3862,6 +4115,82 @@ end
     return nothing
 end
 
+@inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::YMajorCellGrid{R, Rx}, c::Int32) where {R, Rx}
+    M = eltype(WallRowMask)
+    n1 = grid.dims[1]
+    n2 = grid.dims[2]
+    n3 = grid.dims[3]
+    r = Int32(R)
+    rx = Int32(Rx)
+    cx, cy, cz = local_coords(grid, c)
+    if cx < rx || cx >= n1 - rx || cy < r || cy >= n2 - r || cz < r || cz >= n3 - r
+        @inbounds WallRowMask[c] = zero(M)
+        return nothing
+    end
+    n13 = n1 * n3
+    WallStart = resolve_wall_cell_start(WallCellStart, grid)
+    @inbounds wfz = WallStart[Int32(2)]
+    mask = zero(M)
+    bit = one(M)
+    @inbounds for dz in -r:r
+        plane0 = c + dz * n1 - rx
+        for dy in -r:r
+            row0 = plane0 + dy * n13
+            wlo = row0 == Int32(1) ? wfz : WallStart[row0]
+            whi = WallStart[row0 + Int32(2) * rx + Int32(1)]
+            if whi > wlo
+                mask |= bit
+            end
+            bit <<= 1
+        end
+    end
+    @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
+@inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::SplitXCellGrid{D, R, Rx}, c::Int32) where {D, R, Rx}
+    M = eltype(WallRowMask)
+    n1 = grid.dims[1]
+    n2 = grid.dims[2]
+    r = Int32(R)
+    rx = Int32(Rx)
+    nb = local_coords(grid, c)
+    cx, cy = nb[1], nb[2]
+    if cx < rx || cx >= n1 - rx || cy < r || cy >= n2 - r || (D == 3 && (nb[3] < r || nb[3] >= grid.dims[3] - r))
+        @inbounds WallRowMask[c] = zero(M)
+        return nothing
+    end
+    WallStart = resolve_wall_cell_start(WallCellStart, grid)
+    @inbounds wfz = WallStart[Int32(2)] + Int32(1)
+    mask = zero(M)
+    bit = one(M)
+    dz_lo = D == 3 ? -r : Int32(0)
+    dz_hi = D == 3 ? r : Int32(0)
+    @inbounds for dz in dz_lo:dz_hi
+        for dy in -r:r
+            row = CellRow(Int32(0), dy, dz)
+            b0, b1, _ = row_active_bricks(grid, nb, row, -rx, rx)
+            has_w = false
+            if b0 != Int32(0)
+                wlo0, whi0, _ = row_piece_range(grid, WallStart, c, nb, row, b0, b1, Int32(0), -rx, rx, Int32(0), Val(false), Val(2))
+                wlo0 = max(wlo0, wfz)
+                has_w = wlo0 <= whi0
+            end
+            if !has_w && b1 != Int32(0)
+                wlo1, whi1, _ = row_piece_range(grid, WallStart, c, nb, row, b0, b1, Int32(0), -rx, rx, Int32(1), Val(false), Val(2))
+                wlo1 = max(wlo1, wfz)
+                has_w = wlo1 <= whi1
+            end
+            if has_w
+                mask |= bit
+            end
+            bit <<= 1
+        end
+    end
+    @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
 @inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::LoadedBrickGrid{3, R, Rx}, c::Int32) where {R, Rx}
     M = eltype(WallRowMask)
     if c <= Int32(1)
@@ -3914,7 +4243,8 @@ end
 
 function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::AbstractVector{SVector{D, T}},
                            InverseCutOff, srcs::Tuple, dsts::Tuple; prepared::Bool = false, freeze_state = nothing,
-                           sort_inactive::Bool = true, particle_types = nothing) where {D, T, R, Rx}
+                           sort_inactive::Bool = true, particle_types = nothing,
+                           grid_override = nothing, brick_zone_split = nothing) where {D, T, R, Rx}
     n = length(Position)
     n == length(ws.Perm) || throw(DimensionMismatch("positions and cell-list workspace particle counts differ"))
     ws.frozen_total == 0 || freeze_state !== nothing ||
@@ -3987,12 +4317,22 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         ensure_capacity!(ws, n_slots)
 
         if n_bricks > 0
-            @cuda threads=threads blocks=cld(n_dir, threads) compact_active_bricks_kernel!(
-                sp.morton_keys_a, sp.morton_vals_a, sp.dir, sp.dir_ranks, brick_dims, Int32(n_dir))
             max_bdim = Int(max(brick_dims[1], brick_dims[2], brick_dims[3]))
+            zone_arg = if brick_zone_split !== nothing
+                axis_z, is_left_z, int_lim, halo_lim = brick_zone_split
+                axis_bits = max_bdim <= 1 ? 1 : (32 - leading_zeros(UInt32(max_bdim - 1)))
+                zshift = Int32(min(61, 3 * axis_bits))
+                (Int32(axis_z), Bool(is_left_z), Int32(int_lim), Int32(halo_lim), zshift)
+            else
+                nothing
+            end
+            @cuda threads=threads blocks=cld(n_dir, threads) compact_active_bricks_kernel!(
+                sp.morton_keys_a, sp.morton_vals_a, sp.dir, sp.dir_ranks, brick_dims, Int32(n_dir),
+                brick_origin, zone_arg)
             _, sorted_vals = morton_radix_sort!(
                 sp.morton_keys_a, sp.morton_vals_a, sp.morton_keys_b, sp.morton_vals_b,
-                sp.radix_hist, sp.radix_offsets, ws.scan_ws, n_bricks, max_bdim)
+                sp.radix_hist, sp.radix_offsets, ws.scan_ws, n_bricks, max_bdim;
+                extra_bits = zone_arg === nothing ? 0 : 2)
             @cuda threads=threads blocks=cld(n_bricks, threads) assign_bricks_kernel!(
                 sp.dir, sp.coords, sorted_vals, brick_origin, brick_dims, Int32(n_bricks))
         end
@@ -4049,12 +4389,14 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
             end
         end
     elseif ws.partitioned
+        gdev = grid_override === nothing ? ws.grid_dev : grid_override[1]
+        wcs = grid_override === nothing ? ws.WallCellStart : grid_override[2]
         total_cells = 2 * Int(ncells)
         all_counts = view(ws.Counts, 1:total_cells)
         fill!(all_counts, Int32(0))
         @cuda threads=threads blocks=blocks partitioned_cellid_hist_kernel!(
             ws.CellIDScratch, ws.Counts, Position, particle_types, types,
-            inv_cell, ws.grid_dev, Int32(n))
+            inv_cell, gdev, Int32(n))
 
         # Single inclusive prefix scan over `2 * ncells`: produces `FluidCellStart`
         # in `1:(ncells+1)` and already-shifted `WallCellStart` in `(ncells+1):(2*ncells+1)`
@@ -4066,12 +4408,12 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
 
         if !isempty(ws.WallRowMask)
             @cuda threads=threads blocks=cld(Int(ncells), threads) build_wall_row_mask_kernel!(
-                ws.WallRowMask, ws.WallCellStart, ws.grid_dev)
+                ws.WallRowMask, wcs, gdev)
         end
 
         @cuda threads=threads blocks=blocks partitioned_scatter_kernel!(
             ws.Perm, ws.Counts, ws.CellStart,
-            ws.CellIDScratch, particle_types, ws.n_fluid_dev, ws.grid_dev,
+            ws.CellIDScratch, particle_types, ws.n_fluid_dev, gdev,
             multi_cells, multi_count, Val(sort_inactive), Int32(n))
 
         if ws.deterministic && max_multi > 0
@@ -4091,10 +4433,11 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
             ws.n_fluid = new_nf
         end
     else
+        gdev = grid_override === nothing ? ws.grid_dev : grid_override[1]
         Counts = view(ws.Counts, 1:ncells)
         fill!(Counts, Int32(0))
         @cuda threads=threads blocks=blocks cellid_hist_kernel!(ws.CellIDScratch, ws.Counts, Position, types,
-                                                                 inv_cell, ws.grid_dev, Int32(n))
+                                                                 inv_cell, gdev, Int32(n))
 
         # Exclusive prefix sum with leading zero, fusing `Counts`/`MultiCellCount` clears.
         scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(ncells + 1)), Counts;
