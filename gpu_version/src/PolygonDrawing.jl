@@ -1,5 +1,7 @@
 module PolygonDrawing
 
+Base.Experimental.@optlevel 1
+
 """
 Draw the geometry of a particle case as Meshes.jl polygons.
 

@@ -1,5 +1,7 @@
 module PreProcess
 
+Base.Experimental.@optlevel 1
+
 export LoadBoundaryNormals, AllocateDataStructures, AllocateSupportDataStructures,
        metadata_storage_type, group_marker_storage_type
 

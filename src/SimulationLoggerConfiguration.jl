@@ -2,6 +2,8 @@
 Utility helpers for logging simulation progress and timings.
 """
 module SimulationLoggerConfiguration
+    Base.Experimental.@optlevel 1
+
     using TimerOutputs
     using Logging, LoggingExtras
     using Printf

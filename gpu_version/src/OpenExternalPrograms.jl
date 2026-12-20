@@ -5,6 +5,8 @@ simulation run to quickly inspect the produced output.
 """
 module OpenExternalPrograms
 
+Base.Experimental.@optlevel 1
+
 export AutoOpenLogFile, AutoOpenParaview, OpenParaviewFile
 
 using ..SimulationLoggerConfiguration

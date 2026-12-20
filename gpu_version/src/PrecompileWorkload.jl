@@ -11,10 +11,16 @@
 # kernels or viscosity / density diffusion models still work, but are compiled
 # on first use. Two preferences control the workload (set them with
 # `Preferences.set_preferences!(SPHExampleGPU, ...)` and restart Julia):
+#   - `precompile_profile`:     `"fast"` (default: CaseBuilder, geometry tools,
+#                               representative 2D mDBC + 3D DBC GPU cases, and 3D
+#                               host measurements), `"full"` (also caches 2D DBC,
+#                               Moving/PlanarShifting, Floating, and 3D mDBC GPU
+#                               cases), or `"host"` (host-only, no GPU kernels)
 #   - `precompile_float_types`: float types to precompile, default `["Float32"]`
 #   - `precompile_gpu_lanes`:   lanes per particle compiled for the gather
-#                               kernels, default `[1, 4]`; automatic selection
-#                               is also compiled
+#                               kernels, default `[1]`; set `[1, 4]` via
+#                               `Preferences` to also cache 4-lane small-2D kernels;
+#                               automatic selection is always compiled
 #   - `precompile_double_position`: also run every case with
 #                               `GPUDoublePosition = true` (the cell relative
 #                               kernel variants), default `false`; the cases
@@ -35,6 +41,11 @@ using StructArrays: StructArray
 using Meshes: Multi, SutherlandHodgmanClipping, clip
 using Logging: ConsoleLogger, with_logger
 
+const _PRECOMPILE_PROFILE = let
+    p = lowercase(strip(String(@load_preference("precompile_profile", "fast"))))
+    p in ("fast", "full", "host") ? p : "fast"
+end
+
 const _PRECOMPILE_FLOAT_TYPES = let
     known = Dict("Float32" => Float32, "Float64" => Float64)
     names = @load_preference("precompile_float_types", ["Float32"])
@@ -42,7 +53,7 @@ const _PRECOMPILE_FLOAT_TYPES = let
 end
 
 const _PRECOMPILE_GPU_LANES = let
-    lanes = @load_preference("precompile_gpu_lanes", [1, 4])
+    lanes = @load_preference("precompile_gpu_lanes", [1])
     Int[k for k in lanes if ispow2(k) && 1 <= k <= 32]
 end
 
@@ -108,10 +119,12 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
     closed_tank = outline(water_outline; thickness = dx, side = :outward)
     shrunk = offset_polygon(water_outline, -0.01)
 
-    clipping = SutherlandHodgmanClipping()
-    for obs in (cyl, tri)
-        clipped = clip(obs, water_outline, clipping)
-        clipped !== nothing && polygon(water_outline; holes = [offset_polygon(clipped, -1e-6)])
+    if _PRECOMPILE_PROFILE == "full"
+        clipping = SutherlandHodgmanClipping()
+        for obs in (cyl, tri)
+            clipped = clip(obs, water_outline, clipping)
+            clipped !== nothing && polygon(water_outline; holes = [offset_polygon(clipped, -1e-6)])
+        end
     end
 
     # Exercise representative 2D lattice/conforming/Multi sampling and Float->Float64 spacing.
@@ -153,13 +166,15 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
         )
     else
         SavePolygonVTKHDF(joinpath(dir, "geom2d.vtkhdf"), (; water = water_outline, box, curved = Multi([cyl, tri])))
-        SavePolygonMotionSequence(
-            joinpath(dir, "motion2d_t.vtkhdf"),
-            (; tank = water_outline, square = box);
-            motions = (; square = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
-                                                      Duration = one(T), Direction = SVector{2, T}(1, 0))),
-            times = 0.0:0.5:1.0,
-        )
+        if _PRECOMPILE_PROFILE == "full"
+            SavePolygonMotionSequence(
+                joinpath(dir, "motion2d_t.vtkhdf"),
+                (; tank = water_outline, square = box);
+                motions = (; square = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
+                                                          Duration = one(T), Direction = SVector{2, T}(1, 0))),
+                times = 0.0:0.5:1.0,
+            )
+        end
     end
 
     p_wall   = prism(closed_tank, -dx, 0.6)
@@ -249,8 +264,54 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         ParticleNormalsPath = g2.ghost,
     )
 
-    # example/StillWedgeMDBC.jl (2D DBC with origin-shifted Float32 positions,
-    # both reference and radial interactions, with and without cached fields)
+    # example/DucklingMDBC.jl & example/DucklingMeasurements.jl
+    c3mdbc = SimulationConstants{T}(dx = dx, c₀ = 23.43842998154953, δᵩ = 0.1, CFL = 0.2,
+                                    m₀ = 1000 * dx^3)
+    geom_3d = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
+               SPHGeometry{3, T}(CSVFile = g3.fluid, GroupMarker = 2, Type = Fluid)]
+    kern_3d = SPHKernelInstance{3, T}(WendlandC2(); dx = c3mdbc.dx, k = T(1.5))
+    measurements_3d = MeasurementConfig(
+        pressure_probes = [MeasurementProbe("p1", (2 * dx, 2 * dx, dx))],
+        velocity_probes = [MeasurementProbe("v1", (2 * dx, 2 * dx, dx))],
+        water_column_probes = [WaterColumnProbe("c1", (2 * dx, 2 * dx, 0.0); radius = 2 * dx)],
+        free_surface = FreeSurfaceDomain((0.0, 0.0, 0.0), (4 * dx, 4 * dx, 0.0), 2 * dx),
+        vertical_axis = 3,
+        sample_every = 1,
+    )
+    mdbc_3d_meas = (
+        SimGeometry  = geom_3d,
+        SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, SimpleMDBC, StoreLog}(;
+                           SimulationName = "MDBC3DMeas", SaveLocation = save("MDBC3DMeas"),
+                           OutputTimes = time.SimulationTime, ExportGridCells = false, time...),
+        SimConstants = c3mdbc,
+        SimKernel    = kern_3d,
+        SimViscosity = ArtificialViscosity(α = 0.02),
+        SimDensityDiffusion = LinearDensityDiffusion(),
+        ParticleNormalsPath = g3.ghost,
+        SimMeasurements = measurements_3d,
+    )
+
+    # example/Dambreak3d.jl (3D DBC with origin-shifted Float32 positions,
+    # GPUCellSubdivision = 2, and GPUXCellSubdivision = 4)
+    c3dbc = SimulationConstants{T}(dx = dx, c₀ = 33.14, m₀ = 1000 * dx^3, CFL = 0.2)
+    dbc_3d = (
+        SimGeometry  = geom_3d,
+        SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
+                           SimulationName = "DBC3D", SaveLocation = save("DBC3D"),
+                           OutputTimes = time.SimulationTime, ExportGridCells = true,
+                           GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = false, time...),
+        SimConstants = c3dbc,
+        SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * dx^2))),
+        SimViscosity = ArtificialViscosity(α = 0.1),
+        SimDensityDiffusion = LinearDensityDiffusion(),
+        ParticleNormalsPath = nothing,
+    )
+
+    if _PRECOMPILE_PROFILE != "full"
+        return (mdbc_2d, mdbc_3d_meas, dbc_3d)
+    end
+
+    # example/StillWedgeMDBC.jl (2D DBC with origin-shifted Float32 positions)
     dbc_2d = merge(mdbc_2d, (
         SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
             SimulationName = "DBC2D", SaveLocation = save("DBC2D"),
@@ -258,42 +319,6 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
             GPUDoublePosition = false, GPUOutputQueueBytes = 8 * 1024^2, time...),
         ParticleNormalsPath = nothing,
     ))
-    dbc_2d_radial = merge(mdbc_2d, (
-        SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-            SimulationName = "DBC2DRadial", SaveLocation = save("DBC2DRadial"),
-            OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUDoublePosition = false, GPURadialInteractions = true,
-            GPUOutputQueueBytes = 8 * 1024^2, time...),
-        ParticleNormalsPath = g2.ghost,
-    ))
-    dbc_2d_radial_cached = merge(mdbc_2d, (
-        SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-            SimulationName = "DBC2DRadialCached", SaveLocation = save("DBC2DRadialCached"),
-            OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUDoublePosition = false, GPURadialInteractions = true,
-            GPUCacheInteractionFields = true, GPUOutputQueueBytes = 8 * 1024^2, time...),
-        ParticleNormalsPath = g2.ghost,
-    ))
-
-    # example/Dambreak2dMDBC.jl (2D DBC with ZeroViscosity and in-memory ghost fields)
-    bound_pos = mdbc_2d.SimGeometry[1].Particles.Position
-    fluid_pos = mdbc_2d.SimGeometry[2].Particles.Position
-    dbc_2d_zero_visc = (
-        SimGeometry  = [SPHGeometry{2, T}(Particles = particle_struct_array(bound_pos, c2mdbc.ρ₀;
-                                              GhostPoints = bound_pos, GhostNormals = bound_pos),
-                                          GroupMarker = 1, Type = Fixed),
-                        SPHGeometry{2, T}(Particles = StructArray((Position = fluid_pos,
-                                              Density = fill(c2mdbc.ρ₀, length(fluid_pos)))),
-                                          GroupMarker = 2, Type = Fluid)],
-        SimMetaData  = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-                           SimulationName = "DBC2DZeroVisc", SaveLocation = save("DBC2DZeroVisc"),
-                           OutputTimes = [time.SimulationTime], ExportGridCells = true, time...),
-        SimConstants = c2mdbc,
-        SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2mdbc.dx),
-        SimViscosity = ZeroViscosity(),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        ParticleNormalsPath = nothing,
-    )
 
     # example/MovingSquare2d.jl
     c2move = SimulationConstants{T}(dx = dx, c₀ = 28, δᵩ = 0.1, g = 0, Cb = 112000, CFL = 0.2)
@@ -306,35 +331,10 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
                                                                     Direction = SVector{2, T}(1, 0)))],
         SimMetaData  = SimulationMetaData{2, T, PlanarShifting, NoKernelOutput, NoMDBC, StoreLog}(;
                            SimulationName = "Moving2D", SaveLocation = save("Moving2D"),
-                           OutputTimes = time.SimulationTime, time...),
+                           OutputTimes = time.SimulationTime, GPUPreloadInteractionTypes = false, time...),
         SimConstants = c2move,
         SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2move.dx, k = T(sqrt(2))),
         SimViscosity = LaminarSPS(),
-        SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(),
-        ParticleNormalsPath = nothing,
-    )
-
-    # example/LidDrivenCavity2d.jl (PlanarShifting + SimpleMDBC + Laminar + GPUBoundaryForces = false)
-    solid_pos = moving_2d.SimGeometry[3].Particles.Position
-    cavity_2d = (
-        SimGeometry  = [SPHGeometry{2, T}(Particles = particle_struct_array(bound_pos, c2move.ρ₀;
-                                              GhostPoints = bound_pos, GhostNormals = bound_pos),
-                                          GroupMarker = 1, Type = Fixed),
-                        SPHGeometry{2, T}(Particles = particle_struct_array(solid_pos, c2move.ρ₀;
-                                              GhostPoints = solid_pos, GhostNormals = solid_pos),
-                                          GroupMarker = 2, Type = Moving,
-                                          Motion = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
-                                                                       Duration = one(T),
-                                                                       Direction = SVector{2, T}(1, 0),
-                                                                       MoveParticles = false)),
-                        SPHGeometry{2, T}(Particles = particle_struct_array(fluid_pos, c2move.ρ₀),
-                                          GroupMarker = 3, Type = Fluid)],
-        SimMetaData  = SimulationMetaData{2, T, PlanarShifting, NoKernelOutput, SimpleMDBC, StoreLog}(;
-                           SimulationName = "Cavity2D", SaveLocation = save("Cavity2D"),
-                           OutputTimes = time.SimulationTime, GPUBoundaryForces = false, time...),
-        SimConstants = c2move,
-        SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2move.dx, k = T(sqrt(2))),
-        SimViscosity = Laminar(),
         SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(),
         ParticleNormalsPath = nothing,
     )
@@ -359,79 +359,38 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimTimeStepping = SymplecticTimeStepping(),
         ParticleNormalsPath = nothing,
     )
-    floating_2d_single = (
-        SimGeometry  = floating_geom,
-        SimMetaData  = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-                           SimulationName = "Floating2DSingle", SaveLocation = save("Floating2DSingle"),
-                           OutputTimes = time.SimulationTime, ExportGridCells = true,
-                           GPUDoublePosition = false, GPUCacheInteractionFields = true, time...),
-        SimConstants = c2mdbc,
-        SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2mdbc.dx),
-        SimViscosity = LaminarSPS(),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        SimTimeStepping = SingleNeighborTimeStepping(),
-        ParticleNormalsPath = nothing,
-    )
 
-    # example/DucklingMDBC.jl & example/DucklingMeasurements.jl
-    c3mdbc = SimulationConstants{T}(dx = dx, c₀ = 23.43842998154953, δᵩ = 0.1, CFL = 0.2,
-                                    m₀ = 1000 * dx^3)
     mdbc_3d = (
-        SimGeometry  = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
-                        SPHGeometry{3, T}(CSVFile = g3.fluid, GroupMarker = 2, Type = Fluid)],
+        SimGeometry  = geom_3d,
         SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, SimpleMDBC, StoreLog}(;
                            SimulationName = "MDBC3D", SaveLocation = save("MDBC3D"),
                            OutputTimes = time.SimulationTime, ExportGridCells = true, time...),
         SimConstants = c3mdbc,
-        SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); dx = c3mdbc.dx, k = T(1.5)),
+        SimKernel    = kern_3d,
         SimViscosity = ArtificialViscosity(α = 0.02),
         SimDensityDiffusion = LinearDensityDiffusion(),
         ParticleNormalsPath = g3.ghost,
     )
-    measurements_3d = MeasurementConfig(
-        pressure_probes = [MeasurementProbe("p1", (2 * dx, 2 * dx, dx))],
-        velocity_probes = [MeasurementProbe("v1", (2 * dx, 2 * dx, dx))],
-        water_column_probes = [WaterColumnProbe("c1", (2 * dx, 2 * dx, 0.0); radius = 2 * dx)],
-        free_surface = FreeSurfaceDomain((0.0, 0.0, 0.0), (4 * dx, 4 * dx, 0.0), 2 * dx),
-        vertical_axis = 3,
-        sample_every = 1,
-    )
-    mdbc_3d_meas = (
-        SimGeometry  = mdbc_3d.SimGeometry,
-        SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, SimpleMDBC, StoreLog}(;
-                           SimulationName = "MDBC3DMeas", SaveLocation = save("MDBC3DMeas"),
-                           OutputTimes = time.SimulationTime, ExportGridCells = false, time...),
-        SimConstants = c3mdbc,
-        SimKernel    = mdbc_3d.SimKernel,
-        SimViscosity = ArtificialViscosity(α = 0.02),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        ParticleNormalsPath = g3.ghost,
-        SimMeasurements = measurements_3d,
-    )
 
-    # example/Dambreak3d.jl (3D DBC with origin-shifted Float32 positions,
-    # GPUCellSubdivision = 2, and GPUXCellSubdivision = 4)
-    c3dbc = SimulationConstants{T}(dx = dx, c₀ = 33.14, m₀ = 1000 * dx^3, CFL = 0.2)
-    dbc_3d = (
-        SimGeometry  = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
-                        SPHGeometry{3, T}(CSVFile = g3.fluid, GroupMarker = 2, Type = Fluid)],
-        SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-                           SimulationName = "DBC3D", SaveLocation = save("DBC3D"),
-                           OutputTimes = time.SimulationTime, ExportGridCells = true,
-                           GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = false, time...),
-        SimConstants = c3dbc,
-        SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * dx^2))),
-        SimViscosity = ArtificialViscosity(α = 0.1),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        ParticleNormalsPath = nothing,
-    )
-
-    return (mdbc_2d, dbc_2d, dbc_2d_radial, dbc_2d_zero_visc,
-            moving_2d, cavity_2d, floating_2d_symplectic, floating_2d_single,
+    return (mdbc_2d, dbc_2d, moving_2d, floating_2d_symplectic,
             mdbc_3d, mdbc_3d_meas, dbc_3d)
 end
 
-const _SMALL_2D_CASE_NAMES = ("MDBC2D", "DBC2D", "DBC2DRadial")
+const _FAST_GPU_CASE_NAMES = ("MDBC2D", "DBC3D")
+const _SMALL_2D_CASE_NAMES = ("MDBC2D", "DBC2D")
+
+function _precompile_case_builder()
+    CB = LiveViewerModule.CaseBuilder
+    tmpls = CB.builder_templates()
+    if !isempty(tmpls)
+        spec = deepcopy(first(tmpls)["spec"])
+        spec["dx"] = 0.2
+        disc = CB.discretize_builder_case(spec)
+        CB.generate_case_script(spec)
+        LiveViewerModule.to_json(disc)
+    end
+    return nothing
+end
 
 # Complete run on the GPU, as done by the example scripts.
 function _precompile_run(@nospecialize(case), lanes::Int, double_position::Bool)
@@ -503,7 +462,7 @@ end
 
 @setup_workload begin
     dir = mktempdir()
-    gpu = CUDA.functional()
+    gpu = _PRECOMPILE_PROFILE != "host" && CUDA.functional()
     # Lanes per particle are a compile time parameter of the gather kernels.
     # Compile the configured lane counts (default [1, 4], which cover real 2D/3D
     # particle counts) instead of also running `lanes = 0` on tiny 50-200
@@ -527,30 +486,37 @@ end
                 CUDA.zeros(Int32, 1)
                 CUDA.ones(Bool, 1)
             end
+            _precompile_case_builder()
             for T in _PRECOMPILE_FLOAT_TYPES
-                _precompile_geometry_tools(mkpath(joinpath(dir, "geom_$(T)")), T)
+                if _PRECOMPILE_PROFILE == "full"
+                    _precompile_geometry_tools(mkpath(joinpath(dir, "geom_$(T)")), T)
+                end
                 for (n, lanes) in enumerate(lane_counts), dpos in position_modes
                     # Every run gets fresh meta data and its own save locations.
                     cases = _precompile_cases(mkpath(joinpath(dir, "$(T)_$(n)_$(dpos)")), T)
                     if !gpu
                         # Host paths are largely type-erased; representative 2D/3D cases
-                        # cover CSV/normals, in-memory ghosts, grid export and measurements.
-                        for idx in (1, 4, 10)
+                        # cover CSV/normals, grid export and measurements.
+                        for idx in (1, min(2, length(cases)), length(cases))
                             _precompile_host(cases[idx])
                         end
                         continue
                     end
                     for case in cases
-                        # Under default `[1, 4]` lanes, multi-lane kernels (lanes > 1) are only
-                        # chosen by small ~3k-particle 2D cases (`StillWedge*`), not 3D or larger 2D cases.
-                        if lanes > 1 && length(_PRECOMPILE_GPU_LANES) <= 2 &&
-                                !(case.SimMetaData.SimulationName in _SMALL_2D_CASE_NAMES)
-                            continue
-                        end
                         # `MDBC3DMeas` shares all CUDA kernels with `MDBC3D`; only its
                         # host measurement/VTK writer needs precompilation.
                         if get(case, :SimMeasurements, nothing) !== nothing
                             n == 1 && !dpos && _precompile_host(case)
+                            continue
+                        end
+                        if _PRECOMPILE_PROFILE == "fast" &&
+                                !(case.SimMetaData.SimulationName in _FAST_GPU_CASE_NAMES)
+                            continue
+                        end
+                        # Under default `[1]` or `[1, 4]` lanes, multi-lane kernels (lanes > 1) are only
+                        # chosen by small ~3k-particle 2D cases (`StillWedge*`), not 3D or larger 2D cases.
+                        if lanes > 1 && length(_PRECOMPILE_GPU_LANES) <= 2 &&
+                                !(case.SimMetaData.SimulationName in _SMALL_2D_CASE_NAMES)
                             continue
                         end
                         if gpu

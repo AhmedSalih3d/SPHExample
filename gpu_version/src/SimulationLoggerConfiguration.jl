@@ -2,6 +2,8 @@
 Utility helpers for logging simulation progress and timings.
 """
 module SimulationLoggerConfiguration
+    Base.Experimental.@optlevel 1
+
     using TimerOutputs
     using Logging, LoggingExtras
     using Printf
@@ -123,7 +125,8 @@ module SimulationLoggerConfiguration
     their contents. Shared array objects are counted once; host arrays with
     inline elements, allocator reservations and allocation overhead are excluded.
     """
-    function device_buffer_bytes(@nospecialize(x), seen::Base.IdSet{Any} = Base.IdSet())
+    device_buffer_bytes(@nospecialize(x)) = device_buffer_bytes(x, Base.IdSet{Any}())
+    function device_buffer_bytes(@nospecialize(x), seen::Base.IdSet{Any})
         (x === nothing || isbitstype(typeof(x))) && return 0
         x in seen && return 0
         push!(seen, x)
@@ -283,7 +286,10 @@ module SimulationLoggerConfiguration
     const _CACHED_CUDA_VERSIONINFO = Ref{String}("")
     const _CACHED_CUDA_PKGVERSION = Ref{String}("")
 
+    _is_precompiling() = ccall(:jl_generating_output, Cint, ()) != 0
+
     function _julia_versioninfo_string()
+        _is_precompiling() && return "Julia $(VERSION)"
         s = _CACHED_JULIA_VERSIONINFO[]
         if isempty(s)
             s = sprint(InteractiveUtils.versioninfo)
@@ -293,6 +299,7 @@ module SimulationLoggerConfiguration
     end
 
     function _cuda_versioninfo_string()
+        _is_precompiling() && return "CUDA information: (precompile)"
         s = _CACHED_CUDA_VERSIONINFO[]
         if isempty(s)
             s = "CUDA information:\n$(sprint(CUDA.versioninfo))"
@@ -302,6 +309,7 @@ module SimulationLoggerConfiguration
     end
 
     function _cuda_pkgversion_string()
+        _is_precompiling() && return "precompile"
         s = _CACHED_CUDA_PKGVERSION[]
         if isempty(s)
             s = string(pkgversion(CUDA))

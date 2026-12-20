@@ -1,6 +1,8 @@
 
 module ProduceHDFVTK
 
+Base.Experimental.@optlevel 1
+
 """
 Utility functions for exporting simulation data to the VTKHDF file format.
 

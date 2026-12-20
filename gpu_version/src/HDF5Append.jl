@@ -1,5 +1,7 @@
 module HDF5Append
 
+Base.Experimental.@optlevel 1
+
 using HDF5
 
 # Grow a dataset and return the one-based start of the appended region.

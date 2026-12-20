@@ -6,6 +6,8 @@
 
 module CaseBuilder
 
+Base.Experimental.@optlevel 1
+
 using Base64
 using Sockets
 using Printf

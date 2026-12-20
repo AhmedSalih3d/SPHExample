@@ -1,5 +1,7 @@
 module TunerModule
 
+Base.Experimental.@optlevel 1
+
 using Printf
 using CUDA
 using StaticArrays

@@ -1,5 +1,7 @@
 module SimulationResults
 
+Base.Experimental.@optlevel 1
+
 export SimulationResult
 
 """

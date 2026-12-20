@@ -1,5 +1,7 @@
 module SimulationReports
 
+Base.Experimental.@optlevel 1
+
 using Printf: @sprintf
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Fixed, Moving, Floating, Frozen
@@ -27,7 +29,7 @@ function _format_bytes(value::Integer)
     return @sprintf("%.2f GiB", value / 1024^3)
 end
 
-function _format_value(value)
+function _format_value(@nospecialize(value))
     value === nothing && return "None"
     value isa Bool && return value ? "true" : "false"
     value isa AbstractFloat && return _format_number(value)
@@ -52,7 +54,7 @@ function _format_value(value)
     return string(value)
 end
 
-function _field_rows(component; excluded_fields = ())
+function _field_rows(@nospecialize(component); excluded_fields = ())
     rows = Tuple{String, String}[("Component type", string(typeof(component)))]
     for field in fieldnames(typeof(component))
         if field === :HourGlass
@@ -81,7 +83,7 @@ const PHYSICAL_CONSTANT_DESCRIPTIONS = Dict(
     :BackgroundPressure => "Constant pressure offset added by the equation of state, in pascals.",
 )
 
-function _physical_constant_rows(constants)
+function _physical_constant_rows(@nospecialize(constants))
     rows = NTuple{3, String}[]
     for field in fieldnames(typeof(constants))
         description = get(PHYSICAL_CONSTANT_DESCRIPTIONS, field, "Description unavailable")

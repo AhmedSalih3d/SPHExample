@@ -1,5 +1,7 @@
 module SimulationRestart
 
+Base.Experimental.@optlevel 1
+
 using HDF5
 using StaticArrays
 using StructArrays

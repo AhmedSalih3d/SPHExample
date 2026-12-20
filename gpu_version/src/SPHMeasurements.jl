@@ -1,5 +1,7 @@
 module SPHMeasurements
 
+Base.Experimental.@optlevel 1
+
 using HDF5
 using LinearAlgebra: det
 using ..HDF5Append: extend! as _extend!, extend_columns! as _extend_columns!,

@@ -1,5 +1,7 @@
 module CustomPrettyPrinting
 
+Base.Experimental.@optlevel 1
+
 using TimerOutputs
 import Base: show
 

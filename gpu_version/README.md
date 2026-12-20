@@ -3415,9 +3415,13 @@ workload. Restart Julia after setting them; the package then precompiles again.
 
 ```julia
 using Preferences, SPHExampleGPU
+# choose precompile coverage: "fast" (default: CaseBuilder + 2D mDBC + 3D DBC + measurements),
+# "full" (also caches 2D DBC, Moving/PlanarShifting, Floating, 3D mDBC, and geometry tools),
+# or "host" (host-only, no CUDA kernels during precompilation)
+set_preferences!(SPHExampleGPU, "precompile_profile" => "full")
 # also cache Float64 (the test suite and CPU parity runs use it)
 set_preferences!(SPHExampleGPU, "precompile_float_types" => ["Float32", "Float64"])
-# also cache every supported explicit gather lane count (default [1, 4])
+# also cache additional explicit gather lane counts (default [1]; [1, 4] adds small-2D 4-lane kernels)
 set_preferences!(SPHExampleGPU, "precompile_gpu_lanes" => [1, 2, 4, 8, 16, 32])
 # also cache the kernels of GPUDoublePosition = true for every case
 set_preferences!(SPHExampleGPU, "precompile_double_position" => true)

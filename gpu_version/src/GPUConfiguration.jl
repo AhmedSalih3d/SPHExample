@@ -1,6 +1,8 @@
 """Resolved GPU settings and host-only snapshots of the paths submitted by the driver."""
 module GPUConfiguration
 
+Base.Experimental.@optlevel 1
+
 using Logging
 using LoggingExtras: FormatLogger
 using ..SimulationMetaDataConfiguration
