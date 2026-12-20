@@ -207,25 +207,33 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
 - **Momentum-equation & advection shifting (`shifting_pressure`, `shifting_pressure_coeff`, `shifting_mode`):**
   Optional particle-disorder shifting pressure `p_s = shifting_pressure + shifting_pressure_coeff * ρ_0 * c_0²`
   (`shifting_pressure_coeff >= 0` provides dimensionless scale-invariant scaling across arbitrary
-  densities and sound speeds; default `0.0`). In momentum-equation modes (`:wall_tangential` default,
-  `:isobar_tangential`, `:zero_work`, `:isotropic`, `:kernel_potential`, plus optional
-  `shifting_damping >= 0`), drives smooth kernel-range shifting `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij`
-  directly inside the momentum equation with `NoShifting`. Also supports two unified,
+  densities and sound speeds; default `0.0`). Both momentum-equation and advection-shifting paths
+  evaluate `∇C_i = ∑_j V_0 ∇_i W_ij` with constant geometric reference volume `V_0 = m_0 / ρ_0`
+  so uniform lattices with non-uniform density/pressure gradients produce zero spurious shifting.
+  In momentum-equation modes (`:wall_tangential` default, `:isobar_tangential`, `:zero_work`,
+  `:isotropic`, `:kernel_potential`, plus optional `shifting_damping >= 0`), drives smooth
+  kernel-range shifting `F_i^shift = -2 p_s V_i ∇C_i` directly inside the momentum equation with
+  `NoShifting` (exact linear and angular momentum conservation). Also supports two unified,
   Galilean-invariant advection-shifting modes (`dx_i/dt = v_i + δv_i` with multi-wall-tangential
   `δv_i = -2 C_s c_0 h P_w ∇C_i` and zero momentum-equation shifting force):
   - `:transport_velocity` (Adami et al. 2013 constant-mass Transport-Velocity SPH): exact pairwise
-    linear momentum conservation (`F_ij = V_i V_j (A_i + A_j)·∇W_ij`, `< 1e-13`) and sink-free
-    difference-form ALE continuity `δv_i·∇ρ_i`.
+    linear momentum conservation (`F_ij = V_i V_j (A_i + A_j)·∇W_ij`, `< 1e-10`) paired with
+    ratchet-free Sun et al. (2019) Eq. 14 ALE continuity matching `interaction_kernel!`.
   - `:conservative_ale` (skew-symmetric variable-mass conservative ALE-SPH): evolves
-    `dm_i/dt = ∑ q_ij`, `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, and
-    `dρ_i/dt += (1/V_i) ∑ ½(ρ_j - ρ_i) v_ij^shift`, simultaneously conserving global mass, linear
-    momentum, kinetic-energy neutrality, fluid volume, and exact Galilean invariance (`< 1e-12`).
-  On SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `8.0 s`, `SalihBC`),
-  `:conservative_ale` (`Cs = 0.01`) achieves `Cd_p` RMSE = `0.1830`, `Cd_tot` RMSE = `0.1552`,
-  `max‖v‖ = 1.657`, `in_body = 0`, `out = 0`, and on a combined moving-square-inside-lid-driven-cavity
-  `+2 m/s` Galilean-boost test drops boost L2 error from `6.32%` (`:zero_work`) to `1.21%`.
-  (Original `:zero_work` `p_s = 3000 Pa` at `L/dp = 20`/`40` with `RK4` gave `Cd_p = 0.540`/`0.3268`,
-  `Cd_v = 0.047`/`0.0632`, `Cd_tot = 0.3560`, `in_body = 0`, `voids = 0`.)
+    `dm_i/dt = ∑ q_ij` and `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, simultaneously conserving global
+    mass, linear momentum, kinetic-energy neutrality, and exact Galilean invariance (`< 1e-12`),
+    paired with the same ratchet-free Sun et al. (2019) Eq. 14 ALE continuity.
+  Zero-tuning cross-benchmark validation with `SalihBC + ConservativePressure` (`conservative_viscosity = 0.0`,
+  avoiding wall–wall `β = 1` shear dilution in `_cp_visc_tau_kernel!`, and zero `GhostPoints`/`GhostNormals`):
+  - **SPHERIC Test 03 (`LidDrivenCavity`, `Re = 1000`, `N = 100`, `35 s`, `out = 0`):**
+    `:transport_velocity` (`Cs = 0.01`) achieves `u_RMSE = 0.0285`, `v_RMSE = 0.0337`, `ρ ∈ [999.9, 1016.8]` (`mean 1003.1`);
+    `:conservative_ale` (`Cs = 0.01`) achieves `u_RMSE = 0.0303`, `v_RMSE = 0.0356`, `ρ ∈ [1000.9, 1013.0]` (`mean 1003.0`);
+    `:wall_tangential` (`Cs = 0.001875`) achieves `u_RMSE = 0.0388`, `v_RMSE = 0.0490`, `ρ ∈ [1003.3, 1014.4]` (`mean 1006.9`) —
+    both advection modes beat the `SimpleMDBC + RK4 + ConsistentShifting` baseline (`0.0364 / 0.0442`) without ghost normals.
+  - **SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `8.0 s`, `in_body = 0`, `out = 0`):**
+    `:wall_tangential` (`Cs = 0.001875`) achieves `Cd_p = 0.1860`, `Cd_v = 0.0517`, `Cd_tot = 0.1929` (beating `:zero_work`'s `0.2125` `Cd_p` and `0.2114` `Cd_tot`);
+    `:transport_velocity` (`Cs = 0.003` / `0.01`) achieves `Cd_p = 0.2159` / `0.2479`, `Cd_v = 0.0491` / `0.0486`;
+    `:conservative_ale` (`Cs = 0.01`) achieves `Cd_p = 0.2525`, `Cd_v = 0.0500` (steady `t = 1..6 s` `cd_p` within `2%` of FD).
 - **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
   Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
   damping gain `ω_p >= 0`, default `0.0`; density relaxation

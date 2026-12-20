@@ -1005,18 +1005,44 @@ end
                 st_tv, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
                 dρdtI = dr_a, Velocity = gpu_a.Velocity)
             CUDA.synchronize()
-            a_tv = Array(acc_a); sv_tv = Array(st_tv.ws.shift_vel)
+            a_tv = Array(acc_a); sv_tv = Array(st_tv.ws.shift_vel); dr_tv = Array(dr_a)
             @test maximum(norm, sv_tv) > 0.0
             @test maximum(norm, a_tv) > 0.0
             @test norm(sum(consts_a.m₀ * a_tv)) < 1e-10
+            # Ratchet-free Sun (2019) Eq. 14 cancellation at uniform density:
+            # sum_i dρ_i/dt|_ALE = -2 ρ₀ D ∑_i |∇C_i|^2 < 0 cancels the kinematic shift ratchet,
+            # while remaining strictly zero on an undisturbed uniform lattice with non-uniform ρ.
             rho_c = CUDA.fill(rho_a, n_a); fill!(dr_a, 0.0); fill!(acc_a, zero(SVector{2, Float64}))
             SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
                 st_tv, acc_a, gpu_a.Position, rho_c, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
                 dρdtI = dr_a, Velocity = gpu_a.Velocity)
             CUDA.synchronize()
-            @test maximum(abs, Array(dr_a)) < 1e-12
+            @test sum(Array(dr_a)) < 0.0
 
-            # (b) :conservative_ale (all 6 exact invariants on non-uniform particle masses)
+            # Uniform lattice with non-uniform density must produce zero interior shift_vel
+            # (V₀ = m₀/ρ₀ geometric volume in grad_C prevents pumping into high-pressure corners).
+            pts_u = [SVector(i * dx_a, j * dx_a) for j in -5:5 for i in -5:5]
+            rhos_u = [rho_a * (1.0 + 0.05 * p[1]) for p in pts_u]
+            n_u = length(pts_u)
+            g_u = [SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_u, rho_a; Density = rhos_u), GroupMarker = 1, Type = Fluid)]
+            pa_u = AllocateDataStructures(g_u, m_a)
+            gpu_u = SPHExampleGPU.SPHCellList.upload_particles(pa_u, m_a)
+            cl_u = SPHExampleGPU.SPHCellList.CellListWorkspace{2, Float64}(n_u)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_u, cl_u, kern_a.H⁻¹)
+            st_u = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+                shifting_mode = :transport_velocity, apply_to_density = false), Val(2), Float64, n_u)
+            acc_u = CUDA.zeros(SVector{2, Float64}, n_u); dr_u = CUDA.zeros(Float64, n_u)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_u, acc_u, gpu_u.Position, gpu_u.Density, gpu_u.Type, cl_u.CellStart, nothing, cl_u.grid_dev, kern_a, consts_a, n_u;
+                dρdtI = dr_u, Velocity = gpu_u.Velocity)
+            CUDA.synchronize()
+            pos_uh = Array(gpu_u.Position); sv_uh = Array(st_u.ws.shift_vel)
+            int_u = [k for k in 1:n_u if abs(pos_uh[k][1]) <= 1.5 * dx_a && abs(pos_uh[k][2]) <= 1.5 * dx_a]
+            @test !isempty(int_u)
+            @test maximum(k -> norm(sv_uh[k]), int_u) < 1e-12
+
+            # (b) :conservative_ale (exact mass, momentum, KE neutrality, Galilean invariance,
+            #     and exact ratchet-free Sun 2019 continuity matching :transport_velocity)
             st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
                 shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
             pm0 = [consts_a.m₀ * (1.0 + 0.08 * sin(1.3 * k)) for k in 1:n_a]
@@ -1027,12 +1053,12 @@ end
                 dρdtI = dr_a, Velocity = gpu_a.Velocity)
             CUDA.synchronize()
             a_ale = Array(acc_a); dm_ale = Array(st_ale.ws.dm_dt); dr_ale = Array(dr_a); sv_ale = Array(st_ale.ws.shift_vel)
-            v_ah = Array(gpu_a.Velocity); r_ah = Array(gpu_a.Density)
+            v_ah = Array(gpu_a.Velocity)
             @test maximum(abs, dm_ale) > 0.0
             @test abs(sum(dm_ale)) < 1e-12
             @test norm(sum(pm0[k] * a_ale[k] + v_ah[k] * dm_ale[k] for k in 1:n_a)) < 1e-12
             @test abs(sum(pm0[k] * dot(v_ah[k], a_ale[k]) + 0.5 * dot(v_ah[k], v_ah[k]) * dm_ale[k] for k in 1:n_a)) < 1e-12
-            @test abs(sum((dm_ale[k] - (pm0[k] / r_ah[k]) * dr_ale[k]) / r_ah[k] for k in 1:n_a)) < 1e-12
+            @test maximum(abs, dr_ale .- dr_tv) < 1e-12
             boost_a = SVector(7.3, -4.1)
             vel_ab = CuArray(v_ah .+ Ref(boost_a))
             fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
@@ -1069,6 +1095,20 @@ end
                     @test res_sm.configuration.execution.path == :cuda_graph
                     @test all(isfinite, parts_sm.Density)
                     @test all(p -> all(isfinite, p), parts_sm.Position)
+                end
+            end
+
+            # (d) Coarse-grid index clamping under device-side grid expansion beyond cached cdims
+            let g2 = SPHExampleGPU.GPUCellGrid.CellGrid{2, 1, 1}((Int32(0), Int32(0)), (Int32(10), Int32(10)), Int32(100))
+                cdims2 = (Int32(4), Int32(4))
+                shifts2 = (Int32(0), Int32(0))
+                for l2 in Int32(0):Int32(9), l1 in Int32(0):Int32(9)
+                    c = Int32(1) + l1 + g2.dims[1] * l2
+                    cc = SPHExampleGPU.GPUConservativePressure._cp_coarse_coords(g2, c, shifts2, cdims2)
+                    @test Int32(0) <= cc[1] < cdims2[1]
+                    @test Int32(0) <= cc[2] < cdims2[2]
+                    lin = SPHExampleGPU.GPUConservativePressure._cp_coarse_lin(cc, cdims2)
+                    @test Int32(1) <= lin <= prod(cdims2)
                 end
             end
         end

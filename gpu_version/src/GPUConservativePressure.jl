@@ -113,9 +113,10 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   no-tension limiter anchored to `w_ij^SPH = V_i V_j |∇W_ij|`.
 - `shifting_pressure`: Optional momentum-equation particle shifting pressure `p_s >= 0`
   (in Pascals, default `0.0`, independent of artificial `c_0`), driving smooth
-  kernel-range particle regularization `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij`
-  inside the momentum equation (usable with `NoShifting` while preserving exact
-  linear and angular momentum and zero force on uniform lattices).
+  kernel-range particle regularization `F_i^shift = -2 p_s V_i ∑_j V_0 ∇_i W_ij`
+  (with constant geometric volume `V_0 = m_0 / ρ_0` so uniform lattices with
+  non-uniform density produce zero spurious shifting) inside the momentum equation
+  (usable with `NoShifting` while preserving exact linear and angular momentum).
 - `shifting_pressure_coeff`: Dimensionless momentum-equation shifting pressure
   coefficient `C_s >= 0` (default `0.0`), setting `p_s = C_s * ρ_0 * c_0²`
   (additive with `shifting_pressure` if both are nonzero) for scale-invariant
@@ -125,16 +126,17 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
   `:isobar_tangential` (also orthogonal to the 1st-order pressure gradient `∇p`),
   `:zero_work` (orthogonal to velocity `v_i`, doing zero kinetic-energy work
-  without double-filtering against wall normals),   `:isotropic` (unfiltered interior Graph-Laplacian projection), `:kernel_potential`
+  without double-filtering against wall normals), `:isotropic` (unfiltered interior Graph-Laplacian projection), `:kernel_potential`
   (direct pairwise gradient `+2 p_s w_ij^SPH e_ij` of `p_s ∑ V_i V_j W_ij`),
   `:transport_velocity` (Adami et al. 2013 constant-mass Transport-Velocity SPH:
   Galilean-invariant wall-tangential advection `δv_i = -2 C_s c_0 h P_w ∇C_i` with
   exact pairwise momentum-conserving artificial stress `V_i V_j (A_i + A_j)·∇W_ij`
-  and sink-free ALE continuity `δv_i·∇ρ_i`), or `:conservative_ale` (skew-symmetric
-  variable-mass conservative ALE-SPH: evolves `dm_i/dt = ∑ q_ij`,
-  `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, and `dρ_i/dt += (1/V_i) ∑ ½(ρ_j - ρ_i) v_ij^shift`,
-  simultaneously preserving exact mass, linear momentum, kinetic-energy neutrality,
-  fluid volume, and Galilean invariance to machine precision).
+  and Sun et al. 2019 Eq. 14 ratchet-free ALE continuity matching `interaction_kernel!`),
+  or `:conservative_ale` (skew-symmetric variable-mass conservative ALE-SPH: evolves
+  `dm_i/dt = ∑ q_ij` and `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, simultaneously
+  preserving exact global mass, linear momentum, kinetic-energy neutrality, and
+  Galilean invariance to machine precision, paired with the same Sun et al. 2019
+  Eq. 14 ratchet-free ALE continuity).
 - `shifting_damping`: Optional dimensionless critical-damping ratio `ζ >= 0`
   (default `0.0`) adding zero-shear XSPH jitter relaxation
   `F_i^damp = 2 ζ √(2 p_s / (ρ_0 h²)) m_0 (v̄_i - v_i)` into the strictly-central
@@ -631,13 +633,16 @@ end
 
 @inline _cp_coarse_shift(r::Int32) = r <= Int32(1) ? Int32(0) : (r <= Int32(2) ? Int32(1) : Int32(2))
 
-@inline function _cp_coarse_coords(grid::CellGrid{2}, c::Int32, shifts::NTuple{2, Int32})
+@inline function _cp_coarse_coords(grid::CellGrid{2}, c::Int32, shifts::NTuple{2, Int32}, cdims::NTuple{2, Int32})
     l = local_coords(grid, c)
-    return (l[1] >> shifts[1], l[2] >> shifts[2])
+    return (clamp(l[1] >> shifts[1], Int32(0), cdims[1] - Int32(1)),
+            clamp(l[2] >> shifts[2], Int32(0), cdims[2] - Int32(1)))
 end
-@inline function _cp_coarse_coords(grid::CellGrid{3}, c::Int32, shifts::NTuple{3, Int32})
+@inline function _cp_coarse_coords(grid::CellGrid{3}, c::Int32, shifts::NTuple{3, Int32}, cdims::NTuple{3, Int32})
     l = local_coords(grid, c)
-    return (l[1] >> shifts[1], l[2] >> shifts[2], l[3] >> shifts[3])
+    return (clamp(l[1] >> shifts[1], Int32(0), cdims[1] - Int32(1)),
+            clamp(l[2] >> shifts[2], Int32(0), cdims[2] - Int32(1)),
+            clamp(l[3] >> shifts[3], Int32(0), cdims[3] - Int32(1)))
 end
 
 @inline _cp_coarse_lin(cc::NTuple{2, Int32}, cdims::NTuple{2, Int32}) =
@@ -1165,6 +1170,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
     @inbounds begin
         xi = Position[i]
         Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
+        V0 = m₀ * ρ₀⁻¹
         pi = _cp_pressure(Pressure, Density, i, c₀, ρ₀, ρ₀⁻¹, p_bg)
         vi = (need_vel || (ShiftMode === :zero_work && Velocity !== nothing)) ? Velocity[i] : zero(SVector{D, T})
         fsph = zero(SVector{D, T})
@@ -1242,7 +1248,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             fsph -= (pi + pj) * ((Vi * Vj) * g)
                             gp_diff += (Vj * (pj - pi)) * g
                             if use_proj_shift
-                                grad_C += Vj * g
+                                grad_C += V0 * g
                             end
                             Bi += -Vj * (xij * g')
                             if neumann_bulk && !is_fluid_j
@@ -1310,7 +1316,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                             fsph -= (pi + pw) * ((Vi * Vw) * g)
                             gp_diff += (Vw * (pw - pi)) * g
                             if use_proj_shift
-                                grad_C += Vw * g
+                                grad_C += V0 * g
                             end
                             Bi += -Vw * (xij * g')
                             if neumann_bulk
@@ -1509,7 +1515,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                 p_bi = UseBulk ? p_bulk[i] : zero(T)
                 gb = zero(SVector{D, T})
                 c = linear_cell(grid, cell_coords(xi, inv_s))
-                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts) : nothing
+                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts, cdims) : nothing
                 Ci = CoarseGrid ? _cp_coarse_lin(cci, cdims) : Int32(0)
                 Dc_loc = CoarseGrid ? zero(SVector{S, T}) : nothing
                 relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
@@ -1596,7 +1602,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                                             if CoarseGrid
                                                 if act_j
                                                     cj = linear_cell(grid, cell_coords(Position[j], inv_s))
-                                                    slot = _cp_coarse_slot(cci, _cp_coarse_coords(grid, cj, shifts))
+                                                    slot = _cp_coarse_slot(cci, _cp_coarse_coords(grid, cj, shifts, cdims))
                                                     if slot != Int32(0) # Cj == Ci intra-cell skip
                                                         blk = _cp_sym_outer(cij, xij)
                                                         Dc_loc += blk
@@ -2112,7 +2118,7 @@ function _cp_coarse_prolong_kernel!(lam_fine, p_fine, lam_c, active,
     inv_s = bin_scale(grid, TP(SimKernel.H⁻¹))
     @inbounds begin
         c = linear_cell(grid, cell_coords(Position[i], inv_s))
-        Ci = _cp_coarse_lin(_cp_coarse_coords(grid, c, shifts), cdims)
+        Ci = _cp_coarse_lin(_cp_coarse_coords(grid, c, shifts, cdims), cdims)
         dl = lam_c[Ci]
         lam_fine[i] = lam_fine[i] + dl
         p_fine[i] = dl
@@ -3100,6 +3106,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
     has_dirs = wall_dirs !== nothing
     @inbounds begin
         xi = Position[i]
+        V0 = m₀ * ρ₀⁻¹
         grad_C = zero(SVector{D, T})
         wall_dir = zero(SVector{D, T})
         w_wall_sum = zero(T)
@@ -3139,17 +3146,18 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                             inv_d = _cp_inv_d(r2, Val(FastMath))
                             d = r2 * inv_d
                             q = d * h⁻¹
-                            # Measure purely geometric spacing disorder with uniform m₀
-                            # so variable particle masses do not destabilize uniform lattices.
+                            # Measure purely geometric spacing disorder with constant V0 = m₀/ρ₀
+                            # so neither variable particle masses nor density/pressure gradients
+                            # pump particles into high-pressure corners on a uniform lattice.
                             Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
                             if is_fluid_j
                                 g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                                grad_C += Vj * g
+                                grad_C += V0 * g
                             else
                                 has_wall = true
                                 w = Wᵢⱼ(SimKernel, q)
                                 g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                                grad_C += Vj * g
+                                grad_C += V0 * g
                                 Vj_w = Vj * w
                                 if has_dirs
                                     slot_j = wall_slots === nothing ? j : wall_slots[j]
@@ -3184,7 +3192,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                             Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
                             w = Wᵢⱼ(SimKernel, q)
                             g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
-                            grad_C += Vw * g
+                            grad_C += V0 * g
                             Vw_w = Vw * w
                             if has_dirs
                                 slot_w = wall_slots === nothing ? widx : wall_slots[widx]
@@ -3235,7 +3243,7 @@ end
 
 function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                                   Position, Density, InvDensity, Velocity, ParticleType,
-                                  CellStart, gridarg, cell_overflow, SimKernel,
+                                  CellStart, WallCellStart, gridarg, cell_overflow, SimKernel,
                                   m₀::T, n_active::Int32, step,
                                   ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}, ::Val{VarMass}) where {T, Partitioned, SphClip, FastMath, VarMass}
     _cp_step_active(step) || return nothing
@@ -3274,6 +3282,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
         c = linear_cell(grid, cell_coords(xi, inv_s))
         relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
         rel_ok = use_clip ? _rel_finite(relᵢ) : false
+        WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
         for dz in dz_lo:dz_hi
             δ_dz = δ_ov
             r_z² = zero(T)
@@ -3286,6 +3295,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
             zoff = dz * ny
             for dy in -R:R
                 rowoff = (dy + zoff) * nx
+                dx_lo = Int32(0); dx_hi = Int32(-1)
                 if use_clip
                     dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
                     dx_lo > dx_hi && continue
@@ -3295,7 +3305,8 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                 end
                 j = jlo
                 while j <= jhi
-                    if j != i && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                        is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
                         xij = SVector{D, T}(xi - Position[j])
                         r2 = dot(xij, xij)
                         if r2 > zero(T) && r2 <= H²
@@ -3304,36 +3315,64 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                             q = d * h⁻¹
                             g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                             ρj = Density[j]
-                            mj = VarMass ? pmass[j] : m₀
-                            Vj = mj * _cp_inv_rho(InvDensity, Density, j, T)
-                            ViVj = Vi * Vj
-                            vj = Velocity[j]
-                            dvj = shift_vel[j]
-                            if VarMass
-                                # Skew-symmetric variable-mass conservative ALE-SPH:
-                                # exact global mass, linear momentum, kinetic-energy neutrality,
-                                # fluid volume, and Galilean invariance to machine precision.
-                                v_flux = ViVj * dot(dvi + dvj, g)
-                                q_ij = T(0.5) * (ρi + ρj) * v_flux
-                                dm_acc += q_ij
-                                f_acc += (T(0.5) * q_ij) * (vj - vi)
-                                drho_acc += (T(0.5) * (ρj - ρi)) * v_flux
+                            if is_fluid_j
+                                inv_rhoj = _cp_inv_rho(InvDensity, Density, j, T)
+                                Vj_m0 = m₀ * inv_rhoj
+                                mj = VarMass ? pmass[j] : m₀
+                                Vj = VarMass ? (mj * inv_rhoj) : Vj_m0
+                                ViVj = Vi * Vj
+                                vj = Velocity[j]
+                                dvj = shift_vel[j]
+                                if VarMass
+                                    # Skew-symmetric variable-mass conservative ALE-SPH:
+                                    # exact global mass, linear momentum, kinetic-energy neutrality,
+                                    # and Galilean invariance to machine precision, paired with
+                                    # Sun et al. (2019) Eq. 14 ratchet-free ALE continuity matching
+                                    # the constant-m₀ continuity operator in interaction_kernel!.
+                                    v_flux = ViVj * dot(dvi + dvj, g)
+                                    q_ij = T(0.5) * (ρi + ρj) * v_flux
+                                    dm_acc += q_ij
+                                    f_acc += (T(0.5) * q_ij) * (vj - vi)
+                                    drho_acc += Vj_m0 * (ρi * dot(dvi - dvj, g) + dot(ρi * dvi + ρj * dvj, g))
+                                else
+                                    # Adami et al. (2013) Transport-Velocity Formulation (constant mass m₀)
+                                    # paired with Sun et al. (2019) Eq. 14 ratchet-free ALE continuity.
+                                    f_acc += ViVj * (ρi * vi * dot(dvi, g) + ρj * vj * dot(dvj, g))
+                                    drho_acc += Vj_m0 * (ρi * dot(dvi - dvj, g) + dot(ρi * dvi + ρj * dvj, g))
+                                end
                             else
-                                # Adami et al. (2013) Transport-Velocity Formulation (constant mass m₀):
-                                # exact pairwise momentum conservation F_ij = V_i V_j (A_i + A_j)·∇W_ij
-                                # paired with sink-free difference-form ALE continuity δv_i·∇ρ_i.
-                                f_acc += ViVj * (ρi * vi * dot(dvi, g) + ρj * vj * dot(dvj, g))
-                                drho_acc += Vj * (ρj - ρi) * dot(dvi, g)
+                                # Wall neighbor (dv_w = 0): exact geometric continuity partner
+                                # ρ_i V_w (dv_i · ∇W) + half-support tangential advection.
+                                Vw = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
+                                drho_acc += (T(0.5) * (ρi + ρj)) * Vw * dot(dvi, g)
                             end
                         end
                     end
                     j += Int32(1)
                 end
+                if WallStart !== nothing
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    widx = wlo
+                    while widx <= whi
+                        xij = SVector{D, T}(xi - Position[widx])
+                        r2 = dot(xij, xij)
+                        if r2 > zero(T) && r2 <= H²
+                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                            d = r2 * inv_d
+                            q = d * h⁻¹
+                            g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            ρw = Density[widx]
+                            Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                            drho_acc += (T(0.5) * (ρi + ρw)) * Vw * dot(dvi, g)
+                        end
+                        widx += Int32(1)
+                    end
+                end
             end
         end
         Acceleration[i] += f_acc / mi
         if dρdtI !== nothing
-            dρdtI[i] += VarMass ? (drho_acc / Vi) : drho_acc
+            dρdtI[i] += drho_acc
         end
         if VarMass
             dm_dt[i] = dm_acc
@@ -3523,7 +3562,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_apply_tv_ale_kernel!(
             Acceleration, dρdtI, ws.dm_dt, ws.shift_vel, ws.pmass,
             Position, Density, InvDensity, Velocity, ParticleType,
-            CellStart, grid, cell_overflow, SimKernel,
+            CellStart, WallCellStart, grid, cell_overflow, SimKernel,
             m₀, n_active, step, part_val, spherical_row_clip, Val(true), Val(use_vmas))
     end
     if floating !== nothing && floating.active && GroupMarker !== nothing
@@ -3755,7 +3794,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                 relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
                 rel_ok = use_clip ? _rel_finite(relᵢ) : false
                 WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts) : ntuple(_ -> Int32(0), Val(D))
+                cci = CoarseGrid ? _cp_coarse_coords(grid, c, shifts, cdims) : ntuple(_ -> Int32(0), Val(D))
                 Ci = CoarseGrid ? _cp_coarse_lin(cci, cdims) : Int32(0)
                 dc_loc = zero(T)
 
@@ -3806,7 +3845,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                                             act_j = !HasFS || active[j] != UInt8(0)
                                             if act_j
                                                 cj = linear_cell(grid, cell_coords(Position[j], inv_s))
-                                                slot = _cp_coarse_slot(cci, _cp_coarse_coords(grid, cj, shifts))
+                                                slot = _cp_coarse_slot(cci, _cp_coarse_coords(grid, cj, shifts, cdims))
                                                 if slot != Int32(0)
                                                     dc_loc += aij
                                                     lin_slot = Ci + (slot - Int32(1)) * Int32(size(off_c, 1))
@@ -4031,7 +4070,7 @@ function _cp_ppe_coarse_prolong_kernel!(dp_fine, p_fine, r_fine, dp_c, active, f
         TP = eltype(eltype(Position))
         inv_s = bin_scale(grid, TP(SimKernel.H⁻¹))
         c = linear_cell(grid, cell_coords(Position[i], inv_s))
-        Ci = _cp_coarse_lin(_cp_coarse_coords(grid, c, shifts), cdims)
+        Ci = _cp_coarse_lin(_cp_coarse_coords(grid, c, shifts, cdims), cdims)
         val = dp_c[Ci]
         dp_fine[i] = val
         p_fine[i] = val

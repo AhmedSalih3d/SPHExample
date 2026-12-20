@@ -33,7 +33,7 @@ let
     cp_shift_pressure_raw = strip(get(ENV, "SPH_CP_SHIFT_PRESSURE", ""))
     cp_shift_pressure = isempty(cp_shift_pressure_raw) ? 0.0 : parse(Float64, cp_shift_pressure_raw)
     cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", (no_shifting && isempty(cp_shift_pressure_raw)) ? "0.001875" : "0.0"))
-    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "zero_work")))
+    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "wall_tangential")))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
@@ -70,7 +70,7 @@ let
     end
     salih_consistent_operators = boundary_mode === SalihBC &&
         get(ENV, "SPH_CP_SALIH_CONSISTENCY", "1") in ("1", "true")
-    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators ? "0.5" : "0.25"))
+    cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators ? "0.0" : "0.25"))
     cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", salih_consistent_operators ? "0.10" : "0.0"))
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
