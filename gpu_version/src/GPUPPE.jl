@@ -307,6 +307,8 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     interval_pcg_iters::Int
     interval_steps::Int
     interval_max_rel_res::Float64
+    wall_fluid_stamp::CuVector{Int32}
+    wall_fluid_stamp_val::Int32
 end
 
 function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
@@ -369,7 +371,22 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         0,
         0.0,
+        CuVector{Int32}(undef, 0),
+        Int32(0),
     )
+end
+
+@inline function _advance_wall_stamp!(ws::PPEWorkspace, n::Int)
+    if length(ws.wall_fluid_stamp) < n
+        ws.wall_fluid_stamp = CUDA.zeros(Int32, n)
+        ws.wall_fluid_stamp_val = Int32(1)
+    elseif ws.wall_fluid_stamp_val == typemax(Int32)
+        CUDA.fill!(ws.wall_fluid_stamp, Int32(0))
+        ws.wall_fluid_stamp_val = Int32(1)
+    else
+        ws.wall_fluid_stamp_val += Int32(1)
+    end
+    return ws.wall_fluid_stamp_val
 end
 
 function consume_pcg_interval_telemetry!(ws::PPEWorkspace)
@@ -1859,6 +1876,8 @@ function ppe_rhs_kernel!(
     fs_normal = nothing,
     lambda_low::T = zero(T),
     lambda_high::T = zero(T),
+    wall_stamp = nothing,
+    stamp_val::Int32 = Int32(0),
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -2037,6 +2056,9 @@ function ppe_rhs_kernel!(
                                     xij = SVector{D, T}(xq - Position[j])
                                     d2 = sum(abs2, xij)
                                     (zero(T) < d2 < SimKernel.H²) || continue
+                                    if wall_stamp !== nothing && wall_stamp[j] != stamp_val
+                                        wall_stamp[j] = stamp_val
+                                    end
                                     dij = sqrt(d2)
                                     q = dij * SimKernel.h⁻¹
                                     if need_w
@@ -2095,6 +2117,9 @@ function ppe_rhs_kernel!(
                                         xij = SVector{D, T}(xq - Position[j])
                                         d2 = sum(abs2, xij)
                                         (zero(T) < d2 < SimKernel.H²) || continue
+                                        if wall_stamp !== nothing && wall_stamp[j] != stamp_val
+                                            wall_stamp[j] = stamp_val
+                                        end
                                         dij = sqrt(d2)
                                         q = dij * SimKernel.h⁻¹
                                         if need_w
@@ -4594,6 +4619,8 @@ function adami_wall_pressure_kernel!(
     per,
     ::Val{Partitioned} = Val(false),
     ::Val{SphClip} = Val(false),
+    wall_stamp = nothing,
+    stamp_val::Int32 = Int32(0),
 ) where {D, T, TP, Partitioned, SphClip}
     tid = _thread_id()
     n_tot = Int32(length(Position))
@@ -4606,6 +4633,10 @@ function adami_wall_pressure_kernel!(
         tid
     end
     @inbounds begin
+        if wall_stamp !== nothing && wall_stamp[i] != stamp_val
+            Pressure[i] = zero(T)
+            return nothing
+        end
         pti = Int32(ParticleType[i])
         if !Partitioned && pti == Int32(Fluid)
             return nothing
@@ -4617,11 +4648,6 @@ function adami_wall_pressure_kernel!(
         xi = Position[i]
         fz_start = Partitioned ? Int32(1) : (CellStart[Int32(2)] + Int32(1))
     end
-    aw = _wall_particle_acceleration(
-        pti, xi, i, WallAcceleration, Velocity, GroupMarker, step,
-        motion, prescribed_motion, coefficient_slot, floating_state, zero(grav),
-    )
-    eff_grav = grav - aw
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     H_p = TP(SimKernel.H)
@@ -4633,7 +4659,8 @@ function adami_wall_pressure_kernel!(
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
-    num = zero(T)
+    num_p = zero(T)
+    num_x = zero(SVector{D, T})
     den = zero(T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
@@ -4671,15 +4698,24 @@ function adami_wall_pressure_kernel!(
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
                     w = Wᵢⱼ(SimKernel, q)
-                    # Adami et al. (2012) Eq. 27:
+                    # Adami et al. (2012) Eq. 27 (wall acceleration hoisted out of pair loop):
                     # p_w = (∑ p_f W_wf + ρ₀ ((g - a_w) ⋅ ∑ x_wf W_wf)) / ∑ W_wf
-                    num += (Pressure[j] + rho0 * dot(eff_grav, xij)) * w
+                    num_p += Pressure[j] * w
+                    num_x += xij * w
                     den += w
                 end
             end
         end
     end
-    pw = den > T(1e-12) ? (num / den) : zero(T)
+    pw = if den > T(1e-12)
+        aw = _wall_particle_acceleration(
+            pti, xi, i, WallAcceleration, Velocity, GroupMarker, step,
+            motion, prescribed_motion, coefficient_slot, floating_state, zero(grav),
+        )
+        (num_p + rho0 * dot(grav - aw, num_x)) / den
+    else
+        zero(T)
+    end
     if clamp_negative && pw < zero(T)
         pw = zero(T)
     end
@@ -6089,6 +6125,8 @@ function launch_ppe_rhs!(
     geo_fs::Bool = false,
     lambda_low::Real = 0.20,
     lambda_high::Real = 0.75,
+    wall_stamp = nothing,
+    stamp_val::Int32 = Int32(0),
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -6127,6 +6165,7 @@ function launch_ppe_rhs!(
         geo_fs ? ws.fs_normal : nothing,
         geo_fs ? T(lambda_low) : zero(T),
         geo_fs ? T(lambda_high) : zero(T),
+        wall_stamp, stamp_val,
     )
     return nothing
 end
@@ -6234,6 +6273,7 @@ function launch_adami_wall_pressure!(
     CellID = nothing, n_fluid_dev = nothing, n_fluid::Int = -1,
     partitioned::Bool = (n_fluid_dev !== nothing),
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
+    wall_stamp = nothing, stamp_val::Int32 = Int32(0),
     threads::Int = 128,
 ) where {D, T}
     n = length(Position)
@@ -6261,7 +6301,7 @@ function launch_adami_wall_pressure!(
         T(SimConstants.ρ₀), grav, clamp_negative,
         WallAcceleration, Velocity, GroupMarker, eff_step,
         active_motion, prescribed_motion, slot, floating_state, periodicity,
-        Val(partitioned), clip_val,
+        Val(partitioned), clip_val, wall_stamp, stamp_val,
     )
     return nothing
 end
@@ -6871,6 +6911,9 @@ function solve_ppe!(
     if free_surface && !use_geo_fs && free_surface_detection !== :kernel_sum
         throw(ArgumentError("Unsupported free_surface_detection :$free_surface_detection; expected :kernel_sum or :geometric"))
     end
+    use_wall_stamp = partitioned && (open_cfg === nothing) && (periodicity === nothing)
+    stamp_val = use_wall_stamp ? _advance_wall_stamp!(ws, n) : Int32(0)
+    stamp_arr = use_wall_stamp ? ws.wall_fluid_stamp : nothing
     if use_geo_fs
         launch_ppe_rhs!(
             ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
@@ -6884,6 +6927,7 @@ function solve_ppe!(
             sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
             incremental, geo_fs = true,
             lambda_low = free_surface_lambda_low, lambda_high = free_surface_lambda_high,
+            wall_stamp = stamp_arr, stamp_val,
             threads = thr,
         )
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_geometric_fs_step2_kernel!(
@@ -6904,7 +6948,7 @@ function solve_ppe!(
             WallRowMask = partitioned ? WallRowMask : nothing,
             CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
             sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
-            incremental, threads = thr,
+            incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
         )
     end
 

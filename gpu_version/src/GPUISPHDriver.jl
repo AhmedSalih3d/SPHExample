@@ -437,6 +437,9 @@ end
             # Build `flt_state_post` after the Step 2 cell-list rebuild so `pose.groups` points
             # to the freshly swapped sorted `gpu.GroupMarker`.
             flt_state_post = floats ? floating_mdbc_state((; gpu, floating), false; fraction = 0.0) : nothing
+            use_ws = cl.partitioned && open_cfg === nothing && per === nothing &&
+                     length(isph_state.ppe.wall_fluid_stamp) >= length(gpu) &&
+                     isph_state.ppe.wall_fluid_stamp_val > Int32(0)
             GPUPPE.launch_adami_wall_pressure!(
                 ppe_target, gpu.Position, gpu.Type, cl.CellStart, cl.grid_dev,
                 kernel, constants;
@@ -453,6 +456,8 @@ end
                 CellID = gpu.CellID,
                 n_fluid_dev = nf_dev, n_fluid = nf_host, partitioned = cl.partitioned,
                 sph_clip = use_sph_clip, fastmath, always_inline,
+                wall_stamp = use_ws ? isph_state.ppe.wall_fluid_stamp : nothing,
+                stamp_val = use_ws ? isph_state.ppe.wall_fluid_stamp_val : Int32(0),
                 threads,
             )
             if scheme.pressure_incremental

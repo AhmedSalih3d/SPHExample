@@ -1209,6 +1209,69 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test fs.load_force[1][2] > 50.0f0
             @test fs.velocity[1][2] > 0.05f0
         end
+
+        # 5. Fluid-adjacent wall_fluid_stamp early-exit + hoisted wall acceleration + wraparound reset
+        let
+            P = SPHExampleGPU.GPUPPE
+            for (D, T) in ((2, Float32), (2, Float64), (3, Float32), (3, Float64))
+                dx = T(0.05); h = T(1.5) * dx
+                kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+                consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+                pos = SVector{D, T}[]; vel = SVector{D, T}[]; pt = ParticleType[]
+                nw_l = 5
+                if D == 2
+                    nx, ny = 12, 10
+                    for j in -nw_l:(ny - 1), i in -nw_l:(nx + nw_l - 1)
+                        is_fl = (0 <= i < nx) && (0 <= j < ny)
+                        push!(pos, SVector{2, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx))
+                        push!(pt, is_fl ? Fluid : ((i == -1 && j == 2) ? Moving : (i == -nw_l && j == 0 ? Frozen : Fixed)))
+                        push!(vel, zero(SVector{2, T}))
+                    end
+                else
+                    nx, ny, nz = 8, 8, 6
+                    for k in -nw_l:(nz - 1), j in -nw_l:(ny + nw_l - 1), i in -nw_l:(nx + nw_l - 1)
+                        is_fl = (0 <= i < nx) && (0 <= j < ny) && (0 <= k < nz)
+                        push!(pos, SVector{3, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx, (k + T(0.5)) * dx))
+                        push!(pt, is_fl ? Fluid : ((i == -1 && j == 2 && k == 2) ? Moving : (i == -nw_l && j == 0 && k == 0 ? Frozen : Fixed)))
+                        push!(vel, zero(SVector{3, T}))
+                    end
+                end
+                n = length(pos)
+                cl = CellListWorkspace{D, T}(n; reach = (D == 3 ? 2 : 1), x_reach = (D == 3 ? 4 : 1), partitioned = true)
+                d_p0 = CuArray(pos); d_v0 = CuArray(vel); d_t0 = CuArray(pt)
+                d_p = similar(d_p0); d_v = similar(d_v0); d_t = similar(d_t0); d_cid = CUDA.zeros(Int32, n)
+                update_cell_list!(cl, d_p0, kernel.H⁻¹, (d_p0, d_v0, d_t0, cl.CellIDScratch),
+                    (d_p, d_v, d_t, d_cid); particle_types = d_t0)
+                nf = Int(only(Array(cl.n_fluid_dev)))
+                ws = PPEWorkspace{T}(n)
+                dp_ref = CUDA.zeros(T, n)
+                solve_ppe!(dp_ref, ws, d_p, d_v, d_t, cl.CellStart, cl.grid_dev, kernel, consts, T(0.004);
+                    free_surface = true, free_surface_detection = :geometric, density_invariant = true,
+                    WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = d_cid,
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                    sph_clip = (D == 3), preconditioner = :multigrid, rtol = (T === Float32 ? 1e-4 : 1e-7), maxiter = 200)
+                wacc = CuArray([SVector{D, T}(ntuple(d -> T(2.5) * T(d), D)) for _ in 1:n])
+                p_unstamped = copy(dp_ref); p_stamped = copy(dp_ref)
+                CUDA.fill!(view(p_stamped, (nf + 1):n), T(12345.0))
+                CUDA.fill!(view(p_unstamped, (nf + 1):n), T(12345.0))
+                P.launch_adami_wall_pressure!(p_unstamped, d_p, d_t, cl.CellStart, cl.grid_dev, kernel, consts;
+                    clamp_negative = true, WallAcceleration = wacc, CellID = d_cid,
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, partitioned = true, sph_clip = (D == 3),
+                    fastmath = true)
+                P.launch_adami_wall_pressure!(p_stamped, d_p, d_t, cl.CellStart, cl.grid_dev, kernel, consts;
+                    clamp_negative = true, WallAcceleration = wacc, CellID = d_cid,
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, partitioned = true, sph_clip = (D == 3),
+                    fastmath = true, wall_stamp = ws.wall_fluid_stamp, stamp_val = ws.wall_fluid_stamp_val)
+                hu = Array(p_unstamped)[(nf + 1):n]
+                hs = Array(p_stamped)[(nf + 1):n]
+                @test hs == hu
+                @test count(iszero, hs) > length(hs) ÷ 2
+                @test all(iszero, hs[Array(d_t)[(nf + 1):n] .== Frozen])
+                ws.wall_fluid_stamp_val = typemax(Int32)
+                @test P._advance_wall_stamp!(ws, n) == Int32(1)
+                @test all(iszero, Array(ws.wall_fluid_stamp))
+            end
+        end
     end
 
     @testset "FreeSlipMDBC & UpdatedMDBC ghost-velocity mirroring in isph_viscous_kernel!" begin
