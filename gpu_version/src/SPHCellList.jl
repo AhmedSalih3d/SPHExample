@@ -45,6 +45,7 @@ using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_c
     cleaning_fields, cleaning_configuration, reorder_cleaning!
 using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
     launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
+    launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift,
     reorder_conservative_pressure!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
@@ -3090,6 +3091,13 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift,
             shift_velocity_out = sup.ShiftVelocityₙ⁺)
     end
+    cp_state_half = get(ctx, :conservative_pressure, nothing)
+    if _cp_uses_advect_shift(cp_state_half)
+        launch_conservative_pressure_advect_shift!(
+            cp_state_half, position_half, gpu.Type, sup.PosCellsₙ⁺, gpu.CellID, grid,
+            SimKernel.H, SimConstants.m₀, state, 0.5, cl.partitioned ? cl.n_fluid : nothing;
+            update_mass = false, cell_overflow, overflow_slot = Int32(2))
+    end
     observe_density_stage!(get(ctx, :density_observer, nothing), :predictor_stored, ctx, state)
 
     if floats
@@ -3167,8 +3175,11 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     # timestep when nothing else of the step follows it.
     open_boundary = get(ctx,:open_boundary,nothing)
     density_observer = get(ctx, :density_observer, nothing)
+    cp_state_end = get(ctx, :conservative_pressure, nothing)
+    cp_advect = _cp_uses_advect_shift(cp_state_end)
     cp_proj = _cp_projection_active(ctx)
-    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_proj && !timed
+    cp_post = cp_proj || cp_advect
+    fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_post && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
@@ -3185,7 +3196,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             ghost_points = isempty(gpu.GhostPoints) ? nothing : gpu.GhostPoints,
             ghost_normals = isempty(gpu.GhostNormals) ? nothing : gpu.GhostNormals,
             boundary_slots = gpu.BoundarySlot,
-            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_proj,
+            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, commit_step = red.nblocks == 1 && open_boundary === nothing && !cp_post,
             inverse_density = sup.InvDensityₙ⁺,
             next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
             next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
@@ -3196,6 +3207,12 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             clear_rate = use_symmetric_final && !SingleNeighbor,
             shift_velocity = sup.ShiftVelocity,
             shift_velocity_in = sup.ShiftVelocityₙ⁺)
+    end
+    if cp_advect
+        launch_conservative_pressure_advect_shift!(
+            cp_state_end, gpu.Position, gpu.Type, sup.PosCells, gpu.CellID, grid,
+            SimKernel.H, SimConstants.m₀, state, 1.0, cl.partitioned ? cl.n_fluid : nothing;
+            update_mass = true, cell_overflow, overflow_slot = Int32(1))
     end
     cp_proj && enqueue_cp_projection!(ctx, state, vel_rho)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
@@ -3213,7 +3230,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     launch_open_boundary_events!(open_boundary,gpu,sup,cl,SimKernel,SimConstants,state)
     launch_open_boundary_values!(open_boundary,gpu.Position,gpu.Velocity,gpu.Density,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
-    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector || cp_proj) && !fused_end
+    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector || cp_post) && !fused_end
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
@@ -5050,6 +5067,10 @@ end
         red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
         divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
         conservative_pressure = ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, NumberOfPoints)
+        if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
+            fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
+            conservative_pressure.ws.pmass_ready = true
+        end
         diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
             nothing
         elseif SimTimeStepping isa ISPHTimeStepping

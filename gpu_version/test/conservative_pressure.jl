@@ -969,6 +969,109 @@ end
                 @test maximum(norm, a1 .- a2) < 1e-12 * maximum(norm, a1)
             end
         end
+
+        # 15) Unified advection-shifting modes:
+        #     - :transport_velocity (Adami 2013 constant-mass TVF: exact pairwise linear momentum
+        #       conservation, zero constant-rho sink, Galilean-invariant shift_vel)
+        #     - :conservative_ale (skew-symmetric variable-mass conservative ALE: exact mass, linear
+        #       momentum, KE neutrality, fluid volume, constant-rho zero sink, and Galilean invariance)
+        begin
+            dx_a = 0.1; h_a = 1.5 * dx_a; rho_a = 1000.0; c_a = 20.0
+            kern_a = SPHKernelInstance{2, Float64}(WendlandC2(); h = h_a)
+            consts_a = SimulationConstants{Float64}(2; dx = dx_a, ρ₀ = rho_a, g = 0.0, c₀ = c_a, δᵩ = 0.0)
+            pts_a = SVector{2, Float64}[]; vels_a = SVector{2, Float64}[]; rhos_a = Float64[]
+            for j in -4:4, i in -4:4
+                px = i * dx_a + 0.13 * dx_a * sin(1.7 * i + 2.3 * j)
+                py = j * dx_a + 0.11 * dx_a * cos(2.1 * i - 1.3 * j)
+                push!(pts_a, SVector(px, py))
+                push!(vels_a, SVector(0.8 * sin(3.0 * py) + 0.4 * px, -0.5 * cos(2.5 * px) + 0.3 * py))
+                push!(rhos_a, rho_a * (1.0 + 0.02 * sin(2.0 * px + 1.5 * py)))
+            end
+            n_a = length(pts_a)
+            g_a = [SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_a, rho_a; Velocity = vels_a, Density = rhos_a), GroupMarker = 1, Type = Fluid)]
+            m_a = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_TV_ALE", SaveLocation = mktempdir(), SimulationTime = 0.01, OutputTimes = [0.01],
+                VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+            pa_a = AllocateDataStructures(g_a, m_a)
+            gpu_a = SPHExampleGPU.SPHCellList.upload_particles(pa_a, m_a)
+            cl_a = SPHExampleGPU.SPHCellList.CellListWorkspace{2, Float64}(n_a)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_a, cl_a, kern_a.H⁻¹)
+
+            # (a) :transport_velocity
+            st_tv = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+                shifting_mode = :transport_velocity, apply_to_density = false), Val(2), Float64, n_a)
+            acc_a = CUDA.zeros(SVector{2, Float64}, n_a); dr_a = CUDA.zeros(Float64, n_a)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_tv, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
+                dρdtI = dr_a, Velocity = gpu_a.Velocity)
+            CUDA.synchronize()
+            a_tv = Array(acc_a); sv_tv = Array(st_tv.ws.shift_vel)
+            @test maximum(norm, sv_tv) > 0.0
+            @test maximum(norm, a_tv) > 0.0
+            @test norm(sum(consts_a.m₀ * a_tv)) < 1e-10
+            rho_c = CUDA.fill(rho_a, n_a); fill!(dr_a, 0.0); fill!(acc_a, zero(SVector{2, Float64}))
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_tv, acc_a, gpu_a.Position, rho_c, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
+                dρdtI = dr_a, Velocity = gpu_a.Velocity)
+            CUDA.synchronize()
+            @test maximum(abs, Array(dr_a)) < 1e-12
+
+            # (b) :conservative_ale (all 6 exact invariants on non-uniform particle masses)
+            st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+                shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
+            pm0 = [consts_a.m₀ * (1.0 + 0.08 * sin(1.3 * k)) for k in 1:n_a]
+            copyto!(st_ale.ws.pmass, pm0); st_ale.ws.pmass_ready = true
+            fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_ale, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
+                dρdtI = dr_a, Velocity = gpu_a.Velocity)
+            CUDA.synchronize()
+            a_ale = Array(acc_a); dm_ale = Array(st_ale.ws.dm_dt); dr_ale = Array(dr_a); sv_ale = Array(st_ale.ws.shift_vel)
+            v_ah = Array(gpu_a.Velocity); r_ah = Array(gpu_a.Density)
+            @test maximum(abs, dm_ale) > 0.0
+            @test abs(sum(dm_ale)) < 1e-12
+            @test norm(sum(pm0[k] * a_ale[k] + v_ah[k] * dm_ale[k] for k in 1:n_a)) < 1e-12
+            @test abs(sum(pm0[k] * dot(v_ah[k], a_ale[k]) + 0.5 * dot(v_ah[k], v_ah[k]) * dm_ale[k] for k in 1:n_a)) < 1e-12
+            @test abs(sum((dm_ale[k] - (pm0[k] / r_ah[k]) * dr_ale[k]) / r_ah[k] for k in 1:n_a)) < 1e-12
+            boost_a = SVector(7.3, -4.1)
+            vel_ab = CuArray(v_ah .+ Ref(boost_a))
+            fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_ale, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
+                dρdtI = dr_a, Velocity = vel_ab)
+            CUDA.synchronize()
+            @test maximum(norm, Array(acc_a) .- a_ale) < 1e-12
+            @test maximum(abs, Array(st_ale.ws.dm_dt) .- dm_ale) < 1e-12
+            @test maximum(abs, Array(dr_a) .- dr_ale) < 1e-12
+            @test maximum(norm, Array(st_ale.ws.shift_vel) .- sv_ale) < 1e-12
+
+            # (c) Symplectic CUDA-graph RunSimulation integration for both modes with SalihBC
+            for smode in (:transport_velocity, :conservative_ale)
+                mktempdir() do out_dir
+                    meta_sm = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_$(smode)", SaveLocation = out_dir, SimulationTime = 0.01, OutputTimes = [0.01],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true)
+                    logger_sm = SimulationLogger(out_dir)
+                    parts_sm = AllocateDataStructures(geom, meta_sm)
+                    res_sm = try
+                        RunSimulation(SimGeometry = geom, SimMetaData = meta_sm, SimConstants = consts, SimKernel = kern,
+                            SimLogger = logger_sm, SimParticles = parts_sm,
+                            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(),
+                            SimConservativePressure = ConservativePressure(; iterations = 3, free_surface_threshold = 0.85,
+                                shifting_pressure_coeff = 0.01, shifting_mode = smode,
+                                conservative_viscosity = 0.5, salih_consistent_operators = true,
+                                velocity_filter = 0.10, pressure_projection = 2.0, pressure_projection_every = 4))
+                    finally
+                        isopen(logger_sm.LoggerIo) && close(logger_sm.LoggerIo)
+                    end
+                    @test res_sm.configuration.execution.path == :cuda_graph
+                    @test all(isfinite, parts_sm.Density)
+                    @test all(p -> all(isfinite, p), parts_sm.Position)
+                end
+            end
+        end
     end
 end
 

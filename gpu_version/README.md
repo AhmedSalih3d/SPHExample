@@ -204,26 +204,28 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   energy (`-2.02%` vs `+8.28%`), and spacing uniformity (`r_min = 0.713 dx` vs `0.480 dx`)
   while conserving exact momentum; open free-surface wave propagation still requires
   `ConsistentShifting` for void-filling near air interfaces.
-- **Momentum-equation tangential shifting (`shifting_pressure`, `shifting_mode`):**
-  Optional particle-disorder shifting pressure `p_s >= 0` (in Pascals, default
-  `0.0`, independent of artificial `c_0`) driving smooth kernel-range shifting
-  `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij` directly inside the momentum equation
-  (usable with `NoShifting`, preserving exact 2D/3D fluid + floating linear and
-  angular momentum `< 1e-10` and identically zero force on uniform lattices).
-  Supports `:wall_tangential` (default), `:isobar_tangential` (`⊥ ∇p`),
-  `:zero_work` (`⊥ v_i` gyroscopic cross-stream steering — identically zero work
-  on kinetic energy, without wall-normal double-projection so `F_sh` stays active
-  around solid walls), `:isotropic`, `:kernel_potential`, plus optional
-  `shifting_damping >= 0` (zero-shear XSPH jitter relaxation). On SPHERIC Test 06
-  (`MovingSquare`, `Re = 100`, `8.0 s`, `RK4`, `NoShifting`), `:zero_work`
-  (`p_s = 3000 Pa`) + gentle sub-`dx` bumper (`regularization = 0.005`,
-  `regularization_radius = 0.85`) closes the front stagnation rift and wake voids
-  completely (`in_body = 0`, `voids = 0`, exact linear/angular momentum & volume):
-  at `L/dp = 20` (`dx = 0.05`, `49.5–69.3 s`), `Cd_p` RMSE = `0.540`, `Cd_v` RMSE
-  = `0.047` (1.7× better than `ConsistentShifting`'s `0.081`); at `L/dp = 40`
-  (`dx = 0.025`, `88,596` particles, `301 s`), `Cd_p` RMSE drops to **`0.3268`**,
-  `Cd_v` RMSE = **`0.0632`** (tracking the official FD reference from `t = 1..8 s`),
-  `Cd_tot` RMSE = **`0.3560`**, `in_body = 0`, `voids = 0`.
+- **Momentum-equation & advection shifting (`shifting_pressure`, `shifting_pressure_coeff`, `shifting_mode`):**
+  Optional particle-disorder shifting pressure `p_s = shifting_pressure + shifting_pressure_coeff * ρ_0 * c_0²`
+  (`shifting_pressure_coeff >= 0` provides dimensionless scale-invariant scaling across arbitrary
+  densities and sound speeds; default `0.0`). In momentum-equation modes (`:wall_tangential` default,
+  `:isobar_tangential`, `:zero_work`, `:isotropic`, `:kernel_potential`, plus optional
+  `shifting_damping >= 0`), drives smooth kernel-range shifting `F_i^shift = -2 p_s V_i ∑_j V_j ∇_i W_ij`
+  directly inside the momentum equation with `NoShifting`. Also supports two unified,
+  Galilean-invariant advection-shifting modes (`dx_i/dt = v_i + δv_i` with multi-wall-tangential
+  `δv_i = -2 C_s c_0 h P_w ∇C_i` and zero momentum-equation shifting force):
+  - `:transport_velocity` (Adami et al. 2013 constant-mass Transport-Velocity SPH): exact pairwise
+    linear momentum conservation (`F_ij = V_i V_j (A_i + A_j)·∇W_ij`, `< 1e-13`) and sink-free
+    difference-form ALE continuity `δv_i·∇ρ_i`.
+  - `:conservative_ale` (skew-symmetric variable-mass conservative ALE-SPH): evolves
+    `dm_i/dt = ∑ q_ij`, `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, and
+    `dρ_i/dt += (1/V_i) ∑ ½(ρ_j - ρ_i) v_ij^shift`, simultaneously conserving global mass, linear
+    momentum, kinetic-energy neutrality, fluid volume, and exact Galilean invariance (`< 1e-12`).
+  On SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `8.0 s`, `SalihBC`),
+  `:conservative_ale` (`Cs = 0.01`) achieves `Cd_p` RMSE = `0.1830`, `Cd_tot` RMSE = `0.1552`,
+  `max‖v‖ = 1.657`, `in_body = 0`, `out = 0`, and on a combined moving-square-inside-lid-driven-cavity
+  `+2 m/s` Galilean-boost test drops boost L2 error from `6.32%` (`:zero_work`) to `1.21%`.
+  (Original `:zero_work` `p_s = 3000 Pa` at `L/dp = 20`/`40` with `RK4` gave `Cd_p = 0.540`/`0.3268`,
+  `Cd_v = 0.047`/`0.0632`, `Cd_tot = 0.3560`, `in_body = 0`, `voids = 0`.)
 - **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
   Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
   damping gain `ω_p >= 0`, default `0.0`; density relaxation

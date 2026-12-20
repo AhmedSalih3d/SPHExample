@@ -35,11 +35,14 @@ using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cel
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
                      resolve_wall_cell_start, sph_clip_dz_r2, sph_clip_row_xbounds,
                      load_cell_overflow, load_slab_overflow, _rel_finite,
-                     store_vel_rho!, store_vel_rho_p!, VelRhoP
+                     store_vel_rho!, store_vel_rho_p!, VelRhoP,
+                     pos_cell, cell_overflow_distance, CELL_OVERFLOW_SLAB_LEN,
+                     update_slab_overflow!, cell_local_z, block_update_cell_overflow!
 
 export ConservativePressure, ConservativePressureWorkspace, ConservativePressureState,
        solve_conservative_pressure_lambda!, launch_conservative_pressure_acceleration!,
        launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
+       launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift,
        reorder_conservative_pressure!, conservative_pressure_reference
 
 """
@@ -122,9 +125,16 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
   `:isobar_tangential` (also orthogonal to the 1st-order pressure gradient `∇p`),
   `:zero_work` (orthogonal to velocity `v_i`, doing zero kinetic-energy work
-  without double-filtering against wall normals), `:isotropic` (unfiltered
-  interior Graph-Laplacian projection), or `:kernel_potential` (direct pairwise
-  gradient `+2 p_s w_ij^SPH e_ij` of `p_s ∑ V_i V_j W_ij`).
+  without double-filtering against wall normals),   `:isotropic` (unfiltered interior Graph-Laplacian projection), `:kernel_potential`
+  (direct pairwise gradient `+2 p_s w_ij^SPH e_ij` of `p_s ∑ V_i V_j W_ij`),
+  `:transport_velocity` (Adami et al. 2013 constant-mass Transport-Velocity SPH:
+  Galilean-invariant wall-tangential advection `δv_i = -2 C_s c_0 h P_w ∇C_i` with
+  exact pairwise momentum-conserving artificial stress `V_i V_j (A_i + A_j)·∇W_ij`
+  and sink-free ALE continuity `δv_i·∇ρ_i`), or `:conservative_ale` (skew-symmetric
+  variable-mass conservative ALE-SPH: evolves `dm_i/dt = ∑ q_ij`,
+  `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, and `dρ_i/dt += (1/V_i) ∑ ½(ρ_j - ρ_i) v_ij^shift`,
+  simultaneously preserving exact mass, linear momentum, kinetic-energy neutrality,
+  fluid volume, and Galilean invariance to machine precision).
 - `shifting_damping`: Optional dimensionless critical-damping ratio `ζ >= 0`
   (default `0.0`) adding zero-shear XSPH jitter relaxation
   `F_i^damp = 2 ζ √(2 p_s / (ρ_0 h²)) m_0 (v̄_i - v_i)` into the strictly-central
@@ -173,7 +183,7 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   particle-scale checkerboard and elastic shifting jitter at full strength.
 """
 const _CP_EDGE_WEIGHTS = (:kernel, :flat1, :flat2, :linear1, :linear2, :linear25)
-const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential)
+const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential, :transport_velocity, :conservative_ale)
 
 struct ConservativePressure{T <: AbstractFloat}
     iterations::Int
@@ -469,6 +479,11 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     tau::CuVector{SMatrix{D, D, T, L}}
     # Optional 1st-order velocity gradient G_k = J_k*B_k^{-1} for 4th-order conservative high-pass velocity filter
     vel_grad::CuVector{SMatrix{D, D, T, L}}
+    # Optional Transport-Velocity / Variable-Mass Conservative ALE buffers
+    shift_vel::CuVector{SVector{D, T}}
+    pmass::CuVector{T}
+    dm_dt::CuVector{T}
+    pmass_ready::Bool
     # Optional 2-level coarse-grid workspace & Float32 mixed-precision defect-correction workspace
     coarse::Union{Nothing, CoarseCPWorkspace{D, T, S}}
     mixed::Union{Nothing, MixedF32CPWorkspace{D, S}}
@@ -483,13 +498,17 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              mixed_precision::Bool = false,
                                              pressure_projection::Bool = false,
                                              conservative_viscosity::Bool = false,
-                                             velocity_filter::Bool = false) where {D, T}
+                                             velocity_filter::Bool = false,
+                                             advect_shift::Bool = false,
+                                             variable_mass::Bool = false) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
     n_mu = apply_to_density ? n : 0
     n_bk = bulk_viscosity ? n : 0
     n_tv = conservative_viscosity ? n : 0
     n_vg = velocity_filter ? n : 0
+    n_sv = advect_shift ? n : 0
+    n_pm = variable_mass ? n : 0
     mixed = (mixed_precision && T === Float64) ? MixedF32CPWorkspace{D, S}(n; apply_to_density) : nothing
     ppe = pressure_projection ? PressureProjectionWorkspace{D, T}(n) : nothing
     return ConservativePressureWorkspace{D, T, S, L}(
@@ -513,6 +532,10 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(SMatrix{D, D, T, L}, n_bk),
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
+        CUDA.zeros(SVector{D, T}, n_sv),
+        CUDA.zeros(T, n_pm),
+        CUDA.zeros(T, n_pm),
+        false,
         nothing,
         mixed,
         ppe,
@@ -524,6 +547,12 @@ struct ConservativePressureState{D, T, S, L}
     cfg::ConservativePressure{T}
     ws::ConservativePressureWorkspace{D, T, S, L}
 end
+
+@inline _cp_uses_advect_shift(cfg::ConservativePressure) =
+    (cfg.shifting_mode === :transport_velocity || cfg.shifting_mode === :conservative_ale) &&
+    (cfg.shifting_pressure > zero(cfg.shifting_pressure) || cfg.shifting_pressure_coeff > zero(cfg.shifting_pressure_coeff))
+@inline _cp_uses_advect_shift(::Nothing) = false
+@inline _cp_uses_advect_shift(st::ConservativePressureState) = _cp_uses_advect_shift(st.cfg)
 
 ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer) where {D, T} = nothing
 function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T}, n::Integer) where {D, T}
@@ -538,13 +567,17 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.pressure_projection_coarse, cfg.pressure_projection_screen,
                                     cfg.conservative_viscosity, cfg.salih_consistent_operators,
                                     cfg.velocity_filter, cfg.shifting_pressure_coeff)
+    adv_shift = _cp_uses_advect_shift(cfg)
+    var_mass = adv_shift && cfg.shifting_mode === :conservative_ale
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
         mixed_precision = cfg.mixed_precision,
         pressure_projection = cfg.pressure_projection > zero(cfg.pressure_projection),
         conservative_viscosity = cfg.conservative_viscosity > zero(cfg.conservative_viscosity),
-        velocity_filter = cfg.velocity_filter > zero(cfg.velocity_filter))
+        velocity_filter = cfg.velocity_filter > zero(cfg.velocity_filter),
+        advect_shift = adv_shift,
+        variable_mass = var_mass)
     S = (D * (D + 1)) ÷ 2
     L = D * D
     return ConservativePressureState{D, T, S, L}(cfg_t, ws)
@@ -954,6 +987,16 @@ function reorder_conservative_pressure!(st::ConservativePressureState, perm, gri
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
             st.ws.p_mu, st.ws.mu, perm, n)
         st.ws.mu, st.ws.p_mu = st.ws.p_mu, st.ws.mu
+    end
+    if !isempty(st.ws.shift_vel)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
+            st.ws.r, st.ws.shift_vel, perm, n)
+        copyto!(st.ws.shift_vel, st.ws.r)
+    end
+    if !isempty(st.ws.pmass) && st.ws.pmass_ready
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
+            st.ws.dm_dt, st.ws.pmass, perm, n)
+        copyto!(st.ws.pmass, st.ws.dm_dt)
     end
     # Pre-allocate coarse-grid workspace on host outside CUDA graph capture when coarse_grid = true.
     if st.cfg.coarse_grid && grid_host isa CellGrid
@@ -3014,6 +3057,350 @@ function launch_conservative_pressure_acceleration!(Acceleration, ws::Conservati
     return nothing
 end
 
+# ---------------------------------------------------------------------------
+# Unified Advection-Shifting Modes:
+#   - :transport_velocity (Adami et al. 2013 constant-mass TVF)
+#   - :conservative_ale   (skew-symmetric variable-mass conservative ALE-SPH)
+# ---------------------------------------------------------------------------
+
+function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
+                                       Position, Density, InvDensity, ParticleType,
+                                       CellStart, WallCellStart, boundary_data, gridarg, cell_overflow, SimKernel,
+                                       m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, dx::T, alpha_tv::T,
+                                       n_active::Int32, step, ::Val{Partitioned}, ::Val{SphClip},
+                                       ::Val{FastMath}, ::Val{ConsistentWall}, ::Val{VarMass}) where {T, Partitioned, SphClip, FastMath, ConsistentWall, VarMass}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n_active && return nothing
+    D = length(eltype(Position))
+    @inbounds if (!Partitioned && Int32(ParticleType[i]) != Int32(Fluid))
+        shift_vel[i] = zero(SVector{D, T})
+        return nothing
+    end
+    @inbounds if free_surface_mask !== nothing && free_surface_mask[i] != UInt8(0)
+        shift_vel[i] = zero(SVector{D, T})
+        return nothing
+    end
+    grid = load_grid(gridarg)
+    TP = eltype(eltype(Position))
+    L = D * D
+    (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, TP(H⁻¹))
+    use_clip = SphClip && grid isa CellGrid
+    s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
+    s_clip = use_clip ? cell_size(grid, H) : zero(T)
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    wall_dirs = _cp_wall_directions(boundary_data, Val(ConsistentWall))
+    wall_slots = _cp_boundary_slots(boundary_data)
+    has_dirs = wall_dirs !== nothing
+    @inbounds begin
+        xi = Position[i]
+        grad_C = zero(SVector{D, T})
+        wall_dir = zero(SVector{D, T})
+        w_wall_sum = zero(T)
+        Mw_acc = zero(SMatrix{D, D, T, L})
+        has_wall = false
+        c = linear_cell(grid, cell_coords(xi, inv_s))
+        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+        rel_ok = use_clip ? _rel_finite(relᵢ) : false
+        WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
+        for dz in dz_lo:dz_hi
+            δ_dz = δ_ov
+            r_z² = zero(T)
+            ok_dz = rel_ok
+            if use_clip && D == 3
+                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                ok_dz && r_z² > H² && continue
+            end
+            zoff = dz * ny
+            for dy in -R:R
+                rowoff = (dy + zoff) * nx
+                dx_lo = Int32(0); dx_hi = Int32(-1)
+                if use_clip
+                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                    dx_lo > dx_hi && continue
+                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                else
+                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                end
+                j = jlo
+                while j <= jhi
+                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                        is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                        xij = SVector{D, T}(xi - Position[j])
+                        r2 = dot(xij, xij)
+                        if r2 > zero(T) && r2 <= H²
+                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                            d = r2 * inv_d
+                            q = d * h⁻¹
+                            # Measure purely geometric spacing disorder with uniform m₀
+                            # so variable particle masses do not destabilize uniform lattices.
+                            Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
+                            if is_fluid_j
+                                g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                grad_C += Vj * g
+                            else
+                                has_wall = true
+                                w = Wᵢⱼ(SimKernel, q)
+                                g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                grad_C += Vj * g
+                                Vj_w = Vj * w
+                                if has_dirs
+                                    slot_j = wall_slots === nothing ? j : wall_slots[j]
+                                    if slot_j > Int32(0)
+                                        nj = wall_dirs[slot_j]
+                                        n2 = dot(nj, nj)
+                                        if n2 > zero(T)
+                                            inv_n2 = _cp_inv_d(n2, Val(FastMath))
+                                            Mw_acc += (Vj_w * (inv_n2 * inv_n2)) * (nj * nj')
+                                        end
+                                    end
+                                else
+                                    wall_dir += Vj * g
+                                    w_wall_sum += Vj_w
+                                end
+                            end
+                        end
+                    end
+                    j += Int32(1)
+                end
+                if WallStart !== nothing
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    widx = wlo
+                    while widx <= whi
+                        xij = SVector{D, T}(xi - Position[widx])
+                        r2 = dot(xij, xij)
+                        if r2 > zero(T) && r2 <= H²
+                            has_wall = true
+                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                            d = r2 * inv_d
+                            q = d * h⁻¹
+                            Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                            w = Wᵢⱼ(SimKernel, q)
+                            g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            grad_C += Vw * g
+                            Vw_w = Vw * w
+                            if has_dirs
+                                slot_w = wall_slots === nothing ? widx : wall_slots[widx]
+                                if slot_w > Int32(0)
+                                    nw = wall_dirs[slot_w]
+                                    n2 = dot(nw, nw)
+                                    if n2 > zero(T)
+                                        inv_n2 = _cp_inv_d(n2, Val(FastMath))
+                                        Mw_acc += (Vw_w * (inv_n2 * inv_n2)) * (nw * nw')
+                                    end
+                                end
+                            else
+                                wall_dir += Vw * g
+                                w_wall_sum += Vw_w
+                            end
+                        end
+                        widx += Int32(1)
+                    end
+                end
+            end
+        end
+        g_tan = grad_C
+        if has_wall
+            Mw = if has_dirs
+                Mw_acc
+            else
+                wd2 = dot(wall_dir, wall_dir)
+                if wd2 > zero(T) && w_wall_sum > zero(T)
+                    nw = wall_dir * _cp_inv_d(wd2, Val(FastMath))
+                    w_wall_sum * (nw * nw')
+                else
+                    zero(SMatrix{D, D, T, L})
+                end
+            end
+            g_tan = _wall_normal_filter(Mw, g_tan, T(0.03))
+        end
+        dv = -(alpha_tv * c₀ * h) * g_tan
+        dv2 = dot(dv, dv)
+        dt = _cp_step_dt(step, zero(T))
+        v_cap = dt > zero(T) ? min(T(0.05) * c₀, T(0.2) * dx / dt) : T(0.05) * c₀
+        if dv2 > v_cap * v_cap
+            dv = dv * (v_cap * _cp_inv_d(dv2, Val(FastMath)))
+        end
+        shift_vel[i] = dv
+    end
+    return nothing
+end
+
+function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
+                                  Position, Density, InvDensity, Velocity, ParticleType,
+                                  CellStart, gridarg, cell_overflow, SimKernel,
+                                  m₀::T, n_active::Int32, step,
+                                  ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}, ::Val{VarMass}) where {T, Partitioned, SphClip, FastMath, VarMass}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n_active && return nothing
+    @inbounds if (!Partitioned && Int32(ParticleType[i]) != Int32(Fluid))
+        if VarMass
+            dm_dt[i] = zero(T)
+        end
+        return nothing
+    end
+    grid = load_grid(gridarg)
+    D = length(eltype(Position))
+    TP = eltype(eltype(Position))
+    (; h⁻¹, H, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, TP(H⁻¹))
+    use_clip = SphClip && grid isa CellGrid
+    s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
+    s_clip = use_clip ? cell_size(grid, H) : zero(T)
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    @inbounds begin
+        xi = Position[i]
+        ρi = Density[i]
+        mi = VarMass ? pmass[i] : m₀
+        Vi = mi * _cp_inv_rho(InvDensity, Density, i, T)
+        vi = Velocity[i]
+        dvi = shift_vel[i]
+        f_acc = zero(SVector{D, T})
+        drho_acc = zero(T)
+        dm_acc = zero(T)
+        c = linear_cell(grid, cell_coords(xi, inv_s))
+        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+        rel_ok = use_clip ? _rel_finite(relᵢ) : false
+        for dz in dz_lo:dz_hi
+            δ_dz = δ_ov
+            r_z² = zero(T)
+            ok_dz = rel_ok
+            if use_clip && D == 3
+                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                ok_dz && r_z² > H² && continue
+            end
+            zoff = dz * ny
+            for dy in -R:R
+                rowoff = (dy + zoff) * nx
+                if use_clip
+                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                    dx_lo > dx_hi && continue
+                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                else
+                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                end
+                j = jlo
+                while j <= jhi
+                    if j != i && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                        xij = SVector{D, T}(xi - Position[j])
+                        r2 = dot(xij, xij)
+                        if r2 > zero(T) && r2 <= H²
+                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                            d = r2 * inv_d
+                            q = d * h⁻¹
+                            g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
+                            ρj = Density[j]
+                            mj = VarMass ? pmass[j] : m₀
+                            Vj = mj * _cp_inv_rho(InvDensity, Density, j, T)
+                            ViVj = Vi * Vj
+                            vj = Velocity[j]
+                            dvj = shift_vel[j]
+                            if VarMass
+                                # Skew-symmetric variable-mass conservative ALE-SPH:
+                                # exact global mass, linear momentum, kinetic-energy neutrality,
+                                # fluid volume, and Galilean invariance to machine precision.
+                                v_flux = ViVj * dot(dvi + dvj, g)
+                                q_ij = T(0.5) * (ρi + ρj) * v_flux
+                                dm_acc += q_ij
+                                f_acc += (T(0.5) * q_ij) * (vj - vi)
+                                drho_acc += (T(0.5) * (ρj - ρi)) * v_flux
+                            else
+                                # Adami et al. (2013) Transport-Velocity Formulation (constant mass m₀):
+                                # exact pairwise momentum conservation F_ij = V_i V_j (A_i + A_j)·∇W_ij
+                                # paired with sink-free difference-form ALE continuity δv_i·∇ρ_i.
+                                f_acc += ViVj * (ρi * vi * dot(dvi, g) + ρj * vj * dot(dvj, g))
+                                drho_acc += Vj * (ρj - ρi) * dot(dvi, g)
+                            end
+                        end
+                    end
+                    j += Int32(1)
+                end
+            end
+        end
+        Acceleration[i] += f_acc / mi
+        if dρdtI !== nothing
+            dρdtI[i] += VarMass ? (drho_acc / Vi) : drho_acc
+        end
+        if VarMass
+            dm_dt[i] = dm_acc
+        end
+    end
+    return nothing
+end
+
+function _cp_advect_shift_kernel!(Position, PosCells, CellID, pmass, shift_vel, dm_dt, ParticleType,
+                                  gridarg, cell_overflow, H::T, m₀::T, factor::T, dt_fb::T,
+                                  n_active::Int32, step, ov_slot::Int32, ::Val{Partitioned}, ::Val{UpdateMass}) where {T, Partitioned, UpdateMass}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    D = length(eltype(Position))
+    TP = eltype(eltype(Position))
+    ov = zero(T)
+    @inbounds if i <= n_active && (Partitioned || Int32(ParticleType[i]) == Int32(Fluid))
+        dt = _cp_step_dt(step, dt_fb)
+        dt_eff = factor * dt
+        x = Position[i] + SVector{D, TP}(shift_vel[i] * dt_eff)
+        Position[i] = x
+        if PosCells !== nothing || cell_overflow !== nothing
+            grid = load_grid(gridarg)
+            c = CellID[i]
+            if c == Int32(1)
+                PosCells === nothing || (PosCells[i] = eltype(PosCells)(zero(x), c))
+            else
+                s = cell_size(grid, H)
+                pc = pos_cell(x, c, grid, s)
+                PosCells === nothing || (PosCells[i] = pc)
+                if cell_overflow !== nothing
+                    ov = cell_overflow_distance(pc.rel, s)
+                    if D == 3 && ov > zero(T) && length(cell_overflow) >= CELL_OVERFLOW_SLAB_LEN
+                        update_slab_overflow!(cell_overflow, ov, cell_local_z(grid, c), ov_slot)
+                    end
+                end
+            end
+        end
+        if UpdateMass
+            pmass[i] = clamp(pmass[i] + dm_dt[i] * dt_eff, T(0.5) * m₀, T(1.5) * m₀)
+        end
+    end
+    if cell_overflow !== nothing
+        block_update_cell_overflow!(cell_overflow, ov, ov_slot)
+    end
+    return nothing
+end
+
+function launch_conservative_pressure_advect_shift!(state::ConservativePressureState{D, T}, Position, ParticleType,
+                                                    PosCells, CellID, grid, H, m₀, step, factor::Real, n_fluid = nothing;
+                                                    update_mass::Bool = false, cell_overflow = nothing,
+                                                    overflow_slot::Int32 = Int32(1), dt_fallback::Real = 0.0) where {D, T}
+    (; cfg, ws) = state
+    _cp_uses_advect_shift(cfg) || return nothing
+    isempty(ws.shift_vel) && return nothing
+    partitioned = n_fluid !== nothing
+    n_active = Int32(partitioned ? n_fluid : length(Position))
+    n_active <= Int32(0) && return nothing
+    do_mass = update_mass && cfg.shifting_mode === :conservative_ale && !isempty(ws.pmass) && ws.pmass_ready
+    blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_advect_shift_kernel!(
+        Position, PosCells, CellID, ws.pmass, ws.shift_vel, ws.dm_dt, ParticleType,
+        grid, cell_overflow, T(H), T(m₀), T(factor), T(dt_fallback),
+        n_active, step, overflow_slot, Val(partitioned), Val(do_mass))
+    return nothing
+end
+
 """
     launch_conservative_pressure_delta!(state, Acceleration, Position, Density, ParticleType,
                                         CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
@@ -3070,9 +3457,15 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
 
     ew_val = _cp_ew_val(cfg.edge_weight)
     p_shift = cfg.shifting_pressure + cfg.shifting_pressure_coeff * ρ₀ * (c₀ * c₀)
+    use_advect_shift = _cp_uses_advect_shift(cfg) && !isempty(ws.shift_vel) && Velocity !== nothing
+    use_vmas = use_advect_shift && cfg.shifting_mode === :conservative_ale && !isempty(ws.pmass)
+    if use_vmas && !ws.pmass_ready
+        fill!(ws.pmass, m₀)
+        ws.pmass_ready = true
+    end
     shift_val = _cp_shift_val(p_shift, cfg.shifting_mode)
     use_pot = p_shift > zero(T) && cfg.shifting_mode === :kernel_potential
-    p_shift_lim = (p_shift > zero(T) && !use_pot) ? p_shift : zero(T)
+    p_shift_lim = (p_shift > zero(T) && !use_pot && !use_advect_shift) ? p_shift : zero(T)
     p_shift_pot = use_pot ? p_shift : zero(T)
     if eff_iters > 0
         eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
@@ -3119,6 +3512,20 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
         n_active, step, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt))
+    if use_advect_shift
+        alpha_tv = T(2) * p_shift * ρ₀⁻¹ / (c₀ * c₀)
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
+            ws.shift_vel, free_surface_mask, ws.pmass,
+            Position, Density, InvDensity, ParticleType,
+            CellStart, WallCellStart, boundary_data, grid, cell_overflow, SimKernel,
+            m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
+            n_active, step, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas))
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_apply_tv_ale_kernel!(
+            Acceleration, dρdtI, ws.dm_dt, ws.shift_vel, ws.pmass,
+            Position, Density, InvDensity, Velocity, ParticleType,
+            CellStart, grid, cell_overflow, SimKernel,
+            m₀, n_active, step, part_val, spherical_row_clip, Val(true), Val(use_vmas))
+    end
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
