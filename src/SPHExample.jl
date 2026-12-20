@@ -36,7 +36,7 @@ module SPHExample
     export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity
 
     using .SPHDensityDiffusionModels
-    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ZeroGravityComplexDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, compute_density_diffusion
+    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, compute_density_diffusion
  
     using .SimulationGeometry
     export ParticleType, Fixed, Fluid, Moving, Geometry, MotionDetails

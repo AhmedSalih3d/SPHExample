@@ -207,87 +207,92 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                         simulation_metadata::Union{Nothing, String} = nothing)
         @assert length(variable_names) == length(args) "Same number of variable_names as args is necessary"
         io = h5open(filepath, "w")
-        collection = nothing
-        gtop = if damping_geometry === nothing && floating_frame === nothing
-            HDF5.create_group(io, "VTKHDF")
-        else
-            collection = create_collection_root(io)
-            create_block(collection, PARTICLE_BLOCK)
-        end
-        if simulation_metadata !== nothing
-            HDF5.attributes(collection === nothing ? gtop : collection)["SPHExampleMetaData"] = simulation_metadata
-        end
-
-        HDF5.attrs(gtop)["Version"] = [2, 3]
-        write_ascii_attribute(gtop, "Type", "PolyData")
-
-        # Points
-        np = npoints(points)
-        gtop["NumberOfPoints"] = [np]
-        gtop["Points"] = component_view(points)
-
-        # Point data
-        let g = HDF5.create_group(gtop, "PointData")
-            for i ∈ eachindex(variable_names)
-                g[variable_names[i]] = component_view(args[i])
+        try
+            collection = nothing
+            gtop = if damping_geometry === nothing && floating_frame === nothing
+                HDF5.create_group(io, "VTKHDF")
+            else
+                collection = create_collection_root(io)
+                create_block(collection, PARTICLE_BLOCK)
             end
-        end
+            if simulation_metadata !== nothing
+                HDF5.attributes(collection === nothing ? gtop : collection)["SPHExampleMetaData"] = simulation_metadata
+            end
 
-        # Vertices: 1 point per cell
-        let g = HDF5.create_group(gtop, "Vertices")
-            g["NumberOfCells"] = [np]
-            g["NumberOfConnectivityIds"] = [np]
-            g["Connectivity"] = collect(0:(np - 1))
-            g["Offsets"] = collect(0:np)
-            close(g)
-        end
+            HDF5.attrs(gtop)["Version"] = [2, 3]
+            write_ascii_attribute(gtop, "Type", "PolyData")
 
-        # Empty groups for unused cell types
-        for type ∈ ("Lines", "Polygons", "Strips")
-            gempty = HDF5.create_group(gtop, type)
-            gempty["NumberOfCells"] = [0]
-            gempty["NumberOfConnectivityIds"] = [0]
-            gempty["Connectivity"] = Int[]
-            gempty["Offsets"] = [0]
-            close(gempty)
-        end
+            # Points
+            np = npoints(points)
+            gtop["NumberOfPoints"] = [np]
+            gtop["Points"] = component_view(points)
 
-        if damping_geometry !== nothing
-            _write_static_lines_block!(
-                collection, DAMPING_ZONE_BLOCK,
-                damping_geometry.zone_points, damping_geometry.zone_connectivity,
-                damping_geometry.zone_offsets,
-                [
-                    "NormalizedDamping" => damping_geometry.zone_weights,
-                    "ZoneId" => damping_geometry.zone_ids,
-                ],
-                damping_geometry.zone_attributes,
-            )
-            _write_static_lines_block!(
-                collection, DAMPING_PROFILE_BLOCK,
-                damping_geometry.profile_points, damping_geometry.profile_connectivity,
-                damping_geometry.profile_offsets,
-                [
-                    "NormalizedDamping" => damping_geometry.profile_weights,
-                    "ZoneId" => damping_geometry.profile_zone_ids,
-                ],
-                damping_geometry.profile_attributes,
-            )
-        end
+            # Point data
+            let g = HDF5.create_group(gtop, "PointData")
+                for i ∈ eachindex(variable_names)
+                    g[variable_names[i]] = component_view(args[i])
+                end
+            end
 
-        if floating_frame !== nothing
-            (; state, markers, time) = floating_frame
-            root = create_floating_block!(collection, state, markers)
-            append_floating_frame!(root, time, state, markers)
-            close(root)
-        end
-        if collection !== nothing
-            blocks = damping_geometry === nothing ? String[] : collect(DAMPING_BLOCK_NAMES)
-            floating_frame === nothing || push!(blocks, FLOATING_BLOCK)
-            write_assembly!(collection, PARTICLE_BLOCK, String[]; geometry_blocks = blocks)
-        end
+            # Vertices: 1 point per cell
+            let g = HDF5.create_group(gtop, "Vertices")
+                g["NumberOfCells"] = [np]
+                g["NumberOfConnectivityIds"] = [np]
+                g["Connectivity"] = collect(0:(np - 1))
+                g["Offsets"] = collect(0:np)
+                close(g)
+            end
 
-        fid_vector[index] = io
+            # Empty groups for unused cell types
+            for type ∈ ("Lines", "Polygons", "Strips")
+                gempty = HDF5.create_group(gtop, type)
+                gempty["NumberOfCells"] = [0]
+                gempty["NumberOfConnectivityIds"] = [0]
+                gempty["Connectivity"] = Int[]
+                gempty["Offsets"] = [0]
+                close(gempty)
+            end
+
+            if damping_geometry !== nothing
+                _write_static_lines_block!(
+                    collection, DAMPING_ZONE_BLOCK,
+                    damping_geometry.zone_points, damping_geometry.zone_connectivity,
+                    damping_geometry.zone_offsets,
+                    [
+                        "NormalizedDamping" => damping_geometry.zone_weights,
+                        "ZoneId" => damping_geometry.zone_ids,
+                    ],
+                    damping_geometry.zone_attributes,
+                )
+                _write_static_lines_block!(
+                    collection, DAMPING_PROFILE_BLOCK,
+                    damping_geometry.profile_points, damping_geometry.profile_connectivity,
+                    damping_geometry.profile_offsets,
+                    [
+                        "NormalizedDamping" => damping_geometry.profile_weights,
+                        "ZoneId" => damping_geometry.profile_zone_ids,
+                    ],
+                    damping_geometry.profile_attributes,
+                )
+            end
+
+            if floating_frame !== nothing
+                (; state, markers, time) = floating_frame
+                root = create_floating_block!(collection, state, markers)
+                append_floating_frame!(root, time, state, markers)
+                close(root)
+            end
+            if collection !== nothing
+                blocks = damping_geometry === nothing ? String[] : collect(DAMPING_BLOCK_NAMES)
+                floating_frame === nothing || push!(blocks, FLOATING_BLOCK)
+                write_assembly!(collection, PARTICLE_BLOCK, String[]; geometry_blocks = blocks)
+            end
+
+            fid_vector[index] = io
+        catch
+            isopen(io) && close(io)
+            rethrow()
+        end
     end
 
     """
@@ -1608,39 +1613,30 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     function SaveCellGridVTKHDF(FilePath, cell_edge::Real, UniqueCells)
         points, connectivity, offsets, cell_types, cell_data, _ = compute_grid_geometry(cell_edge, UniqueCells)
 
-        # Open HDF5 file for writing
-        io = h5open(FilePath, "w")
+        h5open(FilePath, "w") do io
+            gtop = HDF5.create_group(io, "VTKHDF")
 
-        # Create top-level group "VTKHDF"
-        gtop = HDF5.create_group(io, "VTKHDF")
+            HDF5.attrs(gtop)["Version"] = [2, 3]
+            write_ascii_attribute(gtop, "Type", "UnstructuredGrid")
 
-        HDF5.attrs(gtop)["Version"] = [2, 3]
-        write_ascii_attribute(gtop, "Type", "UnstructuredGrid")
+            gtop["NumberOfPoints"]          = [length(points)]
+            gtop["NumberOfCells"]           = [length(cell_types)]
+            gtop["NumberOfConnectivityIds"] = [length(connectivity)]
 
-        # Write Number of Points, Number of Cells, and Number of Connectivity IDs
-        gtop["NumberOfPoints"]          = [length(points)]
-        gtop["NumberOfCells"]           = [length(cell_types)]
-        gtop["NumberOfConnectivityIds"] = [length(connectivity)]
+            gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
 
-        # Write Points
-        gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
+            gtop["Connectivity"] = connectivity
+            gtop["Offsets"] = offsets
+            gtop["Types"] = cell_types
 
-        # Write Connectivity, Offsets, and Types
-        gtop["Connectivity"] = connectivity
-        gtop["Offsets"] = offsets
-        gtop["Types"] = fill(first(cell_types), length(cell_types))
+            let cell_group = HDF5.create_group(gtop, "CellData")
+                cell_group["CellData"] = cell_data
+                close(cell_group)
+            end
 
-        # Write CellData (cell-level variables)
-        let cell_group = HDF5.create_group(gtop, "CellData")
-            cell_group["CellData"] = cell_data
-            close(cell_group)
+            create_group(gtop, "FieldData")
         end
-
-        # Write an empty FieldData group (placeholder for additional data)
-        create_group(gtop, "FieldData")
-        
-        # Close file
-        close(io)
+        return nothing
     end
 
     struct DampingVisualizationGeometry

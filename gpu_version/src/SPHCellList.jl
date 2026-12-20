@@ -248,9 +248,17 @@ const DOWNLOADABLE_FIELDS = (:Velocity, :Density, :ID, :Type, :GroupMarker, :Gho
                              :Acceleration, :Kernel, :KernelGradient)
 const OPTIONAL_PARTICLE_FIELDS = (:GhostPoints, :GhostNormals, :Kernel, :KernelGradient)
 
+function _is_allocated_download_field(gpu::GPUParticles, f::Symbol)
+    f in OPTIONAL_PARTICLE_FIELDS || return true
+    arr = getproperty(gpu, f)
+    if f in (:GhostPoints, :GhostNormals) && gpu.BoundarySlot !== nothing
+        return length(arr) == length(gpu.GhostIndex)
+    end
+    return !isempty(arr)
+end
+
 allocated_download_fields(gpu::GPUParticles) =
-    filter(f -> !(f in OPTIONAL_PARTICLE_FIELDS && isempty(getproperty(gpu, f)) &&
-        !(f in (:GhostPoints, :GhostNormals) && gpu.BoundarySlot !== nothing)), DOWNLOADABLE_FIELDS)
+    filter(f -> _is_allocated_download_field(gpu, f), DOWNLOADABLE_FIELDS)
 
 # Device copy of a host vector, converted to element type `E` when it differs.
 _upload(::Type{E}, x::AbstractVector) where {E} = CuArray(convert(Vector{E}, x))
@@ -4675,6 +4683,8 @@ function _run_finalize_output!(os::_RunOutputState, status::String, exit_finaliz
 
         close(SimLogger.LoggerIo)
         AutoOpenLogFile(SimLogger, SimMetaData)
+    else
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
     end
 
     println(stdout, sprint(_format_timer_table, HourGlass))

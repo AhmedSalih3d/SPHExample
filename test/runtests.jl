@@ -217,3 +217,7 @@ end
     @test isapprox(d_tay[1], d_ref[1]; rtol = 1e-8)
     @test d_tay[2] == -d_tay[1]
 end
+
+@testset "all exported symbols are defined" begin
+    @test isempty([sym for sym in names(SPHExample) if !isdefined(SPHExample, sym)])
+end

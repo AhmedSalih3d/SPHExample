@@ -538,4 +538,27 @@ end
         prs6_n = Array(sup6.Pressure)
         @test all(prs6_n[gidx6[s]] > 100.0 for s in flat_slots)
     end
+
+    # 7) Regression: SalihBC with GhostPoints/GhostNormals already present in SimParticles
+    #    must not fail in final download_particles!, and NoLog must close SimLogger.LoggerIo.
+    mktempdir() do out_dir
+        gp7 = [SVector(p[1], p[2] + dx) for p in wall_pts]
+        gn7 = [SVector(0.0f0, dx) for _ in wall_pts]
+        geom7 = [
+            SPHGeometry{2, Float32}(Particles = particle_struct_array(wall_pts, rho0; GhostPoints = gp7, GhostNormals = gn7), GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(Particles = particle_struct_array(fluid_pts, rho0), GroupMarker = 2, Type = Fluid),
+        ]
+        meta7 = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_WithGhosts", SaveLocation = out_dir,
+            SimulationTime = 1e-4, OutputTimes = [1e-4],
+            VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+        logger7 = SimulationLogger(out_dir)
+        parts7 = AllocateDataStructures(geom7, meta7)
+        RunSimulation(SimGeometry = geom7, SimMetaData = meta7, SimConstants = consts, SimKernel = kern,
+            SimLogger = logger7, SimParticles = parts7,
+            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = LinearDensityDiffusion(),
+            SimTimeStepping = SymplecticTimeStepping())
+        @test !isopen(logger7.LoggerIo)
+        @test all(isfinite, parts7.Density)
+    end
 end

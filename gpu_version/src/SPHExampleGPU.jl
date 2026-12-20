@@ -81,7 +81,7 @@ module SPHExampleGPU
     export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS, compute_viscosity
 
     using .SPHDensityDiffusionModels
-    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ZeroGravityComplexDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AntuonoDensityDiffusion, compute_density_diffusion
+    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AntuonoDensityDiffusion, compute_density_diffusion
 
     using .Constraints
     export Constraints, axial_spring_force, axial_coulomb_force, BallJoint, HingeJoint, PointLineJoint, PulleyJoint, RigidMaterial, RigidContacts, RigidBodyDynamics, VelocitySeries, RigidVelocity, BodySpring

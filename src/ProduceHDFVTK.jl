@@ -195,43 +195,48 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     function SaveVTKHDF(fid_vector, index, filepath, points, variable_names = String[], args...)
         @assert length(variable_names) == length(args) "Same number of variable_names as args is necessary"
         io = h5open(filepath, "w")
-        gtop = HDF5.create_group(io, "VTKHDF")
+        try
+            gtop = HDF5.create_group(io, "VTKHDF")
 
-        HDF5.attrs(gtop)["Version"] = [2, 3]
-        write_ascii_attribute(gtop, "Type", "PolyData")
+            HDF5.attrs(gtop)["Version"] = [2, 3]
+            write_ascii_attribute(gtop, "Type", "PolyData")
 
-        # Points
-        np = length(points)
-        gtop["NumberOfPoints"] = [np]
-        gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
+            # Points
+            np = length(points)
+            gtop["NumberOfPoints"] = [np]
+            gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
 
-        # Point data
-        let g = HDF5.create_group(gtop, "PointData")
-            for i ∈ eachindex(variable_names)
-                g[variable_names[i]] = reinterpret(reshape, eltype(eltype(args[i])), args[i])
+            # Point data
+            let g = HDF5.create_group(gtop, "PointData")
+                for i ∈ eachindex(variable_names)
+                    g[variable_names[i]] = reinterpret(reshape, eltype(eltype(args[i])), args[i])
+                end
             end
-        end
 
-        # Vertices: 1 point per cell
-        let g = HDF5.create_group(gtop, "Vertices")
-            g["NumberOfCells"] = [np]
-            g["NumberOfConnectivityIds"] = [np]
-            g["Connectivity"] = collect(0:(np - 1))
-            g["Offsets"] = collect(0:np)
-            close(g)
-        end
+            # Vertices: 1 point per cell
+            let g = HDF5.create_group(gtop, "Vertices")
+                g["NumberOfCells"] = [np]
+                g["NumberOfConnectivityIds"] = [np]
+                g["Connectivity"] = collect(0:(np - 1))
+                g["Offsets"] = collect(0:np)
+                close(g)
+            end
 
-        # Empty groups for unused cell types
-        for type ∈ ("Lines", "Polygons", "Strips")
-            gempty = HDF5.create_group(gtop, type)
-            gempty["NumberOfCells"] = [0]
-            gempty["NumberOfConnectivityIds"] = [0]
-            gempty["Connectivity"] = Int[]
-            gempty["Offsets"] = [0]
-            close(gempty)
-        end
+            # Empty groups for unused cell types
+            for type ∈ ("Lines", "Polygons", "Strips")
+                gempty = HDF5.create_group(gtop, type)
+                gempty["NumberOfCells"] = [0]
+                gempty["NumberOfConnectivityIds"] = [0]
+                gempty["Connectivity"] = Int[]
+                gempty["Offsets"] = [0]
+                close(gempty)
+            end
 
-        fid_vector[index] = io
+            fid_vector[index] = io
+        catch
+            isopen(io) && close(io)
+            rethrow()
+        end
     end
 
 
@@ -491,39 +496,30 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     function SaveCellGridVTKHDF(FilePath, SimKernel, UniqueCells)
         points, connectivity, offsets, cell_types, cell_data, _ = compute_grid_geometry(SimKernel, UniqueCells)
 
-        # Open HDF5 file for writing
-        io = h5open(FilePath, "w")
+        h5open(FilePath, "w") do io
+            gtop = HDF5.create_group(io, "VTKHDF")
 
-        # Create top-level group "VTKHDF"
-        gtop = HDF5.create_group(io, "VTKHDF")
+            HDF5.attrs(gtop)["Version"] = [2, 3]
+            write_ascii_attribute(gtop, "Type", "UnstructuredGrid")
 
-        HDF5.attrs(gtop)["Version"] = [2, 3]
-        write_ascii_attribute(gtop, "Type", "UnstructuredGrid")
+            gtop["NumberOfPoints"]          = [length(points)]
+            gtop["NumberOfCells"]           = [length(cell_types)]
+            gtop["NumberOfConnectivityIds"] = [length(connectivity)]
 
-        # Write Number of Points, Number of Cells, and Number of Connectivity IDs
-        gtop["NumberOfPoints"]          = [length(points)]
-        gtop["NumberOfCells"]           = [length(cell_types)]
-        gtop["NumberOfConnectivityIds"] = [length(connectivity)]
+            gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
 
-        # Write Points
-        gtop["Points"] = reinterpret(reshape, eltype(eltype(points)), points)
+            gtop["Connectivity"] = connectivity
+            gtop["Offsets"] = offsets
+            gtop["Types"] = cell_types
 
-        # Write Connectivity, Offsets, and Types
-        gtop["Connectivity"] = connectivity
-        gtop["Offsets"] = offsets
-        gtop["Types"] = fill(first(cell_types), length(cell_types))
+            let cell_group = HDF5.create_group(gtop, "CellData")
+                cell_group["CellData"] = cell_data
+                close(cell_group)
+            end
 
-        # Write CellData (cell-level variables)
-        let cell_group = HDF5.create_group(gtop, "CellData")
-            cell_group["CellData"] = cell_data
-            close(cell_group)
+            create_group(gtop, "FieldData")
         end
-
-        # Write an empty FieldData group (placeholder for additional data)
-        create_group(gtop, "FieldData")
-        
-        # Close file
-        close(io)
+        return nothing
     end
 
     """

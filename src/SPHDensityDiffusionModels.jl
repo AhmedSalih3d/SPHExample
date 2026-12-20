@@ -9,7 +9,6 @@ export  SPHDensityDiffusion,
         ZeroDensityDiffusion, 
         ZeroGravityLinearDensityDiffusion,
         LinearDensityDiffusion,
-        ZeroGravityComplexDensityDiffusion,
         ComplexDensityDiffusion,
         TaylorComplexDensityDiffusion,
         compute_density_diffusion
