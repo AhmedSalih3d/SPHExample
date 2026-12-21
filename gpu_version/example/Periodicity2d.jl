@@ -83,9 +83,9 @@ end
     run_periodicity_2d(; dx = 0.002, simulation_time = 6, output_interval = 0.06, ...)
 
 Run the shifted-periodic dam-break case using ISPH, Wendland C2,
-artificial viscosity and pressure-incremental projection. Returns a
-`SimulationResult`. Generated particles are kept in memory; no input files or
-DualSPHysics installation are required.
+artificial viscosity, a full-pressure projection and the Jacobi PPE
+preconditioner. Returns a `SimulationResult`. Generated particles are kept in
+memory; no input files or DualSPHysics installation are required.
 """
 function run_periodicity_2d(;
     FloatType = Float32,
@@ -161,8 +161,8 @@ function run_periodicity_2d(;
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
                 shifting_strength = 0.2, max_shift_fraction = 0.05,
-                preconditioner = :multigrid,
-                pressure_incremental = true,
+                preconditioner = :jacobi,
+                pressure_incremental = false,
             ),
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,

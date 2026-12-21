@@ -882,11 +882,11 @@ This does not enable periodicity in the separate CPU package.
 [Periodicity2d.jl](example/Periodicity2d.jl) generates the floor, step, baffle
 and water columns from DualSPHysics 5.4 `examples/main/02_Periodicity`, mapping
 its x/z plane to x/y. Defaults are `dx = 0.002`, 6 seconds and output every
-0.06 seconds, with `XPeriodicIncZ = 0.3`, symplectic stepping, Wendland C2 and
-artificial viscosity 0.2. It uses this solver's complex hydrostatic diffusion;
-matching the geometry and periodic topology does not establish numerical
-equivalence to DualSPHysics' integration, DDT and particle-exclusion policies.
-The example needs no DualSPHysics files at runtime.
+0.06 seconds, with `XPeriodicIncZ = 0.3`, matrix-free ISPH using the Jacobi
+PPE preconditioner and full-pressure projection, Wendland C2, and artificial
+viscosity 0.2. Matching the geometry and periodic topology does not establish
+numerical equivalence to DualSPHysics' integration, DDT and particle-exclusion
+policies. The example needs no DualSPHysics files at runtime.
 
 ```bash
 # From the repository root; optional arguments: output directory, spacing, duration
