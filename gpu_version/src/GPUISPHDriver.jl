@@ -124,21 +124,14 @@ function _isph_full_pressure_guess_kernel!(
     ID,
     ParticleTypes,
     GroupMarkers,
-    dt_ratio::T,
-    history_valid::Bool,
     clamp_nonnegative::Bool,
     n::Int32,
-    device_dt = nothing,
-    previous_dt::T = one(T),
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
         p_n = Pressure[i]
-        has_history = history_valid &&
-                      _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
-        p_guess = has_history ? p_n + ratio * (p_n - PressureHistory[i]) : p_n
+        p_guess = p_n
         isfinite(p_guess) || (p_guess = p_n)
         if clamp_nonnegative && p_guess < zero(T)
             p_guess = zero(T)
@@ -157,19 +150,15 @@ function _isph_incremental_pressure_guess_kernel!(
     ID,
     ParticleTypes,
     GroupMarkers,
-    dt_ratio::T,
     history_valid::Bool,
     n::Int32,
-    device_dt = nothing,
-    previous_dt::T = one(T),
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
         has_history = history_valid &&
                       _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
-        p_guess = has_history ? ratio * PressureHistory[i] : zero(T)
+        p_guess = has_history ? PressureHistory[i] : zero(T)
         isfinite(p_guess) || (p_guess = zero(T))
         Guess[i] = p_guess
         HistoryTags[i] = ISPHParticleHistoryTag(ID[i], ParticleTypes[i], GroupMarkers[i])
@@ -689,27 +678,22 @@ end
         nf_dev = cl.partitioned ? cl.n_fluid_dev : nothing
         nf_host = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
 
-        # 3. Matrix-free GPU PPE solve (warm-started from reordered pressure, or zero-guessed δp for Van Kan)
+        # 3. Matrix-free GPU PPE solve (warm-started from the latest pressure or increment value)
         @timeit HourGlass "03 ISPH PPE Solve" begin
             n_p = Int32(length(isph_state.pressure))
-            history_dt_ratio = isph_state.dt > 0.0 ? T(dt / isph_state.dt) : one(T)
-            has_pressure_history = isph_state.pressure_history_valid &&
-                                   isfinite(history_dt_ratio) && history_dt_ratio > zero(T)
-            history_dt_ratio = has_pressure_history ? history_dt_ratio : one(T)
+            has_pressure_history = isph_state.pressure_history_valid
             ppe_target = if scheme.pressure_incremental
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_incremental_pressure_guess_kernel!(
                     isph_state.pressure_scratch, isph_state.pressure_history,
                     isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
-                    history_dt_ratio, has_pressure_history, n_p,
-                    device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                    has_pressure_history, n_p,
                 )
                 isph_state.pressure_scratch
             else
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_full_pressure_guess_kernel!(
                     isph_state.pressure_scratch, isph_state.pressure, isph_state.pressure_history,
                     isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
-                    history_dt_ratio, has_pressure_history, scheme.free_surface, n_p,
-                    device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                    scheme.free_surface, n_p,
                 )
                 isph_state.pressure_scratch
             end

@@ -355,15 +355,15 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `renormalization_min_eigenvalue = 0.25`: Minimum eigenvalue threshold for
   `Bᵢ` below which Bonet & Lok kernel-gradient renormalization falls back to
   the unrenormalized kernel gradient (`Lᵢ = I`), bounding `‖Lᵢ‖₂ ≤ 1 / λ_min`.
-- Single-GPU temporal pressure warm-start: full-pressure solves extrapolate
-  `p_guess = pⁿ + (Δtₙ / Δtₙ₋₁) (pⁿ - pⁿ⁻¹)`. Free-surface guesses are clamped
-  nonnegative, and changed particle IDs/types/groups fall back to the current
-  pressure.
+- Single-GPU temporal pressure warm-start: full-pressure solves use the latest
+  pressure value `pⁿ` directly instead of extrapolating between solves.
+  Free-surface guesses are clamped nonnegative, and changed particle
+  IDs/types/groups use their current pressure value.
 - `pressure_incremental = false`: Enable Van Kan (1986) 2nd-order
   pressure-incremental projection. Includes `-∇pⁿ / ρ₀` in the viscous
   predictor, solves the PPE only for the small pressure increment
-  `δp = pⁿ⁺¹ - pⁿ` (starting from zero on the first solve, then extrapolating
-  `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹`; changed particle IDs/types/groups reset to zero), updates
+  `δp = pⁿ⁺¹ - pⁿ` (starting from zero on the first solve, then using the latest
+  solved increment `δpⁿ` directly; changed particle IDs/types/groups reset to zero), updates
   `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with `-∇(δp) / ρ₀` while
   evaluating wall/floating pressure forces from the full `pⁿ⁺¹`.
 - `implicit_viscous = false`, `implicit_viscous_theta = 0.5`,

@@ -883,7 +883,7 @@ This does not enable periodicity in the separate CPU package.
 and water columns from DualSPHysics 5.4 `examples/main/02_Periodicity`, mapping
 its x/z plane to x/y. Defaults are `dx = 0.002`, 6 seconds and output every
 0.06 seconds, with `XPeriodicIncZ = 0.3`, matrix-free ISPH using the Jacobi
-PPE preconditioner and full-pressure projection, Wendland C2, and artificial
+PPE preconditioner and pressure-incremental projection, Wendland C2, and artificial
 viscosity 0.2. Matching the geometry and periodic topology does not establish
 numerical equivalence to DualSPHysics' integration, DDT and particle-exclusion
 policies. The example needs no DualSPHysics files at runtime.
@@ -6365,10 +6365,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   in `SimulationLogger` and `SimulationResult.diagnostics.pcg`, direct VTKHDF
   `Pressure` export, checkpoint/VTKHDF restart pressure warm-start, and
   `SimMeasurements` pressure probes — with zero WCSPH memory overhead. On
-  the single-GPU path, full pressure guesses extrapolate
-  `pⁿ + (Δtₙ/Δtₙ₋₁)(pⁿ - pⁿ⁻¹)` and Van Kan guesses extrapolate
-  `(Δtₙ/Δtₙ₋₁)δpⁿ⁻¹`; particle ID/type/group changes reset the corresponding
-  history, and free-surface full-pressure guesses are clamped nonnegative.
+  the single-GPU path, full-pressure guesses use the latest solved value
+  `pⁿ` directly, and Van Kan guesses reuse the latest solved increment `δpⁿ`
+  directly; particle ID/type/group changes reset the corresponding history,
+  and free-surface full-pressure guesses are clamped nonnegative.
   The single-GPU driver also applies an Eisenstat-Walker-style adaptive PCG
   tolerance, capped at `max(rtol, min(1e-2, 10rtol))` and returning to `rtol`
   when the previous relative residual exceeds that cap. Dual-GPU and

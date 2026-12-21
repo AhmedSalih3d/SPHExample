@@ -130,9 +130,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
         @cuda threads=32 blocks=1 driver._isph_full_pressure_guess_kernel!(
             d_guess, d_pressure, d_history, d_tags, d_id, d_type, d_group,
-            0.5f0, true, true, Int32(n),
+            true, Int32(n),
         )
-        @test Array(d_guess) ≈ Float32[11, 0, 2]
+        @test Array(d_guess) ≈ Float32[10, 0, 2]
         @test Array(d_history) == Float32[10, -5, 2]
         tags_after = Array(d_tags)
         @test tags_after[2].group_marker == UInt32(2)
@@ -142,13 +142,13 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         d_increment_guess = CUDA.zeros(Float32, n)
         @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
             d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
-            0.5f0, true, Int32(n),
+            true, Int32(n),
         )
-        @test Array(d_increment_guess) ≈ Float32[2, -1, 5]
+        @test Array(d_increment_guess) ≈ Float32[4, -2, 10]
 
         @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
             d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
-            0.5f0, false, Int32(n),
+            false, Int32(n),
         )
         @test all(iszero, Array(d_increment_guess))
 
