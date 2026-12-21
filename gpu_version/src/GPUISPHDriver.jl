@@ -15,6 +15,8 @@ mutable struct ISPHRuntimeState{D, T, I <: Integer, G <: Unsigned}
     pressure_history_tags_scratch::CuVector{ISPHParticleHistoryTag{I, G}}
     acc_proj::CuVector{SVector{D, T}}
     visc_rhs::CuVector{SVector{D, T}}
+    prev_grad_p::CuVector{SVector{D, T}}
+    prev_grad_p_scratch::CuVector{SVector{D, T}}
     shift::CuVector{SVector{D, T}}
     dt_device::CuVector{Float64}
     dt_host::Vector{Float64}
@@ -23,6 +25,7 @@ mutable struct ISPHRuntimeState{D, T, I <: Integer, G <: Unsigned}
     initialized::Bool
     coarse_nrebuilds::Int
     pressure_history_valid::Bool
+    prev_grad_p_valid::Bool
 end
 
 @noinline function _launch_isph_phase_graph!(
@@ -72,15 +75,17 @@ function allocate_isph_state(
     pressure_history_tags_scratch = CuVector{history_tag_type}(undef, n)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
     visc_rhs = CuVector{SVector{D, T}}(undef, 0)
+    prev_grad_p = CuVector{SVector{D, T}}(undef, 0)
+    prev_grad_p_scratch = CuVector{SVector{D, T}}(undef, 0)
     shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
     dt_device = CUDA.zeros(Float64, 1)
     dt_host = Vector{Float64}(undef, 1)
     CUDA.pin(dt_host)
     return ISPHRuntimeState{D, T, I, G}(
         ppe, pressure, pressure_scratch, pressure_history, pressure_history_tags,
-        pressure_history_tags_scratch, acc_proj, visc_rhs, shift,
+        pressure_history_tags_scratch, acc_proj, visc_rhs, prev_grad_p, prev_grad_p_scratch, shift,
         dt_device, dt_host,
-        0.0, 0.0, false, -1, false,
+        0.0, 0.0, false, -1, false, false,
     )
 end
 
@@ -206,6 +211,17 @@ function _isph_add_pressure_increment_kernel!(
     return nothing
 end
 
+function _isph_add_vec_kernel!(
+    dst::CuDeviceVector{SVector{D, T}},
+    src::CuDeviceVector{SVector{D, T}},
+    n::Int32,
+) where {D, T}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= n || return nothing
+    @inbounds dst[i] = dst[i] + src[i]
+    return nothing
+end
+
 function _isph_pressure_diff_kernel!(
     delta_p::CuDeviceVector{T},
     p_new::CuDeviceVector{T},
@@ -258,6 +274,16 @@ function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{In
         )
         isph_state.pressure_history_tags, isph_state.pressure_history_tags_scratch =
             isph_state.pressure_history_tags_scratch, isph_state.pressure_history_tags
+    end
+    if isph_state.prev_grad_p_valid && length(isph_state.prev_grad_p) == n
+        if length(isph_state.prev_grad_p_scratch) != n
+            isph_state.prev_grad_p_scratch = similar(isph_state.prev_grad_p)
+        end
+        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+            perm, (isph_state.prev_grad_p,), (isph_state.prev_grad_p_scratch,), n,
+        )
+        isph_state.prev_grad_p, isph_state.prev_grad_p_scratch =
+            isph_state.prev_grad_p_scratch, isph_state.prev_grad_p
     end
     return nothing
 end
@@ -477,32 +503,45 @@ end
                     )
                 end
                 if scheme.pressure_incremental
-                    # Van Kan (1986) predictor contribution: include -∇pⁿ / ρ₀.
-                    GPUPPE.launch_ppe_project!(
-                        isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
-                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
-                        AccTotal = gpu.Acceleration,
-                        pressure_gradient = scheme.pressure_gradient,
-                        boundary_pressure_bc = scheme.boundary_pressure_bc,
-                        kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-                        renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
-                        boundary_forces = false,
-                        accumulate_total = true,
-                        GroupMarker = gpu.GroupMarker,
-                        open_boundary = open_cfg,
-                        periodicity = per,
-                        WallCellStart = wcs_pre,
-                        WallRowMask = wrm_pre,
-                        CellID = gpu.CellID,
-                        n_fluid_dev = nf_dev_pre,
-                        n_fluid = nf_host_pre,
-                        has_active_walls = false,
-                        fluid_only = true,
-                        sph_clip = use_sph_clip,
-                        fastmath,
-                        always_inline,
-                        threads,
-                    )
+                    n_grad = Int32(length(gpu.Acceleration))
+                    if isph_state.prev_grad_p_valid && length(isph_state.prev_grad_p) == n_grad
+                        # Reuse persisted -∇pⁿ / ρ₀ instead of re-running a full launch_ppe_project! neighbor scan.
+                        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_grad, ELEMENTWISE_THREADS) _isph_add_vec_kernel!(
+                            gpu.Acceleration, isph_state.prev_grad_p, n_grad,
+                        )
+                    else
+                        # First step (no persisted gradient yet): compute -∇pⁿ / ρ₀ and seed prev_grad_p.
+                        if length(isph_state.prev_grad_p) != n_grad
+                            isph_state.prev_grad_p = CUDA.zeros(SVector{D, T}, Int(n_grad))
+                            isph_state.prev_grad_p_scratch = CUDA.zeros(SVector{D, T}, Int(n_grad))
+                        end
+                        GPUPPE.launch_ppe_project!(
+                            isph_state.prev_grad_p, isph_state.pressure, gpu.Position, gpu.Type,
+                            cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                            AccTotal = gpu.Acceleration,
+                            pressure_gradient = scheme.pressure_gradient,
+                            boundary_pressure_bc = scheme.boundary_pressure_bc,
+                            kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                            renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                            boundary_forces = false,
+                            accumulate_total = true,
+                            GroupMarker = gpu.GroupMarker,
+                            open_boundary = open_cfg,
+                            periodicity = per,
+                            WallCellStart = wcs_pre,
+                            WallRowMask = wrm_pre,
+                            CellID = gpu.CellID,
+                            n_fluid_dev = nf_dev_pre,
+                            n_fluid = nf_host_pre,
+                            has_active_walls = false,
+                            fluid_only = true,
+                            sph_clip = use_sph_clip,
+                            fastmath,
+                            always_inline,
+                            threads,
+                        )
+                        isph_state.prev_grad_p_valid = true
+                    end
                 end
                 if use_implicit_visc
                     GPUPPE.launch_isph_implicit_viscous!(
@@ -549,6 +588,7 @@ end
             # Only capture when step scalars (dt, t) are constant across replays; otherwise direct launch beats per-step re-capture.
             capture_predictor = use_graph && use_skin && !floats &&
                 (!use_visc_mirror || sup.boundary_data !== nothing) &&
+                (!scheme.pressure_incremental || (isph_state.prev_grad_p_valid && length(isph_state.prev_grad_p) == length(gpu))) &&
                 (device_dt_step || (scheme.fixed_dt !== nothing && !motion.active && rotation === nothing))
             if capture_predictor
                 boundary_arrays = sup.boundary_data === nothing ? () : Tuple(values(sup.boundary_data))
@@ -575,7 +615,7 @@ end
                     gpu.Acceleration, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID,
                     gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.BoundarySlot,
                     cl.CellStart, cl.grid_dev, gpu.CellID, wcs_pre, wrm_pre, nf_dev_pre,
-                    isph_state.acc_proj, isph_state.visc_rhs, isph_state.pressure, boundary_arrays...,
+                    isph_state.acc_proj, isph_state.visc_rhs, isph_state.prev_grad_p, isph_state.pressure, boundary_arrays...,
                     device_dt_step ? dt_device : nothing,
                 )
                 predictor_parameters = (
@@ -808,6 +848,12 @@ end
                         always_inline,
                         threads,
                     )
+                    if isph_state.prev_grad_p_valid && length(isph_state.prev_grad_p) == length(isph_state.acc_proj)
+                        n_grad = Int32(length(isph_state.acc_proj))
+                        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_grad, ELEMENTWISE_THREADS) _isph_add_vec_kernel!(
+                            isph_state.prev_grad_p, isph_state.acc_proj, n_grad,
+                        )
+                    end
                     # Evaluate fluid-on-wall pressure forces from full pⁿ⁺¹
                     if has_active_walls || boundary_forces
                         GPUPPE.launch_ppe_project!(
@@ -971,7 +1017,7 @@ end
                 )
                 project_arrays = (
                     isph_state.pressure, isph_state.pressure_scratch, isph_state.acc_proj,
-                    isph_state.shift, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
+                    isph_state.prev_grad_p, isph_state.shift, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
                     gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, wcs, wrm, nf_dev,
                 )
                 project_parameters = (
