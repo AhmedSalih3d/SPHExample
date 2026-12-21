@@ -58,12 +58,12 @@ function validate_resolution_solver(meta::SimulationMetaData{D,T,S,K,B},geometry
         D in (2, 3) && S === NoShifting && config.follow === nothing && config.child === nothing ||
             throw(ArgumentError("variable-resolution ISPHTimeStepping requires a single fixed 2D/3D refinement box and NoShifting (use ISPHTimeStepping.shifting_strength for ISPH shifting)"))
     elseif D == 3
-        S === NoShifting && B === UpdatedMDBC && scheme isa SymplecticTimeStepping &&
+        S === NoShifting && B in (UpdatedMDBC, SalihBC) && scheme isa SymplecticTimeStepping &&
             config.follow === nothing && config.child === nothing ||
-            throw(ArgumentError("3D variable resolution requires one fixed box, NoShifting, UpdatedMDBC and SymplecticTimeStepping"))
+            throw(ArgumentError("3D variable resolution requires one fixed box, NoShifting, UpdatedMDBC or SalihBC, and SymplecticTimeStepping"))
     else
-        D == 2 && S in (NoShifting,PlanarShifting) && B in (NoMDBC,SimpleMDBC) ||
-            throw(ArgumentError("2D variable resolution requires NoShifting or PlanarShifting and NoMDBC or SimpleMDBC"))
+        D == 2 && S in (NoShifting,PlanarShifting) && B in (NoMDBC,SimpleMDBC,SalihBC) ||
+            throw(ArgumentError("2D variable resolution requires NoShifting or PlanarShifting and NoMDBC, SimpleMDBC, or SalihBC"))
     end
     scheme isa Union{SymplecticTimeStepping,SingleNeighborTimeStepping,DualSPHysicsSymplectic,ISPHTimeStepping} ||
         throw(ArgumentError("unsupported variable-resolution timestep scheme: $(typeof(scheme))"))
@@ -497,7 +497,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             x_reach = cfg.effective.x_cell_subdivision
             partitioned = cfg.effective.partitioned_cell_list
             pack_vel_rho = cfg.effective.pack_vel_rho
-            use_ghost_cache = !(boundary_mode isa NoMDBC)
+            use_ghost_cache = !(boundary_mode isa NoMDBC) && !(boundary_mode isa SalihBC)
             use_origin_shift = cfg.effective.origin_shift
             vr_pos_type = cfg.effective.position_type
             compact = cfg.effective.compact_buffers

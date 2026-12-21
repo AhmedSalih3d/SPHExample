@@ -91,7 +91,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             x_reach = cfg.effective.x_cell_subdivision
             partitioned = cfg.effective.partitioned_cell_list
             pack_vel_rho = cfg.effective.pack_vel_rho
-            use_ghost_cache = !(boundary_mode isa NoMDBC)
+            use_ghost_cache = !(boundary_mode isa NoMDBC) && !(boundary_mode isa SalihBC)
             use_origin_shift = cfg.effective.origin_shift
             vr_pos_type = cfg.effective.position_type
             compact = cfg.effective.compact_buffers

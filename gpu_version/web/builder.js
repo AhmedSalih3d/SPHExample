@@ -7765,6 +7765,7 @@
       sel.innerHTML = `<option value="">Load Preset…</option>`;
       const starters = state.templates.filter((t) => (t.category || "starter") === "starter");
       const isphPresets = state.templates.filter((t) => t.category === "isph");
+      const wcsphSalihPresets = state.templates.filter((t) => t.category === "wcsph_salih");
       const validations = state.templates.filter((t) => t.category === "validation");
       const appendGroup = (label, items) => {
         if (!items.length) return;
@@ -7780,6 +7781,7 @@
       };
       appendGroup("Starter Presets", starters);
       appendGroup("ISPH", isphPresets);
+      appendGroup("Improved WCSPH (SalihBC)", wcsphSalihPresets);
       appendGroup("SPHERIC Validation Cases", validations);
       const first = state.templates.find((t) => t.id === "dam_break_2d") || state.templates[0];
       if (first && !restored) {
@@ -8449,41 +8451,73 @@
     });
     $("btnCloseSavedCases")?.addEventListener("click", () => $("savedCasesModal")?.classList.add("hidden"));
 
-    const MAX_ISPH_SELECT = 5;
-    const isphSelectedIds = new Set();
+    const MAX_BATCH_SELECT = 5;
+    const batchSelectionsByCategory = {
+      isph: new Set(),
+      wcsph_salih: new Set(),
+    };
+    const BATCH_MODE_META = {
+      isph: {
+        label: "ISPH",
+        title: "ISPH Cases · List-Group Selector",
+        subtitle: "Select 1 to 5 pre-configured ISPH cases across groups (no manual WCSPH ↔ ISPH switching)",
+        cliHint: "gpu_version/example/ISPH/RunISPH.jl",
+        stripPrefix: /^ISPH\s*·\s*/,
+      },
+      wcsph_salih: {
+        label: "Improved WCSPH (SalihBC)",
+        title: "Improved WCSPH (SalihBC) · List-Group Selector",
+        subtitle: "Select 1 to 5 pre-configured SalihBC + ConservativePressure WCSPH cases across groups",
+        cliHint: "gpu_version/example/WCSPH/RunWCSPH.jl",
+        stripPrefix: /^WCSPH\s*\(SalihBC\)\s*·\s*/,
+      },
+    };
+    let activeBatchCategory = "isph";
+
+    function currentBatchSet() {
+      return batchSelectionsByCategory[activeBatchCategory] || batchSelectionsByCategory.isph;
+    }
 
     function updateIsphBatchControls() {
-      const n = isphSelectedIds.size;
+      const selSet = currentBatchSet();
+      const n = selSet.size;
       const badge = $("isphBatchCountBadge");
-      if (badge) badge.textContent = `${n} / ${MAX_ISPH_SELECT} selected`;
+      if (badge) badge.textContent = `${n} / ${MAX_BATCH_SELECT} selected`;
       const btnLoad = $("btnLoadSingleIsph");
       if (btnLoad) btnLoad.disabled = n !== 1;
       const btnRun = $("btnRunIsphBatch");
-      if (btnRun) btnRun.disabled = n < 1 || n > MAX_ISPH_SELECT || state.liveRunning;
+      if (btnRun) btnRun.disabled = n < 1 || n > MAX_BATCH_SELECT || state.liveRunning;
       const host = $("isphListGroupContainer");
       if (host && host.querySelectorAll) {
         for (const cb of host.querySelectorAll("input[type='checkbox'][data-isph-id]")) {
-          const checked = isphSelectedIds.has(cb.dataset.isphId);
+          const checked = selSet.has(cb.dataset.isphId);
           cb.checked = checked;
-          cb.disabled = !checked && n >= MAX_ISPH_SELECT;
+          cb.disabled = !checked && n >= MAX_BATCH_SELECT;
           cb.closest(".isph-list-item")?.classList.toggle("is-selected", checked);
         }
       }
     }
 
-    function renderIsphListGroup() {
+    function renderIsphListGroup(category = activeBatchCategory) {
+      activeBatchCategory = category;
+      const meta = BATCH_MODE_META[category] || BATCH_MODE_META.isph;
+      const selSet = currentBatchSet();
+      if ($("isphBatchModalTitle")) $("isphBatchModalTitle").textContent = meta.title;
+      if ($("isphBatchModalSubtitle")) $("isphBatchModalSubtitle").textContent = meta.subtitle;
+      if ($("isphBatchCliHint")) $("isphBatchCliHint").textContent = meta.cliHint;
+
       const host = $("isphListGroupContainer");
       if (!host) return;
       host.innerHTML = "";
-      const isphItems = state.templates.filter((t) => t.category === "isph");
-      if (!isphItems.length) {
-        host.innerHTML = `<div class="muted" style="font-size:12px;">No ISPH presets loaded from server.</div>`;
+      const itemsAll = state.templates.filter((t) => t.category === category);
+      if (!itemsAll.length) {
+        host.innerHTML = `<div class="muted" style="font-size:12px;">No ${escapeHtml(meta.label)} presets loaded from server.</div>`;
         updateIsphBatchControls();
         return;
       }
       const groups = new Map();
-      for (const tpl of isphItems) {
-        const g = tpl.group || "ISPH Cases";
+      for (const tpl of itemsAll) {
+        const g = tpl.group || `${meta.label} Cases`;
         if (!groups.has(g)) groups.set(g, []);
         groups.get(g).push(tpl);
       }
@@ -8495,27 +8529,27 @@
         for (const tpl of items) {
           const row = document.createElement("label");
           row.className = "isph-list-item";
-          if (isphSelectedIds.has(tpl.id)) row.classList.add("is-selected");
+          if (selSet.has(tpl.id)) row.classList.add("is-selected");
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.dataset.isphId = tpl.id;
-          cb.checked = isphSelectedIds.has(tpl.id);
+          cb.checked = selSet.has(tpl.id);
           cb.addEventListener("change", () => {
             if (cb.checked) {
-              if (isphSelectedIds.size >= MAX_ISPH_SELECT) {
+              if (selSet.size >= MAX_BATCH_SELECT) {
                 cb.checked = false;
-                showToast(`Select up to ${MAX_ISPH_SELECT} ISPH cases at a time.`, "warn");
+                showToast(`Select up to ${MAX_BATCH_SELECT} ${meta.label} cases at a time.`, "warn");
                 return;
               }
-              isphSelectedIds.add(tpl.id);
+              selSet.add(tpl.id);
             } else {
-              isphSelectedIds.delete(tpl.id);
+              selSet.delete(tpl.id);
             }
             updateIsphBatchControls();
           });
           const body = document.createElement("div");
           body.className = "isph-list-item-body";
-          const cleanTitle = String(tpl.title || tpl.id).replace(/^ISPH\s*·\s*/, "");
+          const cleanTitle = String(tpl.title || tpl.id).replace(meta.stripPrefix, "");
           const dims = tpl.spec?.dimensions || 2;
           body.innerHTML = `<div class="isph-list-item-title">${escapeHtml(cleanTitle)} <span class="mono muted">${dims}D</span></div>` +
             `<div class="isph-list-item-desc">${escapeHtml(tpl.description || "")}</div>`;
@@ -8528,31 +8562,38 @@
     }
 
     $("btnIsphListGroup")?.addEventListener("click", () => {
-      renderIsphListGroup();
+      renderIsphListGroup("isph");
+      $("isphBatchModal")?.classList.remove("hidden");
+    });
+    $("btnWcsphListGroup")?.addEventListener("click", () => {
+      renderIsphListGroup("wcsph_salih");
       $("isphBatchModal")?.classList.remove("hidden");
     });
     $("btnCloseIsphBatch")?.addEventListener("click", () => $("isphBatchModal")?.classList.add("hidden"));
     $("btnClearIsphBatch")?.addEventListener("click", () => {
-      isphSelectedIds.clear();
+      currentBatchSet().clear();
       updateIsphBatchControls();
     });
     $("btnLoadSingleIsph")?.addEventListener("click", () => {
-      if (isphSelectedIds.size !== 1) return;
-      const [id] = isphSelectedIds;
+      const selSet = currentBatchSet();
+      if (selSet.size !== 1) return;
+      const [id] = selSet;
       const tpl = state.templates.find((t) => t.id === id);
       if (tpl) {
+        const meta = BATCH_MODE_META[activeBatchCategory] || BATCH_MODE_META.isph;
         $("selTemplate").value = tpl.id;
         applyTemplate(tpl, true);
         $("isphBatchModal")?.classList.add("hidden");
-        showToast(`Loaded ISPH case "${escapeHtml(tpl.title)}".`, "success");
+        showToast(`Loaded ${meta.label} case "${escapeHtml(tpl.title)}".`, "success");
       }
     });
     $("btnRunIsphBatch")?.addEventListener("click", async () => {
-      const selected = Array.from(isphSelectedIds)
+      const meta = BATCH_MODE_META[activeBatchCategory] || BATCH_MODE_META.isph;
+      const selected = Array.from(currentBatchSet())
         .map((id) => state.templates.find((t) => t.id === id))
         .filter(Boolean);
-      if (selected.length < 1 || selected.length > MAX_ISPH_SELECT) {
-        showToast(`Select 1 to ${MAX_ISPH_SELECT} ISPH cases.`, "warn");
+      if (selected.length < 1 || selected.length > MAX_BATCH_SELECT) {
+        showToast(`Select 1 to ${MAX_BATCH_SELECT} ${meta.label} cases.`, "warn");
         return;
       }
       const btnRun = $("btnRunIsphBatch");
@@ -8577,14 +8618,14 @@
         state.liveRunning = true;
         updateRunStatusPill({ ...data, running: true });
         showToast(
-          `<strong>Launched ${selected.length} ISPH case(s)</strong> on GPU!<br/>` +
+          `<strong>Launched ${selected.length} ${escapeHtml(meta.label)} case(s)</strong> on GPU!<br/>` +
           `<a href="/" target="_blank" rel="noopener">Open WebGPU Live Viewer in new tab →</a> &nbsp;|&nbsp; <a href="/#builder-draft">Switch to Live Viewer →</a>`,
           "success",
           10000,
         );
         startStatusPolling();
       } catch (err) {
-        showToast(`<strong>ISPH batch launch failed:</strong> ${escapeHtml(err.message)}`, "error", 7000);
+        showToast(`<strong>${escapeHtml(meta.label)} batch launch failed:</strong> ${escapeHtml(err.message)}`, "error", 7000);
       } finally {
         updateIsphBatchControls();
       }

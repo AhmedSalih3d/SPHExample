@@ -2699,7 +2699,7 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
     grid = cl.grid_dev
     CellStart = cl.CellStart
     WallCellStart = cl.WallCellStart
-    n_fluid = cl.n_fluid
+    n_fluid = (cl.partitioned && get(ctx, :open_boundary, nothing) === nothing && cl.n_fluid >= 0) ? cl.n_fluid : nothing
     cache_final = get(ctx, :cache_final_state, false)
     fs_mask = (cp.cfg.free_surface_threshold > zero(cp.cfg.free_surface_threshold) && sup.FreeSurfaceMasks !== nothing) ?
         sup.FreeSurfaceMasks[2] : nothing
@@ -4887,8 +4887,8 @@ end
     end
     if SimOpenBoundaries !== nothing
         is_isph_open = SimTimeStepping isa ISPHTimeStepping
-        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
-            (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
+        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode in (NoMDBC, SalihBC) || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
+            (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC, SalihBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
         supported_open_mode |= SimOpenBoundaries isa SpinningInlet{FloatType} && !is_isph_open && BMode === NoMDBC
         valid_dims = SimOpenBoundaries isa SpinningInlet ? Dimensions == 3 : SimOpenBoundaries isa OpenChannel ? Dimensions in (2,3) : Dimensions == 2
         supported_open_mode && valid_dims && SMode === NoShifting &&
@@ -4896,7 +4896,7 @@ end
             !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.TotalTime == 0 && SimMetaData.Iteration == 0 &&
             SimMotion === nothing && SimRotation === nothing &&
             SimExternalForces === nothing && SimDamping === nothing ||
-            throw(ArgumentError("Open boundaries require matching precision, a nonperiodic expanding grid, no shifting and no prescribed/external particle motion. Use 3D WCSPH and NoMDBC for SpinningInlet, 2D/3D for OpenChannel or 2D for ImpingingJet. WCSPH channels use DBC and impinging jets require mDBC."))
+            throw(ArgumentError("Open boundaries require matching precision, a nonperiodic expanding grid, no shifting and no prescribed/external particle motion. Use 3D WCSPH and NoMDBC for SpinningInlet, 2D/3D for OpenChannel or 2D for ImpingingJet. WCSPH channels use DBC or SalihBC and impinging jets require mDBC or SalihBC."))
     end
     custom_interaction_mass = any(g -> g.Floating !== nothing && g.Floating.InteractionMass !== nothing,SimGeometry)
     if custom_interaction_mass
@@ -5047,14 +5047,16 @@ end
         if any(==(Floating), SimParticles.Type)
             BMode in (UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, FreeSlipMDBC, FreeSlipMDBCNoPenetration, SalihBC) ||
                 throw(ArgumentError("Floating cloned-pressure boundaries require an UpdatedMDBC, FreeSlipMDBC, or SalihBC mode"))
-            SimRigidBodyDynamics === nothing && SimMetaData.Periodicity === nothing ||
-                throw(ArgumentError("Floating cloned-pressure boundaries currently require nonperiodic ordinary rigid bodies"))
-            supports_constraints(c) = c === nothing || !c.active ||
-                (Dimensions == 2 && !c.hinge && c.translation_free == SVector(false, true) &&
-                 !c.rotation_free[1] && iszero(c.velocity) && iszero(c.omega))
-            all(g -> g.Type != Floating || g.Floating === nothing ||
-                supports_constraints(g.Floating.Constraints), SimGeometry) ||
-                throw(ArgumentError("Floating cloned-pressure boundaries support free bodies or planar heave-only locks"))
+            if BMode !== SalihBC
+                SimRigidBodyDynamics === nothing && SimMetaData.Periodicity === nothing ||
+                    throw(ArgumentError("Floating cloned-pressure boundaries currently require nonperiodic ordinary rigid bodies"))
+                supports_constraints(c) = c === nothing || !c.active ||
+                    (Dimensions == 2 && !c.hinge && c.translation_free == SVector(false, true) &&
+                     !c.rotation_free[1] && iszero(c.velocity) && iszero(c.omega))
+                all(g -> g.Type != Floating || g.Floating === nothing ||
+                    supports_constraints(g.Floating.Constraints), SimGeometry) ||
+                    throw(ArgumentError("Floating cloned-pressure boundaries support free bodies or planar heave-only locks"))
+            end
         end
         if BMode !== SalihBC
             for i in eachindex(SimParticles.Type)

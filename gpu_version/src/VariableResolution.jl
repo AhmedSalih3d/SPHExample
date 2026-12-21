@@ -12,7 +12,7 @@ import ..SimulationLoggerConfiguration as LOGGER
 using ..SimulationGeometry
 using ..SimulationConstantsConfiguration
 using ..SimulationMetaDataConfiguration: DualSPHysicsSymplectic, SymplecticTimeStepping, SingleNeighborTimeStepping,
-    ISPHTimeStepping, SimpleMDBC, NoMDBC, UpdatedMDBC, ClonedPressureBoundary,
+    ISPHTimeStepping, SimpleMDBC, NoMDBC, UpdatedMDBC, SalihBC, ClonedPressureBoundary,
     mirror_wall_viscosity, free_slip_wall_viscosity
 using ..VariableResolutionConfiguration: VariableResolutionBox, VariableResolutionConfig
 using ..SPHKernels
@@ -147,7 +147,7 @@ struct ResolutionDomain{P,C,S,K,F,I,PP,POOL,B,A,M,GC}
 end
 
 function _make_resolution_ghost_cache(host, gpu, boundary_mode, ::Val{D}, ::Type{T}, pos_cells::Bool) where {D, T}
-    (boundary_mode isa NoMDBC || isempty(gpu.GhostIndex)) && return nothing
+    (boundary_mode isa NoMDBC || boundary_mode isa SalihBC || isempty(gpu.GhostIndex)) && return nothing
     owners = findall(!iszero, host.GhostPoints)
     dyn_owners = Int32[]
     n_fixed = 0
@@ -184,8 +184,9 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
         (attachment_config !== nothing && g.GroupMarker == attachment_config.marker && g.Type in (Moving,Floating)) ||
         (prescribed_system !== nothing && g.Type == Moving && g.Motion === nothing && g.Floating === nothing), geometry) ||
         throw(ArgumentError("variable resolution supports fluid, fixed walls and the configured followed body"))
+    is_salih = boundary_mode isa SalihBC
     needs_ghosts(kind) = boundary_mode isa ClonedPressureBoundary ? is_pressure_boundary(kind) : is_wall(kind)
-    boundary_mode isa NoMDBC || all(g -> !needs_ghosts(g.Type) || (hasproperty(g.Particles, :GhostPoints) && hasproperty(g.Particles, :GhostNormals)), geometry) ||
+    boundary_mode isa NoMDBC || is_salih || all(g -> !needs_ghosts(g.Type) || (hasproperty(g.Particles, :GhostPoints) && hasproperty(g.Particles, :GhostNormals)), geometry) ||
         throw(ArgumentError("mDBC boundary particles require ghost points and normals"))
     for g in geometry
         all(x -> all(isfinite,x),g.Particles.Position) && all(isfinite,g.Particles.Density) ||
@@ -194,7 +195,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
             throw(ArgumentError("initial particle velocities must be finite"))
         all(ρ -> 0.7constants.ρ₀ <= ρ <= 1.3constants.ρ₀,g.Particles.Density) ||
             throw(ArgumentError("initial densities must lie within 70–130% of the reference density"))
-        if needs_ghosts(g.Type) && !(boundary_mode isa NoMDBC)
+        if needs_ghosts(g.Type) && !(boundary_mode isa NoMDBC) && !is_salih
             all(x -> all(isfinite,x) && !iszero(x),g.Particles.GhostPoints) &&
                 all(x -> all(isfinite,x) && !iszero(x),g.Particles.GhostNormals) ||
                 throw(ArgumentError("mDBC walls require finite nonzero ghost points and normals"))
@@ -212,12 +213,12 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
     maximum(host.ID) <= typemax(Int64) ÷ (2id_stride) || throw(ArgumentError("particle IDs exceed the supported domain namespace"))
     host.ID .= id_stride .* (host.ID .- 1) .+ id_offset
     use_vr = !isph && pack_vel_rho && D == 3 && T === Float32 && standard
-    ghost_data = !(boundary_mode isa NoMDBC)
+    ghost_data = !(boundary_mode isa NoMDBC) && !is_salih
     boundary_only = compact && !(boundary_mode isa NoMDBC)
     gm_type = compact ? group_marker_storage_type(host.GroupMarker, UInt) : UInt
     compact_gm = compact && (fluid_marker <= typemax(gm_type))
     gpu = upload_particles(host; position_type = TP, compact_ids = false, compact_group_markers = compact_gm,
-        kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only,
+        kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only, salih_bc = is_salih,
         pack_vel_rho = use_vr, origin = pos_origin)
     n = length(gpu)
     cells = CellListWorkspace{D,TP}(n; reach = 1, x_reach, partitioned)
@@ -233,7 +234,8 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
             slots = gpu.BoundarySlot)) : nothing
     else
         GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
-            updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = gpu.AccRate,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih,
+            pack_vel_rho = use_vr, acc_rate = gpu.AccRate,
             reuse_predictors = compact && resident, share_pos_cells = compact,
             boundary_slots = gpu.BoundarySlot, boundary_count)
     end
@@ -257,11 +259,12 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
         nothing
     else
         pred_gpu = upload_particles(host; position_type = TP, compact_ids = compact, compact_group_markers = compact_gm,
-            kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only,
+            kernel_output = false, ghost_data, reconstruct_fields = true, boundary_only, salih_bc = is_salih,
             pack_vel_rho = use_vr, origin = pos_origin)
         pred_boundary_count = pred_gpu.BoundarySlot === nothing ? n : length(pred_gpu.GhostIndex)
         pred_support = GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
-            updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih,
+            pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate,
             reuse_predictors = true, share_pos_cells = true,
             boundary_slots = pred_gpu.BoundarySlot, boundary_count = pred_boundary_count)
         pred_ghost_cache = (use_ghost_cache && (boundary_mode isa UpdatedMDBC || !standard)) ?

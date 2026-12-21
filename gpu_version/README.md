@@ -602,6 +602,17 @@ julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --list
 julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --select Dambreak2dMDBC,MovingSquare2d,LidDrivenCavity2d --no-visualize
 ```
 
+Dedicated improved WCSPH (`SalihBC` + `ConservativePressure`, requiring zero
+`GhostPoints`/`GhostNormals`) ports of all 37 fluid-coupled examples live in
+[`gpu_version/example/WCSPH/`](example/WCSPH/README.md), with a matching
+interactive & CLI list-group launcher (`RunWCSPH.jl`, up to 5 cases at a time):
+
+```bash
+julia --project=gpu_version gpu_version/example/WCSPH/RunWCSPH.jl
+julia --project=gpu_version gpu_version/example/WCSPH/RunWCSPH.jl --list
+julia --project=gpu_version gpu_version/example/WCSPH/RunWCSPH.jl --select Dambreak2dMDBC,MovingSquare2d,LidDrivenCavity2d --no-visualize
+```
+
 ### Variable-resolution dam break
 
 Refinement is available through the normal solver:
@@ -6454,7 +6465,8 @@ gpu_version/
 │   └── ...                           # unchanged host side files from src/
 ├── web/                  # WebGPU live viewer (kernel probe, measurements, VTKHDF player) & Case Builder GUI
 ├── example/              # GPU versions of the example scripts (including LiveViewerDemo.jl)
-│   └── ISPH/             # Standalone ISPH ports of all fluid cases + RunISPH.jl list-group launcher (≤5 at a time)
+│   ├── ISPH/             # Standalone ISPH ports of all fluid cases + RunISPH.jl list-group launcher (≤5 at a time)
+│   └── WCSPH/            # Standalone improved WCSPH (SalihBC + ConservativePressure) ports + RunWCSPH.jl launcher (≤5 at a time)
 ├── benchmark/            # CPU/GPU benchmark harness (shared case list)
 └── test/                 # unit tests and CPU vs GPU comparison
 ```

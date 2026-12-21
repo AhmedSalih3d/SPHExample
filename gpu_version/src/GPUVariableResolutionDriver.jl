@@ -374,7 +374,14 @@ function resident_force_stage!(domain, step; density_diffusion=LinearDensityDiff
     force = get(interaction, :force, (;))
     s.PosCells === nothing || launch_pos_cells!(s.PosCells,p.Position,p.CellID,c.grid_dev,step,k)
     compact_ghosts = Val(p.BoundarySlot !== nothing)
-    if domain.boundary_mode isa UpdatedMDBC
+    if domain.boundary_mode isa SalihBC
+        f = domain.attachment === nothing ? nothing : domain.attachment.floating
+        floating = SPHCellList.floating_mdbc_state((;gpu=p,floating=f),half)
+        GPUKernels.launch_salih_bc!(p.Density,p.Position,p.Velocity,
+            p.GhostIndex,p.Type,c.CellStart,c.grid_dev,step,k,domain.constants,s.boundary_data;
+            floating_state=floating,fluid_only=Val(c.partitioned),vel_rho=p.VelRho,
+            threads=get(mdbc, :threads, 128))
+    elseif domain.boundary_mode isa UpdatedMDBC
         f = domain.attachment === nothing ? nothing : domain.attachment.floating
         floating = SPHCellList.floating_mdbc_state((;gpu=p,floating=f),half)
         GPUKernels.launch_updated_mdbc!(p.Density,p.Position,p.Velocity,p.GhostPoints,p.GhostNormals,

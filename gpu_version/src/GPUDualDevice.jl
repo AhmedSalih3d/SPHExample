@@ -5424,8 +5424,8 @@ function _validate_dual_gpu_run(SimDualGPU::DualGPUConfig, SimGeometry,
     end
     if SimOpenBoundaries !== nothing
         is_isph_open = SimTimeStepping isa ISPHTimeStepping
-        supported_open_mode = (SimOpenBoundaries isa OpenChannel{T} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
-            (SimOpenBoundaries isa ImpingingJet{T} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
+        supported_open_mode = (SimOpenBoundaries isa OpenChannel{T} && (BMode in (NoMDBC, SalihBC) || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC, FreeSlipMDBC)))) ||
+            (SimOpenBoundaries isa ImpingingJet{T} && (BMode in (SimpleMDBC, UpdatedMDBC, SalihBC) || (is_isph_open && BMode in (NoMDBC, FreeSlipMDBC))))
         supported_open_mode |= SimOpenBoundaries isa SpinningInlet{T} && !is_isph_open && BMode === NoMDBC
         valid_dims = SimOpenBoundaries isa SpinningInlet ? D == 3 : SimOpenBoundaries isa OpenChannel ? D in (2, 3) : D == 2
         supported_open_mode && valid_dims && SMode === NoShifting &&

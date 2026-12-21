@@ -462,6 +462,7 @@ function _resolve_boundary_mode(root, name::AbstractString)
     s == "UpdatedMDBCNoPenetration"  && return SM.UpdatedMDBCNoPenetration
     s == "FreeSlipMDBC"              && return SM.FreeSlipMDBC
     s == "FreeSlipMDBCNoPenetration" && return SM.FreeSlipMDBCNoPenetration
+    s == "SalihBC"                   && return SM.SalihBC
     s == "DBCPlus"                   && return SM.DBCPlus
     s == "DBCPlusImpedance"          && return SM.DBCPlusImpedance
     s == "UpdatedMDBCWithImpedance"  && return SM.UpdatedMDBCWithImpedance
@@ -510,32 +511,97 @@ function _divergence_cleaning_code(spec::AbstractDict)
     return "DivergenceCleaning(; kappa = $(_fmt_num(kappa)), courant = $(_fmt_num(courant)), gradient = :$(grad_str))"
 end
 
+function _cp_get(cp::AbstractDict, camel::AbstractString, snake::AbstractString, default)
+    haskey(cp, camel) && return cp[camel]
+    haskey(cp, snake) && return cp[snake]
+    return default
+end
+
+function _cp_parse_fields(cp::AbstractDict)
+    iters = max(0, round(Int, Float64(_cp_get(cp, "iterations", "iterations", 4))))
+    fs = max(0.0, Float64(_cp_get(cp, "freeSurfaceThreshold", "free_surface_threshold", 0.85)))
+    beta = Float64(_cp_get(cp, "maxCorrectionRatio", "max_correction_ratio", 0.5))
+    apply_rho = Bool(_cp_get(cp, "applyToDensity", "apply_to_density", true))
+    bulk = max(0.0, Float64(_cp_get(cp, "bulkViscosity", "bulk_viscosity", 0.0)))
+    shift_p = max(0.0, Float64(_cp_get(cp, "shiftingPressure", "shifting_pressure", 0.0)))
+    shift_coeff = max(0.0, Float64(_cp_get(cp, "shiftingPressureCoeff", "shifting_pressure_coeff", 0.0)))
+    shift_mode = Symbol(lowercase(strip(string(_cp_get(cp, "shiftingMode", "shifting_mode", "wall_tangential")))))
+    reg = max(0.0, Float64(_cp_get(cp, "regularization", "regularization", 0.0)))
+    reg_r = Float64(_cp_get(cp, "regularizationRadius", "regularization_radius", 1.05))
+    reg_damp = max(0.0, Float64(_cp_get(cp, "regularizationDamping", "regularization_damping", 0.0)))
+    ppe = max(0.0, Float64(_cp_get(cp, "pressureProjection", "pressure_projection", 0.0)))
+    ppe_every = max(1, round(Int, Float64(_cp_get(cp, "pressureProjectionEvery", "pressure_projection_every", 1))))
+    ppe_iters = max(0, round(Int, Float64(_cp_get(cp, "pressureProjectionIterations", "pressure_projection_iterations", 4))))
+    ppe_coarse = Bool(_cp_get(cp, "pressureProjectionCoarse", "pressure_projection_coarse", true))
+    ppe_screen = Float64(_cp_get(cp, "pressureProjectionScreen", "pressure_projection_screen", 20.0))
+    cvisc = Float64(_cp_get(cp, "conservativeViscosity", "conservative_viscosity", 0.0))
+    salih_ops = Bool(_cp_get(cp, "salihConsistentOperators", "salih_consistent_operators", false))
+    vfilt = max(0.0, Float64(_cp_get(cp, "velocityFilter", "velocity_filter", 0.0)))
+    ew = Symbol(lowercase(strip(string(_cp_get(cp, "edgeWeight", "edge_weight", "kernel")))))
+    return (; iters, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_mode,
+        reg, reg_r, reg_damp, ppe, ppe_every, ppe_iters, ppe_coarse, ppe_screen,
+        cvisc, salih_ops, vfilt, ew)
+end
+
 function _build_conservative_pressure(root, spec::AbstractDict)
     cp = get(spec, "conservativePressure", nothing)
     cp isa AbstractDict || return nothing
     _get_bool(cp, "enabled", false) || return nothing
-    iters = max(0, _get_int(cp, "iterations", 4))
-    fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
-    beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
-    apply_rho = _get_bool(cp, "applyToDensity", true)
-    bulk = max(0.0, _get_f64(cp, "bulkViscosity", 0.0))
+    f = _cp_parse_fields(cp)
     return root.GPUConservativePressure.ConservativePressure(;
-        iterations = iters, free_surface_threshold = fs,
-        max_correction_ratio = beta, apply_to_density = apply_rho,
-        bulk_viscosity = bulk)
+        iterations = f.iters, free_surface_threshold = f.fs,
+        max_correction_ratio = f.beta, apply_to_density = f.apply_rho,
+        bulk_viscosity = f.bulk,
+        shifting_pressure = f.shift_p,
+        shifting_pressure_coeff = f.shift_coeff,
+        shifting_mode = f.shift_mode,
+        regularization = f.reg,
+        regularization_radius = f.reg_r,
+        regularization_damping = f.reg_damp,
+        pressure_projection = f.ppe,
+        pressure_projection_every = f.ppe_every,
+        pressure_projection_iterations = f.ppe_iters,
+        pressure_projection_coarse = f.ppe_coarse,
+        pressure_projection_screen = f.ppe_screen,
+        conservative_viscosity = f.cvisc,
+        salih_consistent_operators = f.salih_ops,
+        velocity_filter = f.vfilt,
+        edge_weight = f.ew)
 end
 
 function _conservative_pressure_code(spec::AbstractDict)
     cp = get(spec, "conservativePressure", nothing)
     cp isa AbstractDict || return nothing
     _get_bool(cp, "enabled", false) || return nothing
-    iters = max(0, _get_int(cp, "iterations", 4))
-    fs = max(0.0, _get_f64(cp, "freeSurfaceThreshold", 0.85))
-    beta = _get_f64(cp, "maxCorrectionRatio", 0.5)
-    apply_rho = _get_bool(cp, "applyToDensity", true)
-    bulk = max(0.0, _get_f64(cp, "bulkViscosity", 0.0))
-    bulk_part = bulk > 0.0 ? ", bulk_viscosity = $(_fmt_num(bulk))" : ""
-    return "ConservativePressure(; iterations = $(iters), free_surface_threshold = $(_fmt_num(fs)), max_correction_ratio = $(_fmt_num(beta)), apply_to_density = $(apply_rho)$(bulk_part))"
+    f = _cp_parse_fields(cp)
+    parts = String[
+        "iterations = $(f.iters)",
+        "free_surface_threshold = $(_fmt_num(f.fs))",
+        "max_correction_ratio = $(_fmt_num(f.beta))",
+        "apply_to_density = $(f.apply_rho)",
+    ]
+    f.bulk > 0.0 && push!(parts, "bulk_viscosity = $(_fmt_num(f.bulk))")
+    f.shift_p > 0.0 && push!(parts, "shifting_pressure = $(_fmt_num(f.shift_p))")
+    f.shift_coeff > 0.0 && push!(parts, "shifting_pressure_coeff = $(_fmt_num(f.shift_coeff))")
+    (f.shift_p > 0.0 || f.shift_coeff > 0.0 || f.shift_mode !== :wall_tangential) &&
+        push!(parts, "shifting_mode = :$(f.shift_mode)")
+    if f.reg > 0.0 || f.reg_damp > 0.0
+        push!(parts, "regularization = $(_fmt_num(f.reg))")
+        push!(parts, "regularization_radius = $(_fmt_num(f.reg_r))")
+        push!(parts, "regularization_damping = $(_fmt_num(f.reg_damp))")
+    end
+    if f.ppe > 0.0
+        push!(parts, "pressure_projection = $(_fmt_num(f.ppe))")
+        push!(parts, "pressure_projection_every = $(f.ppe_every)")
+        push!(parts, "pressure_projection_iterations = $(f.ppe_iters)")
+        push!(parts, "pressure_projection_coarse = $(f.ppe_coarse)")
+        push!(parts, "pressure_projection_screen = $(_fmt_num(f.ppe_screen))")
+    end
+    f.cvisc > 0.0 && push!(parts, "conservative_viscosity = $(_fmt_num(f.cvisc))")
+    f.salih_ops && push!(parts, "salih_consistent_operators = true")
+    f.vfilt > 0.0 && push!(parts, "velocity_filter = $(_fmt_num(f.vfilt))")
+    f.ew !== :kernel && push!(parts, "edge_weight = :$(f.ew)")
+    return "ConservativePressure(; $(join(parts, ", ")))"
 end
 
 function _resolve_float_type(name::AbstractString)
@@ -1779,7 +1845,7 @@ function discretize_builder_case(spec::AbstractDict)
     completeness = _get_bool(spec, "previewCompleteness", false)
     positions = completeness ? Vector{SVector{dims, Float64}}(undef, total_n) : nothing
     volumes = completeness ? Vector{Float64}(undef, total_n) : nothing
-    est_ghosts = (bmode_str != "NoMDBC" && bound_n > 0) ? cld(bound_n, ghost_stride) : 0
+    est_ghosts = (bmode_str != "NoMDBC" && bmode_str != "SalihBC" && bound_n > 0) ? cld(bound_n, ghost_stride) : 0
 
     px_out = Float64[]; sizehint!(px_out, est_preview)
     py_out = Float64[]; sizehint!(py_out, est_preview)
@@ -1802,7 +1868,7 @@ function discretize_builder_case(spec::AbstractDict)
     c0   = Float64(sim_constants.c₀)
     inv_rho0 = inv(rho0)
     pbg  = Float64(sim_constants.BackgroundPressure)
-    use_mdbc = bmode_str != "NoMDBC"
+    use_mdbc = bmode_str != "NoMDBC" && bmode_str != "SalihBC"
 
     global_idx = 0
     ghost_global_idx = 0
@@ -2087,7 +2153,7 @@ function _builder_inlet(spec, dims, T, dx, duration, kernel = nothing)
     spinning && isph && throw(ArgumentError("Spinning inlets require WCSPH stepping."))
     boundary = _get_str(spec, "boundaryMode", "NoMDBC")
     allowed = isph ? ("NoMDBC", "SimpleMDBC", "UpdatedMDBC", "FreeSlipMDBC") :
-        jet ? ("SimpleMDBC", "UpdatedMDBC") : ("NoMDBC",)
+        jet ? ("SimpleMDBC", "UpdatedMDBC", "SalihBC") : ("NoMDBC", "SalihBC")
     boundary in allowed || throw(ArgumentError("Choose BoundaryMode $(join(allowed, " or ")) for this inlet."))
     markers = Int[]
     fluid = Int[]
@@ -2314,7 +2380,7 @@ function generate_case_script(spec::AbstractDict)::String
     ts_diag = max(0, _get_int(gpu_cfg, "timestepDiagnosticsEvery", 0))
     raw_out = get(gpu_cfg, "outputVariables", ["Velocity", "Pressure", "Density", "Type", "GroupMarker"])
     out_vars = String[string(v) for v in raw_out]
-    if bmode_str == "NoMDBC"
+    if bmode_str == "NoMDBC" || bmode_str == "SalihBC"
         filter!(v -> v != "GhostPoints" && v != "GhostNormals", out_vars)
     end
     isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
@@ -2346,7 +2412,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io)
     println(io, "    dx = $(_fmt_num(dx))                   # Particle spacing [m]")
     println(io, "    duration = $(_fmt_num(sim_time))             # Simulation duration [s]")
-    println(io, "    boundary_mode = $(bmode_str)  # NoMDBC, SimpleMDBC, UpdatedMDBC, or DBCPlus")
+    println(io, "    boundary_mode = $(bmode_str)  # NoMDBC, SimpleMDBC, UpdatedMDBC, SalihBC, or DBCPlus")
     println(io, "    open_paraview = false")
     println(io, "    open_live_viewer = true")
     println(io)
@@ -2413,7 +2479,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io)
 
     # Compute mDBC ghost nodes using the shared ParticleGenerator API
-    if bmode_str != "NoMDBC"
+    if bmode_str != "NoMDBC" && bmode_str != "SalihBC"
         println(io, "    # Compute mDBC ghost nodes & normals (honors each region's normal_mode)")
         println(io, "    mdbc_ghosts = generate_mdbc_ghosts(regions, sampled, dx)")
         has_polyline_override = any(raw_shapes) do s
@@ -2489,7 +2555,7 @@ function generate_case_script(spec::AbstractDict)::String
             float_kw = "\n        Floating = $(_format_floating_details_code(fd, dims)),"
         end
 
-        if bmode_str != "NoMDBC" && lowercase(ptype_str) != "fluid"
+        if bmode_str != "NoMDBC" && bmode_str != "SalihBC" && lowercase(ptype_str) != "fluid"
             nmode = _parse_normal_mode(sd)
             if lowercase(_get_str(sd, "kind", "")) == "polyline" && (nmode in (:auto, :left, :right))
                 pk = _polyline_ghost_kwargs(sd)
@@ -2662,6 +2728,10 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        GPUDoublePosition = $(dbl_pos),")
     println(io, "        GPUOriginShift = $(orig_sh),")
     println(io, "        GPUTensileInstabilityControl = $(tic),")
+    cache_fields = _get_bool(gpu_cfg, "cacheInteractionFields", _conservative_pressure_code(spec) !== nothing)
+    if cache_fields
+        println(io, "        GPUCacheInteractionFields = true,")
+    end
     if b_force
         println(io, "        GPUBoundaryForces = true,")
     end
@@ -3176,14 +3246,14 @@ function _builder_refinement(spec)
     boundary = get(spec,"boundaryMode","NoMDBC")
     scheme = _resolve_time_stepping_name(spec)
     if dims == 3
-        length(boxes) == 1 && boundary == "UpdatedMDBC" && scheme == "SymplecticTimeStepping" ||
-            throw(ArgumentError("3D refinement requires one box, UpdatedMDBC and Symplectic time stepping."))
+        length(boxes) == 1 && boundary in ("UpdatedMDBC", "SalihBC") && scheme == "SymplecticTimeStepping" ||
+            throw(ArgumentError("3D refinement requires one box, UpdatedMDBC or SalihBC, and Symplectic time stepping."))
     elseif scheme == "ISPHTimeStepping"
         length(boxes) == 1 && boundary in ("NoMDBC","SimpleMDBC") ||
             throw(ArgumentError("2D ISPH refinement requires one box and NoMDBC or SimpleMDBC."))
     else
-        boundary in ("NoMDBC","SimpleMDBC") && scheme in ("SymplecticTimeStepping","SingleNeighborTimeStepping") ||
-            throw(ArgumentError("2D refinement requires NoMDBC or SimpleMDBC and Symplectic, Single Neighbor or ISPH stepping."))
+        boundary in ("NoMDBC","SimpleMDBC","SalihBC") && scheme in ("SymplecticTimeStepping","SingleNeighborTimeStepping") ||
+            throw(ArgumentError("2D refinement requires NoMDBC, SimpleMDBC, or SalihBC and Symplectic, Single Neighbor or ISPH stepping."))
     end
     get(spec,"shiftingMode","NoShifting") == "NoShifting" && get(get(spec,"kernel",Dict()),"type","WendlandC2") == "WendlandC2" ||
         throw(ArgumentError("Select No Shifting and Wendland C2 for stationary refinement."))
@@ -3312,7 +3382,7 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     total_n > 0 || throw(ArgumentError("Discretization produced 0 particles."))
     fluid_n > 0 || _allows_dry_inlet(spec) || throw(ArgumentError("Simulation requires at least one Fluid particle."))
 
-    use_mdbc = BMode !== SM.NoMDBC
+    use_mdbc = BMode !== SM.NoMDBC && BMode !== SM.SalihBC
     ifield = _parse_initial_field(spec)
     sim_geometries = SG.SPHGeometry{dims, T}[]
     prescribed_motions = Any[]
@@ -3415,6 +3485,7 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
     KMode = any(v -> v == "Kernel" || v == "KernelGradient", out_vars) ? SM.StoreKernelOutput : SM.NoKernelOutput
 
+    sim_conservative_pressure = _build_conservative_pressure(root, spec)
     sim_meta = SM.SimulationMetaData{dims, T, SMode, KMode, BMode, SM.StoreLog}(
         SimulationName = sim_name,
         SaveLocation = save_dir,
@@ -3430,6 +3501,7 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
         GPUUseGraph = _get_bool(gpu_cfg, "useGraph", true),
         GPUDoublePosition = _get_bool(gpu_cfg, "doublePosition", false),
         GPUOriginShift = _get_bool(gpu_cfg, "originShift", true),
+        GPUCacheInteractionFields = _get_bool(gpu_cfg, "cacheInteractionFields", sim_conservative_pressure !== nothing),
         GPUTensileInstabilityControl = _get_bool(gpu_cfg, "tensileInstabilityControl", false),
         GPUBoundaryForces = _get_bool(gpu_cfg, "boundaryForces", false),
         GPUTimestepDiagnosticsEvery = max(0, _get_int(gpu_cfg, "timestepDiagnosticsEvery", 0)),
@@ -3442,7 +3514,6 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
     joints = _builder_joints(spec, dims)
     sim_damping = _builder_damping(spec, dims).zones
     sim_divergence_cleaning = _build_divergence_cleaning(root, spec)
-    sim_conservative_pressure = _build_conservative_pressure(root, spec)
     sim_rigid = joints === nothing ? nothing : joints.dynamics
     sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
 
@@ -4401,11 +4472,14 @@ function builder_templates()
         haskey(t, "category") || (t["category"] = "starter")
     end
     append!(templates, _spheric_validation_templates())
-    append!(templates, _isph_ported_templates(templates))
+    base_templates = copy(templates)
+    append!(templates, _isph_ported_templates(base_templates))
+    append!(templates, _wcsph_salih_ported_templates(base_templates))
     return templates
 end
 
 const MAX_BUILDER_ISPH_BATCH = 5
+const MAX_BUILDER_WCSPH_BATCH = 5
 
 function _isph_ported_templates(base_templates::AbstractVector)
     enclosed_ids = Set(("lid_driven_cavity_2d", "spheric_test_03", "spheric_test_06", "spheric_test_22"))
@@ -4498,6 +4572,115 @@ function _isph_ported_templates(base_templates::AbstractVector)
     return ported
 end
 
+function _wcsph_salih_ported_templates(base_templates::AbstractVector)
+    enclosed_ids = Set(("lid_driven_cavity_2d", "spheric_test_03", "spheric_test_06", "spheric_test_22"))
+    cavity_ids = Set(("lid_driven_cavity_2d", "spheric_test_03"))
+    ported = Dict{String, Any}[]
+    for t in base_templates
+        base_id = _get_str(t, "id", "")
+        raw_spec = get(t, "spec", nothing)
+        raw_spec isa AbstractDict || continue
+        shapes = get(raw_spec, "shapes", Any[])
+        (shapes isa AbstractVector && !isempty(shapes)) || continue
+        inlet = get(raw_spec, "inlet", nothing)
+        if inlet isa AbstractDict && lowercase(_get_str(inlet, "mode", "off")) == "spinning"
+            continue
+        end
+
+        spec = deepcopy(raw_spec)
+        dims = _get_int(spec, "dimensions", 2)
+        sim_name = _get_str(spec, "simulationName", "SPHCase")
+        endswith(sim_name, "_WCSPH") || (spec["simulationName"] = sim_name * "_WCSPH")
+        spec["timeStepping"] = "SymplecticTimeStepping"
+        spec["shiftingMode"] = "NoShifting"
+        delete!(spec, "isph")
+        delete!(spec, "divergenceCleaning")
+
+        periodic = get(spec, "periodicity", nothing)
+        is_periodic_box = periodic isa AbstractDict && lowercase(_get_str(periodic, "mode", "off")) == "box"
+        has_refinement = haskey(spec, "refinement") && spec["refinement"] !== nothing
+        spec["boundaryMode"] = is_periodic_box ? "NoMDBC" : "SalihBC"
+
+        is_enclosed = base_id in enclosed_ids
+        spec["densityDiffusion"] = Dict{String, Any}(
+            "type" => is_enclosed ? "AntuonoDensityDiffusion" : "LinearDensityDiffusion",
+        )
+
+        gpu_cfg = get!(Dict{String, Any}, spec, "gpu")
+        gpu_cfg["tensileInstabilityControl"] = false
+        gpu_cfg["cacheInteractionFields"] = !has_refinement
+        gpu_cfg["rebuildSkin"] = 0.0
+
+        if !has_refinement
+            spec["conservativePressure"] = if is_enclosed
+                is_cavity = base_id in cavity_ids
+                is_tgv = base_id == "spheric_test_22"
+                Dict{String, Any}(
+                    "enabled" => true,
+                    "iterations" => 3,
+                    "freeSurfaceThreshold" => 0.0,
+                    "maxCorrectionRatio" => 0.5,
+                    "applyToDensity" => true,
+                    "bulkViscosity" => 0.15,
+                    "shiftingPressureCoeff" => is_tgv ? 0.0 : (is_cavity ? 0.01 : 0.001875),
+                    "shiftingMode" => is_cavity ? "transport_velocity" : "wall_tangential",
+                    "regularization" => (is_cavity || is_tgv) ? (is_tgv ? 0.05 : 0.0) : 0.005,
+                    "regularizationRadius" => 0.85,
+                    "regularizationDamping" => (is_cavity || is_tgv) ? 0.0 : 0.25,
+                    "pressureProjection" => is_tgv ? 0.0 : 2.0,
+                    "pressureProjectionEvery" => 4,
+                    "pressureProjectionIterations" => 4,
+                    "pressureProjectionCoarse" => true,
+                    "pressureProjectionScreen" => 20.0,
+                    "conservativeViscosity" => 0.0,
+                    "salihConsistentOperators" => !is_periodic_box,
+                    "velocityFilter" => 0.10,
+                )
+            else
+                Dict{String, Any}(
+                    "enabled" => true,
+                    "iterations" => 3,
+                    "freeSurfaceThreshold" => 0.85,
+                    "maxCorrectionRatio" => 0.5,
+                    "applyToDensity" => true,
+                    "bulkViscosity" => 0.15,
+                    "regularization" => 0.005,
+                    "regularizationRadius" => 0.85,
+                    "regularizationDamping" => 0.25,
+                    "conservativeViscosity" => 0.0,
+                    "salihConsistentOperators" => true,
+                    "velocityFilter" => 0.05,
+                    "edgeWeight" => "linear2",
+                )
+            end
+        else
+            delete!(spec, "conservativePressure")
+        end
+
+        has_inlet = inlet isa AbstractDict && lowercase(_get_str(inlet, "mode", "off")) != "off"
+        base_cat = _get_str(t, "category", "starter")
+        wcsph_group = if base_cat == "validation"
+            "SPHERIC Validation (SalihBC WCSPH)"
+        elseif dims == 3
+            "3D Free-Surface & Hulls"
+        elseif is_enclosed || has_inlet
+            "2D Enclosed & Open-Boundary"
+        else
+            "2D Free-Surface & Waves"
+        end
+
+        push!(ported, Dict{String, Any}(
+            "id" => "wcsph_salih_" * base_id,
+            "category" => "wcsph_salih",
+            "group" => wcsph_group,
+            "title" => "WCSPH (SalihBC) · " * _get_str(t, "title", base_id),
+            "description" => "Improved WCSPH (SalihBC + ConservativePressure): " * _get_str(t, "description", ""),
+            "spec" => spec,
+        ))
+    end
+    return ported
+end
+
 function run_builder_batch!(viewer, raw_cases::AbstractVector)
     n = length(raw_cases)
     (1 <= n <= MAX_BUILDER_ISPH_BATCH) || throw(ArgumentError(
@@ -4517,7 +4700,9 @@ function run_builder_batch!(viewer, raw_cases::AbstractVector)
     end
     first_spec_json = viewer === nothing ? nothing : _encode_json(raw_cases[1])
     total_pts = sum(b -> b.total_n, built_list)
-    batch_title = n == 1 ? built_list[1].sim_name : "ISPH Batch (1/$n · $(built_list[1].sim_name))"
+    batch_kind = all(b -> b.sim_ts isa root.ISPHTimeStepping, built_list) ? "ISPH" :
+        all(b -> !(b.sim_ts isa root.ISPHTimeStepping), built_list) ? "WCSPH" : "SPH"
+    batch_title = n == 1 ? built_list[1].sim_name : "$(batch_kind) Batch (1/$n · $(built_list[1].sim_name))"
 
     run_id = lock(BUILDER_RUN_STATE.lock) do
         if BUILDER_RUN_STATE.running[]
@@ -4547,7 +4732,7 @@ function run_builder_batch!(viewer, raw_cases::AbstractVector)
             for (k, b) in enumerate(built_list)
                 BUILDER_RUN_STATE.cancel_requested[] && (cancelled = true; break)
                 lock(BUILDER_RUN_STATE.lock) do
-                    BUILDER_RUN_STATE.simulationName = n == 1 ? b.sim_name : "ISPH Batch ($k/$n · $(b.sim_name))"
+                    BUILDER_RUN_STATE.simulationName = n == 1 ? b.sim_name : "$(batch_kind) Batch ($k/$n · $(b.sim_name))"
                     BUILDER_RUN_STATE.saveLocation = b.save_dir
                     BUILDER_RUN_STATE.particleCount = b.total_n
                 end

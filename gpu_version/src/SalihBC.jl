@@ -113,7 +113,8 @@ end
     if use_clip
         lo = _grid_origin(grid)
         lc = local_coords(grid, c)
-        relᵢ = SVector{D, T}(ntuple(d -> T(xi[d] - (lo[d] + lc[d]) * s_cell), Val(D)))
+        cg = ntuple(d -> lo[d] + lc[d], Val(D))
+        relᵢ = SVector{D, T}(xi - cell_anchor(cg, s_cell, TP))
         lzᵢ = D == 3 ? lc[3] : Int32(0)
         rel_ok = all(isfinite, relᵢ)
     end
