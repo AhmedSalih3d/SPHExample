@@ -177,6 +177,21 @@ function _isph_incremental_pressure_guess_kernel!(
     return nothing
 end
 
+function _isph_readback_dt_overflow!(
+    dt_host::Vector{Float64},
+    dt_device::CuVector{Float64},
+    ov_host::Vector{UInt32},
+    cell_overflow::CuVector{UInt32},
+)
+    stream = CUDA.stream()
+    GC.@preserve dt_host dt_device ov_host cell_overflow begin
+        unsafe_copyto!(pointer(dt_host), pointer(dt_device), 1; stream, async = true)
+        unsafe_copyto!(pointer(ov_host), pointer(cell_overflow), 1; stream, async = true)
+    end
+    CUDA.synchronize(stream)
+    return nothing
+end
+
 function _isph_rigid_dt_kernel!(out::CuDeviceVector{Float64}, ctrl, dt_base::T) where {T}
     @inbounds out[1] = Float64(GPUStepState.controlled_timestep(ctrl, dt_base))
     return nothing
@@ -394,8 +409,8 @@ end
     last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
     has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
     implicit_visc_enabled = GPUPPE._use_implicit_viscous(scheme, viscosity)
-    use_device_dt = use_skin && D == 3 && T === Float32 && !floats && !motion.active &&
-        rotation === nothing && !has_ext && !has_damp && !do_shift && !implicit_visc_enabled &&
+    use_device_dt = use_skin && T === Float32 && !floats && !motion.active &&
+        rotation === nothing && !has_ext && !has_damp && !implicit_visc_enabled &&
         !meta.GPUSyncTimers && !has_dt_diag && meta.GPUTimestepDiagnosticsEvery == 0
     did_step = false
 
@@ -403,7 +418,7 @@ end
         t_cur = isph_state.time
         rem = stop_deadline - t_cur
         check_skin_step = use_skin && (meta.Iteration + 1) % skin_check_interval == 0
-        device_dt_step = use_device_dt && !check_skin_step &&
+        device_dt_step = use_device_dt &&
             !meta.GPUClipTimeStepToOutput && sample_deadline >= frame_deadline
         need_rebuild_pre = false
         if has_dt_diag
@@ -817,7 +832,7 @@ end
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
             capture_project_shift = use_graph && use_skin && !floats && !need_rebuild &&
-                (device_dt_step || scheme.fixed_dt !== nothing)
+                scheme.fixed_dt !== nothing
             if capture_project_shift && do_shift && isempty(isph_state.shift)
                 isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu))
             end
