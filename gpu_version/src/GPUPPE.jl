@@ -304,6 +304,19 @@ pinned host readback mirror, lazy Chebyshev/2-level cell-grid multigrid scratch,
 pointer-updatable CUDA graph cache, and optional Float32 defect-correction workspace for
 Float64 solves.
 """
+struct PPEFastGraphEntry
+    exec::CUDA.CuGraphExec
+    flags::UInt64
+    ints::NTuple{10, Int64}
+    floats::NTuple{18, Float64}
+    ptrs::NTuple{23, UInt}
+    kernel_type::DataType
+    pos_type::DataType
+    vel_type::DataType
+    type_type::DataType
+    gm_type::DataType
+end
+
 mutable struct PPEWorkspace{T<:AbstractFloat}
     b::CuVector{T}                # PPE RHS
     diag::CuVector{T}             # Jacobi diagonal D_i > 0
@@ -342,6 +355,9 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     nbr_total_entries::Int
     graphs::Dict{PCGGraphKey, CUDA.CuGraphExec}
     graph_signatures::Dict{PCGGraphKey, Tuple}
+    fast_graphs::Vector{PPEFastGraphEntry}
+    fast_graph_next::Int
+    l2_bytes::Int
     graph_generation::Int
     graph_prepared::Set{Tuple{Int, Int, Int, Bool, Bool, Bool, Bool, Int}}
     pipeline_prepared::Set{PCGGraphKey}
@@ -443,6 +459,9 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         Dict{PCGGraphKey, CUDA.CuGraphExec}(),
         Dict{PCGGraphKey, Tuple}(),
+        PPEFastGraphEntry[],
+        1,
+        Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)),
         -1,
         Set{Tuple{Int, Int, Int, Bool, Bool, Bool, Bool, Int}}(),
         Set{PCGGraphKey}(),
@@ -538,9 +557,11 @@ end
     end
 
     if exec !== nothing && CUDA.update(exec, graph; throw_error = false)
+        filter!(e -> e.exec !== exec, ws.fast_graphs)
         ws.graph_signatures[key] = signature
         CUDA.launch(exec)
     else
+        exec !== nothing && filter!(e -> e.exec !== exec, ws.fast_graphs)
         exec = CUDA.instantiate(graph)
         ws.graphs[key] = exec
         ws.graph_signatures[key] = signature
@@ -7548,6 +7569,70 @@ end
     return base_chunk
 end
 
+@inline function _fast_graph_flags(
+    precond_id::Int, cache_mode::Int32, partitioned::Bool, use_clip::Bool,
+    fastmath::Bool, always_inline::Bool, use_geo_fs::Bool, use_wall_stamp::Bool,
+    incremental::Bool, zero_incremental_guess::Bool, need_assemble::Bool, store_mg_meta::Bool,
+    renorm::Bool, free_surface::Bool, density_invariant::Bool, update_density::Bool,
+    cache_fp16::Bool,
+)::UInt64
+    f = UInt64(precond_id & 0x3)
+    f |= UInt64(cache_mode & Int32(0x3)) << 2
+    partitioned && (f |= UInt64(1) << 4)
+    use_clip && (f |= UInt64(1) << 5)
+    fastmath && (f |= UInt64(1) << 6)
+    always_inline && (f |= UInt64(1) << 7)
+    use_geo_fs && (f |= UInt64(1) << 8)
+    use_wall_stamp && (f |= UInt64(1) << 9)
+    incremental && (f |= UInt64(1) << 10)
+    zero_incremental_guess && (f |= UInt64(1) << 11)
+    need_assemble && (f |= UInt64(1) << 12)
+    store_mg_meta && (f |= UInt64(1) << 13)
+    renorm && (f |= UInt64(1) << 14)
+    free_surface && (f |= UInt64(1) << 15)
+    density_invariant && (f |= UInt64(1) << 16)
+    update_density && (f |= UInt64(1) << 17)
+    cache_fp16 && (f |= UInt64(1) << 18)
+    return f
+end
+
+@inline function _lookup_fast_graph(
+    ws::PPEWorkspace, flags::UInt64, ints::NTuple{10, Int64},
+    floats::NTuple{18, Float64}, ptrs::NTuple{23, UInt},
+    kt::DataType, pt::DataType, vt::DataType, tt::DataType, gt::DataType,
+)
+    entries = ws.fast_graphs
+    @inbounds for idx in eachindex(entries)
+        e = entries[idx]
+        if e.flags == flags && e.ints == ints && e.floats == floats && e.ptrs == ptrs &&
+           e.kernel_type === kt && e.pos_type === pt && e.vel_type === vt &&
+           e.type_type === tt && e.gm_type === gt
+            return e.exec
+        end
+    end
+    return nothing
+end
+
+const MAX_FAST_PPE_GRAPHS = 8
+
+function _store_fast_graph!(ws::PPEWorkspace, entry::PPEFastGraphEntry)
+    entries = ws.fast_graphs
+    @inbounds for idx in eachindex(entries)
+        if entries[idx].exec === entry.exec
+            entries[idx] = entry
+            return nothing
+        end
+    end
+    if length(entries) < MAX_FAST_PPE_GRAPHS
+        push!(entries, entry)
+    else
+        idx = ws.fast_graph_next
+        entries[idx] = entry
+        ws.fast_graph_next = idx == MAX_FAST_PPE_GRAPHS ? 1 : idx + 1
+    end
+    return nothing
+end
+
 function _update_pcg_host_status!(ws::PPEWorkspace)
     device_status = ws.pcg_flags_host[FL_STATUS]
     status = device_status
@@ -7779,7 +7864,8 @@ function solve_ppe!(
         sb_limit = D == 3 ? min(Int(_mg_sb_cap(T)), 512) : Int(_mg_sb_cap(T))
         mg_single_block = ncoarse <= sb_limit
         mg_blocks = mg_single_block ? 1 : cld(mg.capacity, 128)
-        c_init_blocks = cld(ncoarse, 128)
+        # Use mg.capacity (not live ncoarse) so splashing grids don't re-capture graphs on every +1 cell growth.
+        c_init_blocks = cld(mg.capacity, 128)
     end
 
     # 3. Multigrid coarse operator assembly (reassembled on rebuilds or metadata changes;
@@ -7802,8 +7888,7 @@ function solve_ppe!(
     use_cache = if cache_weights !== nothing
         cache_weights && maxiter >= 1
     else
-        l2_bytes = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE))
-        maxiter >= 4 && l2_bytes >= 8 * 1024 * 1024 && cache_bytes <= (l2_bytes ÷ 2)
+        maxiter >= 4 && ws.l2_bytes >= 8 * 1024 * 1024 && cache_bytes <= (ws.l2_bytes ÷ 2)
     end
     cache_mode = Int32(0)
     w_scale = cache_weights_fp16 ? (SimKernel.h⁻¹ * SimKernel.h⁻¹) : one(T)
@@ -7824,22 +7909,15 @@ function solve_ppe!(
     zero_ad_val = Val(zero_incremental_guess)
     step_f64 = use_graph ? ws.step_params_f64 : nothing
     step_i32 = (use_graph && use_wall_stamp) ? ws.step_params_i32 : nothing
-    use_graph && _upload_step_params!(ws, Float64(rtol)^2, Float64(dt), Int32(stamp_val))
-    pipeline_plan = (;
-        Pressure, ws, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID, grid, SimKernel,
-        m0, rho0, g_T, dt_T, device_dt, Density, open_cfg, periodicity,
-        partitioned, WallCellStart, WallRowMask, nf_dev, launch_nf, free_surface, use_geo_fs,
-        free_surface_threshold, free_surface_lambda_low, free_surface_lambda_high,
-        density_invariant, density_relaxation, kernel_gradient_renormalization,
-        renormalization_min_eigenvalue, update_density, incremental, incremental_guess_is_zero,
-        use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr, stamp_val,
-        thr, fblocks, all_blocks, precond_id, rtol, gauge_T = T(gauge), gauge, maxiter,
-        mg, mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
-        cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val, clip_val,
-        cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta, zero_ad_val,
-        _rhs_override, _diag_override, _free_surface_override, _flags_override,
-        step_f64, step_i32,
-    )
+    if use_graph
+        _upload_step_params!(ws, Float64(rtol)^2, Float64(dt), Int32(stamp_val))
+        # Update coarse metadata eagerly outside the graph so cmeta growth never triggers a graph re-capture.
+        if store_mg_meta && mg !== nothing
+            @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
+            mg.meta_loaded = true
+            store_mg_meta = false
+        end
+    end
 
     # 5. Pipelined chunked PCG loop (with optional CUDA graph replay)
     base_chunk = maxiter > 0 ? min(check_every, maxiter) : 0
@@ -7850,7 +7928,94 @@ function solve_ppe!(
     pcg_done = false
     enqueued = 0
 
-    if maxiter <= 0
+    # Zero-allocation fast-path lookup before constructing NamedTuples, closures, or Dict keys.
+    can_fast_graph = use_graph && maxiter > 0 && open_cfg === nothing &&
+                     periodicity === nothing && _rhs_override === nothing && cache_mode == Int32(0)
+    fg_flags = UInt64(0)
+    fg_ints = ntuple(_ -> Int64(0), Val(10))
+    fg_floats = ntuple(_ -> 0.0, Val(18))
+    fg_ptrs = ntuple(_ -> zero(UInt), Val(23))
+    fast_hit = false
+    if can_fast_graph
+        fg_flags = _fast_graph_flags(
+            precond_id, cache_mode, partitioned, use_clip, fastmath, always_inline,
+            use_geo_fs, use_wall_stamp, incremental, zero_incremental_guess,
+            need_assemble, store_mg_meta, kernel_gradient_renormalization,
+            free_surface, density_invariant, update_density, cache_weights_fp16,
+        )
+        mg_cap = mg === nothing ? 0 : mg.capacity
+        mg_gen = mg === nothing ? Int64(0) : Int64(mg.generation)
+        fg_ints = (
+            Int64(n), Int64(launch_nf), Int64(first_chunk), Int64(mg_key_blocks),
+            Int64(precond_param), Int64(thr), Int64(maxiter), Int64(mg_cap),
+            mg_gen, Int64(0),
+        )
+        fg_floats = (
+            Float64(m0), Float64(rho0), Float64(g_T), Float64(gauge),
+            Float64(free_surface_threshold), Float64(free_surface_lambda_low),
+            Float64(free_surface_lambda_high), Float64(density_relaxation),
+            Float64(renormalization_min_eigenvalue), Float64(SimKernel.h),
+            Float64(SimKernel.k), Float64(SimKernel.sph_clip_H),
+            Float64(SimKernel.αD), Float64(SimKernel.η²),
+            Float64(cheb_alpha), Float64(cheb_beta), Float64(mg_alpha), Float64(mg_beta),
+        )
+        fg_ptrs = (
+            _pcg_graph_pointer(Pressure), _pcg_graph_pointer(Position),
+            _pcg_graph_pointer(Velocity), _pcg_graph_pointer(ParticleType),
+            _pcg_graph_pointer(GroupMarker), _pcg_graph_pointer(CellStart),
+            _pcg_graph_pointer(CellID), _pcg_graph_pointer(nf_dev),
+            _pcg_graph_pointer(grid), _pcg_graph_pointer(Density),
+            _pcg_graph_pointer(partitioned ? WallCellStart : nothing),
+            _pcg_graph_pointer(partitioned ? WallRowMask : nothing),
+            _pcg_graph_pointer(stamp_arr), _pcg_graph_pointer(device_dt),
+            _pcg_graph_pointer(ws.raw_dev), _pcg_graph_pointer(ws.step_params_raw_dev),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.coarse_id),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.diag),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.off),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.u_c),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.u_alt),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.p_c),
+            mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.r_c),
+        )
+        fast_exec = _lookup_fast_graph(
+            ws, fg_flags, fg_ints, fg_floats, fg_ptrs,
+            typeof(SimKernel), typeof(Position), typeof(Velocity),
+            typeof(ParticleType), typeof(GroupMarker),
+        )
+        if fast_exec !== nothing
+            CUDA.launch(fast_exec)
+            ws.graph_batches += 1
+            enqueued = first_chunk
+            _readback_pcg_state!(ws, device_dt, dt_readback_host)
+            status, iters_done, device_status = _update_pcg_host_status!(ws)
+            pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
+            pcg_done = status != Int32(0) || iters_done >= maxiter
+            fast_hit = true
+        end
+    end
+
+    pipeline_plan = nothing
+    if !fast_hit
+        pipeline_plan = (;
+            Pressure, ws, Position, Velocity, ParticleType, GroupMarker, CellStart, CellID, grid, SimKernel,
+            m0, rho0, g_T, dt_T, device_dt, Density, open_cfg, periodicity,
+            partitioned, WallCellStart, WallRowMask, nf_dev, launch_nf, free_surface, use_geo_fs,
+            free_surface_threshold, free_surface_lambda_low, free_surface_lambda_high,
+            density_invariant, density_relaxation, kernel_gradient_renormalization,
+            renormalization_min_eigenvalue, update_density, incremental, incremental_guess_is_zero,
+            use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr, stamp_val,
+            thr, fblocks, all_blocks, precond_id, rtol, gauge_T = T(gauge), gauge, maxiter,
+            mg, mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
+            cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val, clip_val,
+            cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta, zero_ad_val,
+            _rhs_override, _diag_override, _free_surface_override, _flags_override,
+            step_f64, step_i32,
+        )
+    end
+
+    if fast_hit
+        # Already launched and read back via zero-allocation fast slot.
+    elseif maxiter <= 0
         _enqueue_ppe_initial_pipeline!(pipeline_plan)
         ws.direct_batches += 1
         _readback_pcg_state!(ws, device_dt, dt_readback_host)
@@ -7923,7 +8088,8 @@ function solve_ppe!(
                 density_relaxation, kernel_gradient_renormalization,
                 renormalization_min_eigenvalue, update_density, incremental,
                 incremental_guess_is_zero, has_rhs_override, open_cfg, periodicity,
-                need_assemble, store_mg_meta, cmeta, mg === nothing ? 0 : mg.capacity,
+                need_assemble, mg === nothing ? 0 : mg.capacity,
+                mg === nothing ? 0 : mg.generation,
                 cache_weights_fp16, kmax, n_slices, w_scale, inv_w_scale,
                 cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
             ),
@@ -7947,6 +8113,15 @@ function solve_ppe!(
             ws.graph_capture_failures += 1
             ws.direct_batches += 1
             enqueue_first_pipeline()
+        elseif can_fast_graph
+            captured_exec = get(ws.graphs, pipeline_key, nothing)
+            if captured_exec !== nothing
+                _store_fast_graph!(ws, PPEFastGraphEntry(
+                    captured_exec, fg_flags, fg_ints, fg_floats, fg_ptrs,
+                    typeof(SimKernel), typeof(Position), typeof(Velocity),
+                    typeof(ParticleType), typeof(GroupMarker),
+                ))
+            end
         end
         enqueued = first_chunk
         _readback_pcg_state!(ws, device_dt, dt_readback_host)
