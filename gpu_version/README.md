@@ -591,6 +591,17 @@ julia --project=gpu_version gpu_version/example/Dambreak2dMDBC.jl
 The examples in `gpu_version/example/` mirror those in `example/`. Choose the
 precision with `FloatType = Float32` or `Float64` at the top of a script.
 
+Dedicated Incompressible SPH (`ISPHTimeStepping`) ports of all 37 fluid-coupled
+examples live in [`gpu_version/example/ISPH/`](example/ISPH/README.md), with an
+interactive & CLI list-group launcher (`RunISPH.jl`) that lets you select up to
+5 cases at a time:
+
+```bash
+julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl
+julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --list
+julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --select Dambreak2dMDBC,MovingSquare2d,LidDrivenCavity2d --no-visualize
+```
+
 ### Variable-resolution dam break
 
 Refinement is available through the normal solver:
@@ -6443,6 +6454,7 @@ gpu_version/
 │   └── ...                           # unchanged host side files from src/
 ├── web/                  # WebGPU live viewer (kernel probe, measurements, VTKHDF player) & Case Builder GUI
 ├── example/              # GPU versions of the example scripts (including LiveViewerDemo.jl)
+│   └── ISPH/             # Standalone ISPH ports of all fluid cases + RunISPH.jl list-group launcher (≤5 at a time)
 ├── benchmark/            # CPU/GPU benchmark harness (shared case list)
 └── test/                 # unit tests and CPU vs GPU comparison
 ```

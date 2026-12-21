@@ -4401,7 +4401,191 @@ function builder_templates()
         haskey(t, "category") || (t["category"] = "starter")
     end
     append!(templates, _spheric_validation_templates())
+    append!(templates, _isph_ported_templates(templates))
     return templates
+end
+
+const MAX_BUILDER_ISPH_BATCH = 5
+
+function _isph_ported_templates(base_templates::AbstractVector)
+    enclosed_ids = Set(("lid_driven_cavity_2d", "spheric_test_03", "spheric_test_06", "spheric_test_22"))
+    ported = Dict{String, Any}[]
+    for t in base_templates
+        base_id = _get_str(t, "id", "")
+        raw_spec = get(t, "spec", nothing)
+        raw_spec isa AbstractDict || continue
+        shapes = get(raw_spec, "shapes", Any[])
+        (shapes isa AbstractVector && !isempty(shapes)) || continue
+        inlet = get(raw_spec, "inlet", nothing)
+        if inlet isa AbstractDict && lowercase(_get_str(inlet, "mode", "off")) == "spinning"
+            continue
+        end
+
+        spec = deepcopy(raw_spec)
+        dims = _get_int(spec, "dimensions", 2)
+        sim_name = _get_str(spec, "simulationName", "SPHCase")
+        endswith(sim_name, "_ISPH") || (spec["simulationName"] = sim_name * "_ISPH")
+        spec["timeStepping"] = "ISPHTimeStepping"
+        spec["densityDiffusion"] = Dict{String, Any}("type" => "ZeroDensityDiffusion")
+        spec["shiftingMode"] = "NoShifting"
+        delete!(spec, "divergenceCleaning")
+        delete!(spec, "conservativePressure")
+
+        bmode = _get_str(spec, "boundaryMode", "NoMDBC")
+        if bmode in ("SalihBC", "DBCPlus", "DBCPlusImpedance", "UpdatedMDBCWithImpedance",
+                     "FreeSlipMDBCNoPenetration", "UpdatedMDBCNoPenetration")
+            spec["boundaryMode"] = "SimpleMDBC"
+        end
+
+        gpu_cfg = get!(Dict{String, Any}, spec, "gpu")
+        gpu_cfg["tensileInstabilityControl"] = false
+        has_inlet = inlet isa AbstractDict && lowercase(_get_str(inlet, "mode", "off")) != "off"
+        gpu_cfg["rebuildSkin"] = has_inlet ? 0.0 : 0.04
+
+        if !(haskey(spec, "isph") && spec["isph"] isa AbstractDict &&
+             _get_str(raw_spec, "timeStepping", "") == "ISPHTimeStepping")
+            is_enclosed = base_id in enclosed_ids
+            spec["isph"] = if is_enclosed
+                Dict{String, Any}(
+                    "rtol" => 1e-3,
+                    "maxiter" => 100,
+                    "free_surface" => false,
+                    "free_surface_detection" => "kernel_sum",
+                    "density_invariant" => false,
+                    "boundary_pressure_bc" => base_id == "spheric_test_06" ? "adami" : "neumann",
+                    "preconditioner" => base_id == "spheric_test_22" ? "jacobi" : "multigrid",
+                    "shifting_strength" => base_id == "spheric_test_22" ? 0.0 : 0.5,
+                    "max_shift_fraction" => 0.05,
+                    "pressure_incremental" => false,
+                )
+            else
+                Dict{String, Any}(
+                    "rtol" => dims == 2 ? 1.5e-3 : 2e-3,
+                    "maxiter" => 120,
+                    "free_surface" => true,
+                    "free_surface_detection" => dims == 2 ? "geometric" : "kernel_sum",
+                    "density_invariant" => true,
+                    "boundary_pressure_bc" => "adami",
+                    "preconditioner" => "jacobi",
+                    "shifting_strength" => 0.2,
+                    "max_shift_fraction" => 0.05,
+                    "pressure_incremental" => false,
+                )
+            end
+        end
+
+        base_cat = _get_str(t, "category", "starter")
+        isph_group = if base_cat == "validation"
+            "SPHERIC Validation (ISPH)"
+        elseif dims == 3
+            "3D Free-Surface & Hulls"
+        elseif base_id in enclosed_ids || has_inlet
+            "2D Enclosed & Open-Boundary"
+        else
+            "2D Free-Surface & Waves"
+        end
+
+        push!(ported, Dict{String, Any}(
+            "id" => "isph_" * base_id,
+            "category" => "isph",
+            "group" => isph_group,
+            "title" => "ISPH · " * _get_str(t, "title", base_id),
+            "description" => "Ported ISPH preset: " * _get_str(t, "description", ""),
+            "spec" => spec,
+        ))
+    end
+    return ported
+end
+
+function run_builder_batch!(viewer, raw_cases::AbstractVector)
+    n = length(raw_cases)
+    (1 <= n <= MAX_BUILDER_ISPH_BATCH) || throw(ArgumentError(
+        "Select between 1 and $(MAX_BUILDER_ISPH_BATCH) ISPH cases at a time (got $n).",
+    ))
+    root = _sph_root()
+    built_list = map(enumerate(raw_cases)) do (k, item)
+        item isa AbstractDict || throw(ArgumentError("Batch entry $k must be a case specification object."))
+        b = _build_simulation_objects(item)
+        if b.sim_dual_gpu !== nothing &&
+                !b.sim_dual_gpu.fallback_single_gpu &&
+                !b.sim_dual_gpu.virtual_single_gpu &&
+                !(root.CUDA.functional() && length(root.CUDA.devices()) >= 2)
+            throw(ArgumentError("Dual-GPU mode in '$(b.sim_name)' requires two visible CUDA devices."))
+        end
+        b
+    end
+    first_spec_json = viewer === nothing ? nothing : _encode_json(raw_cases[1])
+    total_pts = sum(b -> b.total_n, built_list)
+    batch_title = n == 1 ? built_list[1].sim_name : "ISPH Batch (1/$n · $(built_list[1].sim_name))"
+
+    run_id = lock(BUILDER_RUN_STATE.lock) do
+        if BUILDER_RUN_STATE.running[]
+            throw(ArgumentError("A simulation ('$(BUILDER_RUN_STATE.simulationName)') is already running. Wait for it to finish before launching another."))
+        end
+        if viewer !== nothing
+            lock(viewer.msg_lock) do
+                viewer.builder_setup_json = first_spec_json
+            end
+        end
+        BUILDER_RUN_STATE.running[] = true
+        BUILDER_RUN_STATE.cancel_requested[] = false
+        BUILDER_RUN_STATE.cancelled = false
+        BUILDER_RUN_STATE.viewer = viewer
+        BUILDER_RUN_STATE.simulationName = batch_title
+        BUILDER_RUN_STATE.lastError = nothing
+        BUILDER_RUN_STATE.saveLocation = built_list[1].save_dir
+        BUILDER_RUN_STATE.startedAt = string(Dates.now())
+        BUILDER_RUN_STATE.particleCount = built_list[1].total_n
+        BUILDER_RUN_STATE.run_id += 1
+    end
+
+    t = Threads.@spawn begin
+        cancelled = false
+        try
+            task_local_storage(:sph_builder_cancel, BUILDER_RUN_STATE.cancel_requested)
+            for (k, b) in enumerate(built_list)
+                BUILDER_RUN_STATE.cancel_requested[] && (cancelled = true; break)
+                lock(BUILDER_RUN_STATE.lock) do
+                    BUILDER_RUN_STATE.simulationName = n == 1 ? b.sim_name : "ISPH Batch ($k/$n · $(b.sim_name))"
+                    BUILDER_RUN_STATE.saveLocation = b.save_dir
+                    BUILDER_RUN_STATE.particleCount = b.total_n
+                end
+                if _run_one_case(viewer, b)
+                    cancelled = true
+                    break
+                end
+                root.CUDA.functional() && root.CUDA.reclaim()
+            end
+        catch err
+            msg = sprint(showerror, err)
+            @error "CaseBuilder batch simulation failed" exception = (err, catch_backtrace())
+            lock(BUILDER_RUN_STATE.lock) do
+                BUILDER_RUN_STATE.lastError = msg
+            end
+        finally
+            lock(BUILDER_RUN_STATE.lock) do
+                BUILDER_RUN_STATE.running[] = false
+                BUILDER_RUN_STATE.cancelled = cancelled
+                BUILDER_RUN_STATE.viewer = nothing
+            end
+        end
+    end
+
+    lock(BUILDER_RUN_STATE.lock) do
+        BUILDER_RUN_STATE.run_id == run_id && (BUILDER_RUN_STATE.task = t)
+    end
+
+    pm = parentmodule(@__MODULE__)
+    viewer_url = (viewer !== nothing && isdefined(pm, :live_viewer_url)) ? pm.live_viewer_url(viewer) : "/"
+    return Dict{String, Any}(
+        "started" => true,
+        "runId" => run_id,
+        "batchCount" => n,
+        "simulationName" => batch_title,
+        "particleCount" => total_pts,
+        "saveLocation" => built_list[1].save_dir,
+        "viewerUrl" => viewer_url,
+    )
 end
 
 function _spheric_validation_templates()
@@ -5228,6 +5412,12 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
         elseif path_only == "/api/builder/run" && method == "POST"
             spec = _parse_body_dict(body)
             res = run_builder_case!(v, spec)
+            _send_json(sock, "200 OK", res)
+        elseif path_only == "/api/builder/run_batch" && method == "POST"
+            payload = _parse_body_dict(body)
+            cases = get(payload, "cases", nothing)
+            cases isa AbstractVector || throw(ArgumentError("Expected 'cases' array (1 to $(MAX_BUILDER_ISPH_BATCH) cases)."))
+            res = run_builder_batch!(v, cases)
             _send_json(sock, "200 OK", res)
         elseif path_only == "/api/builder/tune" && method == "POST"
             payload = _parse_body_dict(body)

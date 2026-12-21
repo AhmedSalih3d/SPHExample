@@ -142,6 +142,7 @@ include(joinpath(@__DIR__, "case_builder_inlet.jl"))
 include(joinpath(@__DIR__, "case_builder_density.jl"))
 include(joinpath(@__DIR__, "dual_gpu.jl"))
 include(joinpath(@__DIR__, "isph_multidomain_validation.jl"))
+include(joinpath(@__DIR__, "isph_examples.jl"))
 
 # Project of the CPU package used as the reference. Defaults to the repository
 # containing `gpu_version`; set `SPHEXAMPLE_CPU_REF` to compare against another

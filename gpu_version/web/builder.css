@@ -1380,3 +1380,68 @@ input[type="range"] {
 .support-heading, .support-scale { display: flex; justify-content: space-between; }
 #supportRamp { height: 10px; border-radius: 3px; margin: 6px 0 3px; }
 #supportStats { margin-top: 6px; }
+
+/* ISPH List-Group Selector Modal */
+.isph-list-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.isph-list-group-header {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #7dd3fc;
+  padding: 6px 4px 2px;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.2);
+  margin-top: 4px;
+}
+.isph-list-group-header:first-child {
+  margin-top: 0;
+}
+.isph-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.55);
+  cursor: pointer;
+  transition: background 100ms, border-color 100ms;
+}
+.isph-list-item:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+}
+.isph-list-item.is-selected {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+.isph-list-item input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.isph-list-item-body {
+  min-width: 0;
+  flex: 1;
+}
+.isph-list-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.isph-list-item-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+

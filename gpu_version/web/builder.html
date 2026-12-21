@@ -26,6 +26,7 @@
         <select id="selTemplate" class="template-select" title="Load a starter SPH preset">
           <option value="">Load Preset…</option>
         </select>
+        <button id="btnIsphListGroup" class="btn btn-accent" title="Browse ported ISPH cases by list-group and select up to 5 at a time">ISPH (≤5)</button>
         <button id="btnUndo" class="btn btn-icon" title="Undo (Ctrl+Z)" disabled>↶</button>
         <button id="btnRedo" class="btn btn-icon" title="Redo (Ctrl+Y)" disabled>↷</button>
         <button id="btnFitTop" class="btn btn-icon" title="Fit geometry to view (F)">Fit</button>
@@ -1246,6 +1247,33 @@
       </div>
       <div class="modal-body-pad">
         <div id="savedCasesList" style="display:flex; flex-direction:column; gap:6px; max-height:360px; overflow-y:auto;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ISPH List-Group Selector Modal (Up to 5 Cases at a Time) -->
+  <div id="isphBatchModal" class="modal-backdrop hidden">
+    <div class="modal-dialog" style="width:min(620px, 95vw); height:auto; max-height:86vh;">
+      <div class="modal-header">
+        <div>
+          <h2>ISPH Cases · List-Group Selector</h2>
+          <span class="mono muted" style="font-size:10.5px;">Select 1 to 5 pre-configured ISPH cases across groups (no manual WCSPH ↔ ISPH switching)</span>
+        </div>
+        <div class="modal-actions">
+          <span id="isphBatchCountBadge" class="pill pill-idle mono">0 / 5 selected</span>
+          <button id="btnClearIsphBatch" class="btn" title="Clear selection">Clear</button>
+          <button id="btnCloseIsphBatch" class="btn">✕</button>
+        </div>
+      </div>
+      <div class="modal-body-pad" style="display:flex; flex-direction:column; gap:10px; overflow:hidden;">
+        <div id="isphListGroupContainer" class="isph-list-group"></div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding-top:4px; border-top:1px solid var(--border);">
+          <span class="muted" style="font-size:11px;">CLI scripts also in <code class="mono">gpu_version/example/ISPH/RunISPH.jl</code></span>
+          <div style="display:flex; gap:8px;">
+            <button id="btnLoadSingleIsph" class="btn" disabled title="Load the single checked ISPH case into the Case Builder editor">Load in Editor</button>
+            <button id="btnRunIsphBatch" class="btn btn-run" disabled title="Run the 1–5 checked ISPH cases sequentially in LiveViewer">▶ Run Selected (≤5)</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
