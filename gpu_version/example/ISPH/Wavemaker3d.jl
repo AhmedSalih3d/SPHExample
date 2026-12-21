@@ -34,7 +34,7 @@ function run_isph_wavemaker_3d(;
             rtol = 2e-3,
             maxiter = 120,
             free_surface = true,
-            free_surface_detection = :kernel_sum,
+            free_surface_detection = :geometric,
             density_invariant = true,
             boundary_pressure_bc = :adami,
             preconditioner = :jacobi,

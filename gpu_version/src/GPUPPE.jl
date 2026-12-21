@@ -2147,6 +2147,7 @@ function ppe_rhs_kernel!(
     dt_device = nothing,
     step_f64 = nothing,
     step_i32 = nothing,
+    mirror_wall_velocity::Bool = false,
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -2261,7 +2262,7 @@ function ppe_rhs_kernel!(
                                         vj = vj + dt_step * _outlet_tangential_grav(open_cfg, grav)
                                     end
                                 end
-                                dv = vj - vi
+                                dv = (mirror_wall_velocity && ptj != Int32(Fluid)) ? (T(2) * (vj - vi)) : (vj - vi)
                                 if has_radial_gradient(SimKernel)
                                     rf = radial_gradient_factor(SimKernel, q, dij)
                                     w_g = vol0 * rf
@@ -2343,7 +2344,7 @@ function ppe_rhs_kernel!(
                                     if need_w
                                         w_sum += vol0 * Wᵢⱼ(SimKernel, q)
                                     end
-                                    dv = Velocity[j] - vi
+                                    dv = mirror_wall_velocity ? (T(2) * (Velocity[j] - vi)) : (Velocity[j] - vi)
                                     if has_radial_gradient(SimKernel)
                                         rf = radial_gradient_factor(SimKernel, q, dij)
                                         w_g = vol0 * rf
@@ -2404,7 +2405,7 @@ function ppe_rhs_kernel!(
                                         if need_w
                                             w_sum += vol0 * Wᵢⱼ(SimKernel, q)
                                         end
-                                        dv = Velocity[j] - vi
+                                        dv = mirror_wall_velocity ? (T(2) * (Velocity[j] - vi)) : (Velocity[j] - vi)
                                         if has_radial_gradient(SimKernel)
                                             rf = radial_gradient_factor(SimKernel, q, dij)
                                             w_g = vol0 * rf
@@ -2445,10 +2446,11 @@ function ppe_rhs_kernel!(
                 if update_density
                     Density[i] = rho0 * w_sum
                 end
+                min_fs_diag = detect_fs ? max(T(1e-12), T(0.05) * (SimKernel.h⁻¹ * SimKernel.h⁻¹)) : T(1e-12)
                 if GeoFS
                     lmin = _ppe_sym_min_eigenvalue(B_renorm)
                     lambda_min[i] = lmin
-                    if (d_ii <= T(1e-12)) || (lmin <= lambda_low)
+                    if (d_ii <= min_fs_diag) || (lmin <= lambda_low)
                         free_surface[i] = UInt8(1)
                         b[i] = zero(T)
                         diag[i] = one(T)
@@ -2461,7 +2463,8 @@ function ppe_rhs_kernel!(
                         rhs = -(rho0 * inv_dt_step) * div_v + dirichlet_rhs
                         if density_inv
                             rho_star = rho0 * w_sum
-                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt_step * inv_dt_step)
+                            rho_err = detect_fs ? min(zero(T), rho0 - rho_star) : (rho0 - rho_star)
+                            rhs -= alpha_rho * rho_err * (inv_dt_step * inv_dt_step)
                         end
                         if lmin >= lambda_high
                             free_surface[i] = UInt8(0)
@@ -2493,7 +2496,7 @@ function ppe_rhs_kernel!(
                     end
                 else
                     is_fs = if detect_fs
-                        (precomputed_fs ? (free_surface[i] == UInt8(1)) : (w_sum < fs_thresh)) || (d_ii <= T(1e-12))
+                        (precomputed_fs ? (free_surface[i] == UInt8(1)) : (w_sum < fs_thresh)) || (d_ii <= min_fs_diag)
                     else
                         false
                     end
@@ -2510,7 +2513,8 @@ function ppe_rhs_kernel!(
                         rhs = -(rho0 * inv_dt_step) * div_v + dirichlet_rhs
                         if density_inv
                             rho_star = rho0 * w_sum
-                            rhs -= alpha_rho * (rho0 - rho_star) * (inv_dt_step * inv_dt_step)
+                            rho_err = detect_fs ? min(zero(T), rho0 - rho_star) : (rho0 - rho_star)
+                            rhs -= alpha_rho * rho_err * (inv_dt_step * inv_dt_step)
                         end
                         b[i] = rhs
                         diag[i] = d_ii > T(1e-12) ? d_ii : one(T)
@@ -5172,6 +5176,7 @@ function ppe_project_kernel!(
     ::Val{SphClip} = Val(false),
     ::Val{Renorm} = Val(false),
     renorm_min_eig::T = T(0.25),
+    free_surface_mask = nothing,
 ) where {D, T, TP, TargetMode, SphClip, Renorm}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -5219,6 +5224,9 @@ function ppe_project_kernel!(
     coeff = -m0 / (rho0 * rho0)
     ap = zero(SVector{D, T})
     B_renorm = _zero_sym_b(Val(D), T)
+    do_fs_shepard = (free_surface_mask !== nothing) && is_fluid && !use_difference && !Renorm &&
+                    (@inbounds free_surface_mask[i] == UInt8(1))
+    w_sum = do_fs_shepard ? vol0 * Wᵢⱼ(SimKernel, zero(T)) : one(T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
         ok, sh = _periodic_shift(xi, H_p, per, img)
@@ -5260,6 +5268,9 @@ function ppe_project_kernel!(
                     (zero(T) < d2 < SimKernel.H²) || continue
                     dij = sqrt(d2)
                     q = dij * SimKernel.h⁻¹
+                    if do_fs_shepard
+                        w_sum += vol0 * Wᵢⱼ(SimKernel, q)
+                    end
                     p_term = if is_fluid
                         pj = (ptj == Int32(Fluid) || use_adami) ? Pressure[j] : pi
                         use_difference ? (pj - pi) : (pi + pj)
@@ -5311,6 +5322,9 @@ function ppe_project_kernel!(
                         (zero(T) < d2 < SimKernel.H²) || continue
                         dij = sqrt(d2)
                         q = dij * SimKernel.h⁻¹
+                        if do_fs_shepard
+                            w_sum += vol0 * Wᵢⱼ(SimKernel, q)
+                        end
                         pj = use_adami ? Pressure[j] : pi
                         p_term = use_difference ? (pj - pi) : (pi + pj)
                         if has_radial_gradient(SimKernel)
@@ -5349,6 +5363,9 @@ function ppe_project_kernel!(
                             (zero(T) < d2 < SimKernel.H²) || continue
                             dij = sqrt(d2)
                             q = dij * SimKernel.h⁻¹
+                            if do_fs_shepard
+                                w_sum += vol0 * Wᵢⱼ(SimKernel, q)
+                            end
                             pj = use_adami ? Pressure[j] : pi
                             p_term = use_difference ? (pj - pi) : (pi + pj)
                             if has_radial_gradient(SimKernel)
@@ -5372,6 +5389,8 @@ function ppe_project_kernel!(
     end
     if Renorm && is_fluid
         ap = _sym_solve_or_fallback(B_renorm, ap, renorm_min_eig)
+    elseif do_fs_shepard
+        ap = ap * inv(clamp(w_sum, T(0.5), one(T)))
     end
     @inbounds begin
         AccProj[i] = ap
@@ -5669,8 +5688,10 @@ function isph_shift_kernel!(
                                 xij_wall_min = xij
                             end
                         end
-                        if do_vel
+                        if do_vel || use_fs
                             B = _accum_sym_b_radial(B, xij, -w_g)
+                        end
+                        if do_vel
                             dv = Velocity[j] - vi
                             G += dv * g_vol'
                         end
@@ -5684,8 +5705,10 @@ function isph_shift_kernel!(
                                 xij_wall_min = xij
                             end
                         end
-                        if do_vel
+                        if do_vel || use_fs
                             B = _accum_sym_b(B, xij, g_vol)
+                        end
+                        if do_vel
                             dv = Velocity[j] - vi
                             G += dv * g_vol'
                         end
@@ -5730,8 +5753,10 @@ function isph_shift_kernel!(
                                     xij_wall_min = xij
                                 end
                             end
-                            if do_vel
+                            if do_vel || use_fs
                                 B = _accum_sym_b_radial(B, xij, -w_g)
+                            end
+                            if do_vel
                                 dv = Velocity[j] - vi
                                 G += dv * g_vol'
                             end
@@ -5745,8 +5770,10 @@ function isph_shift_kernel!(
                                     xij_wall_min = xij
                                 end
                             end
-                            if do_vel
+                            if do_vel || use_fs
                                 B = _accum_sym_b(B, xij, g_vol)
+                            end
+                            if do_vel
                                 dv = Velocity[j] - vi
                                 G += dv * g_vol'
                             end
@@ -5785,8 +5812,10 @@ function isph_shift_kernel!(
                                         xij_wall_min = xij
                                     end
                                 end
-                                if do_vel
+                                if do_vel || use_fs
                                     B = _accum_sym_b_radial(B, xij, -w_g)
+                                end
+                                if do_vel
                                     dv = Velocity[j] - vi
                                     G += dv * g_vol'
                                 end
@@ -5800,8 +5829,10 @@ function isph_shift_kernel!(
                                         xij_wall_min = xij
                                     end
                                 end
-                                if do_vel
+                                if do_vel || use_fs
                                     B = _accum_sym_b(B, xij, g_vol)
+                                end
+                                if do_vel
                                     dv = Velocity[j] - vi
                                     G += dv * g_vol'
                                 end
@@ -5811,6 +5842,18 @@ function isph_shift_kernel!(
                 end
             end
         end
+    end
+    # Lind et al. (2012) Eq. 24: suppress Fickian shifting throughout the
+    # truncated-support free-surface vicinity (λ_min(Bᵢ) < 0.75), where ∇Cᵢ ≠ 0
+    # reflects missing exterior kernel support rather than interior clustering.
+    if use_fs && _ppe_sym_min_eigenvalue(B) < T(0.75)
+        @inbounds begin
+            Shift[i] = zero(SVector{D, T})
+            if do_vel
+                VelShift[i] = zero(SVector{D, T})
+            end
+        end
+        return nothing
     end
     dx_s = -shift_coeff * gradC
     # Clearance-aware solid-wall normal projection: wall_dir = ∑_{j∈wall} Vⱼ ∇ᵢWᵢⱼ
@@ -6926,6 +6969,7 @@ function launch_ppe_rhs!(
     device_dt = nothing,
     step_f64 = nothing,
     step_i32 = nothing,
+    mirror_wall_velocity::Bool = false,
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -6970,6 +7014,7 @@ function launch_ppe_rhs!(
         device_dt,
         step_f64,
         step_i32,
+        mirror_wall_velocity,
     )
     return nothing
 end
@@ -7125,6 +7170,7 @@ function launch_ppe_project!(
     has_active_walls::Bool = true,
     fluid_only::Bool = false,
     wall_only::Bool = false,
+    free_surface_mask = nothing,
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     threads::Int = 128,
 ) where {D, T}
@@ -7146,7 +7192,7 @@ function launch_ppe_project!(
                     WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
                     SimKernel, m0, rho0, pressure_gradient === :difference,
                     boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                    Val(1), clip_val, renorm_val, min_eig_T,
+                    Val(1), clip_val, renorm_val, min_eig_T, free_surface_mask,
                 )
             end
         end
@@ -7158,19 +7204,20 @@ function launch_ppe_project!(
                     WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
                     SimKernel, m0, rho0, pressure_gradient === :difference,
                     boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                    Val(2), clip_val, Val(false), min_eig_T,
+                    Val(2), clip_val, Val(false), min_eig_T, nothing,
                 )
             end
         end
     else
         mode_val = fluid_only ? Val(1) : (wall_only ? Val(2) : Val(0))
         r_val = wall_only ? Val(false) : renorm_val
+        fs_arg = wall_only ? nothing : free_surface_mask
         @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n, threads) ppe_project_kernel!(
             AccProj, AccTotal, Pressure, Position, ParticleType, GroupMarker, CellStart,
             nothing, nothing, CellID, nothing, grid,
             SimKernel, m0, rho0, pressure_gradient === :difference,
             boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-            mode_val, clip_val, r_val, min_eig_T,
+            mode_val, clip_val, r_val, min_eig_T, fs_arg,
         )
     end
     return nothing
@@ -7655,7 +7702,7 @@ end
             incremental, geo_fs = true,
             lambda_low = plan.free_surface_lambda_low, lambda_high = plan.free_surface_lambda_high,
             wall_stamp = stamp_arr, stamp_val, threads = thr,
-            device_dt, step_f64, step_i32,
+            device_dt, step_f64, step_i32, mirror_wall_velocity = true,
         )
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_geometric_fs_step2_kernel!(
             ws.free_surface, ws.fs_normal, Position, ParticleType,
@@ -7676,7 +7723,7 @@ end
             CellID, n_fluid_dev = nf_dev, n_fluid = launch_nf,
             sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
             incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
-            device_dt, step_f64, step_i32,
+            device_dt, step_f64, step_i32, mirror_wall_velocity = true,
         )
     end
 

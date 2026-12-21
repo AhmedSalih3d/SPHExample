@@ -961,7 +961,8 @@ function _dual_isph_solve_ppe!(
                     WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                     n_fluid_dev = nf_dev, n_fluid = nf_host,
                     sph_clip = use_sph_clip, fastmath, always_inline,
-                    accumulate_stats = false, incremental = zero_initial_guess, threads,
+                    accumulate_stats = false, incremental = zero_initial_guess,
+                    mirror_wall_velocity = true, threads,
                 )
                 if zero_initial_guess
                     fill!(r.sup.dρdtI, zero(T))
@@ -1328,6 +1329,7 @@ function _run_dual_gpu_isph_loop!(
                                         GroupMarker = r.gpu.GroupMarker,
                                         WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                                         n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        free_surface_mask = (scheme.free_surface && is.ppe.total_steps > 0) ? is.ppe.free_surface : nothing,
                                         has_active_walls = false, sph_clip = use_sph_clip,
                                         fastmath, always_inline, threads,
                                     )
@@ -1557,6 +1559,7 @@ function _run_dual_gpu_isph_loop!(
                                         GroupMarker = r.gpu.GroupMarker,
                                         WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                                         n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        free_surface_mask = scheme.free_surface ? is.ppe.free_surface : nothing,
                                         has_active_walls = false, sph_clip = use_sph_clip,
                                         fastmath, always_inline, threads,
                                     )
@@ -1594,6 +1597,7 @@ function _run_dual_gpu_isph_loop!(
                                         GroupMarker = r.gpu.GroupMarker,
                                         WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                                         n_fluid_dev = nf_dev, n_fluid = nf_host,
+                                        free_surface_mask = scheme.free_surface ? is.ppe.free_surface : nothing,
                                         has_active_walls, sph_clip = use_sph_clip,
                                         fastmath, always_inline, threads,
                                     )

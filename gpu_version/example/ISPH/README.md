@@ -52,11 +52,11 @@ Environment overrides supported by every script:
 
 | # | Script | Dim | Physics & ISPH highlights |
 | ---: | --- | :---: | --- |
-| 1 | [Dambreak2dMDBC.jl](./Dambreak2dMDBC.jl) | 2D | Free-surface dam break, `SimpleMDBC` ghosts, Adami wall pressure, Van Kan incremental PPE |
+| 1 | [Dambreak2dMDBC.jl](./Dambreak2dMDBC.jl) | 2D | Free-surface dam break, `SimpleMDBC` ghosts, Adami wall pressure, geometric free-surface PPE |
 | 2 | [Dambreak3d.jl](./Dambreak3d.jl) | 3D | 3D dam break, 3D spherical row clip + `GPURebuildSkin = 0.04` |
 | 3 | [DualGPUDamBreak3D.jl](./DualGPUDamBreak3D.jl) | 3D | Distributed Dual-GPU ISPH (`GPUDualISPH`, virtual `(0,0)` fallback on 1 GPU) |
-| 4 | [StillWedgeMDBC.jl](./StillWedgeMDBC.jl) | 2D | Hydrostatic tank with 45° bottom wedge |
-| 5 | [StillWedgeMiddleSquareMDBC.jl](./StillWedgeMiddleSquareMDBC.jl) | 2D | Hydrostatic wedge tank with central obstacle (`SimpleMDBC`) |
+| 4 | [StillWedgeMDBC.jl](./StillWedgeMDBC.jl) | 2D | Hydrostatic tank with 45° bottom wedge, Van Kan incremental PPE |
+| 5 | [StillWedgeMiddleSquareMDBC.jl](./StillWedgeMiddleSquareMDBC.jl) | 2D | Hydrostatic wedge tank with central obstacle (`SimpleMDBC`), Van Kan incremental PPE |
 | 6 | [DucklingMDBC.jl](./DucklingMDBC.jl) | 3D | 3D duckling tank with `SimpleMDBC` boundary normals |
 | 7 | [DucklingMeasurements.jl](./DucklingMeasurements.jl) | 3D | 3D duckling tank with pressure, velocity, water-column, and free-surface probes |
 

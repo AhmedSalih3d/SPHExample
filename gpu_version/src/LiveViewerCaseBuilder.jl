@@ -4459,17 +4459,18 @@ function _isph_ported_templates(base_templates::AbstractVector)
                     "pressure_incremental" => false,
                 )
             else
+                is_hydrostatic = occursin("still", base_id) || occursin("hydrostatic", base_id)
                 Dict{String, Any}(
                     "rtol" => dims == 2 ? 1.5e-3 : 2e-3,
                     "maxiter" => 120,
                     "free_surface" => true,
-                    "free_surface_detection" => dims == 2 ? "geometric" : "kernel_sum",
+                    "free_surface_detection" => "geometric",
                     "density_invariant" => true,
                     "boundary_pressure_bc" => "adami",
                     "preconditioner" => "jacobi",
                     "shifting_strength" => 0.2,
                     "max_shift_fraction" => 0.05,
-                    "pressure_incremental" => false,
+                    "pressure_incremental" => is_hydrostatic,
                 )
             end
         end

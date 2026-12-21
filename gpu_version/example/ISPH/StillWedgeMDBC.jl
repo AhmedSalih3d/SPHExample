@@ -83,7 +83,9 @@ function run_isph_still_wedge(;
         density_invariant = true,
         boundary_pressure_bc = :adami,
         preconditioner = :jacobi,
-        shifting_strength = 0.0,
+        shifting_strength = 0.2,
+        max_shift_fraction = 0.05,
+        pressure_incremental = true,
     )
 
     mkpath(SimMetaData.SaveLocation)

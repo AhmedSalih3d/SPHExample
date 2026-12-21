@@ -961,7 +961,8 @@ function _step_vr_isph!(
             renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
             WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
             n_fluid_dev = nf_dev, n_fluid = nf_host,
-            fastmath, always_inline, accumulate_stats = true, threads,
+            fastmath, always_inline, accumulate_stats = true,
+            mirror_wall_velocity = true, threads,
         )
         GPUPPE._readback_pcg_state!(vd.ppe)
         total_phys_fs += Int(vd.ppe.pcg_flags_host[GPUPPE.FL_N_DIR])
@@ -1046,6 +1047,7 @@ function _step_vr_isph!(
             renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
             WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
             n_fluid_dev = nf_dev, n_fluid = nf_host,
+            free_surface_mask = scheme.free_surface ? vd.ppe.free_surface : nothing,
             has_active_walls = false, fastmath, always_inline, threads,
         )
         @cuda threads=128 blocks=cld(length(p), 128) vr_isph_corrector_update_kernel!(

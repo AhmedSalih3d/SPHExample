@@ -102,7 +102,7 @@ function run_isph_dambreak_2d(;
         preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
-        pressure_incremental = true,
+        pressure_incremental = false,
     )
 
     mkpath(SimMetaData.SaveLocation)
