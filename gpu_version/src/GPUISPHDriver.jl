@@ -14,6 +14,7 @@ mutable struct ISPHRuntimeState{D, T, I <: Integer, G <: Unsigned}
     pressure_history_tags::CuVector{ISPHParticleHistoryTag{I, G}}
     pressure_history_tags_scratch::CuVector{ISPHParticleHistoryTag{I, G}}
     acc_proj::CuVector{SVector{D, T}}
+    visc_rhs::CuVector{SVector{D, T}}
     shift::CuVector{SVector{D, T}}
     dt_device::CuVector{Float64}
     dt_host::Vector{Float64}
@@ -70,13 +71,14 @@ function allocate_isph_state(
     pressure_history_tags = CuVector{history_tag_type}(undef, n)
     pressure_history_tags_scratch = CuVector{history_tag_type}(undef, n)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
+    visc_rhs = CuVector{SVector{D, T}}(undef, 0)
     shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
     dt_device = CUDA.zeros(Float64, 1)
     dt_host = Vector{Float64}(undef, 1)
     CUDA.pin(dt_host)
     return ISPHRuntimeState{D, T, I, G}(
         ppe, pressure, pressure_scratch, pressure_history, pressure_history_tags,
-        pressure_history_tags_scratch, acc_proj, shift,
+        pressure_history_tags_scratch, acc_proj, visc_rhs, shift,
         dt_device, dt_host,
         0.0, 0.0, false, -1, false,
     )
@@ -365,8 +367,9 @@ end
     use_adami = scheme.boundary_pressure_bc === :adami
     last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
     has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
+    implicit_visc_enabled = GPUPPE._use_implicit_viscous(scheme, viscosity)
     use_device_dt = use_skin && D == 3 && T === Float32 && !floats && !motion.active &&
-        rotation === nothing && !has_ext && !has_damp && !do_shift &&
+        rotation === nothing && !has_ext && !has_damp && !do_shift && !implicit_visc_enabled &&
         !meta.GPUSyncTimers && !has_dt_diag && meta.GPUTimestepDiagnosticsEvery == 0
     did_step = false
 
@@ -436,8 +439,14 @@ end
             nf_dev_pre = cl.partitioned ? cl.n_fluid_dev : nothing
             nf_host_pre = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
             flt_state_pre = floats ? floating_mdbc_state((; gpu, floating), false; fraction = 0.0) : nothing
+            use_implicit_visc = implicit_visc_enabled && !device_dt_step
+            visc_theta = use_implicit_visc ? clamp(Float64(scheme.implicit_viscous_theta), 0.0, 1.0) : 0.0
+            visc_scale = use_implicit_visc ? T(1.0 - visc_theta) : one(T)
+            if use_implicit_visc && length(isph_state.visc_rhs) != length(gpu)
+                isph_state.visc_rhs = CUDA.zeros(SVector{D, T}, length(gpu))
+            end
             enqueue_predictor = () -> begin
-                GPUPPE.launch_isph_viscous!(
+                visc_bdata = GPUPPE.launch_isph_viscous!(
                     gpu.Acceleration, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
                     cl.CellStart, cl.grid_dev, kernel, constants, viscosity;
                     boundary_forces, GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
@@ -458,6 +467,7 @@ end
                     fraction = 0.0,
                     step = step,
                     floating_state = flt_state_pre,
+                    viscous_scale = visc_scale,
                     threads,
                 )
                 if has_ext
@@ -494,12 +504,26 @@ end
                         threads,
                     )
                 end
-                GPUPPE.launch_isph_predictor_update!(
-                    gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Type, dt_T;
-                    GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
-                    periodicity = per, n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre,
-                    device_dt = device_dt_step ? dt_device : nothing, threads,
-                )
+                if use_implicit_visc
+                    GPUPPE.launch_isph_implicit_viscous!(
+                        gpu.Position, gpu.Velocity, gpu.Acceleration,
+                        isph_state.acc_proj, isph_state.visc_rhs,
+                        gpu.Type, cl.CellStart, cl.grid_dev, kernel, constants,
+                        viscosity.ν₀, visc_theta, dt_T, scheme.implicit_viscous_iters;
+                        GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
+                        periodicity = per, WallCellStart = wcs_pre, WallRowMask = wrm_pre,
+                        n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre,
+                        boundary_data = visc_bdata,
+                        sph_clip = use_sph_clip, fastmath, always_inline, threads,
+                    )
+                else
+                    GPUPPE.launch_isph_predictor_update!(
+                        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Type, dt_T;
+                        GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
+                        periodicity = per, n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre,
+                        device_dt = device_dt_step ? dt_device : nothing, threads,
+                    )
+                end
                 if rotation !== nothing
                     # Advance prescribed moving/rotating bodies to t + dt.
                     launch_rotation!(
@@ -535,6 +559,7 @@ end
                     launch_nf = predictor_nf,
                     partitioned = cl.partitioned,
                     pressure_incremental = scheme.pressure_incremental,
+                    use_implicit_visc,
                     has_ext, use_visc_mirror, has_ghosts, has_active_walls,
                     boundary_forces, motion_active = motion.active,
                     rotation_active = rotation !== nothing,
@@ -550,7 +575,7 @@ end
                     gpu.Acceleration, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID,
                     gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.BoundarySlot,
                     cl.CellStart, cl.grid_dev, gpu.CellID, wcs_pre, wrm_pre, nf_dev_pre,
-                    isph_state.acc_proj, isph_state.pressure, boundary_arrays...,
+                    isph_state.acc_proj, isph_state.visc_rhs, isph_state.pressure, boundary_arrays...,
                     device_dt_step ? dt_device : nothing,
                 )
                 predictor_parameters = (
@@ -560,6 +585,7 @@ end
                     scheme.renormalization_min_eigenvalue, boundary_mode, motion.active,
                     has_active_walls, boundary_forces, external_forces, typeof(rotation),
                     typeof(sup.boundary_data), device_dt_step,
+                    use_implicit_visc, visc_theta, scheme.implicit_viscous_iters,
                 )
                 _launch_isph_phase_graph!(
                     isph_state.ppe, predictor_key, predictor_arrays, predictor_parameters,

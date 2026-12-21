@@ -1379,6 +1379,7 @@ function isph_viscous_kernel!(
     boundary_data,
     open_cfg,
     per,
+    viscous_scale::T = one(T),
     ::Val{TargetMode} = Val(0), # 0=all (unpartitioned), 1=fluid-only (partitioned), 2=wall-only (partitioned)
     ::Val{SphClip} = Val(false),
 ) where {D, T, TP, TargetMode, SphClip}
@@ -1430,7 +1431,13 @@ function isph_viscous_kernel!(
     c_contact = free_slip_contact_enabled(boundary_data) ? c0 : T(0.15) * c0
     offsets = contact_offsets(boundary_data)
     bslots = (offsets !== nothing && hasproperty(boundary_data, :slots)) ? boundary_data.slots : nothing
-    av = is_fluid ? grav : zero(SVector{D, T})
+    vscale = is_fluid ? viscous_scale : one(T)
+    if is_fluid && vscale == zero(T) && offsets === nothing
+        @inbounds Acc[i] = grav
+        return nothing
+    end
+    av_other = is_fluid ? grav : zero(SVector{D, T})
+    av_visc = zero(SVector{D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
         ok, sh = _periodic_shift(xi, H_p, per, img)
@@ -1464,19 +1471,21 @@ function isph_viscous_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
-                    q = sqrt(d2) * SimKernel.h⁻¹
-                    gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                    vij = vi - (Partitioned ? Velocity[j] : _viscous_velocity(boundary_data, Velocity, ptj, j))
-                    nu_j = use_sps ? nu_sps[j] : zero(T)
-                    av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
-                        SimKernel.h, c0, nu_i, nu_j, !is_fluid || (!Partitioned && ptj != Int32(Fluid)))
+                    if vscale != zero(T)
+                        q = sqrt(d2) * SimKernel.h⁻¹
+                        gW = ∇Wᵢⱼ(SimKernel, q, xij)
+                        vij = vi - (Partitioned ? Velocity[j] : _viscous_velocity(boundary_data, Velocity, ptj, j))
+                        nu_j = use_sps ? nu_sps[j] : zero(T)
+                        av_visc += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
+                            SimKernel.h, c0, nu_i, nu_j, !is_fluid || (!Partitioned && ptj != Int32(Fluid)))
+                    end
                     if offsets !== nothing
                         if is_fluid && !Partitioned && ptj != Int32(Fluid)
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                            av_other += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         elseif !is_fluid && ptj == Int32(Fluid)
                             slot_i = bslots === nothing ? i : bslots[i]
-                            av -= normal_contact_rate(boundary_data, offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c_contact)
+                            av_other -= normal_contact_rate(boundary_data, offsets[slot_i], -xij, Velocity[j] - Velocity[i], dx, c_contact)
                         end
                     end
                 end
@@ -1507,14 +1516,16 @@ function isph_viscous_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        q = sqrt(d2) * SimKernel.h⁻¹
-                        gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                        vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
-                        av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
-                            SimKernel.h, c0, nu_i, zero(T), true)
+                        if vscale != zero(T)
+                            q = sqrt(d2) * SimKernel.h⁻¹
+                            gW = ∇Wᵢⱼ(SimKernel, q, xij)
+                            vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
+                            av_visc += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
+                                SimKernel.h, c0, nu_i, zero(T), true)
+                        end
                         if offsets !== nothing
                             slot_j = bslots === nothing ? j : bslots[j]
-                            av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                            av_other += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                         end
                     end
                 end
@@ -1538,14 +1549,16 @@ function isph_viscous_kernel!(
                             xij = SVector{D, T}(xq - Position[j])
                             d2 = sum(abs2, xij)
                             (zero(T) < d2 < SimKernel.H²) || continue
-                            q = sqrt(d2) * SimKernel.h⁻¹
-                            gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                            vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
-                            av += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
-                                SimKernel.h, c0, nu_i, zero(T), true)
+                            if vscale != zero(T)
+                                q = sqrt(d2) * SimKernel.h⁻¹
+                                gW = ∇Wᵢⱼ(SimKernel, q, xij)
+                                vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
+                                av_visc += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
+                                    SimKernel.h, c0, nu_i, zero(T), true)
+                            end
                             if offsets !== nothing
                                 slot_j = bslots === nothing ? j : bslots[j]
-                                av += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
+                                av_other += normal_contact_rate(boundary_data, offsets[slot_j], xij, Velocity[i] - Velocity[j], dx, c_contact)
                             end
                         end
                     end
@@ -1553,7 +1566,7 @@ function isph_viscous_kernel!(
             end
         end
     end
-    @inbounds Acc[i] = av
+    @inbounds Acc[i] = av_other + (vscale == one(T) ? av_visc : vscale * av_visc)
     return nothing
 end
 
@@ -5955,6 +5968,24 @@ end
 @inline _effective_nu(v::LaminarSPS, ::Any, ::Any) = Float64(v.ν₀)
 @inline _effective_nu(v::ArtificialViscosity, h, c0) = 0.125 * Float64(v.α) * Float64(h) * Float64(c0)
 
+@inline function _use_implicit_viscous(scheme, visc)
+    return hasproperty(scheme, :implicit_viscous) &&
+        scheme.implicit_viscous &&
+        visc isa Laminar &&
+        Float64(visc.ν₀) > 0.0 &&
+        Float64(scheme.implicit_viscous_theta) > 0.0 &&
+        Int(scheme.implicit_viscous_iters) > 0
+end
+
+@inline function _viscous_cfl_nu(scheme, visc, h, c0)
+    nu_eff = _effective_nu(visc, h, c0)
+    if _use_implicit_viscous(scheme, visc)
+        theta = clamp(Float64(scheme.implicit_viscous_theta), 0.0, 1.0)
+        return theta >= 0.5 ? 0.0 : (1.0 - 2.0 * theta) * nu_eff
+    end
+    return nu_eff
+end
+
 function finish_isph_dt_kernel!(
     out::CuDeviceVector{Float64},
     partial::CuDeviceVector{SVector{2, T}},
@@ -6021,10 +6052,11 @@ function compute_isph_dt_device!(
         )
     end
     fixed_dt = scheme.fixed_dt === nothing ? -1.0 : Float64(scheme.fixed_dt)
+    nu_dt = _viscous_cfl_nu(scheme, visc, SimKernel.h, SimConstants.c₀)
     @cuda threads=1 blocks=1 finish_isph_dt_kernel!(
         out, ws.cfl_red.partial, Int32(ws.cfl_red.nblocks),
         Float64(SimConstants.dx), Float64(SimKernel.h), abs(Float64(SimConstants.g)),
-        _effective_nu(visc, SimKernel.h, SimConstants.c₀),
+        nu_dt,
         Float64(scheme.cfl_convective), Float64(scheme.cfl_viscous), Float64(scheme.cfl_force),
         Float64(scheme.max_dt), Float64(dt_limit), fixed_dt, timestep_controller,
     )
@@ -6057,7 +6089,7 @@ function compute_isph_dt(
     g = abs(Float64(SimConstants.g))
     u_floor = max(u_max, g > 0.0 ? sqrt(g * h) : 1.0)
     dt_conv = scheme.cfl_convective * dx / max(u_floor, 1e-6)
-    nu_eff = _effective_nu(visc, h, SimConstants.c₀)
+    nu_eff = _viscous_cfl_nu(scheme, visc, h, SimConstants.c₀)
     dt_visc = nu_eff > 0.0 ? (scheme.cfl_viscous * h * h / nu_eff) : Inf
     a_eff = max(a_max, g)
     dt_force = a_eff > 1e-12 ? (scheme.cfl_force * sqrt(h / a_eff)) : Inf
@@ -6105,7 +6137,7 @@ function compute_isph_dt_with_diagnostics(
     u_floor_min = g > 0.0 ? sqrt(g * h) : 1.0
     u_floor = max(u_max, u_floor_min)
     dt_conv = scheme.cfl_convective * dx / max(u_floor, 1e-6)
-    nu_eff = _effective_nu(visc, h, SimConstants.c₀)
+    nu_eff = _viscous_cfl_nu(scheme, visc, h, SimConstants.c₀)
     dt_visc = nu_eff > 0.0 ? (scheme.cfl_viscous * h * h / nu_eff) : Inf
     a_eff = max(a_max, g)
     dt_force = a_eff > 1e-12 ? (scheme.cfl_force * sqrt(h / a_eff)) : Inf
@@ -6430,6 +6462,7 @@ function launch_isph_viscous!(
     compact_ghosts::Val = Val(false),
     prescribed_motion = nothing, prepared::Bool = false, coefficient_slot::Integer = 1,
     fraction::Real = 0.0, step = nothing, floating_state = nothing,
+    viscous_scale::Real = 1.0,
     threads::Int = 128,
 ) where {D, T}
     n = length(Position)
@@ -6483,6 +6516,7 @@ function launch_isph_viscous!(
         )
     end
     grav = _gravity_vec(Val(D), T, T(SimConstants.g))
+    vscale = T(viscous_scale)
     clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
     if partitioned
         if fluid_blocks > 0
@@ -6490,7 +6524,7 @@ function launch_isph_viscous!(
                 Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                 WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
                 ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
-                grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(1), clip_val,
+                grav, boundary_forces, active_bdata, open_cfg, periodicity, vscale, Val(1), clip_val,
             )
         end
         if has_active_walls || boundary_forces
@@ -6500,7 +6534,7 @@ function launch_isph_viscous!(
                     Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
                     WallCellStart, WallRowMask, n_fluid_dev, grid, SimKernel, visc,
                     ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
-                    grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(2), clip_val,
+                    grav, boundary_forces, active_bdata, open_cfg, periodicity, one(T), Val(2), clip_val,
                 )
             end
         end
@@ -6509,9 +6543,289 @@ function launch_isph_viscous!(
             Acc, Position, Velocity, ParticleType, GroupMarker, CellStart,
             nothing, nothing, nothing, grid, SimKernel, visc,
             ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀), T(SimConstants.dx),
-            grav, boundary_forces, active_bdata, open_cfg, periodicity, Val(0), clip_val,
+            grav, boundary_forces, active_bdata, open_cfg, periodicity, vscale, Val(0), clip_val,
         )
     end
+    return active_bdata
+end
+
+# Implicit viscous predictor (θ-method): solves the diagonally dominant SPD system
+# (I + θ ν Δt (-L)) v* = vⁿ + Δt (a_nonvisc + (1 - θ) ν L vⁿ) at xⁿ with fixed Jacobi sweeps,
+# then updates fluid Acceleration = (v* - vⁿ)/Δt and Position = wrap(xⁿ + Δt v*).
+function isph_implicit_viscous_rhs_kernel!(
+    VelRHS::CuDeviceVector{SVector{D, T}},
+    Velocity::CuDeviceVector{SVector{D, T}},
+    Acc::CuDeviceVector{SVector{D, T}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    n_fluid_dev,
+    dt::T,
+    open_cfg,
+) where {D, T}
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Velocity)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        if n_fluid_dev === nothing || open_cfg !== nothing
+            Int32(ParticleType[i]) == Int32(Fluid) || return nothing
+        end
+        grpi = _group_at(GroupMarker, i)
+        if _is_inlet_buffer(open_cfg, grpi)
+            VelRHS[i] = _inlet_velocity(open_cfg, Val(D), T)
+        elseif _is_outlet_buffer(open_cfg, grpi)
+            VelRHS[i] = Velocity[i]
+        else
+            VelRHS[i] = Velocity[i] + dt * Acc[i]
+        end
+    end
+    return nothing
+end
+
+function isph_implicit_viscous_jacobi_kernel!(
+    VelOut::CuDeviceVector{SVector{D, T}},
+    VelIn::CuDeviceVector{SVector{D, T}},
+    WallVel::CuDeviceVector{SVector{D, T}},
+    VelRHS::CuDeviceVector{SVector{D, T}},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    CellStart::CuDeviceVector{Int32},
+    WallCellStart,
+    WallRowMask,
+    n_fluid_dev,
+    gridarg,
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    theta_nu_dt_neg2_vol0::T,
+    boundary_data,
+    open_cfg,
+    per,
+    ::Val{Partitioned},
+    ::Val{SphClip},
+) where {D, T, TP, Partitioned, SphClip}
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        if !Partitioned
+            Int32(ParticleType[i]) == Int32(Fluid) || return nothing
+        end
+        if open_cfg !== nothing && !_is_interior_fluid(open_cfg, Int32(Fluid), _group_at(GroupMarker, i))
+            VelOut[i] = VelRHS[i]
+            return nothing
+        end
+        xi = Position[i]
+        grid = load_grid(gridarg)
+        R = typeof(grid).parameters[2]
+        fz_start = Partitioned ? Int32(1) : (CellStart[Int32(2)] + Int32(1))
+        H_p = TP(SimKernel.H)
+        Hinv_p = TP(SimKernel.H⁻¹)
+        inv_s = bin_scale(grid, Hinv_p)
+        use_clip = SphClip && (D == 3) && (per === nothing)
+        s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
+        nx = grid.dims[1]
+        ny = D == 3 ? grid.dims[2] : Int32(1)
+        dz_lo = D == 3 ? Int32(-R) : Int32(0)
+        dz_hi = D == 3 ? Int32(R) : Int32(0)
+        w_sum = zero(T)
+        wv_sum = zero(SVector{D, T})
+        nimg = _periodic_shift_count(per)
+        for img in Int32(1):nimg
+            ok, sh = _periodic_shift(xi, H_p, per, img)
+            ok || continue
+            xq = xi + sh
+            cg = cell_coords(xq, inv_s)
+            c = linear_cell(grid, cg)
+            rel = use_clip ? SVector{D, T}(xq - cell_anchor(cg, s, TP)) : zero(SVector{D, T})
+            rel_ok = use_clip ? _rel_finite(rel) : false
+            for dz in dz_lo:dz_hi
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                zoff = dz * ny
+                for dy in Int32(-R):Int32(R)
+                    rowoff = (dy + zoff) * nx
+                    if use_clip
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    Partitioned || (jlo = max(jlo, fz_start))
+                    for j in jlo:jhi
+                        (img == Int32(1) && j == i) && continue
+                        ptj = (Partitioned && open_cfg === nothing) ? Int32(Fluid) : Int32(ParticleType[j])
+                        if !Partitioned || open_cfg !== nothing
+                            ptj == Int32(Frozen) && continue
+                        end
+                        xij = SVector{D, T}(xq - Position[j])
+                        d2 = sum(abs2, xij)
+                        (zero(T) < d2 < SimKernel.H²) || continue
+                        w = _ppe_pair_weight(SimKernel, xij, d2, theta_nu_dt_neg2_vol0)
+                        vj = (Partitioned || ptj == Int32(Fluid)) ? VelIn[j] : _viscous_velocity(boundary_data, WallVel, ptj, j)
+                        w_sum += w
+                        wv_sum += w * vj
+                    end
+                end
+            end
+            if Partitioned
+                WallStart = resolve_wall_cell_start(WallCellStart, grid)
+                wfz = WallStart[Int32(2)] + Int32(1)
+                if WallRowMask !== nothing && per === nothing
+                    wmask = WallRowMask[c]
+                    while wmask != zero(wmask)
+                        bit = Int32(trailing_zeros(wmask))
+                        wmask &= wmask - one(wmask)
+                        row = wall_mask_row(grid, bit)
+                        if use_clip
+                            r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
+                        else
+                            wlo, whi = row_range(grid, WallStart, c, row)
+                        end
+                        wlo = max(wlo, wfz)
+                        for j in wlo:whi
+                            ptj = Int32(ParticleType[j])
+                            ptj == Int32(Frozen) && continue
+                            xij = SVector{D, T}(xq - Position[j])
+                            d2 = sum(abs2, xij)
+                            (zero(T) < d2 < SimKernel.H²) || continue
+                            w = _ppe_pair_weight(SimKernel, xij, d2, theta_nu_dt_neg2_vol0)
+                            w_sum += w
+                            wv_sum += w * _viscous_velocity(boundary_data, WallVel, ptj, j)
+                        end
+                    end
+                else
+                    for dz in dz_lo:dz_hi
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                        zoff = dz * ny
+                        for dy in Int32(-R):Int32(R)
+                            rowoff = (dy + zoff) * nx
+                            if use_clip
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                dx_lo > dx_hi && continue
+                                wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
+                            else
+                                wlo, whi = row_range(grid, WallStart, c, rowoff)
+                            end
+                            wlo = max(wlo, wfz)
+                            for j in wlo:whi
+                                ptj = Int32(ParticleType[j])
+                                ptj == Int32(Frozen) && continue
+                                xij = SVector{D, T}(xq - Position[j])
+                                d2 = sum(abs2, xij)
+                                (zero(T) < d2 < SimKernel.H²) || continue
+                                w = _ppe_pair_weight(SimKernel, xij, d2, theta_nu_dt_neg2_vol0)
+                                w_sum += w
+                                wv_sum += w * _viscous_velocity(boundary_data, WallVel, ptj, j)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        VelOut[i] = (VelRHS[i] + wv_sum) * inv(one(T) + w_sum)
+    end
+    return nothing
+end
+
+function isph_implicit_viscous_finalize_kernel!(
+    Position::CuDeviceVector{SVector{D, TP}},
+    Velocity::CuDeviceVector{SVector{D, T}},
+    Acc::CuDeviceVector{SVector{D, T}},
+    VelRHS::CuDeviceVector{SVector{D, T}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    n_fluid_dev,
+    dt::T,
+    inv_dt::T,
+    open_cfg,
+    per,
+) where {D, T, TP}
+    i = _thread_id()
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    i <= n_lim || return nothing
+    @inbounds begin
+        if n_fluid_dev === nothing || open_cfg !== nothing
+            Int32(ParticleType[i]) == Int32(Fluid) || return nothing
+        end
+        grpi = _group_at(GroupMarker, i)
+        if _is_inlet_buffer(open_cfg, grpi)
+            v_in = _inlet_velocity(open_cfg, Val(D), T)
+            Velocity[i] = v_in
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_in), per)
+        elseif _is_outlet_buffer(open_cfg, grpi)
+            v_out = Velocity[i]
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_out), per)
+        else
+            v_star = Velocity[i]
+            Acc[i] = Acc[i] + (v_star - VelRHS[i]) * inv_dt
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_star), per)
+        end
+    end
+    return nothing
+end
+
+function launch_isph_implicit_viscous!(
+    Position,
+    Velocity::CuVector{SVector{D, T}},
+    Acc::CuVector{SVector{D, T}},
+    VelTmp::CuVector{SVector{D, T}},
+    VelRHS::CuVector{SVector{D, T}},
+    ParticleType, CellStart, grid,
+    SimKernel::SPHKernelInstance{<:Any, D, T}, SimConstants, nu::Real,
+    theta::Real, dt::T, n_iters::Int;
+    GroupMarker = nothing, open_boundary = nothing, periodicity = nothing,
+    WallCellStart = nothing, WallRowMask = nothing,
+    n_fluid_dev = nothing, n_fluid::Int = -1,
+    boundary_data = nothing,
+    sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
+    threads::Int = 128,
+) where {D, T}
+    theta_clamped = clamp(Float64(theta), 0.0, 1.0)
+    if n_iters <= 0 || nu <= 0 || theta_clamped <= 0.0 || dt <= zero(T)
+        return launch_isph_predictor_update!(
+            Position, Velocity, Acc, ParticleType, dt;
+            GroupMarker, open_boundary, periodicity, n_fluid_dev, n_fluid, threads,
+        )
+    end
+    n = length(Position)
+    partitioned = WallCellStart !== nothing && n_fluid_dev !== nothing
+    launch_nf = (partitioned && 0 <= n_fluid <= n) ? n_fluid : n
+    launch_nf == 0 && return nothing
+    thr = _warp_threads(threads)
+    fblocks = max(1, cld(launch_nf, thr))
+    m0 = T(SimConstants.m₀)
+    rho0 = T(SimConstants.ρ₀)
+    coeff = -T(2) * T(theta_clamped) * T(nu) * dt * (m0 / rho0)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
+    fm = _use_fastmath(fastmath, T)
+    clip_val = Val(sph_clip && D == 3 && periodicity === nothing)
+    part_val = Val(partitioned)
+    @cuda threads=thr blocks=fblocks isph_implicit_viscous_rhs_kernel!(
+        VelRHS, Velocity, Acc, ParticleType, GroupMarker,
+        partitioned ? n_fluid_dev : nothing, dt, open_cfg,
+    )
+    # Ping-pong fluid entries between Velocity and VelTmp so the final iterate always lands in Velocity.
+    # Wall indices of Velocity are never written and serve as read-only WallVel on every sweep.
+    v_in = VelRHS
+    v_out = isodd(n_iters) ? Velocity : VelTmp
+    for k in 1:n_iters
+        if k > 1
+            v_in = v_out
+            v_out = (v_out === Velocity) ? VelTmp : Velocity
+        end
+        @cuda always_inline=always_inline fastmath=fm threads=thr blocks=fblocks isph_implicit_viscous_jacobi_kernel!(
+            v_out, v_in, Velocity, VelRHS, Position, ParticleType, GroupMarker, CellStart,
+            partitioned ? WallCellStart : nothing, partitioned ? WallRowMask : nothing,
+            partitioned ? n_fluid_dev : nothing,
+            grid, SimKernel, coeff, boundary_data, open_cfg, periodicity, part_val, clip_val,
+        )
+    end
+    @cuda threads=thr blocks=fblocks isph_implicit_viscous_finalize_kernel!(
+        Position, Velocity, Acc, VelRHS, ParticleType, GroupMarker,
+        partitioned ? n_fluid_dev : nothing, dt, inv(dt), open_cfg, periodicity,
+    )
     return nothing
 end
 

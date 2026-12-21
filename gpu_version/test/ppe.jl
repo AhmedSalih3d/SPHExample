@@ -3558,5 +3558,224 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test ws.coarse_reuses == 1
         @test norm(Array(p_refresh)[1:nf] .- Array(p_gauge)[1:nf]) / max(norm(Array(p_gauge)[1:nf]), eps(T)) < 1e-4
     end
+
+    @testset "Implicit viscous ISPH predictor (θ-method)" begin
+        # 1. Timestep consistency across compute_isph_dt, compute_isph_dt_device!, and compute_isph_dt_with_diagnostics
+        let
+            dx = 0.05
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+            n = 32
+            vel = CUDA.zeros(SVector{2, Float32}, n)
+            acc = CUDA.zeros(SVector{2, Float32}, n)
+            pt  = CuArray(fill(Fluid, n))
+            ids = CuArray(Int32.(1:n))
+            ws  = PPEWorkspace{Float32}(n)
+            diag = SPHExampleGPU.GPUPPE.ISPHTimestepDiagnostics{Float32, Int32}(n)
+            dt_dev = CUDA.zeros(Float64, 1)
+
+            visc_lam = Laminar(ν₀ = 1.0)
+            dt_conv = 0.1 * dx / 1.0
+            dt_visc_exp = 0.125 * Float64(kernel.h)^2 / 1.0
+            @assert dt_visc_exp < dt_conv
+
+            s_exp = ISPHTimeStepping(implicit_viscous = false)
+            s_cn  = ISPHTimeStepping(implicit_viscous = true, implicit_viscous_theta = 0.5, implicit_viscous_iters = 4)
+            s_sub = ISPHTimeStepping(implicit_viscous = true, implicit_viscous_theta = 0.25, implicit_viscous_iters = 4)
+            s_z   = ISPHTimeStepping(implicit_viscous = true, implicit_viscous_theta = 0.5, implicit_viscous_iters = 0)
+
+            for (scheme, visc, expect_dt, expect_visc_inf) in (
+                (s_exp, visc_lam, dt_visc_exp, false),
+                (s_cn,  visc_lam, dt_conv, true),
+                (s_sub, visc_lam, min(dt_conv, 2.0 * dt_visc_exp), false),
+                (s_z,   visc_lam, dt_visc_exp, false),
+                (s_cn,  LaminarSPS(ν₀ = 1.0), dt_visc_exp, false),
+                (s_cn,  ArtificialViscosity(α = 0.1), min(dt_conv, 0.125 * Float64(kernel.h)^2 / (0.125 * 0.1 * Float64(kernel.h) * 10.0)), false),
+            )
+                dt_h = SPHExampleGPU.GPUPPE.compute_isph_dt(ws, vel, acc, pt, kernel, consts, visc, scheme)
+                SPHExampleGPU.GPUPPE.compute_isph_dt_device!(ws, dt_dev, vel, acc, pt, kernel, consts, visc, scheme)
+                dt_d = only(Array(dt_dev))
+                dt_diag, info = SPHExampleGPU.GPUPPE.compute_isph_dt_with_diagnostics(ws, diag, vel, acc, pt, ids, kernel, consts, visc, scheme)
+                @test isapprox(dt_h, expect_dt; rtol = 1e-6)
+                @test isapprox(dt_d, expect_dt; rtol = 1e-6)
+                @test isapprox(dt_diag, expect_dt; rtol = 1e-6)
+                @test isinf(info.dt_visc) == expect_visc_inf
+            end
+        end
+
+        # 2. Periodic sinusoidal shear decay verifies exact (1 - θ) explicit / θ implicit split (no (1 + θ) double viscosity)
+        let
+            dx = 0.05
+            nx, ny = 16, 16
+            L = nx * dx
+            pts = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 0:(ny - 1) for i in 0:(nx - 1)]
+            vels0 = [SVector{2, Float64}(sin(2π * p[2] / L), 0.0) for p in pts]
+            consts = SimulationConstants{Float64}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx)
+            pbox = PeriodicBox{2}((0.0, 0.0), (L, L))
+            nu = 0.05
+
+            function run_decay(; implicit, theta = 0.5, iters = 6, dt = 0.002, use_graph = false)
+                dir = mktempdir()
+                sa = particle_struct_array(pts, consts.ρ₀; Velocity = copy(vels0))
+                geoms = [SPHGeometry{2, Float64}(Particles = sa, GroupMarker = 1, Type = Fluid)]
+                scheme = ISPHTimeStepping(
+                    rtol = 1e-6, maxiter = 100, shifting_strength = 0.0, fixed_dt = dt,
+                    implicit_viscous = implicit, implicit_viscous_theta = theta,
+                    implicit_viscous_iters = iters,
+                )
+                meta = SimulationMetaData{2, Float64}(
+                    SimulationName = "isph_imp_decay", SaveLocation = dir,
+                    SimulationTime = 0.02, OutputTimes = 0.02,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    Periodicity = pbox, GPURebuildSkin = 0.04, GPUUseGraph = use_graph,
+                    TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = Laminar(ν₀ = nu), SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    rm(dir; force = true, recursive = true)
+                end
+                return maximum(v -> abs(v[1]), res.final_state.particles.Velocity)
+            end
+
+            u_exp = run_decay(; implicit = false)
+            u_cn  = run_decay(; implicit = true, theta = 0.5, iters = 6, use_graph = true)
+            u_be  = run_decay(; implicit = true, theta = 1.0, iters = 6)
+            u_2x  = let
+                # Reference with 1.5x viscosity (what the old buggy 1.0 + 0.5 split produced)
+                dir = mktempdir()
+                sa = particle_struct_array(pts, consts.ρ₀; Velocity = copy(vels0))
+                geoms = [SPHGeometry{2, Float64}(Particles = sa, GroupMarker = 1, Type = Fluid)]
+                scheme = ISPHTimeStepping(rtol = 1e-6, maxiter = 100, shifting_strength = 0.0, fixed_dt = 0.002)
+                meta = SimulationMetaData{2, Float64}(
+                    SimulationName = "isph_imp_ref15", SaveLocation = dir,
+                    SimulationTime = 0.02, OutputTimes = 0.02,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    Periodicity = pbox, TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = Laminar(ν₀ = 1.5 * nu), SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    rm(dir; force = true, recursive = true)
+                end
+                maximum(v -> abs(v[1]), res.final_state.particles.Velocity)
+            end
+            @test isapprox(u_cn, u_exp; rtol = 0.02)
+            @test isapprox(u_be, u_exp; rtol = 0.05)
+            @test abs(u_cn - u_exp) < 0.25 * abs(u_2x - u_exp)
+        end
+
+        # 3. Moving body + wall velocity preservation (odd/even iters, partitioned/unpartitioned) + high-viscosity stability
+        let
+            dx = 0.1
+            consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(2.0 * sqrt(2) * dx))
+            nx, ny = 30, 16
+            layers = ceil(Int, Float64(kernel.H) / dx) + 1
+            walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]; body = SVector{2, Float64}[]
+            for j in -layers:(ny + layers - 1), i in -layers:(nx + layers - 1)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if !(0 <= i < nx && 0 <= j < ny)
+                    push!(walls, p)
+                elseif 6 <= i < 10 && 6 <= j < 10
+                    push!(body, p)
+                else
+                    push!(fluid, p)
+                end
+            end
+            geoms = [
+                SPHGeometry{2, Float32}(walls; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, Float32}(fluid; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+                SPHGeometry{2, Float32}(body;  Density = consts.ρ₀, GroupMarker = 3, Type = Moving),
+            ]
+            motion = PrescribedMotion(3;
+                translation = SampledTrajectory([0.0, 1.0], [SVector(0.0, 0.0), SVector(1.0, 0.0)];
+                    velocities = [SVector(1.0, 0.0), SVector(1.0, 0.0)]),
+            )
+
+            function run_mv(; nu, implicit, theta = 0.5, iters = 4, partitioned = true, duration = 0.08)
+                dir = mktempdir()
+                scheme = ISPHTimeStepping(
+                    rtol = 1e-3, maxiter = 150, shifting_strength = 0.5, max_shift_fraction = 0.05,
+                    preconditioner = :multigrid,
+                    implicit_viscous = implicit, implicit_viscous_theta = theta,
+                    implicit_viscous_iters = iters,
+                )
+                meta = SimulationMetaData{2, Float32}(
+                    SimulationName = "isph_imp_mv", SaveLocation = dir,
+                    SimulationTime = duration, OutputTimes = duration,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPURebuildSkin = 0.04, GPUPartitionedCellList = partitioned,
+                    GPUBoundaryForces = true, TimeSteppingMode = scheme,
+                )
+                sp = AllocateDataStructures(geoms, meta)
+                logger = SimulationLogger(dir)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(
+                            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                            SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                            SimViscosity = Laminar(ν₀ = nu), SimDensityDiffusion = ZeroDensityDiffusion(),
+                            SimTimeStepping = scheme, SimMotion = motion,
+                        )
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    rm(dir; force = true, recursive = true)
+                end
+                return res
+            end
+
+            r_exp  = run_mv(; nu = 0.02, implicit = false)
+            r_cn4  = run_mv(; nu = 0.02, implicit = true, theta = 0.5, iters = 4, partitioned = true)
+            r_cn3  = run_mv(; nu = 0.02, implicit = true, theta = 0.5, iters = 3, partitioned = true)
+            r_np3  = run_mv(; nu = 0.02, implicit = true, theta = 0.5, iters = 3, partitioned = false)
+            for r in (r_cn4, r_cn3, r_np3)
+                p = r.final_state.particles
+                fl = findall(==(Fluid), p.Type)
+                mv = findall(==(Moving), p.Type)
+                fx = findall(==(Fixed), p.Type)
+                @test r.final_state.complete
+                @test all(v -> all(isfinite, v), p.Velocity)
+                @test all(a -> all(isfinite, a), p.Acceleration)
+                @test maximum(v -> norm(v - SVector{2, Float32}(1.0f0, 0.0f0)), p.Velocity[mv]) < 1f-5
+                @test maximum(norm, p.Velocity[fx]) == 0.0f0
+                @test maximum(norm, p.Acceleration[mv]) > 0.0f0
+                @test isapprox(maximum(norm, p.Velocity[fl]),
+                    maximum(norm, r_exp.final_state.particles.Velocity[findall(==(Fluid), r_exp.final_state.particles.Type)]);
+                    rtol = 0.05)
+            end
+
+            # High-viscosity stability: dt >> explicit dt_visc
+            r_hi_exp = run_mv(; nu = 5.0, implicit = false, duration = 0.08)
+            r_hi_imp = run_mv(; nu = 5.0, implicit = true, theta = 1.0, iters = 6, duration = 0.08)
+            @test r_hi_imp.final_state.complete
+            @test r_hi_imp.final_state.iteration < r_hi_exp.final_state.iteration ÷ 2
+            fl_hi = findall(==(Fluid), r_hi_imp.final_state.particles.Type)
+            @test all(v -> all(isfinite, v), r_hi_imp.final_state.particles.Velocity[fl_hi])
+            @test maximum(norm, r_hi_imp.final_state.particles.Velocity[fl_hi]) < 3.0f0
+        end
+    end
 end
 

@@ -366,6 +366,14 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹`; changed particle IDs/types/groups reset to zero), updates
   `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with `-∇(δp) / ρ₀` while
   evaluating wall/floating pressure forces from the full `pⁿ⁺¹`.
+- `implicit_viscous = false`, `implicit_viscous_theta = 0.5`,
+  `implicit_viscous_iters = 4`: Opt-in θ-method implicit viscous predictor for
+  `Laminar` viscosity. Scales the explicit fluid viscous acceleration by
+  `1 - θ` (keeping gravity, contact, and fluid-on-wall viscous forces at full
+  strength) and solves `(I + θ ν Δt (-L)) v* = v_rhs` at `xⁿ` with
+  `implicit_viscous_iters` Jacobi sweeps before advancing fluid positions to
+  `x* = xⁿ + Δt v*`. For `θ >= 0.5`, skips the explicit `cfl_viscous` timestep
+  limit; for `0 < θ < 0.5`, scales the explicit viscous limit by `1 - 2θ`.
 """
 Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     rtol::Float64 = 1e-3
@@ -393,6 +401,9 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     kernel_gradient_renormalization::Bool = false
     renormalization_min_eigenvalue::Float64 = 0.25
     pressure_incremental::Bool = false
+    implicit_viscous::Bool = false
+    implicit_viscous_theta::Float64 = 0.5
+    implicit_viscous_iters::Int = 4
 end
 
 """
