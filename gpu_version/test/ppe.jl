@@ -114,6 +114,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
     @testset "ISPH temporal pressure guesses and adaptive tolerances" begin
         driver = SPHExampleGPU.SPHCellList
+        @test ISPHTimeStepping().pressure_warm_start === :value
         tag_type = driver.ISPHParticleHistoryTag{Int32, UInt32}
         n = 3
         d_pressure = CuArray(Float32[10, -5, 2])
@@ -130,9 +131,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
         @cuda threads=32 blocks=1 driver._isph_full_pressure_guess_kernel!(
             d_guess, d_pressure, d_history, d_tags, d_id, d_type, d_group,
-            true, Int32(n),
+            0.5f0, true, true, Int32(n),
         )
-        @test Array(d_guess) ≈ Float32[10, 0, 2]
+        @test Array(d_guess) ≈ Float32[11, 0, 2]
         @test Array(d_history) == Float32[10, -5, 2]
         tags_after = Array(d_tags)
         @test tags_after[2].group_marker == UInt32(2)
@@ -142,15 +143,91 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         d_increment_guess = CUDA.zeros(Float32, n)
         @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
             d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
-            true, Int32(n),
+            0.5f0, true, Int32(n),
         )
-        @test Array(d_increment_guess) ≈ Float32[4, -2, 10]
+        @test Array(d_increment_guess) ≈ Float32[2, -1, 5]
 
         @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
             d_increment_guess, d_increment_history, d_tags, d_id, d_type, d_group,
-            false, Int32(n),
+            0.5f0, false, Int32(n),
         )
         @test all(iszero, Array(d_increment_guess))
+
+        # End-to-end validation of default :value vs opt-in :extrapolate and invalid mode rejection
+        mktempdir() do tmpdir
+            dx_ws = 0.05f0
+            pts_f = [SVector(x, y) for x in dx_ws:dx_ws:6*dx_ws for y in dx_ws:dx_ws:4*dx_ws]
+            pts_w = vcat(
+                [SVector(x, y) for x in -dx_ws:dx_ws:8*dx_ws for y in (-dx_ws, 0.0f0)],
+                [SVector(x, y) for x in (-dx_ws, 0.0f0, 7*dx_ws, 8*dx_ws) for y in dx_ws:dx_ws:6*dx_ws],
+            )
+            geoms_ws = [
+                SPHGeometry{2, Float32}(pts_w; Density = 1000.0f0, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, Float32}(pts_f; Density = 1000.0f0, GroupMarker = 2, Type = Fluid),
+            ]
+            consts_ws = SimulationConstants{Float32}(2; dx = dx_ws, ρ₀ = 1000.0f0, g = 9.81f0, c₀ = 20.0f0, CFL = 0.2f0)
+            kern_ws = SPHKernelInstance{2, Float32}(WendlandC2(); dx = dx_ws)
+            meta_check = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "ws_lazy", SaveLocation = tmpdir, SimulationTime = 0.01, OutputTimes = 0.01,
+                VisualizeInParaview = false, OpenLogFile = false, TimeSteppingMode = ISPHTimeStepping(),
+            )
+            sp_check = AllocateDataStructures(geoms_ws, meta_check)
+            gpu_check = upload_particles(sp_check, meta_check)
+            st_check = driver.allocate_isph_state(gpu_check, Laminar(ν₀ = 1e-3); shifting = false)
+            @test isempty(st_check.pressure_history)
+            @test isempty(st_check.pressure_history_tags)
+
+            for (ws_mode, inc_mode) in ((:value, false), (:value, true), (:extrapolate, false), (:extrapolate, true))
+                run_dir = joinpath(tmpdir, "$(ws_mode)_$(inc_mode)")
+                mkpath(run_dir)
+                ts_ws = ISPHTimeStepping(
+                    rtol = 1e-4, maxiter = 150, free_surface = true,
+                    boundary_pressure_bc = :adami, shifting_strength = 0.0, fixed_dt = 0.002,
+                    pressure_warm_start = ws_mode, pressure_incremental = inc_mode,
+                )
+                m_ws = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "ws_$(ws_mode)", SaveLocation = run_dir,
+                    SimulationTime = 0.008, OutputTimes = 0.008,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUUseGraph = true, TimeSteppingMode = ts_ws,
+                )
+                sp_ws = AllocateDataStructures(geoms_ws, m_ws)
+                log_ws = SimulationLogger(run_dir)
+                res_ws = try
+                    RunSimulation(
+                        SimGeometry = geoms_ws, SimMetaData = m_ws, SimConstants = consts_ws,
+                        SimLogger = log_ws, SimParticles = sp_ws, SimKernel = kern_ws,
+                        SimViscosity = Laminar(ν₀ = 1e-3), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = ts_ws,
+                    )
+                finally
+                    isopen(log_ws.LoggerIo) && close(log_ws.LoggerIo)
+                end
+                @test res_ws.diagnostics.pcg.solves >= 4
+                @test all(isfinite, sp_ws.Pressure)
+            end
+
+            bad_dir = joinpath(tmpdir, "bad_ws")
+            mkpath(bad_dir)
+            ts_bad = ISPHTimeStepping(fixed_dt = 0.002, pressure_warm_start = :invalid_mode)
+            m_bad = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "ws_bad", SaveLocation = bad_dir,
+                SimulationTime = 0.004, OutputTimes = 0.004,
+                VisualizeInParaview = false, OpenLogFile = false, TimeSteppingMode = ts_bad,
+            )
+            sp_bad = AllocateDataStructures(geoms_ws, m_bad)
+            log_bad = SimulationLogger(bad_dir)
+            try
+                @test_throws ArgumentError RunSimulation(
+                    SimGeometry = geoms_ws, SimMetaData = m_bad, SimConstants = consts_ws,
+                    SimLogger = log_bad, SimParticles = sp_bad, SimKernel = kern_ws,
+                    SimViscosity = Laminar(ν₀ = 1e-3), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = ts_bad,
+                )
+            finally
+                isopen(log_bad.LoggerIo) && close(log_bad.LoggerIo)
+            end
+        end
 
         adaptive_rtol = driver._isph_effective_rtol
         base_rtol = 1e-4

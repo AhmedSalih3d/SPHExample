@@ -355,17 +355,22 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `renormalization_min_eigenvalue = 0.25`: Minimum eigenvalue threshold for
   `Bᵢ` below which Bonet & Lok kernel-gradient renormalization falls back to
   the unrenormalized kernel gradient (`Lᵢ = I`), bounding `‖Lᵢ‖₂ ≤ 1 / λ_min`.
-- Single-GPU temporal pressure warm-start: full-pressure solves use the latest
-  pressure value `pⁿ` directly instead of extrapolating between solves.
-  Free-surface guesses are clamped nonnegative, and changed particle
-  IDs/types/groups use their current pressure value.
+- `pressure_warm_start = :value`: Single-GPU PCG initial-guess strategy
+  (`:value` reuses the latest solved pressure `pⁿ` directly in-place for
+  full-pressure solves and starts Van Kan incremental solves from zero
+  increment with `incremental_guess_is_zero = true`; `:extrapolate` enables
+  1st-order linear temporal extrapolation
+  `p_guess = pⁿ + (Δtₙ / Δtₙ₋₁) (pⁿ - pⁿ⁻¹)` for full-pressure solves and
+  `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹` for Van Kan solves, clamping free-surface full-pressure
+  guesses nonnegative and falling back when particle IDs/types/groups change).
 - `pressure_incremental = false`: Enable Van Kan (1986) 2nd-order
   pressure-incremental projection. Includes `-∇pⁿ / ρ₀` in the viscous
   predictor, solves the PPE only for the small pressure increment
-  `δp = pⁿ⁺¹ - pⁿ` (starting from zero on the first solve, then using the latest
-  solved increment `δpⁿ` directly; changed particle IDs/types/groups reset to zero), updates
-  `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with `-∇(δp) / ρ₀` while
-  evaluating wall/floating pressure forces from the full `pⁿ⁺¹`.
+  `δp = pⁿ⁺¹ - pⁿ` (starting from zero under `pressure_warm_start = :value`,
+  or extrapolating `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹` after the first solve under
+  `:extrapolate`), updates `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with
+  `-∇(δp) / ρ₀` while evaluating wall/floating pressure forces from the full
+  `pⁿ⁺¹`.
 - `implicit_viscous = false`, `implicit_viscous_theta = 0.5`,
   `implicit_viscous_iters = 4`: Opt-in θ-method implicit viscous predictor for
   `Laminar` viscosity. Scales the explicit fluid viscous acceleration by
@@ -400,6 +405,7 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     pcg_check_every::Int = 8
     kernel_gradient_renormalization::Bool = false
     renormalization_min_eigenvalue::Float64 = 0.25
+    pressure_warm_start::Symbol = :value
     pressure_incremental::Bool = false
     implicit_viscous::Bool = false
     implicit_viscous_theta::Float64 = 0.5

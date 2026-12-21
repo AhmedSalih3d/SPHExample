@@ -67,12 +67,12 @@ function allocate_isph_state(
         eltype(initial_pressure) === T ? CuVector{T}(initial_pressure) : CuVector{T}(T.(initial_pressure))
     end
     pressure_scratch = CUDA.zeros(T, n)
-    pressure_history = CUDA.zeros(T, n)
     I = eltype(gpu.ID)
     G = eltype(gpu.GroupMarker)
     history_tag_type = ISPHParticleHistoryTag{I, G}
-    pressure_history_tags = CuVector{history_tag_type}(undef, n)
-    pressure_history_tags_scratch = CuVector{history_tag_type}(undef, n)
+    pressure_history = CuVector{T}(undef, 0)
+    pressure_history_tags = CuVector{history_tag_type}(undef, 0)
+    pressure_history_tags_scratch = CuVector{history_tag_type}(undef, 0)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
     visc_rhs = CuVector{SVector{D, T}}(undef, 0)
     prev_grad_p = CuVector{SVector{D, T}}(undef, 0)
@@ -124,14 +124,21 @@ function _isph_full_pressure_guess_kernel!(
     ID,
     ParticleTypes,
     GroupMarkers,
+    dt_ratio::T,
+    history_valid::Bool,
     clamp_nonnegative::Bool,
     n::Int32,
+    device_dt = nothing,
+    previous_dt::T = one(T),
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
         p_n = Pressure[i]
-        p_guess = p_n
+        has_history = history_valid &&
+                      _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
+        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
+        p_guess = has_history ? p_n + ratio * (p_n - PressureHistory[i]) : p_n
         isfinite(p_guess) || (p_guess = p_n)
         if clamp_nonnegative && p_guess < zero(T)
             p_guess = zero(T)
@@ -150,15 +157,19 @@ function _isph_incremental_pressure_guess_kernel!(
     ID,
     ParticleTypes,
     GroupMarkers,
+    dt_ratio::T,
     history_valid::Bool,
     n::Int32,
+    device_dt = nothing,
+    previous_dt::T = one(T),
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
         has_history = history_valid &&
                       _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        p_guess = has_history ? PressureHistory[i] : zero(T)
+        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
+        p_guess = has_history ? ratio * PressureHistory[i] : zero(T)
         isfinite(p_guess) || (p_guess = zero(T))
         Guess[i] = p_guess
         HistoryTags[i] = ISPHParticleHistoryTag(ID[i], ParticleTypes[i], GroupMarkers[i])
@@ -267,7 +278,7 @@ function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{In
         perm, (isph_state.pressure,), (isph_state.pressure_scratch,), n,
     )
     isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
-    if isph_state.pressure_history_valid
+    if isph_state.pressure_history_valid && length(isph_state.pressure_history) == n
         @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
             perm, (isph_state.pressure_history,), (isph_state.pressure_scratch,), n,
         )
@@ -313,6 +324,11 @@ end
     sample_deadline::Float64 = Inf,
 ) where {D, T}
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
+    warm_start = scheme.pressure_warm_start
+    if warm_start !== :value && warm_start !== :extrapolate
+        throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value or :extrapolate"))
+    end
+    use_extrapolate = warm_start === :extrapolate
     HourGlass = meta.HourGlass
     threads = Int(meta.GPUInteractionThreads)
     TP = eltype(eltype(gpu.Position))
@@ -678,24 +694,44 @@ end
         nf_dev = cl.partitioned ? cl.n_fluid_dev : nothing
         nf_host = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
 
-        # 3. Matrix-free GPU PPE solve (warm-started from the latest pressure or increment value)
+        # 3. Matrix-free GPU PPE solve (default :value reuses pⁿ in-place or zero δp; :extrapolate predicts linearly in time)
         @timeit HourGlass "03 ISPH PPE Solve" begin
             n_p = Int32(length(isph_state.pressure))
-            has_pressure_history = isph_state.pressure_history_valid
-            ppe_target = if scheme.pressure_incremental
-                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_incremental_pressure_guess_kernel!(
-                    isph_state.pressure_scratch, isph_state.pressure_history,
-                    isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
-                    has_pressure_history, n_p,
-                )
+            inc_guess_is_zero = true
+            ppe_target = if use_extrapolate
+                if length(isph_state.pressure_history) != n_p
+                    isph_state.pressure_history = CUDA.zeros(T, Int(n_p))
+                    tag_T = eltype(isph_state.pressure_history_tags)
+                    isph_state.pressure_history_tags = CuVector{tag_T}(undef, Int(n_p))
+                    isph_state.pressure_history_tags_scratch = CuVector{tag_T}(undef, Int(n_p))
+                    isph_state.pressure_history_valid = false
+                end
+                history_dt_ratio = isph_state.dt > 0.0 ? T(dt / isph_state.dt) : one(T)
+                has_pressure_history = isph_state.pressure_history_valid &&
+                                       isfinite(history_dt_ratio) && history_dt_ratio > zero(T)
+                history_dt_ratio = has_pressure_history ? history_dt_ratio : one(T)
+                if scheme.pressure_incremental
+                    inc_guess_is_zero = !has_pressure_history
+                    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_incremental_pressure_guess_kernel!(
+                        isph_state.pressure_scratch, isph_state.pressure_history,
+                        isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
+                        history_dt_ratio, has_pressure_history, n_p,
+                        device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                    )
+                else
+                    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_full_pressure_guess_kernel!(
+                        isph_state.pressure_scratch, isph_state.pressure, isph_state.pressure_history,
+                        isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
+                        history_dt_ratio, has_pressure_history, scheme.free_surface, n_p,
+                        device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                    )
+                end
+                isph_state.pressure_scratch
+            elseif scheme.pressure_incremental
+                CUDA.fill!(isph_state.pressure_scratch, zero(T))
                 isph_state.pressure_scratch
             else
-                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_full_pressure_guess_kernel!(
-                    isph_state.pressure_scratch, isph_state.pressure, isph_state.pressure_history,
-                    isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
-                    scheme.free_surface, n_p,
-                )
-                isph_state.pressure_scratch
+                isph_state.pressure
             end
             GPUPPE.solve_ppe!(
                 ppe_target, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
@@ -733,7 +769,7 @@ end
                 preconditioner = scheme.preconditioner,
                 check_every = scheme.pcg_check_every,
                 incremental = scheme.pressure_incremental,
-                incremental_guess_is_zero = !has_pressure_history,
+                incremental_guess_is_zero = inc_guess_is_zero,
                 stamp_walls = use_adami,
                 mixed_precision = scheme.mixed_precision,
                 device_dt = device_dt_step ? dt_device : nothing,
@@ -805,12 +841,15 @@ end
                     isph_state.pressure, ppe_target, n_p,
                 )
                 isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
-                copyto!(isph_state.pressure_history, isph_state.pressure_scratch)
-            else
+                if use_extrapolate
+                    copyto!(isph_state.pressure_history, isph_state.pressure_scratch)
+                    isph_state.pressure_history_valid = true
+                end
+            elseif use_extrapolate
                 isph_state.pressure, isph_state.pressure_scratch =
                     isph_state.pressure_scratch, isph_state.pressure
+                isph_state.pressure_history_valid = true
             end
-            isph_state.pressure_history_valid = true
         end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces

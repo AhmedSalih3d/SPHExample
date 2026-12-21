@@ -882,11 +882,11 @@ This does not enable periodicity in the separate CPU package.
 [Periodicity2d.jl](example/Periodicity2d.jl) generates the floor, step, baffle
 and water columns from DualSPHysics 5.4 `examples/main/02_Periodicity`, mapping
 its x/z plane to x/y. Defaults are `dx = 0.002`, 6 seconds and output every
-0.06 seconds, with `XPeriodicIncZ = 0.3`, matrix-free ISPH using the Jacobi
-PPE preconditioner and pressure-incremental projection, Wendland C2, and artificial
-viscosity 0.2. Matching the geometry and periodic topology does not establish
-numerical equivalence to DualSPHysics' integration, DDT and particle-exclusion
-policies. The example needs no DualSPHysics files at runtime.
+0.06 seconds, with `XPeriodicIncZ = 0.3`, symplectic stepping, Wendland C2 and
+artificial viscosity 0.2. It uses this solver's complex hydrostatic diffusion;
+matching the geometry and periodic topology does not establish numerical
+equivalence to DualSPHysics' integration, DDT and particle-exclusion policies.
+The example needs no DualSPHysics files at runtime.
 
 ```bash
 # From the repository root; optional arguments: output directory, spacing, duration
@@ -6365,10 +6365,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   in `SimulationLogger` and `SimulationResult.diagnostics.pcg`, direct VTKHDF
   `Pressure` export, checkpoint/VTKHDF restart pressure warm-start, and
   `SimMeasurements` pressure probes — with zero WCSPH memory overhead. On
-  the single-GPU path, full-pressure guesses use the latest solved value
-  `pⁿ` directly, and Van Kan guesses reuse the latest solved increment `δpⁿ`
-  directly; particle ID/type/group changes reset the corresponding history,
-  and free-surface full-pressure guesses are clamped nonnegative.
+  the single-GPU path, `pressure_warm_start = :value` (the default) reuses the
+  latest solved pressure `pⁿ` directly in-place for full-pressure solves and
+  starts Van Kan incremental solves from zero increment (skipping the initial
+  SpMV and avoiding history-buffer allocations/reorders); setting
+  `pressure_warm_start = :extrapolate` opts into 1st-order linear temporal
+  extrapolation (`pⁿ + (Δtₙ/Δtₙ₋₁)(pⁿ - pⁿ⁻¹)` for full pressure and
+  `(Δtₙ/Δtₙ₋₁)δpⁿ⁻¹` for Van Kan, with ID/type/group reset and nonnegative
+  free-surface clamping).
   The single-GPU driver also applies an Eisenstat-Walker-style adaptive PCG
   tolerance, capped at `max(rtol, min(1e-2, 10rtol))` and returning to `rtol`
   when the previous relative residual exceeds that cap. Dual-GPU and
