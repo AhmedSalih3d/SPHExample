@@ -2714,6 +2714,7 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
         InvDensity = (cache_final && sup.PeriodicImages === nothing) ? sup.InvDensity : nothing,
         Pressure = (cache_final && sup.PeriodicImages === nothing) ? sup.Pressure : nothing,
         vel_rho = vel_rho,
+        CellID = gpu.CellID,
         cell_overflow = get(ctx, :cell_overflow, nothing),
         spherical_row_clip = cp_sph_clip,
         GroupMarker = gpu.GroupMarker,

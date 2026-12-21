@@ -166,7 +166,7 @@ end
             m0 = rho0 * dx^D
             kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
             consts = SimulationConstants{Float64}(D; dx = dx, ρ₀ = rho0, c₀ = 50.0, γ = 7.0, g = 9.81)
-            half = D == 2 ? 5 : 3
+            half = 5
             all_pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
                            SVector{D, Float64}(ntuple(d -> 0.08 * dx * sin(1.7 * sum(Tuple(idx)) + 2.3 * d), D))
                            for idx in Iterators.product(ntuple(_ -> -half:half, D)...)])
@@ -404,7 +404,7 @@ end
     if CUDA.functional()
         for D in (2, 3)
             dx = 0.04
-            half = D == 2 ? 6 : 4
+            half = D == 2 ? 6 : 5
             rng = Iterators.product(ntuple(_ -> -half:half, D)...)
             pts = vec([SVector{D, Float64}(Tuple(idx)) * dx +
                        SVector{D, Float64}(ntuple(d -> 0.08 * dx * sin(1.5 * sum(Tuple(idx)) + 2.1 * d), D))
@@ -571,7 +571,7 @@ end
         #    momentum conservation, plus exact zero force on a uniform lattice with spacing >= r0.
         for D in (2, 3)
             dx_r = 0.05
-            half = D == 2 ? 4 : 3
+            half = D == 2 ? 5 : 5
             pts_u = vec([SVector{D, Float64}(Tuple(idx)) * dx_r for idx in Iterators.product(ntuple(_ -> -half:half, D)...)])
             n_u = length(pts_u)
             consts_u = SimulationConstants{Float64}(D; dx = dx_r, ρ₀ = 1000.0, c₀ = 20.0)
@@ -1183,6 +1183,179 @@ end
                     @test all(isfinite, sim_parts_p.Density)
                     @test all(p -> all(isfinite, p), sim_parts_p.Position)
                 end
+            end
+
+            # (f) Self-contained 2h free-surface zone quiescence (SalihBC + ConservativePressure + NoShifting),
+            #     multi-step Float64 linear momentum conservation across cell-boundary crossings (CellID stencils
+            #     + pointer-invariant CUDA-graph reorder), and joint fluid+SalihBC-floating free-surface conservation.
+            for h_ratio in (2.0, 1.5)
+                dx_h = 0.02f0
+                consts_h = SimulationConstants{Float32}(2; dx = dx_h, ρ₀ = 1000.0f0, g = 9.81f0, c₀ = 42.485764f0, δᵩ = 0.1f0, CFL = 0.2f0)
+                kern_h = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h_ratio) * dx_h)
+                # Open-top hydrostatic tank with dry walls extending above the waterline (meniscus test!)
+                wpts = SVector{2, Float32}[]; fpts = SVector{2, Float32}[]
+                nx_t = 30; ny_f = 16; ny_w = 22
+                for iy in -2:ny_w, ix in -2:(nx_t + 3)
+                    in_f = (1 <= ix <= nx_t) && (1 <= iy <= ny_f)
+                    if in_f
+                        push!(fpts, SVector(ix * dx_h, iy * dx_h))
+                    elseif (ix <= 0) || (ix > nx_t) || (iy <= 0)
+                        push!(wpts, SVector(ix * dx_h, iy * dx_h))
+                    end
+                end
+                y_top = ny_f * dx_h
+                geom_h = [
+                    SPHGeometry{2, Float32}(wpts; Density = consts_h.ρ₀, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(fpts; Density = hydrostatic_density(fpts, consts_h; water_level = y_top), GroupMarker = 2, Type = Fluid),
+                ]
+                mktempdir() do out_dir
+                    meta_h = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_FS_Hydro", SaveLocation = out_dir, SimulationTime = 0.6, OutputTimes = [0.6],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false)
+                    logger_h = SimulationLogger(out_dir)
+                    parts_h = AllocateDataStructures(geom_h, meta_h)
+                    cp_fs = ConservativePressure(; iterations = 3, free_surface_threshold = 0.85,
+                        max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15,
+                        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+                        conservative_viscosity = 0.0, salih_consistent_operators = true,
+                        velocity_filter = 0.05, edge_weight = :linear2)
+                    res_h = try
+                        RunSimulation(SimGeometry = geom_h, SimMetaData = meta_h, SimConstants = consts_h, SimKernel = kern_h,
+                            SimLogger = logger_h, SimParticles = parts_h,
+                            SimViscosity = ArtificialViscosity(α = 0.02), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_fs)
+                    finally
+                        isopen(logger_h.LoggerIo) && close(logger_h.LoggerIo)
+                    end
+                    @test res_h.configuration.execution.path == :cuda_graph
+                    @test res_h.diagnostics.frozen_particles == 0
+                    fl_h = findall(==(Fluid), parts_h.Type)
+                    ys_h = [parts_h.Position[k][2] for k in fl_h]
+                    spd_h = [hypot(parts_h.Velocity[k][1], parts_h.Velocity[k][2]) for k in fl_h]
+                    @test maximum(ys_h) < y_top + 0.25 * dx_h
+                    @test maximum(spd_h) < 0.015
+                    @test sqrt(sum(abs2, spd_h) / length(spd_h)) < 0.003
+                end
+            end
+
+            # Multi-step Float64 colliding free-surface droplets with GPUXCellSubdivision=4 & CUDA graphs:
+            # verifies CellID stencil symmetry (exact machine-precision linear momentum across cell crossings)
+            # and pointer-invariant reorder_conservative_pressure! across multiple cell-list rebuilds.
+            let dx_d = 0.05, ρ₀_d = 1000.0, m₀_d = ρ₀_d * dx_d^2
+                kern_d = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx_d)
+                consts_d = SimulationConstants{Float64}(2; dx = dx_d, ρ₀ = ρ₀_d, c₀ = 25.0, g = 0.0, δᵩ = 0.1, CFL = 0.2)
+                pts_d = SVector{2, Float64}[]; vels_d = SVector{2, Float64}[]; rhos_d = Float64[]
+                R_d = 6
+                for sgn in (-1, 1)
+                    ctr = SVector(sgn * (R_d + 1) * dx_d, sgn * 2 * dx_d)
+                    v0  = SVector(-sgn * 1.2 + 0.3, -sgn * 0.1)
+                    for ix in -R_d:R_d, iy in -R_d:R_d
+                        rel = SVector(ix * dx_d, iy * dx_d)
+                        norm(rel) <= R_d * dx_d + 1e-12 || continue
+                        push!(pts_d, ctr + rel); push!(vels_d, v0)
+                        push!(rhos_d, ρ₀_d + 1.5 * (1.0 - norm(rel) / ((R_d + 1) * dx_d)))
+                    end
+                end
+                P0_d = sum(m₀_d .* vels_d)
+                L0_d = sum(m₀_d * (pts_d[k][1] * vels_d[k][2] - pts_d[k][2] * vels_d[k][1]) for k in eachindex(pts_d))
+                geom_d = [SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_d, ρ₀_d; Density = rhos_d, Velocity = vels_d), GroupMarker = 1, Type = Fluid)]
+                mktempdir() do out_dir
+                    meta_d = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "CP_Drop_Cons", SaveLocation = out_dir, SimulationTime = 0.08, OutputTimes = [0.02, 0.04, 0.06, 0.08],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUDoublePosition = true, GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false,
+                        GPUXCellSubdivision = 4, GPUUseGraph = true)
+                    logger_d = SimulationLogger(out_dir)
+                    parts_d = AllocateDataStructures(geom_d, meta_d)
+                    cp_d = ConservativePressure(; iterations = 4, free_surface_threshold = 0.85,
+                        max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15,
+                        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+                        velocity_filter = 0.0, edge_weight = :linear2)
+                    res_d = try
+                        RunSimulation(SimGeometry = geom_d, SimMetaData = meta_d, SimConstants = consts_d, SimKernel = kern_d,
+                            SimLogger = logger_d, SimParticles = parts_d,
+                            SimViscosity = ArtificialViscosity(α = 0.02), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_d)
+                    finally
+                        isopen(logger_d.LoggerIo) && close(logger_d.LoggerIo)
+                    end
+                    @test res_d.configuration.execution.path == :cuda_graph
+                    @test res_d.diagnostics.frozen_particles == 0
+                    @test res_d.diagnostics.cell_list_rebuilds >= 2
+                    P1_d = sum(m₀_d .* parts_d.Velocity)
+                    L1_d = sum(m₀_d * (parts_d.Position[k][1] * parts_d.Velocity[k][2] - parts_d.Position[k][2] * parts_d.Velocity[k][1]) for k in eachindex(parts_d.Position))
+                    @test norm(P1_d - P0_d) < 1e-12
+                    @test abs(L1_d - L0_d) / max(abs(L0_d), 1.0) < 1e-5
+                end
+            end
+
+            # Joint 2D Fluid + SalihBC Floating body piercing a free surface (InteractionMass = 1.7 m0):
+            # verifies exact linear momentum, angular momentum, and volume conservation with ws.fs_skin active.
+            let dx_f = 0.05, ρ₀_f = 1000.0, m₀_f = ρ₀_f * dx_f^2, c₀_f = 30.0
+                kern_f = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx_f)
+                consts_f = SimulationConstants{Float64}(2; dx = dx_f, ρ₀ = ρ₀_f, c₀ = c₀_f, g = 9.81)
+                fpts = SVector{2, Float64}[]; fvel = SVector{2, Float64}[]; frho = Float64[]
+                bpts = SVector{2, Float64}[]; bvel = SVector{2, Float64}[]; brho = Float64[]
+                for ix in -7:7, iy in -7:0
+                    p = SVector(ix * dx_f, iy * dx_f)
+                    if abs(ix) <= 1 && -2 <= iy <= 0
+                        push!(bpts, p); push!(bvel, SVector(0.2, -0.1)); push!(brho, ρ₀_f)
+                    else
+                        jit = SVector(0.06 * dx_f * sin(3.1 * (ix + iy) + 1.7), 0.06 * dx_f * sin(3.1 * (ix + iy) + 3.4))
+                        push!(fpts, p + jit); push!(fvel, SVector(0.3 * sin(2.0 * p[1] + 1.0), 0.3 * sin(2.0 * p[2] + 2.0)))
+                        push!(frho, ρ₀_f + 2.0 * (1.0 - p[2] / (7 * dx_f)))
+                    end
+                end
+                geom_f = [
+                    SPHGeometry{2, Float64}(Particles = particle_struct_array(fpts, ρ₀_f; Density = frho, Velocity = fvel), GroupMarker = 1, Type = Fluid),
+                    SPHGeometry{2, Float64}(Particles = particle_struct_array(bpts, ρ₀_f; Density = brho, Velocity = bvel), GroupMarker = 2, Type = Floating,
+                                            Floating = FloatingDetails{Float64}(RelativeWeight = 0.6, InteractionMass = 1.7 * m₀_f)),
+                ]
+                meta_f = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                    SimulationName = "CP_SalihFlFS", SaveLocation = tempdir(), GPUDoublePosition = true, GPUCacheInteractionFields = true)
+                host_f = AllocateDataStructures(geom_f, meta_f)
+                gpu_f = upload_particles(host_f, meta_f)
+                cl_f = CellListWorkspace{2, Float64}(length(gpu_f); partitioned = true)
+                sup_f = SPHExampleGPU.SPHCellList.GPUSupportArrays{2, Float64}(gpu_f, meta_f; kernel = kern_f)
+                fl_f = SPHExampleGPU.GPUFloating.FloatingArrays(geom_f, host_f, consts_f; position_type = Float64)
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_f, cl_f, kern_f.H⁻¹; boundary_mode = SalihBC(), support = sup_f, floating = fl_f, kernel = kern_f)
+                st_step = SPHExampleGPU.GPUStepState.StepState{Float64}()
+                SPHExampleGPU.GPUKernels.launch_salih_bc!(gpu_f.Density, gpu_f.Position, gpu_f.Velocity, gpu_f.GhostIndex, gpu_f.Type,
+                    cl_f.CellStart, SPHExampleGPU.SPHCellList.kernel_grid(cl_f), st_step, kern_f, consts_f, sup_f.boundary_data;
+                    inverse_density = sup_f.InvDensity, pressure = sup_f.Pressure, fluid_only = Val(true))
+                copyto!(sup_f.InvDensity, inv.(Array(gpu_f.Density)))
+                copyto!(sup_f.Pressure, [SPHExampleGPU.SimulationEquations.EquationOfStateGamma7(r, c₀_f, ρ₀_f) for r in Array(gpu_f.Density)])
+                cfg_f = ConservativePressure(; iterations = 6, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+                    apply_to_density = true, bulk_viscosity = 0.15, regularization = 0.005,
+                    regularization_radius = 0.95, regularization_damping = 0.25,
+                    salih_consistent_operators = true, velocity_filter = 0.0, edge_weight = :linear2)
+                cp_f = ConservativePressureState(cfg_f, Val(2), Float64, length(gpu_f))
+                CUDA.fill!(gpu_f.Acceleration, zero(SVector{2, Float64}))
+                CUDA.fill!(sup_f.dρdtI, 0.0)
+                launch_conservative_pressure_delta!(
+                    cp_f, gpu_f.Acceleration, gpu_f.Position, gpu_f.Density, gpu_f.Type,
+                    cl_f.CellStart, SPHExampleGPU.SPHCellList.wall_cell_start(cl_f), SPHExampleGPU.SPHCellList.kernel_grid(cl_f),
+                    kern_f, consts_f, cl_f.n_fluid;
+                    boundary_data = sup_f.boundary_data, dρdtI = sup_f.dρdtI, Velocity = gpu_f.Velocity,
+                    Pressure = sup_f.Pressure, InvDensity = sup_f.InvDensity, CellID = gpu_f.CellID,
+                    GroupMarker = gpu_f.GroupMarker, floating = fl_f)
+                acc_f = Array(gpu_f.Acceleration); pos_f = Array(gpu_f.Position); drho_f = Array(sup_f.dρdtI)
+                rho_f = Array(gpu_f.Density); typ_f = Array(gpu_f.Type); gm_f = Array(gpu_f.GroupMarker)
+                imass_f = Array(fl_f.interaction_mass)
+                @test count(!=(UInt8(0)), Array(cp_f.ws.fs_skin)) > 0
+                @test count(!=(UInt8(0)), Array(cp_f.ws.active)) > 0
+                F_tot = zero(SVector{2, Float64}); T_tot = 0.0; dVol = 0.0
+                for k in eachindex(acc_f)
+                    mk = typ_f[k] == Fluid ? m₀_f : imass_f[gm_f[k]]
+                    Fk = mk * acc_f[k]
+                    F_tot += Fk
+                    T_tot += pos_f[k][1] * Fk[2] - pos_f[k][2] * Fk[1]
+                    typ_f[k] == Fluid && (dVol += (m₀_f / rho_f[k]^2) * drho_f[k])
+                end
+                @test norm(F_tot) < 1e-12
+                @test abs(T_tot) < 1e-12
+                @test abs(dVol) < 1e-12
             end
         end
     end

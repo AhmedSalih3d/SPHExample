@@ -193,11 +193,13 @@ if CUDA.functional()
             c0_sw = Float32(42.48576250492629)
             prs_sw = [Float64(SPHExampleGPU.SimulationEquations.EquationOfStateGamma7(p_sw.Density[i], c0_sw, 1000.0f0)) for i in fl_sw]
 
-            # Zero wall/floor leakage, quiescent hydrostatic field, accurate hydrostatic pressure
+            # Zero wall/floor leakage, quiescent hydrostatic field (no free-surface swimming), accurate hydrostatic pressure
             @test minimum(ys_sw) > 0.012
+            @test maximum(ys_sw) < 0.485
             @test minimum(xs_sw) > 0.010
             @test maximum(xs_sw) < 2.190
-            @test mean(vs_sw) < 0.04
+            @test mean(vs_sw) < 0.005
+            @test maximum(vs_sw) < 0.01
             p_hydro_exact = 1000.0 * 9.81 * (0.48 - 0.01)
             @test isapprox(maximum(prs_sw), p_hydro_exact; rtol = 0.06)
 

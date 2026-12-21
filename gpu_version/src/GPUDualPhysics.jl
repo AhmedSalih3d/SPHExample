@@ -1380,6 +1380,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     p_shift_pot = use_pot ? p_shift : zero(T)
 
     # Sync free-surface mask across halos if active
+    use_self_fs = ranks[1].sup.FreeSurfaceMasks === nothing && cfg.free_surface_threshold > zero(T) && !isempty(ranks[1].cp.ws.fs_skin)
     if ranks[1].sup.FreeSurfaceMasks !== nothing
         fs_slot = half ? 1 : 2
         _exchange_halo_u8!(ranks, r -> r.sup.FreeSurfaceMasks[fs_slot], transfer_mode, telemetry;
@@ -1395,11 +1396,37 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         end
         wcs = r.cl.partitioned ? wall_cell_start(r.cl) : nothing
         n_active = Int32(r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total ? r.cl.n_fluid : r.n_total)
-        fs_mask = r.sup.FreeSurfaceMasks === nothing ? nothing : r.sup.FreeSurfaceMasks[half ? 1 : 2]
+        fs_mask = if r.sup.FreeSurfaceMasks !== nothing
+            r.sup.FreeSurfaceMasks[half ? 1 : 2]
+        elseif use_self_fs
+            r.cp.ws.fs_skin
+        else
+            nothing
+        end
         per = r.local_periodicity
         sc = per === nothing ? sph_clip : Val(false)
         return (; pos, vel, rho, inv_d, p_c, wcs, n_active, fs_mask, per, sc,
                   part_val = Val(r.cl.partitioned && wcs !== nothing))
+    end
+
+    if use_self_fs && (eff_iters > 0 || (cfg.iterations == 0 && (use_visc || use_vfilt || use_advect_shift)))
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            a = _rank_cp_args(r)
+            a.n_active <= Int32(0) && continue
+            ws = r.cp.ws
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    blocks = cld(Int(a.n_active), GCP._CP_THREADS)
+                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_detect_fs_skin_kernel!(
+                        ws.fs_skin, a.pos, a.rho, a.inv_d, r.gpu.Type,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        m₀, cfg.free_surface_threshold, a.n_active, step_pair[r_idx], a.per,
+                        a.part_val, a.sc, Val(true))
+                end
+            end
+        end
+        _exchange_halo_u8!(ranks, r -> r.cp.ws.fs_skin, transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
     # 1. Distributed Block-PCG for (lam, mu)
@@ -1419,7 +1446,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
                         ws.active, ws.scalars, a.fs_mask,
                         a.pos, a.rho, a.inv_d, a.vel, a.p_c, r.gpu.Type,
-                        r.cl.CellStart, a.wcs, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift, cfg.shifting_damping,
                         a.n_active, step_pair[r_idx], a.per,
                         a.part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), has_dirs, consistent_wall, a.sc, Val(true), shift_val)
@@ -1450,7 +1477,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
                         ws.p_bulk, ws.binv, ws.active, ws.scalars,
                         nothing, nothing, nothing, ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D)),
-                        a.pos, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, a.wcs, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        a.pos, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, a.n_active, step_pair[r_idx], a.per,
                         a.part_val, Val(true), Val(true), Val(apply_rho), Val(use_bulk), Val(true), a.sc, Val(true), Val(false), Val(false), ew_val)
                 end
@@ -1483,7 +1510,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_spmv_kernel!(
                             ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                             ws.active, ws.scalars,
-                            a.pos, nothing, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                            a.pos, nothing, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                             m₀, a.n_active, cur, nxt, 0.0, step_pair[r_idx], a.per,
                             a.part_val, Val(true), Val(solve_mu_k), a.sc, Val(true), Val(false), ew_val)
                     end
@@ -1556,7 +1583,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     blocks_v = cld(Int(n_v), GCP._CP_THREADS)
                     @cuda threads=GCP._CP_THREADS blocks=blocks_v fastmath=true GCP._cp_visc_tau_kernel!(
                         ws.tau, ws.vel_grad, a.fs_mask, a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
-                        r.cl.CellStart, a.wcs, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step_pair[r_idx], a.per,
                         a.part_val, a.sc, Val(true), consistent_wall, Val(use_visc), Val(use_vfilt))
                 end
@@ -1587,7 +1614,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_solver_apply_delta_kernel!(
                     r.gpu.Acceleration, r.sup.dρdtI, ws.lambda, ws.mu, ws.tau, ws.vel_grad, ws.active,
                     a.pos, a.rho, a.inv_d, a.vel, a.p_c, r.gpu.Type,
-                    r.cl.CellStart, a.wcs, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                    r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                     m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio, p_shift_lim, p_shift_pot,
                     r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
                     a.n_active, step_pair[r_idx], a.per, a.part_val, Val(apply_rho), a.sc, Val(true),
@@ -1608,7 +1635,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     blocks = cld(Int(a.n_active), GCP._CP_THREADS)
                     @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_compute_shift_vel_kernel!(
                         ws.shift_vel, a.fs_mask, ws.pmass, a.pos, a.rho, a.inv_d, r.gpu.Type,
-                        r.cl.CellStart, a.wcs, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
                         a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true), consistent_wall, Val(use_vmas))
                 end
@@ -1627,7 +1654,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_apply_tv_ale_kernel!(
                         r.gpu.Acceleration, r.sup.dρdtI, ws.dm_dt, ws.shift_vel, ws.pmass,
                         a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
-                        r.cl.CellStart, a.wcs, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true), Val(use_vmas))
                 end
             end
@@ -1648,7 +1675,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         r.gpu.Acceleration, ws.lambda, ws.tau, ws.active,
                         a.pos, a.rho, a.inv_d, a.vel, a.p_c, r.gpu.Type,
                         r.gpu.GroupMarker, r.floating.indices, r.floating.interaction_mass,
-                        r.cl.CellStart, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio, p_shift_lim, p_shift_pot,
                         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
                         n_fl, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true),
@@ -1718,10 +1745,17 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         end
     end
 
+    use_self_fs = ranks[1].sup.FreeSurfaceMasks === nothing && cfg.free_surface_threshold > zero(T) && !isempty(ranks[1].cp.ws.fs_skin)
     function _ppe_args(r, st)
         wcs = r.cl.partitioned ? wall_cell_start(r.cl) : nothing
         n_active = Int32(r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total ? r.cl.n_fluid : r.n_total)
-        fs_mask = (cfg.free_surface_threshold > zero(T) && r.sup.FreeSurfaceMasks !== nothing) ? r.sup.FreeSurfaceMasks[2] : nothing
+        fs_mask = if cfg.free_surface_threshold > zero(T) && r.sup.FreeSurfaceMasks !== nothing
+            r.sup.FreeSurfaceMasks[2]
+        elseif use_self_fs
+            r.cp.ws.fs_skin
+        else
+            nothing
+        end
         per = r.local_periodicity
         sc = per === nothing ? sph_clip : Val(false)
         proj_step = (st !== nothing && cfg.pressure_projection_every > 1) ? GCP._SolveStep(st, Int32(cfg.pressure_projection_every)) : st
@@ -1730,6 +1764,23 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
 
     # 1. Mark active mask + halo sync
     if has_fs
+        if use_self_fs
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                a = _ppe_args(r, step_pair[r_idx])
+                a.n_active <= Int32(0) && continue
+                CUDA.device!(r.dev) do
+                    CUDA.stream!(r.compute_stream) do
+                        blocks = cld(Int(a.n_active), GCP._CP_THREADS)
+                        @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_detect_fs_skin_kernel!(
+                            r.cp.ws.fs_skin, r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
+                            r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                            m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc, fm_val)
+                    end
+                end
+            end
+            _exchange_halo_u8!(ranks, r -> r.cp.ws.fs_skin, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        end
         for r_idx in 1:2
             r = ranks[r_idx]
             a = _ppe_args(r, step_pair[r_idx])
@@ -1740,7 +1791,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     blocks = cld(Int(a.n_active), GCP._CP_THREADS)
                     @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_mark_fs_kernel!(
                         ppe.active, a.fs_mask, r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
-                        r.cl.CellStart, a.wcs, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc, fm_val)
                 end
             end
@@ -1762,7 +1813,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     ppe.dp, ppe.r, ppe.d, ppe.active, ppe.scalars,
                     nothing, nothing, nothing, nothing, ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D)),
                     r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Velocity, r.gpu.Type,
-                    r.cl.CellStart, a.wcs, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                    r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                     m₀, tau_fixed, inv_ell2, dt_scale, zero(T), a.n_active, a.proj_step, a.per, a.part_val,
                     Val(has_fs), a.sc, fm_val, Val(false))
             end
@@ -1843,7 +1894,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_spmv_kernel!(
                         ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
                         r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
-                        r.cl.CellStart, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, a.n_active, cur, nxt, a.proj_step, a.per, a.part_val, a.sc, fm_val)
                 end
             end
@@ -1922,7 +1973,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_apply_kernel!(
                     r.gpu.Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
                     r.gpu.Position, r.gpu.Density, inv_d, r.gpu.Type,
-                    r.cl.CellStart, a.wcs, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                    r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                     m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, zero(T), a.n_active, a.proj_step, a.per,
                     a.part_val, Val(pure_neumann), a.sc, fm_val, consistent_wall)
                 @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_commit_density_kernel!(

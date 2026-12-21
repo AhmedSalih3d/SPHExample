@@ -160,12 +160,18 @@ by solving the `D`-component tensor Graph-Laplacian (`K = 2` in 2D, `K = 3` in 3
 via warm-started matrix-free Block-PCG with zero host-device synchronizations:
 
 - **Boundaries:** Neumann (zero-flux) on the `2h` free-surface fluid zone so
-  free-surface particles stay undisturbed, and Dirichlet `λ_wall = 0` on solid
-  walls so hydrostatic column reactions transfer strictly into fixed boundaries.
-  When `Floating` bodies are active, the exact opposite fluid–floating edge
-  reaction `-ΔF_iw` is gathered onto each floating particle (supporting custom
-  `InteractionMass`) so fluid + floating linear and angular momentum are jointly
-  conserved to machine precision.
+  free-surface particles stay undisturbed (using the external `FreeSurfaceMasks`
+  when available, or a self-contained outer-skin detector `w_sum < free_surface_threshold`
+  or `λ_min(B_i) < 0.69` with a C¹ `[0.80 H, H]` distance ramp when running with
+  `NoShifting` and `SalihBC`), and Dirichlet `λ_wall = 0` on solid walls so
+  hydrostatic column reactions transfer strictly into fixed boundaries. All
+  stencil traversals anchor on the binned `CellID[i]` and keep persistent
+  workspace device pointers invariant across cell-list rebuilds, preserving exact
+  pairwise Newton's 3rd law and CUDA-graph safety even as particles cross cell
+  faces between rebuilds. When `Floating` bodies are active, the exact opposite
+  fluid–floating edge reaction `-ΔF_iw` is gathered onto each floating particle
+  (supporting custom `InteractionMass`) so fluid + floating linear and angular
+  momentum are jointly conserved to machine precision.
 - **Pairwise-conservative 1st-order continuity (`apply_to_density`):** Defaults to
   `true` so continuity matches momentum at 1st-order accuracy while conserving
   exact discrete global fluid volume (`∑ (V_i/ρ_i) Δ(dρ_i/dt) == 0`). Fuses a

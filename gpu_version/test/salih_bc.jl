@@ -57,8 +57,8 @@ using SPHExampleGPU
             fill!(velocity, zero(eltype(velocity)))
             CUDA.@cuda threads=128 blocks=cld(n, 128) cp._cp_ppe_apply_kernel!(
                 velocity, drho, dp, active, scalars, gpu.Position, gpu.Density, nothing, gpu.Type,
-                cl.CellStart, cl.WallCellStart, boundary_data, grid, nothing, kern,
-                consts.m₀, consts.c₀, consts.ρ₀, omega, 0.0, 1.0, dt, n, nothing,
+                cl.CellStart, cl.WallCellStart, gpu.CellID, boundary_data, grid, nothing, kern,
+                consts.m₀, consts.c₀, consts.ρ₀, omega, 0.0, 1.0, dt, n, nothing, nothing,
                 Val(partitioned), Val(false), Val(false), Val(false), Val(boundary_data !== nothing))
             measured = Array(velocity)
             error = maximum(norm(measured[i] - expected) for i in interior)
