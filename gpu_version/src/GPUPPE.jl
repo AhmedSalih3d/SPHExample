@@ -7145,6 +7145,20 @@ function _enqueue_pcg_iter!(
             scalars, flags, nxt, Val(false), Val(Partitioned), Val(SphClip),
             fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
+    elseif precond_id == 4
+        # :multigrid_additive — 1-SpMV SPD additive 2-level Schwarz (M^-1 = D^-1 + P A_c^-1 P^T)
+        if !mg_single_block
+            @cuda threads=128 blocks=mg_blocks mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, flags)
+        end
+        @cuda threads=thr blocks=fblocks pcg_update_pr_only_kernel!(
+            Pressure, ws.r, ws.z, nothing, d_cur, ws.Ad, ws.inv_diag,
+            mg.coarse_id, mg.r_c, one(T), nf_dev, scalars, flags, Val(CurBank), Val(2),
+        )
+        _enqueue_mg_coarse_solve!(mg, flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, fastmath)
+        @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
+            ws.z, d_cur, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+            nf_dev, scalars, flags, nxt, Val(false),
+        )
     else
         # :multigrid — symmetric multiplicative V-cycle (pre-smooth -> restrict -> coarse -> prolong -> post-smooth)
         omega = T(2) / T(3)
@@ -7452,6 +7466,16 @@ end
             ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true), part_val, clip_val,
             fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
+    elseif precond_id == 4
+        @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
+            Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
+            mg.coarse_id, mg.r_c, one(typeof(m0)), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2), zero_ad_val,
+        )
+        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
+        @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
+            ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+            nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
+        )
     else
         omega = typeof(m0)(2) / typeof(m0)(3)
         @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
@@ -7576,23 +7600,23 @@ end
     renorm::Bool, free_surface::Bool, density_invariant::Bool, update_density::Bool,
     cache_fp16::Bool,
 )::UInt64
-    f = UInt64(precond_id & 0x3)
-    f |= UInt64(cache_mode & Int32(0x3)) << 2
-    partitioned && (f |= UInt64(1) << 4)
-    use_clip && (f |= UInt64(1) << 5)
-    fastmath && (f |= UInt64(1) << 6)
-    always_inline && (f |= UInt64(1) << 7)
-    use_geo_fs && (f |= UInt64(1) << 8)
-    use_wall_stamp && (f |= UInt64(1) << 9)
-    incremental && (f |= UInt64(1) << 10)
-    zero_incremental_guess && (f |= UInt64(1) << 11)
-    need_assemble && (f |= UInt64(1) << 12)
-    store_mg_meta && (f |= UInt64(1) << 13)
-    renorm && (f |= UInt64(1) << 14)
-    free_surface && (f |= UInt64(1) << 15)
-    density_invariant && (f |= UInt64(1) << 16)
-    update_density && (f |= UInt64(1) << 17)
-    cache_fp16 && (f |= UInt64(1) << 18)
+    f = UInt64(precond_id & 0x7)
+    f |= UInt64(cache_mode & Int32(0x3)) << 3
+    partitioned && (f |= UInt64(1) << 5)
+    use_clip && (f |= UInt64(1) << 6)
+    fastmath && (f |= UInt64(1) << 7)
+    always_inline && (f |= UInt64(1) << 8)
+    use_geo_fs && (f |= UInt64(1) << 9)
+    use_wall_stamp && (f |= UInt64(1) << 10)
+    incremental && (f |= UInt64(1) << 11)
+    zero_incremental_guess && (f |= UInt64(1) << 12)
+    need_assemble && (f |= UInt64(1) << 13)
+    store_mg_meta && (f |= UInt64(1) << 14)
+    renorm && (f |= UInt64(1) << 15)
+    free_surface && (f |= UInt64(1) << 16)
+    density_invariant && (f |= UInt64(1) << 17)
+    update_density && (f |= UInt64(1) << 18)
+    cache_fp16 && (f |= UInt64(1) << 19)
     return f
 end
 
@@ -7756,8 +7780,10 @@ function solve_ppe!(
         2
     elseif preconditioner === :multigrid
         3
+    elseif preconditioner === :multigrid_additive
+        4
     else
-        throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, or :multigrid"))
+        throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, :multigrid, or :multigrid_additive"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))
     (device_dt === nothing) == (dt_readback_host === nothing) ||
@@ -7850,7 +7876,7 @@ function solve_ppe!(
     mg_beta = T(2.0)
     if precond_id == 2
         _ensure_cheb_aux!(ws, n)
-    elseif precond_id == 3
+    elseif precond_id == 3 || precond_id == 4
         g_host = host_grid === nothing ? only(Array(grid)) : host_grid
         cmeta = _compute_coarse_meta(g_host, T, mg_stride, periodicity, SimKernel.H)
         ncoarse = Int(cmeta.ncoarse)
@@ -7923,7 +7949,7 @@ function solve_ppe!(
     base_chunk = maxiter > 0 ? min(check_every, maxiter) : 0
     first_chunk = _first_pcg_chunk(use_graph, ws.last_pcg_iters, base_chunk, maxiter)
     mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
-    precond_param = precond_id == 2 ? cheb_degree : (precond_id == 3 ? eff_mg_iters : 0)
+    precond_param = precond_id == 2 ? cheb_degree : ((precond_id == 3 || precond_id == 4) ? eff_mg_iters : 0)
     pipeline_finalized = false
     pcg_done = false
     enqueued = 0
