@@ -18,8 +18,12 @@ let
     # Choose "float1_down", "float1_up", or "float2_down".
     release_name = "float1_down"
     dx = 0.0125
-    boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or UpdatedMDBCNoPenetration
-    open_paraview = true        # Open 2D section + synchronized heave chart in ParaView
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    boundary_mode = use_salih_cp ? SalihBC : UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCNoPenetration, or SalihBC
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open 2D section + synchronized heave chart in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     releases = Dict(
@@ -114,7 +118,7 @@ let
     )
     hydro(points) = hydrostatic_density(points, SimConstants; water_level = 0.0)
 
-    if boundary_mode !== NoMDBC
+    if boundary_mode !== NoMDBC && boundary_mode !== SalihBC
         wall_half = 0.5 * nx * dx
         wall_ghosts = [2 * SVector(clamp(p[1], -wall_half, wall_half), max(p[2], -depth)) - p for p in wall]
         body_ghosts = [2 * project_section(p) - p for p in body]
@@ -138,6 +142,13 @@ let
         DampingZone((-half_width + sponge_width, 0.0), (-half_width, 0.0); rate = sponge_rate),
     )
 
+    sim_duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? (pause_time + 4.5) : parse(Float64, raw)
+    end
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "2d_$(release_name)") : abspath(custom)
+    end
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -147,18 +158,39 @@ let
         StoreLog,
     }(
         SimulationName = "FreeHeave2D",
-        SaveLocation = joinpath(@__DIR__, "runs", "2d_$(release_name)"),
-        SimulationTime = pause_time + 4.5,
-        OutputTimes = 0.005,
+        SaveLocation = save_location,
+        SimulationTime = sim_duration,
+        OutputTimes = min(0.005, sim_duration),
         OutputVariables = ["Type", "Velocity", "Pressure"],
         GPUDoublePosition = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     SimViscosity = Laminar(ν₀ = 1e-6)
-    SimDensityDiffusion = LinearDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -177,7 +209,8 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimDamping = SimDamping,
             SimLiveViewer = SimLiveViewer,
         )

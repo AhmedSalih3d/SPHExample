@@ -76,7 +76,8 @@ let
     cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", "0.10"))
     lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
     relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
-    open_paraview = get(ENV, "TGV_OPEN_PARAVIEW", "true") == "true" # Open animated vortex + analytical KE & center-pressure charts in ParaView
+    open_paraview = lowercase(strip(get(ENV, "TGV_OPEN_PARAVIEW", get(ENV, "SPH_OPEN_PARAVIEW", "true")))) in ("1", "true", "yes") # Open animated vortex + analytical KE & center-pressure charts in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     L = 1.0
@@ -279,15 +280,15 @@ let
         TimeSteppingMode = stepping,
         GPUPreloadInteractionTypes = false,
         SimulationTime = duration,
-        OutputTimes = 0.005,
+        OutputTimes = min(0.005, duration),
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
         GPUDoublePosition = true,
         GPUTensileInstabilityControl = use_tic,
         GPUCacheInteractionFields = use_cp,
         ExportSingleVTKHDF = true,
-        VisualizeInParaview = true,
-        OpenLogFile = open_paraview,
+        VisualizeInParaview = open_paraview,
+        OpenLogFile = open_log_file,
     )
     custom_out_dir = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
     isempty(custom_out_dir) || (SimMetaData.SaveLocation = abspath(custom_out_dir))

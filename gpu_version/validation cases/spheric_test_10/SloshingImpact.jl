@@ -19,10 +19,13 @@ let
     # Choose "lateral_water", "lateral_oil", "roof_water", or "roof_oil".
     case_name = "lateral_water"
     dx = 0.002                  # Particle spacing [m] (2 mm default; 1.5 mm or 1 mm for fine resolution)
-    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph" || get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    use_salih_cp = !use_isph && solver_preset == "wcsph_salih"
     fs_detection = Symbol(get(ENV, "SPH_FS_DETECTION", "geometric")) # :geometric or :kernel_sum (ISPH only)
-    boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC (rotating walls via PrescribedMotion)
-    open_paraview = true        # Open animated sloshing tank + experimental sensor pressure chart in ParaView
+    boundary_mode = use_salih_cp ? SalihBC : UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or SalihBC (rotating walls via PrescribedMotion)
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open animated sloshing tank + experimental sensor pressure chart in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     is_roof = startswith(case_name, "roof")
@@ -71,7 +74,7 @@ let
         end
     end
 
-    if boundary_mode !== NoMDBC
+    if boundary_mode !== NoMDBC && boundary_mode !== SalihBC
         wall_ghosts = [2 * SVector(clamp(p[1], -half_len, half_len), clamp(p[2], 0.0, tank_height)) - p for p in walls]
         Tank = SPHGeometry{Dimensions, FloatType}(
             Particles = StructArray((;
@@ -97,7 +100,9 @@ let
     ref_pressure = collect(Float64.(ref_table.pressure_pa))
     # Positive roll angle tilts the left wall (Sensor 1 / Sensor 3) downward (counter-clockwise in x-y).
     ref_angles = deg2rad.(Float64.(ref_table.angle_deg))
-    sim_duration = min(cfg.duration, last(ref_times))
+    sim_duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        min(isempty(raw) ? cfg.duration : parse(Float64, raw), last(ref_times))
+    end
 
     TankMotion = PrescribedMotion(Tank.GroupMarker;
         rotation = SampledTrajectory(ref_times, ref_angles),
@@ -114,6 +119,10 @@ let
         pressure_probes = [MeasurementProbe(cfg.sensor, cfg.probe; trajectory = sensor_trajectory)],
     )
 
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "$(case_name)_$(nameof(boundary_mode))_dx$(dx)") : abspath(custom)
+    end
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -123,14 +132,17 @@ let
         StoreLog,
     }(
         SimulationName = "SloshingImpact",
-        SaveLocation = joinpath(@__DIR__, "runs", "$(case_name)_$(nameof(boundary_mode))_dx$(dx)"),
+        SaveLocation = save_location,
         SimulationTime = sim_duration,
-        OutputTimes = 0.005,
+        OutputTimes = min(0.005, sim_duration),
         OutputVariables = ["Pressure", "Velocity", "Density", "Type"],
         GPUDoublePosition = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     # Water sloshing (Re ≈ 9.8e4) uses low-dissipation artificial viscosity; oil (Re ≈ 1748) uses physical LaminarSPS.
@@ -146,6 +158,13 @@ let
         ) :
         SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -165,6 +184,7 @@ let
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimMotion = TankMotion,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,

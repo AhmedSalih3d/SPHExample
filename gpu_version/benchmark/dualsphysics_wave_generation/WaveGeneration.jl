@@ -242,30 +242,61 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(case.h))
 
-    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(
-            case.fixed_pos,
-            SimConstants.ρ₀;
-            GhostPoints = case.fixed_ghosts,
-            GhostNormals = case.fixed_ghosts .- case.fixed_pos,
-        ),
-        GroupMarker = 1,
-        Type = Fixed,
-        Motion = nothing,
-    )
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    out_dir = let raw = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(raw) ? OUTPUT_DIR : abspath(raw)
+    end
+    t_end = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? T_end : parse(Float64, raw)
+    end
+    BMode = use_salih_cp ? SalihBC :
+        (use_isph ? SimpleMDBC : ((CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? FreeSlipMDBCNoPenetration : FreeSlipMDBC))
+    SMode = (use_isph || use_salih_cp) ? NoShifting : wave_shifting_mode()
 
-    PistonBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(
-            case.piston_pos,
-            SimConstants.ρ₀;
-            GhostPoints = case.piston_ghosts,
-            # The moving-wall kernel reconstructs the ghost from this offset.
-            GhostNormals = case.piston_ghosts .- case.piston_pos,
-        ),
-        GroupMarker = 10,
-        Type = Moving,
-        Motion = nothing,
-    )
+    FixedBoundary = if BMode === SalihBC
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(case.fixed_pos, SimConstants.ρ₀),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    else
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(
+                case.fixed_pos,
+                SimConstants.ρ₀;
+                GhostPoints = case.fixed_ghosts,
+                GhostNormals = case.fixed_ghosts .- case.fixed_pos,
+            ),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    end
+
+    PistonBoundary = if BMode === SalihBC
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(case.piston_pos, SimConstants.ρ₀),
+            GroupMarker = 10,
+            Type = Moving,
+            Motion = nothing,
+        )
+    else
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(
+                case.piston_pos,
+                SimConstants.ρ₀;
+                GhostPoints = case.piston_ghosts,
+                # The moving-wall kernel reconstructs the ghost from this offset.
+                GhostNormals = case.piston_ghosts .- case.piston_pos,
+            ),
+            GroupMarker = 10,
+            Type = Moving,
+            Motion = nothing,
+        )
+    end
 
     water_level = maximum(last, case.fluid_pos)
     fluid_density = hydrostatic_density(case.fluid_pos, SimConstants; water_level)
@@ -281,31 +312,67 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
     )
 
     SimulationGeometry = [FixedBoundary, PistonBoundary, Water]
-    output_times = collect(dt_out:dt_out:T_end)
+    output_times = collect(dt_out:dt_out:t_end)
+    isempty(output_times) && push!(output_times, t_end)
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        wave_shifting_mode(),
+        SMode,
         NoKernelOutput,
-        (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) ? FreeSlipMDBCNoPenetration : FreeSlipMDBC,
+        BMode,
         StoreLog,
     }(
         SimulationName = "WaveGeneration2D",
-        SaveLocation = OUTPUT_DIR,
-        SimulationTime = T_end,
+        SaveLocation = out_dir,
+        SimulationTime = t_end,
         OutputTimes = output_times,
         VisualizeInParaview = false,
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
+        GPUCacheInteractionFields = use_salih_cp || (!use_isph && CONSERVATIVE_PRESSURE),
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
     SimViscosity = Laminar(1e-6)
-    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
-    SimTimeStepping = SymplecticTimeStepping()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    cp_cfg = if use_isph
+        nothing
+    elseif use_salih_cp
+        ConservativePressure(;
+            iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+            apply_to_density = true, bulk_viscosity = 0.15,
+            regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+            conservative_viscosity = 0.0, salih_consistent_operators = true,
+            velocity_filter = 0.05, edge_weight = :linear2,
+        )
+    elseif CONSERVATIVE_PRESSURE
+        ConservativePressure(;
+            iterations = parse(Int, get(ENV, "SPH_CP_ITERS", "4")),
+            omega = 2 / 3,
+            free_surface_threshold = 0.85,
+            max_correction_ratio = 0.5,
+            apply_to_density = get(ENV, "SPH_CP_DENSITY", "1") != "0",
+            bulk_viscosity = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0")),
+        )
+    else
+        nothing
+    end
 
+    mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
@@ -323,25 +390,18 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         SimTimeStepping = SimTimeStepping,
         SimMotion = MotionSystem((motion,)),
         SimDamping = damping,
-        SimDivergenceCleaning = ((CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) && get(ENV, "SPH_DIVCLEAN", "1") != "0") ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
-        SimConservativePressure = CONSERVATIVE_PRESSURE ? ConservativePressure(;
-            iterations = parse(Int, get(ENV, "SPH_CP_ITERS", "4")),
-            omega = 2 / 3,
-            free_surface_threshold = 0.85,
-            max_correction_ratio = 0.5,
-            apply_to_density = get(ENV, "SPH_CP_DENSITY", "1") != "0",
-            bulk_viscosity = parse(Float64, get(ENV, "SPH_CP_BULK", "0.0")),
-        ) : nothing,
-        SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * (CONSERVATIVE_PRESSURE ? " (ConservativePressure)" : ""), open_browser = true) : nothing,
+        SimDivergenceCleaning = (!use_isph && !use_salih_cp && (CORRECTED_PRESSURE || CONSERVATIVE_PRESSURE) && get(ENV, "SPH_DIVCLEAN", "1") != "0") ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimConservativePressure = cp_cfg,
+        SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * (cp_cfg !== nothing ? " (ConservativePressure)" : ""), open_browser = true) : nothing,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU WaveGeneration2D finished in %.2f s\n", elapsed)
 
-    vtkhdf = joinpath(OUTPUT_DIR, "WaveGeneration2D.vtkhdf")
+    vtkhdf = joinpath(out_dir, "WaveGeneration2D.vtkhdf")
     df = extract_sph_elevation(vtkhdf, case)
-    CSV.write(joinpath(OUTPUT_DIR, "sph_elevation_x0.csv"), df)
+    CSV.write(joinpath(out_dir, "sph_elevation_x0.csv"), df)
     @printf("Saved free-surface elevation at x=0 to %s (%d frames, max=%.3f m, min=%.3f m)\n",
-        joinpath(OUTPUT_DIR, "sph_elevation_x0.csv"), nrow(df), maximum(df.elevation_m), minimum(df.elevation_m))
+        joinpath(out_dir, "sph_elevation_x0.csv"), nrow(df), maximum(df.elevation_m), minimum(df.elevation_m))
     if visualize
         script = joinpath(CASE_DIR, "paraview_wave_generation.py")
         options = QUICK ? ["--quick"] : String[]

@@ -17,9 +17,15 @@ let
     FloatType = Float32
 
     dx = 0.004                 # Particle spacing [m] (4 mm default; 2 mm for fine resolution)
-    boundary_mode = NoMDBC     # NoMDBC (fast DBC default) or UpdatedMDBC (rotating flap + rotating floating box)
-    duration = 10.0            # Simulation duration [s] (covers Elevation, Motions, and Rotation data)
-    open_paraview = true       # Open animated floating box + Hadzic (2005) comparison charts in ParaView
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    boundary_mode = use_salih_cp ? SalihBC : NoMDBC # NoMDBC (fast DBC default), UpdatedMDBC, or SalihBC
+    duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? 10.0 : parse(Float64, raw)
+    end
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open animated floating box + Hadzic (2005) comparison charts in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Flume & floating box geometry (Hadzic et al., 2005; SPHERIC Test 12).
@@ -43,7 +49,7 @@ let
 
     shoreline = beach_toe[1] + water_depth * (beach_end[1] - beach_toe[1]) / beach_end[2]
 
-    if boundary_mode === NoMDBC
+    if boundary_mode === NoMDBC || boundary_mode === SalihBC
         tank = polyline([(bed_start, 0.0), beach_toe, beach_end]; thickness = 3 * dx, side = :right)
         flap = rectangle((-3 * dx, dx), 3 * dx, flap_height - dx)
         box = rectangle(box_corner, box_width, box_height)
@@ -120,7 +126,7 @@ let
         Inertia = exact_line_inertia,
     )
 
-    if boundary_mode !== NoMDBC
+    if boundary_mode !== NoMDBC && boundary_mode !== SalihBC
         Tank = SPHGeometry{Dimensions, FloatType}(
             Particles = StructArray((; Position = tank_pts, Density = FloatType.(hydro(tank_pts)),
                 GhostPoints = tank_ghosts, GhostNormals = SVector{2, FloatType}.(tank_ghosts .- tank_pts))),
@@ -167,6 +173,10 @@ let
         ],
     )
 
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "hadzic2005_$(nameof(boundary_mode))_dx$(dx)") : abspath(custom)
+    end
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -176,19 +186,40 @@ let
         StoreLog,
     }(
         SimulationName = "FloatingBodyWaves",
-        SaveLocation = joinpath(@__DIR__, "runs", "hadzic2005_$(nameof(boundary_mode))_dx$(dx)"),
+        SaveLocation = save_location,
         SimulationTime = duration,
-        OutputTimes = 0.02,
+        OutputTimes = min(0.02, duration),
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = !use_salih_cp,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.2 * sqrt(2) * dx))
     SimViscosity = ArtificialViscosity(α = 0.01)
-    SimDensityDiffusion = LinearDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -207,7 +238,8 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimMotion = FlapMotion,
             SimMeasurements = WaveGauges,
             SimLiveViewer = SimLiveViewer,

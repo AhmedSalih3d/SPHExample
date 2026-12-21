@@ -15,8 +15,12 @@ let
 
     oscillation = 1            # Benchmark forcing preset: 1, 2, or 3
     dx = 0.0025                # Particle spacing [m] (must divide 1.6 m and 0.5 m)
-    boundary_mode = SimpleMDBC # SimpleMDBC or NoMDBC
-    open_paraview = true       # Open the combined particle + circulation comparison in ParaView
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    boundary_mode = use_salih_cp ? SalihBC : SimpleMDBC # SimpleMDBC, NoMDBC, or SalihBC
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open the combined particle + circulation comparison in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     length_x = 1.6
@@ -82,36 +86,66 @@ let
     Water = SPHGeometry{Dimensions, FloatType}(fluid; Density = SimConstants.ρ₀, GroupMarker = 2, Type = Fluid)
     SimulationGeometry = [FixedBoundary, Water]
 
+    duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? period : parse(Float64, raw)
+    end
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "osc$(oscillation)") : abspath(custom)
+    end
+    ShiftingMode = (use_isph || use_salih_cp) ? NoShifting : ConsistentShifting
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        ShiftingMode,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
     }(
         SimulationName = "RippledBed",
-        SaveLocation = joinpath(@__DIR__, "runs", "osc$(oscillation)"),
-        SimulationTime = period,
-        OutputTimes = period / 850,
+        SaveLocation = save_location,
+        SimulationTime = duration,
+        OutputTimes = min(period / 850, duration),
         OutputVariables = ["Velocity", "Density", "Pressure", "Type"],
         Periodicity = PeriodicBoundary{Dimensions}(1; min = 0, max = length_x),
-        GPUDoublePosition = true,
-        GPUTensileInstabilityControl = true,
+        GPUDoublePosition = !(use_isph || use_salih_cp),
+        GPUTensileInstabilityControl = !(use_isph || use_salih_cp),
+        GPUCacheInteractionFields = use_salih_cp,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     ω = 2π / period
-    force_times = collect(range(0.0, SimMetaData.SimulationTime; length = 401))
+    force_times = collect(range(0.0, max(period, SimMetaData.SimulationTime); length = 401))
     SimExternalForces = ExternalForce{Dimensions, FloatType}(Water.GroupMarker;
         times = force_times,
         linear_acceleration = [SVector(amplitude * ω * cos(ω * t), 0.0) for t in force_times],
     )
 
     SimViscosity = Laminar(ν₀ = 1e-6)
-    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ZeroGravityLinearDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1e-3, maxiter = 100,
+            free_surface = false, density_invariant = false,
+            boundary_pressure_bc = :neumann, preconditioner = :multigrid,
+            shifting_strength = 0.5, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        shifting_pressure_coeff = 0.001875, shifting_mode = :wall_tangential,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        pressure_projection = 2.0, pressure_projection_every = 4,
+        pressure_projection_iterations = 4, pressure_projection_coarse = true,
+        pressure_projection_screen = 20.0,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.10,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -130,7 +164,8 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimExternalForces = SimExternalForces,
             SimLiveViewer = SimLiveViewer,
         )

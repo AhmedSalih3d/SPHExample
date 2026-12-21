@@ -179,25 +179,59 @@ function run_dambreak_debris()
         ),
     ]
 
-    rm(OUT_DIR; force = true, recursive = true)
-    mkpath(OUT_DIR)
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    out_dir = let raw = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(raw) ? OUT_DIR : abspath(raw)
+    end
+    t_end = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? T_END : parse(Float64, raw)
+    end
+    output_times = collect(T_OUT:T_OUT:t_end)
+    isempty(output_times) && push!(output_times, t_end)
 
-    meta = SimulationMetaData{3, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+    rm(out_dir; force = true, recursive = true)
+    mkpath(out_dir)
+
+    SMode = (use_isph || use_salih_cp) ? NoShifting : ConsistentShifting
+    BMode = use_salih_cp ? SalihBC : NoMDBC
+
+    meta = SimulationMetaData{3, Float32, SMode, NoKernelOutput, BMode, NoLog}(
         SimulationName = "DambreakDebris",
-        SaveLocation = OUT_DIR,
-        OutputTimes = collect(T_OUT:T_OUT:T_END),
-        SimulationTime = T_END,
+        SaveLocation = out_dir,
+        OutputTimes = output_times,
+        SimulationTime = t_end,
         VisualizeInParaview = false,
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
         GPUCompactBuffers = true,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
-    SimTimeStepping = SymplecticTimeStepping()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 2e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     meta.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
     SimParticles = AllocateDataStructures(geoms, meta)
-    SimLogger = SimulationLogger(OUT_DIR)
+    SimLogger = SimulationLogger(out_dir)
 
     t0 = time()
     RunSimulation(
@@ -208,8 +242,9 @@ function run_dambreak_debris()
         SimParticles = SimParticles,
         SimLogger = SimLogger,
         SimViscosity = LaminarSPS(ν = 1.0e-6),
-        SimDensityDiffusion = FourtakasDensityDiffusion(; full = true),
+        SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true),
         SimTimeStepping = SimTimeStepping,
+        SimConservativePressure = SimConservativePressure,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU DambreakDebris elapsed: %.2f s\n", elapsed)

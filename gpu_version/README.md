@@ -613,6 +613,22 @@ julia --project=gpu_version gpu_version/example/WCSPH/RunWCSPH.jl --list
 julia --project=gpu_version gpu_version/example/WCSPH/RunWCSPH.jl --select Dambreak2dMDBC,MovingSquare2d,LidDrivenCavity2d --no-visualize
 ```
 
+Matching `WCSPH/` (`SalihBC` + `ConservativePressure`) and `ISPH/` folders with
+up-to-5 list-group launchers are also available for all 11 SPHERIC validation
+cases ([`validation cases/WCSPH/`](validation%20cases/WCSPH/README.md),
+[`validation cases/ISPH/`](validation%20cases/ISPH/README.md)) and all 9
+DualSPHysics benchmarks ([`benchmark/WCSPH/`](benchmark/WCSPH/README.md),
+[`benchmark/ISPH/`](benchmark/ISPH/README.md)), plus `--salih-wcsph` and `--isph`
+modes on `gpu_version/benchmark/benchmark_gpu.jl`:
+
+```bash
+julia --project=gpu_version "gpu_version/validation cases/WCSPH/RunWCSPH.jl" --list
+julia --project=gpu_version "gpu_version/validation cases/ISPH/RunISPH.jl" --list
+julia --project=gpu_version gpu_version/benchmark/WCSPH/RunWCSPH.jl --list
+julia --project=gpu_version gpu_version/benchmark/ISPH/RunISPH.jl --list
+julia --project=gpu_version gpu_version/benchmark/benchmark_gpu.jl --float32 --salih-wcsph StillWedge2D_MDBC_dp0.02
+```
+
 ### Variable-resolution dam break
 
 Refinement is available through the normal solver:
@@ -6467,7 +6483,12 @@ gpu_version/
 ├── example/              # GPU versions of the example scripts (including LiveViewerDemo.jl)
 │   ├── ISPH/             # Standalone ISPH ports of all fluid cases + RunISPH.jl list-group launcher (≤5 at a time)
 │   └── WCSPH/            # Standalone improved WCSPH (SalihBC + ConservativePressure) ports + RunWCSPH.jl launcher (≤5 at a time)
-├── benchmark/            # CPU/GPU benchmark harness (shared case list)
+├── validation cases/     # Self-contained SPHERIC validation benchmarks
+│   ├── ISPH/             # Standalone ISPH validation launchers + RunISPH.jl (≤5 at a time)
+│   └── WCSPH/            # Standalone SalihBC + ConservativePressure validation launchers + RunWCSPH.jl (≤5 at a time)
+├── benchmark/            # CPU/GPU benchmark harness (benchmark_gpu.jl --salih-wcsph / --isph) & DualSPHysics benchmarks
+│   ├── ISPH/             # Standalone ISPH benchmark launchers + RunISPH.jl (≤5 at a time)
+│   └── WCSPH/            # Standalone SalihBC + ConservativePressure benchmark launchers + RunWCSPH.jl (≤5 at a time)
 └── test/                 # unit tests and CPU vs GPU comparison
 ```
 

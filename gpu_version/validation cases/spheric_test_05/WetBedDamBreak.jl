@@ -17,10 +17,13 @@ let
 
     wet_depth_mm = 18          # Wet bed depth [mm]: 18, 38, or 0 (dry bed)
     dx = 0.002                 # Particle spacing [m] (2 mm default; 1 mm for fine resolution)
-    use_isph = get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph" || get(ENV, "SPH_ISPH", "false") == "true" # Matrix-free GPU ISPH (free_surface = true) vs WCSPH
+    use_salih_cp = !use_isph && solver_preset == "wcsph_salih"
     fs_detection = Symbol(get(ENV, "SPH_FS_DETECTION", "geometric")) # :geometric or :kernel_sum (ISPH only)
-    boundary_mode = NoMDBC     # NoMDBC (default), SimpleMDBC, or UpdatedMDBC
-    open_paraview = true       # Open animated dam break + Janosi experimental overlay in ParaView
+    boundary_mode = use_salih_cp ? SalihBC : NoMDBC # NoMDBC (default), SimpleMDBC, UpdatedMDBC, or SalihBC
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open animated dam break + Janosi experimental overlay in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     tank_length = 2.0          # Flume length [m]
@@ -31,7 +34,9 @@ let
     gate_speed = 1.5           # Terminal upward gate velocity [m/s]
     gate_ramp_time = 0.08      # Constant-acceleration startup from rest to 1.5 m/s (Janosi et al. 2004 pulley lift)
     gate_thick = max(3 * dx, 0.006)
-    duration = wet_depth_mm == 38 ? 0.62 : 0.56
+    duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? (wet_depth_mm == 38 ? 0.62 : 0.56) : parse(Float64, raw)
+    end
 
     snapshot_times = wet_depth_mm == 38 ?
         [0.156, 0.219, 0.281, 0.343, 0.406, 0.468, 0.531, 0.593] :
@@ -76,7 +81,7 @@ let
         end
     end
 
-    if boundary_mode !== NoMDBC
+    if boundary_mode !== NoMDBC && boundary_mode !== SalihBC
         wall_ghosts = [2 * SVector(clamp(p[1], 0.0, tank_length), max(p[2], 0.0)) - p for p in walls]
         # Reflect gate particles across the vertical gate faces only (never downward into the floor at t = 0),
         # and break exact center-layer ties toward the deeper reservoir side so the reservoir face keeps at least
@@ -147,7 +152,11 @@ let
     # Combine uniform animation frames with exact experimental snapshot times.
     out_times = sort(unique(round.(vcat(collect(0.01:0.01:duration), snapshot_times); digits = 4)))
     out_times = filter(t -> 0.0 < t <= duration, out_times)
-    out_times[end] < duration && push!(out_times, duration)
+    (isempty(out_times) || out_times[end] < duration) && push!(out_times, duration)
+
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "d$(wet_depth_mm)mm_$(nameof(boundary_mode))_dx$(dx)") : abspath(custom)
+    end
 
     SimMetaData = SimulationMetaData{
         Dimensions,
@@ -158,15 +167,18 @@ let
         StoreLog,
     }(
         SimulationName = "WetBedDamBreak",
-        SaveLocation = joinpath(@__DIR__, "runs", "d$(wet_depth_mm)mm_$(nameof(boundary_mode))_dx$(dx)"),
+        SaveLocation = save_location,
         SimulationTime = duration,
         OutputTimes = out_times,
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = !use_salih_cp,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         GPUClipTimeStepToOutput = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : 0.04)
@@ -181,6 +193,13 @@ let
         ) :
         SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -200,6 +219,7 @@ let
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimMotion = GateMotion,
             SimLiveViewer = SimLiveViewer,
         )

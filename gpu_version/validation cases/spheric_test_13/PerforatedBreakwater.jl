@@ -18,8 +18,12 @@ let
 
     breakwater = 1              # 1 (2 holes, B=0.20 m, H=0.08 m, T=1.2 s) or 2 (3 holes, B=0.15 m, H=0.10 m, T=1.0 s)
     dx = 0.005                  # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
-    boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
-    open_paraview = true        # Open animated breakwater + 3-wall pressure comparison in ParaView
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    boundary_mode = use_salih_cp ? SalihBC : UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or SalihBC
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open animated breakwater + 3-wall pressure comparison in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     cases = Dict(
@@ -98,7 +102,7 @@ let
 
     hydro(pts) = hydrostatic_density(pts, SimConstants; water_level = d)
 
-    if boundary_mode !== NoMDBC
+    if boundary_mode !== NoMDBC && boundary_mode !== SalihBC
         # Fluid domain boxes used to project solid particles onto their nearest physical fluid surface.
         fluid_boxes = Tuple{SVector{2, Float64}, SVector{2, Float64}}[
             (SVector(0.0, 0.0), SVector(L, z_wall_top)),                # Flume channel
@@ -234,6 +238,13 @@ let
     add_wall_probes("FRONT INNER WALL", "FI", x_front_inner + 0.5 * dx, d_prime:0.01:z_cover, first.(exp_ref["FRONT INNER WALL"]); skip_slots = true)
     add_wall_probes("REAR INNER WALL", "RI", x_rear_inner - 0.5 * dx, d_prime:0.01:z_cover, first.(exp_ref["REAR INNER WALL"]); skip_slots = false)
 
+    sim_duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? cfg.sim_time : parse(Float64, raw)
+    end
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "breakwater_$(cfg.tag)_$(nameof(boundary_mode))_dx$(dx)") : abspath(custom)
+    end
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
@@ -243,19 +254,40 @@ let
         StoreLog,
     }(
         SimulationName = "PerforatedBreakwater",
-        SaveLocation = joinpath(@__DIR__, "runs", "breakwater_$(cfg.tag)_$(nameof(boundary_mode))_dx$(dx)"),
-        SimulationTime = cfg.sim_time,
-        OutputTimes = 0.02,
+        SaveLocation = save_location,
+        SimulationTime = sim_duration,
+        OutputTimes = min(0.02, sim_duration),
         OutputVariables = ["Pressure", "Velocity", "Density", "Type"],
         GPUDoublePosition = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     SimViscosity = ArtificialViscosity(α = 0.02)
-    SimDensityDiffusion = LinearDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
     SimMeasurements = MeasurementConfig(pressure_probes = probes)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
+    SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -274,7 +306,8 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimMotion = PistonMotion,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,

@@ -18,14 +18,21 @@ let
 
     Re = 1000                  # Reynolds number: 100, 400, 1000, or 10000
     N = 100                    # Fluid particles per side (SPHERIC Test 03 uses 50, 70, or 100)
-    boundary_mode = SimpleMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
-    open_paraview = true       # Open animated cavity + Ghia (1982) centerline charts in ParaView
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    boundary_mode = use_salih_cp ? SalihBC : SimpleMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or SalihBC
+    open_paraview = lowercase(strip(get(ENV, "SPH_OPEN_PARAVIEW", "true"))) in ("1", "true", "yes") # Open animated cavity + Ghia (1982) centerline charts in ParaView
+    open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     L = 1.0
     U_lid = 1.0
     dx = L / N
-    duration = Re <= 100 ? 15.0 : Re <= 400 ? 25.0 : 35.0
+    default_duration = Re <= 100 ? 15.0 : Re <= 400 ? 25.0 : 35.0
+    duration = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? default_duration : parse(Float64, raw)
+    end
 
     SimConstants = SimulationConstants{FloatType}(Dimensions;
         dx = dx,
@@ -57,7 +64,7 @@ let
     end
 
     function make_wall(points, marker, type; motion = nothing)
-        boundary_mode === NoMDBC && return SPHGeometry{Dimensions, FloatType}(points;
+        (boundary_mode === NoMDBC || boundary_mode === SalihBC) && return SPHGeometry{Dimensions, FloatType}(points;
             Density = SimConstants.ρ₀, GroupMarker = marker, Type = type, Motion = motion)
         ghosts = [2 * SVector(clamp(p[1], 0.0, L), clamp(p[2], 0.0, L)) - p for p in points]
         particles = StructArray((;
@@ -91,31 +98,62 @@ let
         [MeasurementProbe("V_$(round(Int, 10000 * x))", (x * L, 0.5 * L)) for x in x_probes],
     )
 
+    save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(custom) ? joinpath(@__DIR__, "runs", "Re$(Re)_N$(N)_$(nameof(boundary_mode))") : abspath(custom)
+    end
+    ShiftingMode = (use_isph || use_salih_cp) ? NoShifting : ConsistentShifting
+
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        ShiftingMode,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
     }(
         SimulationName = "LidDrivenCavity",
-        SaveLocation = joinpath(@__DIR__, "runs", "Re$(Re)_N$(N)_$(nameof(boundary_mode))"),
+        SaveLocation = save_location,
         SimulationTime = duration,
-        OutputTimes = 0.5,
+        OutputTimes = min(0.5, duration),
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = !(use_isph || use_salih_cp),
         GPUBoundaryForces = false,
         GPUMaxStepsPerSync = 128,
-        GPUTensileInstabilityControl = true,
+        GPUTensileInstabilityControl = !(use_isph || use_salih_cp),
+        GPUCacheInteractionFields = use_salih_cp,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
-        OpenLogFile = true,
+        OpenLogFile = open_log_file,
     )
 
     SimViscosity = Laminar(ν₀ = U_lid * L / Re)
-    SimDensityDiffusion = AntuonoDensityDiffusion()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(velocity_probes = vel_probes)
+    SimTimeStepping = if use_isph
+        ISPHTimeStepping(
+            rtol = 1e-3, maxiter = 100,
+            free_surface = false, density_invariant = false,
+            boundary_pressure_bc = :neumann, preconditioner = :multigrid,
+            shifting_strength = 0.5, max_shift_fraction = 0.05,
+            pressure_incremental = true, implicit_viscous = true,
+        )
+    elseif use_salih_cp
+        SymplecticTimeStepping()
+    else
+        RK4TimeStepping()
+    end
+    SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        shifting_pressure_coeff = 0.01, shifting_mode = :transport_velocity,
+        pressure_projection = 2.0, pressure_projection_every = 4,
+        pressure_projection_iterations = 4, pressure_projection_coarse = true,
+        pressure_projection_screen = 20.0,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.10,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -134,7 +172,8 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = RK4TimeStepping(),
+            SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
             SimMeasurements = SimMeasurements,
             SimLiveViewer = SimLiveViewer,
         )

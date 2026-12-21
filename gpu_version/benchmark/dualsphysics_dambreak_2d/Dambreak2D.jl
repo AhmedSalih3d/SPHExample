@@ -226,17 +226,31 @@ function run_dualsphysics_dambreak_2d(;
     water_level = maximum(last, fluid_positions)
     fluid_density = hydrostatic_density(fluid_positions, SimConstants; water_level)
 
-    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(
-            wall_positions,
-            SimConstants.ρ₀;
-            GhostPoints = wall_ghosts,
-            GhostNormals = wall_normals,
-        ),
-        GroupMarker = 1,
-        Type = Fixed,
-        Motion = nothing,
-    )
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    BMode = use_salih_cp ? SalihBC : UpdatedMDBCNoPenetration
+
+    FixedBoundary = if BMode === SalihBC
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(wall_positions, SimConstants.ρ₀),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    else
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(
+                wall_positions,
+                SimConstants.ρ₀;
+                GhostPoints = wall_ghosts,
+                GhostNormals = wall_normals,
+            ),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    end
 
     Water = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
@@ -250,16 +264,18 @@ function run_dualsphysics_dambreak_2d(;
 
     SimulationGeometry = [FixedBoundary, Water]
 
-    mdbc_mode = "UpdatedMDBCNoPenetration"
-    save_dir = joinpath(@__DIR__, "runs", "dambreak2d_dp$(dp)_$(mdbc_mode)")
+    mdbc_mode = string(nameof(BMode))
+    custom_out = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+    save_dir = isempty(custom_out) ? joinpath(@__DIR__, "runs", "dambreak2d_dp$(dp)_$(mdbc_mode)") : abspath(custom_out)
     output_times = collect(0.01:0.01:duration)
+    isempty(output_times) && push!(output_times, duration)
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
         NoKernelOutput,
-        UpdatedMDBCNoPenetration,
+        BMode,
         StoreLog,
     }(
         SimulationName = "Dambreak2D",
@@ -270,12 +286,31 @@ function run_dualsphysics_dambreak_2d(;
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
-    SimViscosity = ArtificialViscosity(α = α_visco; boundary_factor = 1)
-    SimDensityDiffusion = FourtakasDensityDiffusion()
-    SimTimeStepping = SymplecticTimeStepping()
+    SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : α_visco; boundary_factor = 1)
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion()
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -299,6 +334,7 @@ function run_dualsphysics_dambreak_2d(;
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
+            SimConservativePressure = SimConservativePressure,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)

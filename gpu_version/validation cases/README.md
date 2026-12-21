@@ -9,6 +9,14 @@ For the complete 14-figure visual comparison atlas covering `SalihBC` and
 Square-in-Cavity Galilean-invariance litmus test, see
 [docs/salih_bc_validation.md](../docs/salih_bc_validation.md).
 
+Dedicated solver-specific folders with interactive & CLI list-group launchers
+(selecting up to 5 cases at a time) are provided for all 11 validation scripts:
+
+- **[WCSPH/](WCSPH/README.md):** Improved WCSPH (`SalihBC` + `ConservativePressure`,
+  zero `GhostPoints`/`GhostNormals`) — `julia --project=gpu_version "gpu_version/validation cases/WCSPH/RunWCSPH.jl"`
+- **[ISPH/](ISPH/README.md):** Matrix-free GPU ISPH (`ISPHTimeStepping`) —
+  `julia --project=gpu_version "gpu_version/validation cases/ISPH/RunISPH.jl"`
+
 | Benchmark | Script(s) | Description |
 | --- | --- | --- |
 | [SPHERIC Test 02](spheric_test_02/README.md) | [DamBreak3DObstacle.jl](spheric_test_02/DamBreak3DObstacle.jl) | 3D dam break impacting a box obstacle vs MARIN / Kleefsman et al. (2005) |

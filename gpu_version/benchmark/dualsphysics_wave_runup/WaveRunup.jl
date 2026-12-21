@@ -297,23 +297,35 @@ function run_wave_runup()
         Motion = nothing,
     )
 
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    out_dir = let raw = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(raw) ? OUTPUT_DIR : abspath(raw)
+    end
+    t_end = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? T_end : parse(Float64, raw)
+    end
     SimulationGeometry = [FixedBoundary, PistonBoundary, Water]
-    output_times = collect(dt_out:dt_out:T_end)
+    output_times = collect(dt_out:dt_out:t_end)
+    isempty(output_times) && push!(output_times, t_end)
 
-    shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
-    use_divclean = get(ENV, "SPH_DIVCLEAN", "1") != "0"
+    shift_mode = (use_isph || use_salih_cp) ? NoShifting :
+        typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
+    BMode = use_salih_cp ? SalihBC : NoMDBC
+    use_divclean = !use_isph && !use_salih_cp && get(ENV, "SPH_DIVCLEAN", "1") != "0"
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         shift_mode,
         NoKernelOutput,
-        NoMDBC,
+        BMode,
         StoreLog,
     }(
         SimulationName = "WaveRunup3D",
-        SaveLocation = OUTPUT_DIR,
-        SimulationTime = T_end,
+        SaveLocation = out_dir,
+        SimulationTime = t_end,
         OutputTimes = output_times,
         VisualizeInParaview = false,
         ExportSingleVTKHDF = true,
@@ -321,13 +333,33 @@ function run_wave_runup()
         OpenLogFile = false,
         Periodicity = PeriodicBoundary{3, FloatType}(2; min = -domain_width_y / 2, max = domain_width_y / 2),
         GPUPeriodicImages = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
     SimViscosity = LaminarSPS(ν = 1e-6)
-    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
-    SimTimeStepping = SymplecticTimeStepping()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 2e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
+    mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
@@ -343,15 +375,16 @@ function run_wave_runup()
         SimViscosity = SimViscosity,
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
+        SimConservativePressure = SimConservativePressure,
         SimMotion = MotionSystem((motion,)),
         SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU WaveRunup3D finished in %.2f s\n", elapsed)
 
-    vtkhdf = joinpath(OUTPUT_DIR, "WaveRunup3D.vtkhdf")
+    vtkhdf = joinpath(out_dir, "WaveRunup3D.vtkhdf")
     df = extract_wg_elevation(vtkhdf, -2.75, 1.5 * dp, dp)
-    CSV.write(joinpath(OUTPUT_DIR, "sph_wg2_elevation.csv"), df)
+    CSV.write(joinpath(out_dir, "sph_wg2_elevation.csv"), df)
     return elapsed
 end
 

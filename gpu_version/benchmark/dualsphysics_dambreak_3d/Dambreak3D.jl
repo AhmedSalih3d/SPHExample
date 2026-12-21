@@ -217,17 +217,33 @@ function main()
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(h))
 
-    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(
-            wall_positions,
-            SimConstants.ρ₀;
-            GhostPoints = wall_ghosts,
-            GhostNormals = wall_normals,
-        ),
-        GroupMarker = 1,
-        Type = Fixed,
-        Motion = nothing,
-    )
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    BMode = use_salih_cp ? SalihBC : UpdatedMDBCNoPenetration
+    custom_out = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+    isempty(custom_out) || (run_dir = abspath(custom_out))
+
+    FixedBoundary = if BMode === SalihBC
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(wall_positions, SimConstants.ρ₀),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    else
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(
+                wall_positions,
+                SimConstants.ρ₀;
+                GhostPoints = wall_ghosts,
+                GhostNormals = wall_normals,
+            ),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    end
 
     water_level = maximum(last, fluid_positions)
     fluid_density = hydrostatic_density(fluid_positions, SimConstants; water_level)
@@ -244,13 +260,14 @@ function main()
 
     SimulationGeometry = [FixedBoundary, Water]
     output_times = collect(dt_out:dt_out:duration)
+    isempty(output_times) && push!(output_times, duration)
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
         NoKernelOutput,
-        UpdatedMDBCNoPenetration,
+        BMode,
         StoreLog,
     }(
         SimulationName = "Dambreak3D",
@@ -261,12 +278,31 @@ function main()
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
-    SimViscosity = ArtificialViscosity(α = alpha; boundary_factor = 1)
-    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
-    SimTimeStepping = SymplecticTimeStepping()
+    SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : alpha; boundary_factor = 1)
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 2e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -286,6 +322,7 @@ function main()
         SimViscosity = SimViscosity,
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
+        SimConservativePressure = SimConservativePressure,
     )
     elapsed = time() - t_start
     @printf("Simulation finished in %.2f s\n", elapsed)

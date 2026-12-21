@@ -465,17 +465,31 @@ function main()
         h = FloatType(h),
     )
 
-    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(
-            wall_positions,
-            SimConstants.ρ₀;
-            GhostPoints = wall_ghosts,
-            GhostNormals = wall_normals,
-        ),
-        GroupMarker = 1,
-        Type = Fixed,
-        Motion = nothing,
-    )
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    BMode = use_salih_cp ? SalihBC : UpdatedMDBCNoPenetration
+
+    FixedBoundary = if BMode === SalihBC
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(wall_positions, SimConstants.ρ₀),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    else
+        SPHGeometry{Dimensions, FloatType}(
+            Particles = particle_struct_array(
+                wall_positions,
+                SimConstants.ρ₀;
+                GhostPoints = wall_ghosts,
+                GhostNormals = wall_normals,
+            ),
+            GroupMarker = 1,
+            Type = Fixed,
+            Motion = nothing,
+        )
+    end
 
     water_level = maximum(last, fluid_positions)
     fluid_density = hydrostatic_density(fluid_positions, SimConstants; water_level)
@@ -496,14 +510,15 @@ function main()
     output_times = collect(dt_out:dt_out:duration)
     isempty(output_times) && push!(output_times, duration)
 
-    shift_mode = typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
+    shift_mode = (use_isph || use_salih_cp) ? NoShifting :
+        typeof(ConsistentShifting(0.5; strength = 0.75, repulsion = 0.0, free_surface = true, corrected_pressure = false, ale = :ricci))
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         shift_mode,
         NoKernelOutput,
-        UpdatedMDBCNoPenetration,
+        BMode,
         StoreLog,
     }(
         SimulationName = "Sloshing",
@@ -514,12 +529,39 @@ function main()
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
+        GPUCacheInteractionFields = use_salih_cp || (!use_isph && use_cp),
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
-    SimViscosity = ArtificialViscosity(α = alpha; boundary_factor = 1)
-    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
-    SimTimeStepping = SymplecticTimeStepping()
+    SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : alpha; boundary_factor = 1)
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 2e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    cp_cfg = if use_isph
+        nothing
+    elseif use_salih_cp
+        ConservativePressure(;
+            iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+            apply_to_density = true, bulk_viscosity = 0.15,
+            regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+            conservative_viscosity = 0.0, salih_consistent_operators = true,
+            velocity_filter = 0.05, edge_weight = :linear2,
+        )
+    elseif use_cp
+        ConservativePressure(; iterations = cp_iters, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = cp_density, bulk_viscosity = cp_bulk)
+    else
+        nothing
+    end
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -527,9 +569,9 @@ function main()
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
 
-    cp_desc = use_cp ? @sprintf("on (iters=%d, apply_to_density=%s, bulk_viscosity=%.3f)", cp_iters, cp_density, cp_bulk) : "off"
+    cp_desc = cp_cfg !== nothing ? @sprintf("on (iters=%d, apply_to_density=%s, bulk_viscosity=%.3f)", cp_cfg.iterations, cp_cfg.apply_to_density, cp_cfg.bulk_viscosity) : "off"
     @printf("Running SPHExampleGPU 3D Sloshing (dp=%.4f m, h=%.5f m, c0=%.2f m/s, alpha=%.5f, T=%.2f s, ConservativePressure=%s, DivClean=%s)\n",
-            dp, h, c0, alpha, duration, cp_desc, use_divclean ? "on" : "off")
+            dp, h, c0, alpha, duration, cp_desc, (!use_isph && !use_salih_cp && use_divclean) ? "on" : "off")
     t_start = time()
     RunSimulation(
         SimGeometry = SimulationGeometry,
@@ -542,8 +584,8 @@ function main()
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
         SimExternalForces = ext_force,
-        SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
-        SimConservativePressure = use_cp ? ConservativePressure(; iterations = cp_iters, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = cp_density, bulk_viscosity = cp_bulk) : nothing,
+        SimDivergenceCleaning = (!use_isph && !use_salih_cp && use_divclean) ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
+        SimConservativePressure = cp_cfg,
     )
     elapsed = time() - t_start
     @printf("Simulation finished in %.2f s\n", elapsed)

@@ -124,14 +124,24 @@ function run_drifting_box()
         Type = Fluid,
     )
 
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    out_dir = let raw = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
+        isempty(raw) ? OUTPUT_DIR : abspath(raw)
+    end
+    t_end = let raw = strip(get(ENV, "SPH_DURATION", ""))
+        isempty(raw) ? T_end : parse(Float64, raw)
+    end
     SimulationGeometry = [Tank, Piston, Box, Water]
-    output_times = collect(dt_out:dt_out:T_end)
+    output_times = collect(dt_out:dt_out:t_end)
+    isempty(output_times) && push!(output_times, t_end)
 
     traj = piston_wave_trajectory(;
         height = wave_height,
         period = wave_period,
         depth = depth,
-        duration = T_end + 10.0 * wave_period,
+        duration = t_end + 10.0 * wave_period,
         gravity = g,
         start = 0.0,
         ramp = 0.0,
@@ -140,30 +150,51 @@ function run_drifting_box()
     )
     motion = PrescribedMotion(2; group_marker = 2, translation = traj)
     damping = DampingZone(SVector(4.0, 0.0), SVector(10.0, 0.0); overlimit = 0.0, rate = 10.0)
+    BMode = use_salih_cp ? SalihBC : NoMDBC
 
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
         NoKernelOutput,
-        NoMDBC,
+        BMode,
         StoreLog,
     }(
         SimulationName = "DriftingBox2D",
-        SaveLocation = OUTPUT_DIR,
-        SimulationTime = T_end,
+        SaveLocation = out_dir,
+        SimulationTime = t_end,
         OutputTimes = output_times,
         VisualizeInParaview = false,
         ExportSingleVTKHDF = true,
         ExportGridCells = false,
         OpenLogFile = false,
+        GPUCacheInteractionFields = use_salih_cp,
+        GPUTensileInstabilityControl = false,
+        GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
     SimViscosity = Laminar(1e-6)
-    SimDensityDiffusion = FourtakasDensityDiffusion(; full = true)
-    SimTimeStepping = SymplecticTimeStepping()
+    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion(; full = true)
+    SimTimeStepping = use_isph ?
+        ISPHTimeStepping(
+            rtol = 1.5e-3, maxiter = 120,
+            free_surface = true, free_surface_detection = :geometric,
+            density_invariant = true,
+            boundary_pressure_bc = :adami,
+            preconditioner = :jacobi,
+            shifting_strength = 0.2, max_shift_fraction = 0.05,
+        ) :
+        SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    SimConservativePressure = use_salih_cp ? ConservativePressure(;
+        iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+        apply_to_density = true, bulk_viscosity = 0.15,
+        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        velocity_filter = 0.05, edge_weight = :linear2,
+    ) : nothing
 
+    mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
@@ -179,15 +210,16 @@ function run_drifting_box()
         SimViscosity = SimViscosity,
         SimDensityDiffusion = SimDensityDiffusion,
         SimTimeStepping = SimTimeStepping,
+        SimConservativePressure = SimConservativePressure,
         SimMotion = MotionSystem((motion,)),
         SimDamping = damping,
     )
     elapsed = time() - t0
     @printf("SPHExampleGPU DriftingBox2D finished in %.2f s\n", elapsed)
 
-    vtkhdf = joinpath(OUTPUT_DIR, "DriftingBox2D.vtkhdf")
+    vtkhdf = joinpath(out_dir, "DriftingBox2D.vtkhdf")
     df = extract_box_motion(vtkhdf)
-    CSV.write(joinpath(OUTPUT_DIR, "sph_box_motion.csv"), df)
+    CSV.write(joinpath(out_dir, "sph_box_motion.csv"), df)
     @printf("Box final center: (%.3f, %.3f) m (surge = %+.3f m)\n",
         df.center_x[end], df.center_z[end], df.center_x[end] - df.center_x[1])
     return elapsed
