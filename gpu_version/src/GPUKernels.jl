@@ -889,12 +889,21 @@ struct FluidFloatingMass{P, F}
     floating::F
     n_fluid::Int32
 end
+Adapt.@adapt_structure FluidFloatingMass
+
+struct FluidOnlyMass{P}
+    pmass::P
+    n_fluid::Int32
+end
+Adapt.@adapt_structure FluidOnlyMass
 
 @inline interaction_pressure(::Nothing, i, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ)) =
     EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
 @inline interaction_pressure(cache, i, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹ = inv(ρ₀), p_bg = zero(ρ)) = @inbounds cache[i]
 @inline interaction_particle_mass(::Nothing, i, default) = default
 @inline interaction_particle_mass(masses::AbstractVector, i, default) = @inbounds masses[i]
+@inline interaction_particle_mass(masses::FluidOnlyMass, i, default) =
+    i <= masses.n_fluid ? (@inbounds masses.pmass[i]) : default
 @inline interaction_particle_mass(masses::FluidFloatingMass, i, default) =
     i <= masses.n_fluid ? (@inbounds masses.pmass[i]) : (@inbounds masses.floating.values[masses.floating.groups[i]])
 @inline interaction_particle_mass(masses, i, default) = @inbounds masses.values[masses.groups[i]]
@@ -4467,9 +4476,12 @@ end
         if interaction_mass isa AbstractVector
             length(interaction_mass) == length(Density) ||
                 throw(DimensionMismatch("Per-particle interaction mass buffer must match evaluated density length"))
+        elseif interaction_mass isa FluidOnlyMass
+            length(interaction_mass.pmass) >= Int(interaction_mass.n_fluid) ||
+                throw(DimensionMismatch("Fluid-only interaction mass buffer must cover all fluid particles"))
         elseif interaction_mass isa FluidFloatingMass
-            (length(interaction_mass.pmass) == length(Density) && length(interaction_mass.floating.groups) == length(Density)) ||
-                throw(DimensionMismatch("Combined fluid/floating interaction mass buffers must match evaluated density length"))
+            (length(interaction_mass.pmass) >= Int(interaction_mass.n_fluid) && length(interaction_mass.floating.groups) == length(Density)) ||
+                throw(DimensionMismatch("Combined fluid/floating interaction mass buffers must cover all fluid and floating particles"))
         else
             (length(interaction_mass.groups) == length(Density) &&
                 (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa AbstractFourtakasDiffusion)) ||

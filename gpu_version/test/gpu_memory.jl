@@ -1,6 +1,6 @@
 module GPUMemoryTests
 
-using Test, SPHExampleGPU, CUDA, StaticArrays, HDF5
+using Test, SPHExampleGPU, CUDA, StaticArrays, HDF5, LinearAlgebra
 
 include(joinpath(@__DIR__, "..", "benchmark", "memory_buffers.jl"))
 include(joinpath(@__DIR__, "..", "benchmark", "cases.jl"))
@@ -563,6 +563,129 @@ end
                     @test pressures[wall] < 0
                 end
             end
+        end
+    end
+
+    @testset "SalihBC + ConservativePressure (:conservative_ale) compact buffers" begin
+        cp_ale = ConservativePressure(;
+            iterations = 2, solve_every = 2, free_surface_threshold = 0.0,
+            max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+            shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0,
+            shifting_mode = :conservative_ale, conservative_viscosity = 0.0,
+            salih_consistent_operators = true, velocity_filter = 0.10, edge_weight = :kernel)
+
+        for D in (2, 3)
+            dx = 0.05f0
+            half = D == 2 ? 4 : 2
+            pts_f = SVector{D, Float32}[]
+            pts_w = SVector{D, Float32}[]
+            for idx in Iterators.product(ntuple(_ -> (-half - 1):(half + 1), D)...)
+                p = SVector{D, Float32}(Tuple(idx)) * dx
+                if all(c -> abs(c) <= half, idx)
+                    push!(pts_f, p)
+                else
+                    push!(pts_w, p)
+                end
+            end
+            n_fluid = length(pts_f)
+            n_total = n_fluid + length(pts_w)
+            geom = [
+                SPHGeometry{D, Float32}(pts_w; Density = 1000f0, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{D, Float32}(pts_f; Density = 1000f0, GroupMarker = 2, Type = Fluid),
+            ]
+            consts = SimulationConstants{Float32}(D; dx = dx, c₀ = 20f0, g = 0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+            kern = SPHKernelInstance{D, Float32}(WendlandC2(); dx = dx)
+
+            # 1. Exact allocation & alias-aware accounting checks
+            meta_c = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                SimulationName = "SalihCPMem", SaveLocation = tempdir(),
+                GPUCompactBuffers = true, GPUCacheInteractionFields = (D == 2),
+                GPUBoundaryForces = false, GPUFuseCorrector = true)
+            host_c = AllocateDataStructures(geom, meta_c)
+            gpu_c = upload_particles(host_c, meta_c; partitioned_salih = true)
+            cl_c = CellListWorkspace{D, Float32}(n_total; partitioned = true,
+                multi_cells = DRIVER.cell_id_multi_cells_alias(gpu_c.CellID))
+            cl_c.n_fluid = n_fluid
+            sup_c = GPUSupportArrays{D, Float32}(gpu_c, meta_c; kernel = kern,
+                fuse_predictor = false, fuse_corrector = true,
+                pack_vel_rho = gpu_c.VelRho isa CuVector{SPHExampleGPU.GPUCellGrid.VelRho{D, Float32}},
+                partitioned_salih = true, omit_salih_velocity = true, n_fluid = n_fluid)
+            cp_c = ConservativePressureState(cp_ale, Val(D), Float32, n_fluid;
+                n_tau = n_total, n_total = n_total, need_binv = false, prefer_fused = true,
+                r_scratch = gpu_c.AccRate !== nothing ? gpu_c.AccRate : gpu_c.Acceleration,
+                reorder_scratch = cl_c.ReorderScratch)
+
+            @test gpu_c.BoundarySlot === nothing
+            @test isempty(gpu_c.scratch.BoundarySlot)
+            @test isempty(gpu_c.GhostIndex)
+            @test sup_c.boundary_data.slots isa SPHExampleGPU.GPUKernels.PartitionedWallSlots
+            @test sup_c.boundary_data.velocity === nothing
+            if D == 2
+                @test sup_c.InvDensity === sup_c.InvDensityₙ⁺
+                @test sup_c.Pressure === sup_c.Pressureₙ⁺
+            end
+            @test isempty(cp_c.ws.binv)
+            @test length(cp_c.ws.lambda) == n_fluid
+            @test length(cp_c.ws.vel_grad) == n_fluid
+            @test length(cp_c.ws.pmass) == n_fluid
+            @test cp_c.ws.dm_dt.data.rc.obj === cp_c.ws.Ap.data.rc.obj
+            @test cp_c.ws.r.data.rc.obj === (gpu_c.AccRate !== nothing ? gpu_c.AccRate : gpu_c.Acceleration).data.rc.obj
+            @test cl_c.Perm.data.rc.obj === cl_c.ReorderScratch.data.rc.obj
+            @test cl_c.CellIDScratch.data.rc.obj === cl_c.ReorderScratch.data.rc.obj
+
+            # Non-zero-offset slices of ReorderScratch must not double-count in device_buffer_bytes
+            @test GPUMemoryBenchmark.device_buffer_bytes((cl_c.Perm, cl_c.CellIDScratch)) ==
+                  sizeof(cl_c.ReorderScratch)
+            cp_full = ConservativePressureState(cp_ale, Val(D), Float32, n_total)
+            @test GPUMemoryBenchmark.device_buffer_bytes((gpu_c, sup_c, cl_c, cp_c)) <
+                  GPUMemoryBenchmark.device_buffer_bytes((gpu_c, sup_c, cl_c, cp_full))
+
+            # 2. End-to-end RunSimulation parity (compact vs non-compact) + zero lazy binv growth
+            run_cp(compact::Bool) = mktempdir() do save
+                m = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, SalihBC, StoreLog}(
+                    SimulationName = "SalihCPParity", SaveLocation = save,
+                    SimulationTime = 0.004f0, OutputTimes = [0.004f0],
+                    VisualizeInParaview = false, ExportSingleVTKHDF = false,
+                    ExportGridCells = false, OpenLogFile = false,
+                    GPUCompactBuffers = compact, GPUCacheInteractionFields = (D == 2),
+                    GPUBoundaryForces = false, GPUFusePredictor = false, GPUFuseCorrector = true)
+                h = AllocateDataStructures(geom, m)
+                for i in eachindex(h.Position)
+                    if h.Type[i] == Fluid
+                        x = h.Position[i]
+                        h.Velocity[i] = SVector{D, Float32}(ntuple(d -> d == 1 ? 0.2f0 * sin(10f0 * x[2]) : 0f0, D))
+                    end
+                end
+                logger = SimulationLogger(save)
+                try
+                    redirect_stdout(devnull) do
+                        RunSimulation(; SimGeometry = geom, SimMetaData = m, SimConstants = consts,
+                            SimKernel = kern, SimLogger = logger, SimParticles = h,
+                            SimViscosity = Laminar(ν₀ = 1f-3), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_ale)
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                logtxt = read(joinpath(save, "SimulationOutput.log"), String)
+                aux_matches = collect(eachmatch(r"GPU auxiliary arrays[^:]*: (\d+) bytes", logtxt))
+                tot_matches = collect(eachmatch(r"GPU accounted buffers total: (\d+) bytes", logtxt))
+                order = sortperm(h.ID)
+                return (; steps = m.Iteration, pos = h.Position[order], vel = h.Velocity[order],
+                    rho = h.Density[order],
+                    aux_start = parse(Int, first(aux_matches).captures[1]),
+                    aux_final = parse(Int, last(aux_matches).captures[1]),
+                    tot_final = parse(Int, last(tot_matches).captures[1]))
+            end
+
+            ref = run_cp(false)
+            cmp = run_cp(true)
+            @test cmp.steps == ref.steps && cmp.steps > 1
+            @test cmp.aux_start == cmp.aux_final # zero lazy binv allocation on fused path
+            @test cmp.tot_final < ref.tot_final
+            @test maximum(norm, cmp.pos .- ref.pos) < 1f-5
+            @test maximum(norm, cmp.vel .- ref.vel) < 1f-4
+            @test maximum(abs, cmp.rho .- ref.rho) < 1f-2
         end
     end
 end

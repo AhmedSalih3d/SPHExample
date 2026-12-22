@@ -2441,8 +2441,9 @@ mutable struct CellListWorkspace{D, T, R, Rx, M <: Unsigned}
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
     cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
-    Perm::CuVector{Int32}            # length n, new index -> old index
-    CellIDScratch::CuVector{Int32}   # length n, cell of particle (old order)
+    ReorderScratch::CuVector{Int32}  # length 2n contiguous backing buffer for (Perm, CellIDScratch), idle between rebuilds
+    Perm::CuVector{Int32}            # length n view into ReorderScratch[1:n], new index -> old index
+    CellIDScratch::CuVector{Int32}   # length n view into ReorderScratch[n+1:2n], cell of particle (old order)
     MultiCells::CuVector{Int32}      # compact list of cells with count >= 2 (length <= cld(n, 2))
     MultiCellCount::CuVector{Int32}  # 1-element device count of cells in MultiCells
     bbox_ws::BoundingBoxWorkspace{D, T}
@@ -2531,6 +2532,9 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     else
         CuVector{Int32}(undef, max(1, cld(n, 2)))
     end
+    reorder_scratch = CuVector{Int32}(undef, 2 * n)
+    perm_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch, 1:n)
+    cid_scratch_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch, (n + 1):(2 * n))
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx, M}(
         grid,
@@ -2555,8 +2559,9 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         -1,
         CUDA.zeros(UInt32, (D == 3 && R >= 2) ? CELL_OVERFLOW_SLAB_LEN : 2),
-        CuVector{Int32}(undef, n),
-        CuVector{Int32}(undef, n),
+        reorder_scratch,
+        perm_view,
+        cid_scratch_view,
         multi_cells_buf,
         deterministic ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         bbox_ws,

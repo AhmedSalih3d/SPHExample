@@ -373,7 +373,9 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
                           reconstruct_density::Bool = false,
-                          boundary_only::Bool = false, salih_bc::Bool = false, pack_vel_rho::Bool = false,
+                          boundary_only::Bool = false, salih_bc::Bool = false,
+                          partitioned_salih::Bool = false,
+                          pack_vel_rho::Bool = false,
                           pack_vel_rho_p::Bool = false,
                           pack_position::Bool = false,
                           pack_cell_id::Bool = false,
@@ -438,7 +440,10 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
     I = compact_ids ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
     G = compact_group_markers ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
     has_host_ghosts = hasproperty(SimParticles, :GhostPoints) && hasproperty(SimParticles, :GhostNormals)
-    owners = if salih_bc
+    salih_implicit_slots = salih_bc && partitioned_salih
+    owners = if salih_implicit_slots
+        Int[]
+    elseif salih_bc
         findall(is_pressure_boundary, SimParticles.Type)
     elseif ghost_data && has_host_ghosts
         findall(!iszero, SimParticles.GhostPoints)
@@ -446,7 +451,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         Int[]
     end
     GhostIndex = CuArray(Int32.(owners))
-    compact_ghosts = (ghost_data && boundary_only) || salih_bc
+    compact_ghosts = !salih_implicit_slots && ((ghost_data && boundary_only) || salih_bc)
     slots = compact_ghosts ? zeros(Int32, n) : nothing
     if compact_ghosts
         slots[owners] = Int32.(eachindex(owners))
@@ -520,6 +525,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
                           pack_vel_rho::Bool = canonical_vel_rho_enabled(meta),
                           pack_vel_rho_p::Bool = canonical_vel_rho_p_enabled(meta),
                           pack_position::Bool = canonical_pos4_enabled(meta),
+                          partitioned_salih::Bool = false,
                           @nospecialize(origin = nothing))
     D, T, S, K, B = typeof(meta).parameters[1:5]
     compact = meta.GPUCompactBuffers
@@ -531,6 +537,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
         reconstruct_density = is_isph,
         boundary_only = compact,
         salih_bc = B === SalihBC,
+        partitioned_salih = partitioned_salih && B === SalihBC,
         pack_vel_rho, pack_vel_rho_p, pack_position,
         pack_cell_id = compact && position_float_type(meta) !== T && !is_isph,
         origin = pos_origin)
@@ -1264,7 +1271,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; salih_bc::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
+    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; salih_bc::Bool; omit_salih_velocity::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
     rk4::Bool; isph::Bool
     reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
@@ -1283,6 +1290,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               no_penetration::Bool = false,
                               free_slip_contact::Bool = false,
                               salih_bc::Bool = false,
+                              omit_salih_velocity::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               non_ale_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
@@ -1311,7 +1319,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
-    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact; cfg.salih_bc = salih_bc
+    cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact; cfg.salih_bc = salih_bc; cfg.omit_salih_velocity = omit_salih_velocity
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting; cfg.non_ale_shifting = non_ale_shifting
     cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
@@ -1332,7 +1340,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, salih_bc, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
+    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, salih_bc, omit_salih_velocity, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
        reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1386,7 +1394,7 @@ end
     boundary_slots === nothing || length(boundary_slots) == n ||
         throw(DimensionMismatch("boundary slot map must have one entry per particle"))
     boundary_data = updated_mdbc ? (; active = CUDA.ones(Bool, boundary_count),
-        velocity = CUDA.zeros(SVector{D, T}, boundary_count),
+        velocity = (salih_bc && omit_salih_velocity) ? nothing : CUDA.zeros(SVector{D, T}, boundary_count),
         tangent_velocity = CUDA.zeros(SVector{D, T}, boundary_count), slots = boundary_slots) : nothing
     if no_penetration || free_slip_contact
         updated_mdbc || throw(ArgumentError("Normal contact requires UpdatedMDBC state"))
@@ -1399,8 +1407,11 @@ end
     end
     inverse_density = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
     pressure = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
-    inverse_half = cache_interaction_fields && (fuse_predictor || fuse_corrector) ? similar(inverse_density) : inverse_density
-    pressure_half = cache_interaction_fields && (fuse_predictor || fuse_corrector) ? similar(pressure) : pressure
+    # Cloned-pressure boundaries never enable `cache_final_state`, so fused corrector
+    # does not write accepted-state caches while reading half-state caches.
+    separate_half_cache = cache_interaction_fields && (fuse_predictor || (fuse_corrector && !updated_mdbc))
+    inverse_half = separate_half_cache ? similar(inverse_density) : inverse_density
+    pressure_half = separate_half_cache ? similar(pressure) : pressure
     images = periodic_images ? PeriodicImageWorkspace{D,T,TP}(n; reach=image_reach, x_reach=image_x_reach,
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
@@ -1458,7 +1469,10 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false,
                               antuono_diffusion::Bool = false,
-                              periodic_pmass::Bool = false) where {D, T}
+                              periodic_pmass::Bool = false,
+                              partitioned_salih::Bool = false,
+                              omit_salih_velocity::Bool = false,
+                              n_fluid::Integer = 0) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
     !fuse_predictor || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused predictors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     !fuse_corrector || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused correctors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
@@ -1475,9 +1489,14 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         cld(length(gpu) * lanes, meta.GPUInteractionThreads) + (partitioned_images ? 1 : 0)
     end
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
+    use_part_salih = partitioned_salih && B === SalihBC && gpu.BoundarySlot === nothing
+    bslots = use_part_salih ? GPUKernels.PartitionedWallSlots(Int32(n_fluid), Int32(length(gpu))) : gpu.BoundarySlot
+    bcount = use_part_salih ? max(0, length(gpu) - Int(n_fluid)) :
+        (gpu.BoundarySlot === nothing ? length(gpu) : length(gpu.GhostIndex))
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
         free_slip_contact = B === FreeSlipMDBCNoPenetration, salih_bc = B === SalihBC,
+        omit_salih_velocity = omit_salih_velocity && B === SalihBC,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -1505,8 +1524,8 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         partitioned_images, image_factor = periodic_image_factor(meta.Periodicity),
         reuse_predictors = meta.GPUCompactBuffers, share_pos_cells = meta.GPUCompactBuffers,
         pos_cells = gpu.CellID isa CuPosCellIDView{D, T} ? parent(gpu.CellID) : nothing,
-        boundary_slots = gpu.BoundarySlot,
-        boundary_count = gpu.BoundarySlot === nothing ? length(gpu) : length(gpu.GhostIndex))
+        boundary_slots = bslots,
+        boundary_count = bcount)
 end
 
 @inline function predictor_arrays(sup::GPUSupportArrays, gpu::GPUParticles)
@@ -1851,7 +1870,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
 
     reorder_cleaning!(divergence_cleaning,cl.Perm,gpu.Type)
-    reorder_conservative_pressure!(conservative_pressure, cl.Perm, cl.grid)
+    reorder_conservative_pressure!(conservative_pressure, cl.Perm, cl.grid, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
     if support !== nothing && support.ShiftVelocity !== nothing
         n_sv = Int32(length(support.ShiftVelocity))
         if n_sv > Int32(0)
@@ -2502,7 +2521,8 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             gather_periodic_pmass!(images, cp_pmass, length(gpu), step)
             icfg.interaction_mass = images.pmass
         elseif icfg.interaction_mass === nothing
-            icfg.interaction_mass = cp_pmass
+            icfg.interaction_mass = length(cp_pmass) < length(gpu) ?
+                GPUKernels.FluidOnlyMass(cp_pmass, Int32(cl.n_fluid)) : cp_pmass
         else
             icfg.interaction_mass = GPUKernels.FluidFloatingMass(cp_pmass, icfg.interaction_mass, Int32(cl.n_fluid))
         end
@@ -2649,8 +2669,13 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     l2_policy = get(ctx, :l2_policy, nothing)
     wall_dispatch = get(ctx, :wall_dispatch, nothing)
     if boundary_mode isa SalihBC
+        salih_owners = (isempty(gpu.GhostIndex) && sup.boundary_data !== nothing &&
+                        sup.boundary_data.slots isa GPUKernels.PartitionedWallSlots) ?
+            GPUKernels.PartitionedWallOwners(sup.boundary_data.slots.n_fluid,
+                Int32(length(gpu) - Int(sup.boundary_data.slots.n_fluid))) :
+            gpu.GhostIndex
         GPUKernels.launch_salih_bc!(density, position, velocity,
-            gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
+            salih_owners, gpu.Type, cl.CellStart, kernel_grid(cl),
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes,
             motion = get(ctx, :motion, nothing), groups = gpu.GroupMarker,
             prescribed_motion = get(ctx, :rotation, nothing), prepared,
@@ -5202,22 +5227,6 @@ end
     # Device side data
     @timeit HourGlass "00a Upload To GPU" begin
         gpu_origin = use_origin_shift ? compute_position_origin(SimParticles.Position) : zero(SVector{Dimensions, Float64})
-        gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin)
-        red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
-        divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
-        conservative_pressure = ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, NumberOfPoints)
-        if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
-            fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
-            fill!(conservative_pressure.ws.pmass_half, FloatType(SimConstants.m₀))
-            conservative_pressure.ws.pmass_ready = true
-        end
-        diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
-            nothing
-        elseif SimTimeStepping isa ISPHTimeStepping
-            GPUPPE.ISPHTimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
-        else
-            GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
-        end
         symmetric_pre = SimMetaData.GPUSymmetricInteractions && !SimMetaData.GPUTensileInstabilityControl && SimMetaData.GPURadialInteractions &&
             radial_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
             symmetric_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
@@ -5238,6 +5247,19 @@ end
             !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces && !(SimTimeStepping isa ISPHTimeStepping)) &&
             SimDensityObserver === nothing &&
             (SimRigidBodyDynamics === nothing || any(==(Fluid), SimParticles.Type))
+        n_fluid_initial = partitioned ? count(==(Fluid), SimParticles.Type) : NumberOfPoints
+        partitioned_salih = BMode === SalihBC && partitioned && !SimMetaData.GPUFixedGrid &&
+            SimOpenBoundaries === nothing && SimMetaData.GPUCompactBuffers
+        gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin, partitioned_salih)
+        red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
+        divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
+        diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
+            nothing
+        elseif SimTimeStepping isa ISPHTimeStepping
+            GPUPPE.ISPHTimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
+        else
+            GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
+        end
         device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
             SimMetaData.Periodicity
         else
@@ -5255,7 +5277,7 @@ end
                      partitioned, sparse,
                      multi_cells = cell_id_multi_cells_alias(gpu.CellID))
         if partitioned
-            cl.n_fluid = count(==(Fluid), SimParticles.Type)
+            cl.n_fluid = n_fluid_initial
         end
         external_forces = prepare_external_forces(SimExternalForces, SimParticles, Val(Dimensions), FloatType; origin = gpu.origin)
         device_damping = shift_damping(damping, gpu.origin)
@@ -5282,15 +5304,15 @@ end
             copyto!(SimParticles.Velocity, gpu.Velocity)
         end
         symmetric_interactions = symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
-            floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure, density_observer = SimDensityObserver)
+            floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure = SimConservativePressure, density_observer = SimDensityObserver)
         fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
-            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure,
+            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure = SimConservativePressure,
             viscosity = SimViscosity,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
-            divergence_cleaning, conservative_pressure, viscosity = SimViscosity, density_observer = SimDensityObserver, diagnostics,
+            divergence_cleaning, conservative_pressure = SimConservativePressure, viscosity = SimViscosity, density_observer = SimDensityObserver, diagnostics,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
@@ -5304,7 +5326,43 @@ end
             fuse_corrector, fused_corrector_blocks = fc_blocks,
             symmetric_interactions, pack_vel_rho, pack_vel_rho_p, pack_position, partitioned_images = cl.partitioned,
             antuono_diffusion = SimDensityDiffusion isa AntuonoDensityDiffusion,
-            periodic_pmass = _cp_uses_var_mass(conservative_pressure))
+            periodic_pmass = _cp_uses_var_mass(SimConservativePressure),
+            partitioned_salih,
+            omit_salih_velocity = SimMetaData.GPUCompactBuffers && BMode === SalihBC,
+            n_fluid = n_fluid_initial)
+        conservative_pressure = if SimConservativePressure === nothing
+            nothing
+        else
+            nu0_cp = hasproperty(SimViscosity, :ν₀) ? Float64(SimViscosity.ν₀) : 0.0
+            cp_has_visc = SimConservativePressure.conservative_viscosity > zero(SimConservativePressure.conservative_viscosity) && nu0_cp > 0.0
+            cp_fluid_only = partitioned && open_boundary === nothing && sup.PeriodicImages === nothing
+            n_cp = cp_fluid_only ? n_fluid_initial : NumberOfPoints
+            cp_fused_setup = open_boundary === nothing &&
+                !SimConservativePressure.apply_to_density &&
+                !SimConservativePressure.coarse_grid &&
+                !SimConservativePressure.mixed_precision &&
+                !cp_has_visc &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic)
+            cp_need_binv = SimConservativePressure.bulk_viscosity > zero(SimConservativePressure.bulk_viscosity) && !cp_fused_setup
+            cp_can_fuse_apply = cp_fluid_only &&
+                !SimConservativePressure.apply_to_density &&
+                !cp_has_visc &&
+                sup.FreeSurfaceMasks === nothing &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic)
+            cp_r_scratch = (SimMetaData.GPUCompactBuffers && cp_can_fuse_apply && isempty(gpu.scratch.Acceleration)) ?
+                (gpu.AccRate !== nothing ? gpu.AccRate : gpu.Acceleration) : nothing
+            cp_reorder_scratch = (SimMetaData.GPUCompactBuffers && open_boundary === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
+                cl.ReorderScratch : nothing
+            ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, n_cp;
+                n_tau = NumberOfPoints, n_total = NumberOfPoints, need_binv = cp_need_binv,
+                prefer_fused = cp_fused_setup,
+                r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch)
+        end
+        if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
+            fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
+            fill!(conservative_pressure.ws.pmass_half, FloatType(SimConstants.m₀))
+            conservative_pressure.ws.pmass_ready = true
+        end
         launch_refresh_vel_rho_p!(gpu.VelRho, SimConstants)
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)
@@ -5379,7 +5437,7 @@ end
         dynamic_partition = open_boundary !== nothing)
     occ_ws = SimMetaData.ExportGridCells ? OccupiedCellsWorkspace(NumberOfPoints) : nothing
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning, red === nothing ? nothing : red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary, divergence_cleaning, conservative_pressure, red === nothing ? nothing : red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
 
     initial_floating = has_floating ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]

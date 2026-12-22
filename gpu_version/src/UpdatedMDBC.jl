@@ -35,6 +35,22 @@ end
 @inline mdbc_accumulate_vel(b::SVector{N, T}, mass, W, grad, VW, V, vⱼ) where {N, T} =
     mdbc_accumulate(b, mass, W, grad, VW, V, nothing, Int32(0))
 
+# Zero-VRAM arithmetic slot/owner mapping for partitioned SalihBC runs without
+# fixed-grid freezing or open boundaries, where walls always occupy (n_fluid+1):n_total.
+struct PartitionedWallSlots
+    n_fluid::Int32
+    n_total::Int32
+end
+Base.length(s::PartitionedWallSlots) = Int(s.n_total)
+@inline Base.getindex(s::PartitionedWallSlots, i::Integer) = i > s.n_fluid ? (Int32(i) - s.n_fluid) : Int32(0)
+
+struct PartitionedWallOwners
+    n_fluid::Int32
+    n_wall::Int32
+end
+Base.length(o::PartitionedWallOwners) = Int(o.n_wall)
+@inline Base.getindex(o::PartitionedWallOwners, owner::Integer) = o.n_fluid + Int32(owner)
+
 @inline boundary_slot(::Nothing, types, i) = Int32(0)
 @inline function boundary_slot(data, types, i)
     @inbounds return is_pressure_boundary(types[i]) ? (data.slots === nothing ? i : data.slots[i]) : Int32(0)
@@ -42,7 +58,7 @@ end
 @inline boundary_enabled(::Nothing, slot) = true
 @inline boundary_enabled(data, slot) = @inbounds slot == 0 || data.active[slot]
 @inline boundary_velocity(::Nothing, velocity, types, i, slot) = @inbounds velocity[i]
-@inline boundary_velocity(data, velocity, types, i, slot) = @inbounds is_pressure_boundary(types[i]) ?
+@inline boundary_velocity(data, velocity, types, i, slot) = @inbounds (data.velocity !== nothing && is_pressure_boundary(types[i])) ?
     (slot == 0 ? zero(eltype(velocity)) : data.velocity[slot]) : velocity[i]
 @inline boundary_viscous_velocity(::Nothing, velocity, types, i, slot) = @inbounds velocity[i]
 @inline boundary_viscous_velocity(data, velocity, types, i, slot) = @inbounds is_pressure_boundary(types[i]) ?

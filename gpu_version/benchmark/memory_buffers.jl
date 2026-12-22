@@ -52,6 +52,61 @@ function report(geometry, metadata, kernel, constants, label)
         full.bytes / 2.0^20, compact.bytes / 2.0^20, 100 * (1 - compact.bytes / full.bytes))
 end
 
+function report_salih_cp_ale(D::Int, n_fluid::Int, n_wall::Int, label::AbstractString; double_position::Bool = false)
+    T = Float32
+    pts_f = [SVector{D, T}(ntuple(d -> T(0.01) * T((i + d) % 50), D)) for i in 1:n_fluid]
+    pts_w = [SVector{D, T}(ntuple(d -> T(-0.05) - T(0.01) * T((i + d) % 50), D)) for i in 1:n_wall]
+    geometry = [
+        SPHGeometry{D, T}(pts_w; Density = 1000, GroupMarker = 1, Type = Fixed),
+        SPHGeometry{D, T}(pts_f; Density = 1000, GroupMarker = 2, Type = Fluid),
+    ]
+    constants = SimulationConstants{T}(; dx = T(0.01))
+    kernel = SPHKernelInstance{D, T}(WendlandC2(); dx = constants.dx)
+    cp_cfg = ConservativePressure(;
+        iterations = 2, solve_every = 2, free_surface_threshold = 0.0,
+        max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+        shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0,
+        shifting_mode = :conservative_ale, conservative_viscosity = 0.0,
+        salih_consistent_operators = true, velocity_filter = 0.10, edge_weight = :kernel)
+    n_total = n_fluid + n_wall
+
+    meta_full = SimulationMetaData{D, T, NoShifting, NoKernelOutput, SalihBC}(
+        SimulationName = "SalihCPFull", SaveLocation = tempdir(),
+        GPUDoublePosition = double_position, GPUCompactBuffers = false,
+        GPUCacheInteractionFields = (D == 2), GPUBoundaryForces = false, GPUFuseCorrector = true)
+    host_full = AllocateDataStructures(geometry, meta_full)
+    gpu_full = upload_particles(host_full, meta_full)
+    cl_full = CellListWorkspace{D, position_float_type(meta_full)}(n_total; partitioned = true)
+    sup_full = GPUSupportArrays{D, T}(gpu_full, meta_full; kernel, fuse_predictor = false, fuse_corrector = true)
+    cp_full = ConservativePressureState(cp_cfg, Val(D), T, n_total)
+    full_bytes = device_buffer_bytes((gpu_full, sup_full, cl_full, cp_full))
+    full_host = host_particle_bytes(host_full)
+    GC.gc(); CUDA.reclaim()
+
+    meta_comp = SimulationMetaData{D, T, NoShifting, NoKernelOutput, SalihBC}(
+        SimulationName = "SalihCPComp", SaveLocation = tempdir(),
+        GPUDoublePosition = double_position, GPUCompactBuffers = true,
+        GPUCacheInteractionFields = (D == 2), GPUBoundaryForces = false, GPUFuseCorrector = true)
+    host_comp = AllocateDataStructures(geometry, meta_comp)
+    gpu_comp = upload_particles(host_comp, meta_comp; partitioned_salih = true)
+    cl_comp = CellListWorkspace{D, position_float_type(meta_comp)}(n_total; partitioned = true,
+        multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(gpu_comp.CellID))
+    cl_comp.n_fluid = n_fluid
+    sup_comp = GPUSupportArrays{D, T}(gpu_comp, meta_comp; kernel, fuse_predictor = false, fuse_corrector = true,
+        partitioned_salih = true, omit_salih_velocity = true, n_fluid = n_fluid)
+    cp_comp = ConservativePressureState(cp_cfg, Val(D), T, n_fluid;
+        n_tau = n_total, n_total = n_total, need_binv = false, prefer_fused = true,
+        r_scratch = gpu_comp.AccRate !== nothing ? gpu_comp.AccRate : gpu_comp.Acceleration,
+        reorder_scratch = cl_comp.ReorderScratch)
+    comp_bytes = device_buffer_bytes((gpu_comp, sup_comp, cl_comp, cp_comp))
+    comp_host = host_particle_bytes(host_comp)
+    GC.gc(); CUDA.reclaim()
+
+    @printf("%-28s %9d %12.4f %12.4f %9.2f %12.4f %12.4f %9.2f\n", label, n_total,
+        full_host / 2.0^20, comp_host / 2.0^20, 100 * (1 - comp_host / full_host),
+        full_bytes / 2.0^20, comp_bytes / 2.0^20, 100 * (1 - comp_bytes / full_bytes))
+end
+
 function main()
     println("GPU: ", CUDA.name(CUDA.device()), "; Float32 physics / Float64 positions")
     println("Host SimParticles and live GPU particle, reorder, support and rebuilt cell-grid buffers; excludes output, motion, reductions and allocator pool.")
@@ -67,6 +122,13 @@ function main()
     metadata = SimulationMetaData{3, Float32}(SimulationName = "Memory3D", SaveLocation = tempdir())
     kernel = SPHKernelInstance{3, Float32}(WendlandC2(); dx = 0.02f0)
     report(geometry, metadata, kernel, SimulationConstants{Float32}(dx = 0.02), "Uniform3D 64^3")
+    println("\nSalihBC + ConservativePressure (:conservative_ale, pre-rebuild GPU particle + support + cell-list + CP buffers):")
+    @printf("%-28s %9s %12s %12s %9s %12s %12s %9s\n",
+        "case", "particles", "host full", "host comp", "host %", "gpu full", "gpu comp", "gpu %")
+    report_salih_cp_ale(2, 80_000, 20_000, "Salih+CP ALE 2D F32 80/20"; double_position = false)
+    report_salih_cp_ale(3, 80_000, 20_000, "Salih+CP ALE 3D F32 80/20"; double_position = false)
+    report_salih_cp_ale(3, 60_000, 40_000, "Salih+CP ALE 3D F32 60/40"; double_position = false)
+    report_salih_cp_ale(3, 80_000, 20_000, "Salih+CP ALE 3D dbl 80/20"; double_position = true)
 end
 
 end

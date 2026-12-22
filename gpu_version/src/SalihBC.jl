@@ -304,7 +304,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         end
         store_inverse_density!(InvDensity, i, ρ_wall)
         store_pressure!(Pressure, i, p_store)
-        data.velocity[state_slot] = wall_velocity
+        data.velocity === nothing || (data.velocity[state_slot] = wall_velocity)
         data.tangent_velocity[state_slot] = v_visc
         if hasproperty(data, :wall_normals)
             data.wall_normals[state_slot] = n_hat

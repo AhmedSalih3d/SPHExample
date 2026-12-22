@@ -382,32 +382,26 @@ struct MixedF32CPWorkspace{D, S}
     inv_rho32::CuVector{Float32}
     lam32::CuVector{SVector{D, Float32}}
     r32::CuVector{SVector{D, Float32}}
-    z32::CuVector{SVector{D, Float32}}
     p32::CuVector{SVector{D, Float32}}
     Ap32::CuVector{SVector{D, Float32}}
     dmat32::CuVector{SVector{S, Float32}}
-    dinv32::CuVector{SVector{S, Float32}}
     mu32::CuVector{Float32}
     r_mu32::CuVector{Float32}
-    z_mu32::CuVector{Float32}
     p_mu32::CuVector{Float32}
     Ap_mu32::CuVector{Float32}
     d_mu32::CuVector{Float32}
 end
 
-function MixedF32CPWorkspace{D, S}(n::Integer; apply_to_density::Bool = true) where {D, S}
+function MixedF32CPWorkspace{D, S}(n::Integer; apply_to_density::Bool = true, n_total::Integer = n) where {D, S}
     n_mu = apply_to_density ? n : 0
     return MixedF32CPWorkspace{D, S}(
-        CuVector{SVector{D, Float32}}(undef, n),
-        CuVector{Float32}(undef, n),
-        CUDA.zeros(SVector{D, Float32}, n),
+        CuVector{SVector{D, Float32}}(undef, n_total),
+        CuVector{Float32}(undef, n_total),
         CUDA.zeros(SVector{D, Float32}, n),
         CUDA.zeros(SVector{D, Float32}, n),
         CUDA.zeros(SVector{D, Float32}, n),
         CUDA.zeros(SVector{D, Float32}, n),
         CUDA.zeros(SVector{S, Float32}, n),
-        CUDA.zeros(SVector{S, Float32}, n),
-        CUDA.zeros(Float32, n_mu),
         CUDA.zeros(Float32, n_mu),
         CUDA.zeros(Float32, n_mu),
         CUDA.zeros(Float32, n_mu),
@@ -453,9 +447,8 @@ end
 mutable struct PressureProjectionWorkspace{D, T}
     dp::CuVector{T}
     r::CuVector{T}
-    z::CuVector{T}
     p::CuVector{T}
-    Ap::CuVector{T}
+    Ap::CuVector{T}              # shared between SpMV output Ap and preconditioned residual z
     d::CuVector{T}
     active::CuVector{UInt8}
     # 1..2: rz[0..1], 3..4: pAp[0..1], 5: sum_q, 6: count_act, 7: sum_dp_w, 8: sum_w
@@ -470,21 +463,30 @@ function PressureProjectionWorkspace{D, T}(n::Integer) where {D, T}
         CUDA.zeros(T, n),
         CUDA.zeros(T, n),
         CUDA.zeros(T, n),
-        CUDA.zeros(T, n),
         CUDA.zeros(UInt8, n),
         CUDA.zeros(Float64, 8),
         nothing,
     )
 end
 
+function _cp_take_scratch_slice!(raw_u8::CuVector{UInt8}, offset::Base.RefValue{Int}, ::Type{E}, n::Int) where {E}
+    n <= 0 && return CuVector{E}(undef, 0)
+    align = 16
+    start = ((offset[] + align - 1) ÷ align) * align
+    need = n * sizeof(E)
+    if start + need <= length(raw_u8)
+        offset[] = start + need
+        return reinterpret(E, view(raw_u8, (start + 1):(start + need)))
+    end
+    return nothing
+end
+
 mutable struct ConservativePressureWorkspace{D, T, S, L}
     lambda::CuVector{SVector{D, T}}
     r::CuVector{SVector{D, T}}
-    z::CuVector{SVector{D, T}}
     p::CuVector{SVector{D, T}}
-    Ap::CuVector{SVector{D, T}}
-    dmat::CuVector{SVector{S, T}}
-    dinv::CuVector{SVector{S, T}}
+    Ap::CuVector{SVector{D, T}}     # shared between SpMV output Ap, preconditioned residual z, and ALE dm_dt
+    dmat::CuVector{SVector{S, T}}   # regularized diagonal block; D^{-1} computed on the fly via _sym_inv
     active::CuVector{UInt8}
     active_scratch::CuVector{UInt8}
     # Optional outer free-surface skin mask (allocated when free_surface_threshold > 0)
@@ -501,9 +503,8 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     # Optional K = 1 pairwise-conservative continuity buffers (empty when apply_to_density = false)
     mu::CuVector{T}
     r_mu::CuVector{T}
-    z_mu::CuVector{T}
     p_mu::CuVector{T}
-    Ap_mu::CuVector{T}
+    Ap_mu::CuVector{T}              # shared between SpMV output Ap_mu and preconditioned residual z_mu
     d_mu::CuVector{T}
     # Optional zero-shear 1st-order bulk divergence damping buffers (empty when bulk_viscosity == 0)
     p_bulk::CuVector{T}
@@ -522,6 +523,12 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     # Set true once prepare_conservative_pressure! has initialized active/fs_skin/p_bulk
     # so the time-stepping loop can run the single-pass fused RHS+Diag+VelFilter+FS setup.
     fused_ready::Bool
+    # Set true by RunSimulation when single-GPU fused setup is guaranteed so step-0
+    # graph preparation / STOP_REBUILD no-op launches stay on the fused path without
+    # lazily allocating `binv` or compiling unfused kernels.
+    prefer_fused::Bool
+    # Tracks whether fluid-only partitioned workspaces have completed the initial reorder.
+    partitioned_order_ready::Bool
     # Optional 2-level coarse-grid workspace & Float32 mixed-precision defect-correction workspace
     coarse::Union{Nothing, CoarseCPWorkspace{D, T, S}}
     mixed::Union{Nothing, MixedF32CPWorkspace{D, S}}
@@ -533,53 +540,99 @@ end
 function ConservativePressureWorkspace{D, T}(n::Integer;
                                              apply_to_density::Bool = true,
                                              bulk_viscosity::Bool = false,
+                                             need_binv::Bool = bulk_viscosity,
+                                             prefer_fused::Bool = false,
                                              mixed_precision::Bool = false,
                                              pressure_projection::Bool = false,
                                              conservative_viscosity::Bool = false,
                                              velocity_filter::Bool = false,
                                              advect_shift::Bool = false,
                                              variable_mass::Bool = false,
-                                             free_surface::Bool = false) where {D, T}
+                                             free_surface::Bool = false,
+                                             n_tau::Integer = n,
+                                             n_total::Integer = n,
+                                             r_scratch = nothing,
+                                             reorder_scratch = nothing) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
-    n_fs = free_surface ? n : 0
-    n_mu = apply_to_density ? n : 0
-    n_bk = bulk_viscosity ? n : 0
-    n_tv = conservative_viscosity ? n : 0
-    n_vg = velocity_filter ? n : 0
-    n_sv = advect_shift ? n : 0
-    n_pm = variable_mass ? n : 0
-    mixed = (mixed_precision && T === Float64) ? MixedF32CPWorkspace{D, S}(n; apply_to_density) : nothing
-    ppe = pressure_projection ? PressureProjectionWorkspace{D, T}(n) : nothing
+    n_i = Int(n)
+    n_fs = free_surface ? n_i : 0
+    n_mu = apply_to_density ? n_i : 0
+    n_bk = bulk_viscosity ? n_i : 0
+    n_bv = (bulk_viscosity && need_binv) ? n_i : 0
+    n_tv = conservative_viscosity ? Int(n_tau) : 0
+    n_vg = velocity_filter ? n_i : 0
+    n_sv = advect_shift ? n_i : 0
+    n_pm = variable_mass ? n_i : 0
+
+    r_buf = if r_scratch !== nothing && n_i > 0 && sizeof(r_scratch) >= n_i * sizeof(SVector{D, T})
+        r_u8 = reinterpret(UInt8, r_scratch)
+        reinterpret(SVector{D, T}, view(r_u8, 1:(n_i * sizeof(SVector{D, T}))))
+    else
+        CUDA.zeros(SVector{D, T}, n_i)
+    end
+
+    p_buf = nothing
+    p_bulk_next_buf = nothing
+    active_scratch_buf = nothing
+    fs_skin_next_buf = nothing
+    if reorder_scratch !== nothing && n_i > 0
+        raw_u8 = reinterpret(UInt8, reorder_scratch)
+        off = Ref(0)
+        p_bytes = n_i * sizeof(SVector{D, T})
+        aux_bytes = n_bk * sizeof(T) + n_i + n_fs
+        if p_bytes <= length(raw_u8) && p_bytes >= aux_bytes
+            p_buf = _cp_take_scratch_slice!(raw_u8, off, SVector{D, T}, n_i)
+            n_bk > 0 && (p_bulk_next_buf = _cp_take_scratch_slice!(raw_u8, off, T, n_bk))
+            active_scratch_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_i)
+            n_fs > 0 && (fs_skin_next_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_fs))
+        else
+            n_bk > 0 && (p_bulk_next_buf = _cp_take_scratch_slice!(raw_u8, off, T, n_bk))
+            active_scratch_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_i)
+            n_fs > 0 && (fs_skin_next_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_fs))
+            p_buf = _cp_take_scratch_slice!(raw_u8, off, SVector{D, T}, n_i)
+        end
+    end
+    p_vec = p_buf === nothing ? CUDA.zeros(SVector{D, T}, n_i) : p_buf
+    active_scratch_vec = active_scratch_buf === nothing ? CUDA.zeros(UInt8, n_i) : active_scratch_buf
+    fs_skin_next_vec = n_fs == 0 ? CUDA.zeros(UInt8, 0) :
+        (fs_skin_next_buf === nothing ? CUDA.zeros(UInt8, n_fs) : fs_skin_next_buf)
+    p_bulk_next_vec = n_bk == 0 ? CUDA.zeros(T, 0) :
+        (p_bulk_next_buf === nothing ? CUDA.zeros(T, n_bk) : p_bulk_next_buf)
+
+    Ap_vec = CUDA.zeros(SVector{D, T}, n_i)
+    dm_dt_vec = n_pm == 0 ? CUDA.zeros(T, 0) : view(reinterpret(T, Ap_vec), 1:n_pm)
+
+    mixed = (mixed_precision && T === Float64) ? MixedF32CPWorkspace{D, S}(n_i; apply_to_density, n_total = Int(n_total)) : nothing
+    ppe = pressure_projection ? PressureProjectionWorkspace{D, T}(n_i) : nothing
     return ConservativePressureWorkspace{D, T, S, L}(
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{S, T}, n),
-        CUDA.zeros(SVector{S, T}, n),
-        CUDA.zeros(UInt8, n),
-        CUDA.zeros(UInt8, n),
+        CUDA.zeros(SVector{D, T}, n_i),
+        r_buf,
+        p_vec,
+        Ap_vec,
+        CUDA.zeros(SVector{S, T}, n_i),
+        CUDA.zeros(UInt8, n_i),
+        active_scratch_vec,
         CUDA.zeros(UInt8, n_fs),
-        CUDA.zeros(UInt8, n_fs),
+        fs_skin_next_vec,
         CUDA.zeros(Float64, 16),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
-        CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_bk),
-        CUDA.zeros(T, n_bk),
-        CUDA.zeros(SMatrix{D, D, T, L}, n_bk),
+        p_bulk_next_vec,
+        CUDA.zeros(SMatrix{D, D, T, L}, n_bv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
         CUDA.zeros(SVector{D, T}, n_sv),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
-        CUDA.zeros(T, n_pm),
+        dm_dt_vec,
         false,
+        false,
+        prefer_fused,
         false,
         nothing,
         mixed,
@@ -628,8 +681,14 @@ end
     return phi * q_raw
 end
 
-ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer) where {D, T} = nothing
-function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T}, n::Integer) where {D, T}
+ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer; kwargs...) where {D, T} = nothing
+function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T}, n::Integer;
+                                   n_tau::Integer = n,
+                                   n_total::Integer = n,
+                                   need_binv::Bool = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
+                                   prefer_fused::Bool = false,
+                                   r_scratch = nothing,
+                                   reorder_scratch = nothing) where {D, T}
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
@@ -646,13 +705,19 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
+        need_binv = need_binv,
+        prefer_fused = prefer_fused,
         mixed_precision = cfg.mixed_precision,
         pressure_projection = cfg.pressure_projection > zero(cfg.pressure_projection),
         conservative_viscosity = cfg.conservative_viscosity > zero(cfg.conservative_viscosity),
         velocity_filter = cfg.velocity_filter > zero(cfg.velocity_filter),
         advect_shift = adv_shift,
         variable_mass = var_mass,
-        free_surface = cfg.free_surface_threshold > zero(cfg.free_surface_threshold))
+        free_surface = cfg.free_surface_threshold > zero(cfg.free_surface_threshold),
+        n_tau = n_tau,
+        n_total = n_total,
+        r_scratch = r_scratch,
+        reorder_scratch = reorder_scratch)
     S = (D * (D + 1)) ÷ 2
     L = D * D
     return ConservativePressureState{D, T, S, L}(cfg_t, ws)
@@ -783,6 +848,34 @@ end
         m[2] * v[1] + m[4] * v[2] + m[5] * v[3],
         m[3] * v[1] + m[5] * v[2] + m[6] * v[3],
     )
+
+@inline function _sym_inv(m::SVector{3, T}) where {T}
+    a11 = m[1]; a12 = m[2]; a22 = m[3]
+    detM = a11 * a22 - a12 * a12
+    if !(detM > zero(T))
+        return zero(SVector{3, T})
+    end
+    invdet = one(T) / detM
+    return SVector{3, T}(a22 * invdet, -a12 * invdet, a11 * invdet)
+end
+
+@inline function _sym_inv(m::SVector{6, T}) where {T}
+    a11 = m[1]; a12 = m[2]; a13 = m[3]
+    a22 = m[4]; a23 = m[5]; a33 = m[6]
+    c11 = a22 * a33 - a23 * a23
+    c22 = a11 * a33 - a13 * a13
+    c33 = a11 * a22 - a12 * a12
+    c12 = a13 * a23 - a12 * a33
+    c13 = a12 * a23 - a13 * a22
+    c23 = a12 * a13 - a11 * a23
+    detM = a11 * c11 + a12 * c12 + a13 * c13
+    if !(detM > zero(T))
+        return zero(SVector{6, T})
+    end
+    invdet = one(T) / detM
+    return SVector{6, T}(c11 * invdet, c12 * invdet, c13 * invdet,
+                         c22 * invdet, c23 * invdet, c33 * invdet)
+end
 
 @inline _cp_inv_d(r2::Float32, ::Val{true}) = CUDA.rsqrt(r2)
 @inline _cp_inv_d(r2::T, ::Val{FM}) where {T, FM} = one(T) / sqrt(r2)
@@ -1078,57 +1171,76 @@ function _cp_reorder_mat_scatter_kernel!(dst, c1, c2, c3, n::Int32)
     return nothing
 end
 
-reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing) = nothing
-function reorder_conservative_pressure!(st::ConservativePressureState, perm, grid_host = nothing)
-    n = Int32(length(st.ws.lambda))
-    n <= Int32(0) && return nothing
-    blocks = cld(Int(n), _CP_VEC_THREADS)
-    # Keep persistent workspace device pointers invariant across cell-list rebuilds
-    # so captured CUDA step graphs (keyed on gpu.Position & cl.generation) never
-    # observe rotated or aliased buffer pointers.
-    @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_state_kernel!(
-        st.ws.p, st.ws.lambda, st.ws.active_scratch, st.ws.active, perm, n)
-    copyto!(st.ws.lambda, st.ws.p)
-    copyto!(st.ws.active, st.ws.active_scratch)
-    if !isempty(st.ws.fs_skin)
-        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
-            st.ws.active_scratch, st.ws.fs_skin, perm, n)
-        copyto!(st.ws.fs_skin, st.ws.active_scratch)
+reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing, n_active = nothing) = nothing
+function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, perm, grid_host = nothing,
+                                        n_active = nothing) where {D, T}
+    ws = st.ws
+    cap = length(ws.lambda)
+    cap <= 0 && return nothing
+    # On fluid-only partitioned workspaces (cap < length(perm)), the very first
+    # cell-list rebuild converts initial geometry order into [1:n_fluid | n_fluid+1:N]
+    # before prepare_conservative_pressure! has run; all fluid arrays are still zero
+    # or uniform m₀, and old indices in perm[1:n_fluid] can exceed cap.
+    if cap < length(perm) && !ws.partitioned_order_ready
+        ws.partitioned_order_ready = true
+        if st.cfg.coarse_grid && grid_host isa CellGrid
+            _ensure_coarse_workspace!(ws, grid_host)
+        end
+        if ws.ppe !== nothing && st.cfg.pressure_projection_coarse && grid_host isa CellGrid
+            _ensure_coarse_ppe_workspace!(ws.ppe, grid_host)
+        end
+        return nothing
     end
-    if !isempty(st.ws.p_bulk)
-        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
-            st.ws.p_bulk_next, st.ws.p_bulk, perm, n)
-        copyto!(st.ws.p_bulk, st.ws.p_bulk_next)
+    n_re = n_active === nothing ? cap : min(cap, Int(n_active))
+    n_re <= 0 && return nothing
+    n = Int32(n_re)
+    blocks = cld(n_re, _CP_VEC_THREADS)
+    # Use ONLY ws.Ap and ws.dmat as reorder scratch (never ws.r, ws.p, ws.p_bulk_next,
+    # ws.active_scratch, or ws.fs_skin_next, which may alias cl.Perm/cl.CellIDScratch
+    # or gpu.Acceleration during steps). Keep persistent workspace device pointers
+    # invariant across rebuilds so captured CUDA step graphs never observe rotated pointers.
+    @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(ws.Ap, ws.lambda, perm, n)
+    copyto!(ws.lambda, 1, ws.Ap, 1, n_re)
+    u8_tmp = view(reinterpret(UInt8, ws.Ap), 1:n_re)
+    @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(u8_tmp, ws.active, perm, n)
+    copyto!(ws.active, 1, u8_tmp, 1, n_re)
+    if !isempty(ws.fs_skin)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(u8_tmp, ws.fs_skin, perm, n)
+        copyto!(ws.fs_skin, 1, u8_tmp, 1, n_re)
     end
-    if !isempty(st.ws.mu)
-        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
-            st.ws.p_mu, st.ws.mu, perm, n)
-        copyto!(st.ws.mu, st.ws.p_mu)
+    t_tmp = view(reinterpret(T, ws.Ap), 1:n_re)
+    if !isempty(ws.p_bulk)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(t_tmp, ws.p_bulk, perm, n)
+        copyto!(ws.p_bulk, 1, t_tmp, 1, n_re)
     end
-    if !isempty(st.ws.shift_vel)
-        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
-            st.ws.r, st.ws.shift_vel, perm, n)
-        copyto!(st.ws.shift_vel, st.ws.r)
+    if !isempty(ws.mu)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(t_tmp, ws.mu, perm, n)
+        copyto!(ws.mu, 1, t_tmp, 1, n_re)
     end
-    # PCG scratch r/z/Ap is rebuilt by every solve, so it can carry the cached
-    # velocity gradient reused by predictor half-steps.
-    if !isempty(st.ws.vel_grad)
+    if !isempty(ws.shift_vel)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(ws.Ap, ws.shift_vel, perm, n)
+        copyto!(ws.shift_vel, 1, ws.Ap, 1, n_re)
+    end
+    if !isempty(ws.vel_grad)
+        dmat_f = reinterpret(T, ws.dmat)
+        c1 = reinterpret(SVector{D, T}, view(dmat_f, 1:(D * n_re)))
+        c2 = D == 3 ? reinterpret(SVector{D, T}, view(dmat_f, (D * n_re + 1):(2 * D * n_re))) : ws.Ap
+        c3 = ws.Ap
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_mat_gather_kernel!(
-            st.ws.r, st.ws.z, st.ws.Ap, st.ws.vel_grad, perm, n)
+            c1, c2, c3, ws.vel_grad, perm, n)
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_mat_scatter_kernel!(
-            st.ws.vel_grad, st.ws.r, st.ws.z, st.ws.Ap, n)
+            ws.vel_grad, c1, c2, c3, n)
     end
-    if !isempty(st.ws.pmass) && st.ws.pmass_ready
-        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
-            st.ws.dm_dt, st.ws.pmass, perm, n)
-        copyto!(st.ws.pmass, st.ws.dm_dt)
+    if !isempty(ws.pmass) && ws.pmass_ready
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(t_tmp, ws.pmass, perm, n)
+        copyto!(ws.pmass, 1, t_tmp, 1, n_re)
     end
     # Pre-allocate coarse-grid workspace on host outside CUDA graph capture when coarse_grid = true.
     if st.cfg.coarse_grid && grid_host isa CellGrid
-        _ensure_coarse_workspace!(st.ws, grid_host)
+        _ensure_coarse_workspace!(ws, grid_host)
     end
-    if st.ws.ppe !== nothing && st.cfg.pressure_projection_coarse && grid_host isa CellGrid
-        _ensure_coarse_ppe_workspace!(st.ws.ppe, grid_host)
+    if ws.ppe !== nothing && st.cfg.pressure_projection_coarse && grid_host isa CellGrid
+        _ensure_coarse_ppe_workspace!(ws.ppe, grid_host)
     end
     return nothing
 end
@@ -1831,8 +1943,8 @@ end
 # Pass 2: Assemble compact symmetric block diagonal D_i, warm-started momentum residual r_0,
 # optional zero-shear bulk force F_bulk, optional K=1 continuity setup, and (when CoarseGrid=true)
 # fused 2-level Galerkin coarse operator A_c = P^T A P + r_c = P^T r_0 in the same traversal!
-function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
-                               mu_io, r_mu_io, z_mu_out, p_mu_out, d_mu_out,
+function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
+                               mu_io, r_mu_io, p_mu_out, d_mu_out,
                                p_bulk, binv, active, scalars,
                                r_c, dmat_c, off_c, cdims, shifts,
                                Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, gridarg, cell_overflow,
@@ -1853,15 +1965,12 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
     if i <= n_active
         @inbounds if active[i] == UInt8(0)
             dmat_out[i] = zero(SVector{S, T})
-            dinv_out[i] = zero(SVector{S, T})
-            z_out[i] = zero(SVector{D, T})
             p_out[i] = zero(SVector{D, T})
             if WarmStart
                 lam_io[i] = zero(SVector{D, T})
             end
             if ApplyDensity
                 d_mu_out[i] = zero(T)
-                z_mu_out[i] = zero(T)
                 p_mu_out[i] = zero(T)
                 if WarmStart
                     mu_io[i] = zero(T)
@@ -2052,8 +2161,6 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                     end
                     zi = _sym_mul(Dinv, ri)
                     dmat_out[i] = Dreg
-                    dinv_out[i] = Dinv
-                    z_out[i] = zi
                     p_out[i] = zi
                     rz_local = Float64(dot(ri, zi))
                     if TrackRef
@@ -2074,7 +2181,6 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                             end
                             z_mi = r_mi * inv_d_sc
                             d_mu_out[i] = d_sc_reg
-                            z_mu_out[i] = z_mi
                             p_mu_out[i] = z_mi
                             rz_mu_local = Float64(r_mi * z_mi)
                             if TrackRef
@@ -2082,7 +2188,6 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                             end
                         else
                             d_mu_out[i] = zero(T)
-                            z_mu_out[i] = zero(T)
                             p_mu_out[i] = zero(T)
                             if WarmStart
                                 mu_io[i] = zero(T)
@@ -2092,15 +2197,12 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
                 else
                     active[i] = UInt8(0)
                     dmat_out[i] = zero(SVector{S, T})
-                    dinv_out[i] = zero(SVector{S, T})
-                    z_out[i] = zero(SVector{D, T})
                     p_out[i] = zero(SVector{D, T})
                     if WarmStart
                         lam_io[i] = zero(SVector{D, T})
                     end
                     if ApplyDensity
                         d_mu_out[i] = zero(T)
-                        z_mu_out[i] = zero(T)
                         p_mu_out[i] = zero(T)
                         if WarmStart
                             mu_io[i] = zero(T)
@@ -2376,7 +2478,7 @@ end
     end
 end
 
-function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_out,
+function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     vel_grad_out, p_bulk_in, p_bulk_out,
                                     active_in, active_out, fs_skin_in, fs_skin_out, scalars,
                                     Position, Density, InvDensity, Velocity, Pressure, ParticleType,
@@ -2408,10 +2510,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
             if skip_type
                 active_out[i] = UInt8(0)
                 r_out[i] = zero(SVector{D, T})
-                z_out[i] = zero(SVector{D, T})
                 p_out[i] = zero(SVector{D, T})
                 dmat_out[i] = zero(SVector{S, T})
-                dinv_out[i] = zero(SVector{S, T})
                 lam_io[i] = zero(SVector{D, T})
                 UseBulk && (p_bulk_out[i] = zero(T))
                 UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
@@ -2447,10 +2547,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
 
                 if !act_i
                     r_out[i] = zero(SVector{D, T})
-                    z_out[i] = zero(SVector{D, T})
                     p_out[i] = zero(SVector{D, T})
                     dmat_out[i] = zero(SVector{S, T})
-                    dinv_out[i] = zero(SVector{S, T})
                     lam_io[i] = zero(SVector{D, T})
                     UseBulk && (p_bulk_out[i] = zero(T))
                     UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
@@ -3168,8 +3266,6 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                         zi = _sym_mul(Dinv, ri)
                         r_out[i] = ri
                         dmat_out[i] = Dreg
-                        dinv_out[i] = Dinv
-                        z_out[i] = zi
                         p_out[i] = zi
                         rz_local = Float64(dot(ri, zi))
                         if TrackRef
@@ -3179,8 +3275,6 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                     else
                         r_out[i] = zero(SVector{D, T})
                         dmat_out[i] = zero(SVector{S, T})
-                        dinv_out[i] = zero(SVector{S, T})
-                        z_out[i] = zero(SVector{D, T})
                         p_out[i] = zero(SVector{D, T})
                         lam_io[i] = zero(SVector{D, T})
                         UseBulk && (p_bulk_out[i] = zero(T))
@@ -3378,8 +3472,8 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
     return nothing
 end
 
-function _cp_update_kernel!(lam, r, z, p, Ap, dinv,
-                            mu, r_mu, z_mu, p_mu, Ap_mu, d_mu,
+function _cp_update_kernel!(lam, r, p, Ap_z, dmat,
+                            mu, r_mu, p_mu, Ap_z_mu, d_mu,
                             active, scalars, n_active::Int32,
                             cur::Int32, nxt::Int32, tol_sq::Float64, step,
                             ::Val{T}, ::Val{SolveMu}, ::Val{UseTol},
@@ -3424,10 +3518,10 @@ function _cp_update_kernel!(lam, r, z, p, Ap, dinv,
             lam_conv = UseTol && (rz_cur <= tol_sq * scalars[Int32(13)])
             alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
             lam[i] = lam[i] + alpha * p[i]
-            ri_new = r[i] - alpha * Ap[i]
-            zi_new = _sym_mul(dinv[i], ri_new)
+            ri_new = r[i] - alpha * Ap_z[i]
+            zi_new = _sym_mul(_sym_inv(dmat[i]), ri_new)
             r[i] = ri_new
-            z[i] = zi_new
+            Ap_z[i] = zi_new
             rz_local = Float64(dot(ri_new, zi_new))
             if SolveMu
                 d_sc = d_mu[i]
@@ -3437,10 +3531,10 @@ function _cp_update_kernel!(lam, r, z, p, Ap, dinv,
                     mu_conv = UseTol && (rz_m <= tol_sq * scalars[Int32(14)])
                     alpha_m = (pAp_m > 1e-30 && rz_m > 1e-30 && !mu_conv) ? T(rz_m / pAp_m) : zero(T)
                     mu[i] = mu[i] + alpha_m * p_mu[i]
-                    rm_new = r_mu[i] - alpha_m * Ap_mu[i]
+                    rm_new = r_mu[i] - alpha_m * Ap_z_mu[i]
                     zm_new = rm_new / d_sc
                     r_mu[i] = rm_new
-                    z_mu[i] = zm_new
+                    Ap_z_mu[i] = zm_new
                     rz_mu_local = Float64(rm_new * zm_new)
                 end
             end
@@ -3660,7 +3754,7 @@ function _cp_coarse_prolong_kernel!(lam_fine, p_fine, lam_c, active,
     return nothing
 end
 
-function _cp_coarse_refresh_r_kernel!(r_fine, z_fine, p_fine, Ap_fine, dinv_fine,
+function _cp_coarse_refresh_r_kernel!(r_fine, p_fine, Ap_fine, dmat_fine,
                                       active, scalars, n_active::Int32, step)
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -3671,9 +3765,8 @@ function _cp_coarse_refresh_r_kernel!(r_fine, z_fine, p_fine, Ap_fine, dinv_fine
     if i <= n_active
         @inbounds if active[i] != UInt8(0)
             ri_new = r_fine[i] - Ap_fine[i]
-            zi_new = _sym_mul(dinv_fine[i], ri_new)
+            zi_new = _sym_mul(_sym_inv(dmat_fine[i]), ri_new)
             r_fine[i] = ri_new
-            z_fine[i] = zi_new
             p_fine[i] = zi_new
             rz_loc = Float64(dot(ri_new, zi_new))
         end
@@ -3704,10 +3797,10 @@ end
 # Mixed-Precision Float32 Defect-Correction Inner PCG (for Float64 Runs)
 # ---------------------------------------------------------------------------
 
-function _cp_cast_to_f32_kernel!(pos32, inv_rho32, lam32, r32, z32, p32, dmat32, dinv32,
-                                 mu32, r_mu32, z_mu32, p_mu32, d_mu32,
-                                 Position, Density, InvDensity, r64, z64, p64, dmat64, dinv64,
-                                 r_mu64, z_mu64, p_mu64, d_mu64,
+function _cp_cast_to_f32_kernel!(pos32, inv_rho32, lam32, r32, p32, dmat32,
+                                 mu32, r_mu32, p_mu32, d_mu32,
+                                 Position, Density, InvDensity, r64, p64, dmat64,
+                                 r_mu64, p_mu64, d_mu64,
                                  n_total::Int32, n_active::Int32, step,
                                  ::Val{D}, ::Val{S}, ::Val{ApplyDensity}) where {D, S, ApplyDensity}
     _cp_step_active(step) || return nothing
@@ -3720,14 +3813,11 @@ function _cp_cast_to_f32_kernel!(pos32, inv_rho32, lam32, r32, z32, p32, dmat32,
         if i <= n_active
             lam32[i] = zero(SVector{D, Float32})
             r32[i] = SVector{D, Float32}(r64[i])
-            z32[i] = SVector{D, Float32}(z64[i])
             p32[i] = SVector{D, Float32}(p64[i])
             dmat32[i] = SVector{S, Float32}(dmat64[i])
-            dinv32[i] = SVector{S, Float32}(dinv64[i])
             if ApplyDensity
                 mu32[i] = 0.0f0
                 r_mu32[i] = Float32(r_mu64[i])
-                z_mu32[i] = Float32(z_mu64[i])
                 p_mu32[i] = Float32(p_mu64[i])
                 d_mu32[i] = Float32(d_mu64[i])
             end
@@ -3858,7 +3948,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
     if pti == Int32(Frozen)
         @inbounds begin
             UseVisc && (tau_out[i] = zero(SMatrix{D, D, T, L}))
-            UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+            UseVelFilter && i <= Int32(length(vel_grad_out)) && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
         end
         return nothing
     end
@@ -3878,7 +3968,6 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
             slot_i = slots === nothing ? i : slots[i]
             if slot_i != Int32(0) && !boundary_data.active[slot_i]
                 UseVisc && (tau_out[i] = zero(SMatrix{D, D, T, L}))
-                UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
                 return nothing
             end
         end
@@ -3967,7 +4056,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                             end
                             vj = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
                             dv_full = vj - vi
-                            if UseVelFilter
+                            if UseVelFilter && is_fluid_i
                                 u_g = d * r_g_inv
                                 if u_g < one(T)
                                     w_g = one(T) - u_g
@@ -4012,7 +4101,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                 end
                                 vw = _cp_wall_visc_vel(boundary_data, Velocity, widx)
                                 dv_full = vw - vi
-                                if UseVelFilter
+                                if UseVelFilter && is_fluid_i
                                     u_g = d * r_g_inv
                                     if u_g < one(T)
                                         w_g = one(T) - u_g
@@ -4058,7 +4147,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
             tau_out[i] = okB ? _cp_var_tau(Jv, Binv, si * Density[i] * nu0, Val(ConsistentWall)) :
                 zero(SMatrix{D, D, T, L})
         end
-        if UseVelFilter
+        if UseVelFilter && is_fluid_i
             if si > zero(T)
                 okBc, Binv_c = _safe_B_inv_scaled(Bi_c)
                 vel_grad_out[i] = okBc ? (si * (Jv_c * Binv_c)) : (okB ? (si * (Jv * Binv)) : zero(SMatrix{D, D, T, L}))
@@ -4460,6 +4549,10 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
         @cuda threads=_CP_VEC_THREADS blocks=cblocks _cp_coarse_zero_kernel!(
             cws.r_c, cws.lam_c, cws.dmat_c, cws.off_c, cws.scalars_c, nc, step, Val(D), Val(T), Val(S))
     end
+    if UseBulk && isempty(ws.binv)
+        L = D * D
+        ws.binv = CUDA.zeros(SMatrix{D, D, T, L}, length(ws.lambda))
+    end
     if fastmath
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_rhs_mask_kernel!(
             ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
@@ -4469,8 +4562,8 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step, periodicity,
             part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val, pmass)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
-            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
-            ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
+            ws.lambda, ws.r, ws.p, ws.dmat,
+            ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
@@ -4484,8 +4577,8 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc, p_shift, shift_damp, n_active, step, periodicity,
             part_val, check_types, apply_density, use_bulk, warm_start, has_directions, consistent_wall, sph_clip, fm_val, shift_val, pmass)
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
-            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
-            ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
+            ws.lambda, ws.r, ws.p, ws.dmat,
+            ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
@@ -4521,7 +4614,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
             m₀, n_active, Int32(1), Int32(0), 0.0, step, periodicity, part_val, check_types, Val(false), sph_clip, fm_val, Val(false), ew_val, pmass)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_coarse_refresh_r_kernel!(
-            ws.r, ws.z, ws.p, ws.Ap, ws.dinv, ws.active, ws.scalars, n_active, step)
+            ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars, n_active, step)
     end
 
     # Optional Mixed-Precision Float32 defect-correction inner PCG for Float64 runs
@@ -4530,10 +4623,10 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
         kern32 = SPHKernelInstance{D, Float32}(SimKernel.kernel; h = Float32(SimKernel.h), k = Float32(SimKernel.k))
         m₀_32 = Float32(m₀)
         @cuda threads=_CP_VEC_THREADS blocks=pack_blocks _cp_cast_to_f32_kernel!(
-            mx.pos32, mx.inv_rho32, mx.lam32, mx.r32, mx.z32, mx.p32, mx.dmat32, mx.dinv32,
-            mx.mu32, mx.r_mu32, mx.z_mu32, mx.p_mu32, mx.d_mu32,
-            Position, Density, InvDensity, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
-            ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
+            mx.pos32, mx.inv_rho32, mx.lam32, mx.r32, mx.p32, mx.dmat32,
+            mx.mu32, mx.r_mu32, mx.p_mu32, mx.d_mu32,
+            Position, Density, InvDensity, ws.r, ws.p, ws.dmat,
+            ws.r_mu, ws.p_mu, ws.d_mu,
             n_total, n_active, step, Val(D), Val(S), apply_density)
         for k in 1:iterations
             solve_mu_k = Val(ApplyDensity && k <= eff_mu_iters)
@@ -4545,12 +4638,12 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 mx.pos32, Position, Density, mx.inv_rho32, ParticleType, CellStart, CellID, grid, cell_overflow, kern32,
                 m₀_32, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, Val(true), use_tol, ew_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
-                mx.lam32, mx.r32, mx.z32, mx.p32, mx.Ap32, mx.dinv32,
-                mx.mu32, mx.r_mu32, mx.z_mu32, mx.p_mu32, mx.Ap_mu32, mx.d_mu32,
+                mx.lam32, mx.r32, mx.p32, mx.Ap32, mx.dmat32,
+                mx.mu32, mx.r_mu32, mx.p_mu32, mx.Ap_mu32, mx.d_mu32,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
-                    mx.p32, mx.z32, mx.p_mu32, mx.z_mu32, ws.active,
+                    mx.p32, mx.Ap32, mx.p_mu32, mx.Ap_mu32, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol)
             end
         end
@@ -4570,12 +4663,12 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val, pmass)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
-                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
-                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
-                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol)
             end
         else
@@ -4585,12 +4678,12 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, fm_val, use_tol, ew_val, pmass)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_update_kernel!(
-                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
-                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_p_update_kernel!(
-                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol)
             end
         end
@@ -5166,7 +5259,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
-    use_fused = ws.fused_ready && step !== nothing && eff_iters > 0 && !apply_rho &&
+    use_fused = (ws.fused_ready || ws.prefer_fused) && step !== nothing && eff_iters > 0 && !apply_rho &&
                 !cfg.coarse_grid && !cfg.mixed_precision && !use_visc
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
     shift_vel_fused = false
@@ -5176,7 +5269,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
-            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
+            ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk, ws.p_bulk_next,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
@@ -5199,12 +5292,12 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val, eff_pmass)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
-                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
-                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters))
             if k < eff_iters
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
-                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
             end
         end
@@ -5368,7 +5461,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
-    use_fused = ws.fused_ready && step !== nothing && eff_iters > 0 &&
+    use_fused = (ws.fused_ready || ws.prefer_fused) && step !== nothing && eff_iters > 0 &&
                 !cfg.coarse_grid && !cfg.mixed_precision
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
     shift_vel_fused = false
@@ -5378,7 +5471,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
-            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
+            ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk, ws.p_bulk_next,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
@@ -5401,12 +5494,12 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val, eff_pmass)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
-                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
-                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters))
             if k < eff_iters
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
-                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
             end
         end
@@ -6272,7 +6365,7 @@ function _cp_ppe_coarse_prolong_kernel!(dp_fine, p_fine, r_fine, dp_c, active, f
     return nothing
 end
 
-function _cp_ppe_fine_init_kernel!(r_io, z_out, p_out, Ap_in, d_in, active, scalars, n_active::Int32, step,
+function _cp_ppe_fine_init_kernel!(r_io, p_out, Ap_in, d_in, active, scalars, n_active::Int32, step,
                                    ::Val{T}, ::Val{PureNeumann}, ::Val{FromCoarse}) where {T, PureNeumann, FromCoarse}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -6290,11 +6383,9 @@ function _cp_ppe_fine_init_kernel!(r_io, z_out, p_out, Ap_in, d_in, active, scal
             end
             r_io[i] = ri
             zi = ri / d_in[i]
-            z_out[i] = zi
             p_out[i] = zi
             rz_local = Float64(ri * zi)
         else
-            z_out[i] = zero(T)
             p_out[i] = zero(T)
         end
     end
@@ -6396,7 +6487,7 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
     return nothing
 end
 
-function _cp_ppe_update_kernel!(dp, r, z, p, Ap, d_in, active, scalars, n_active::Int32,
+function _cp_ppe_update_kernel!(dp, r, p, Ap_z, d_in, active, scalars, n_active::Int32,
                                 cur::Int32, nxt::Int32, step, ::Val{T}, ::Val{IsLast} = Val(false)) where {T, IsLast}
     _cp_step_active(step) || return nothing
     i = thread_index()
@@ -6421,10 +6512,10 @@ function _cp_ppe_update_kernel!(dp, r, z, p, Ap, d_in, active, scalars, n_active
             pAp_cur = scalars[Int32(3) + cur]
             alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30) ? T(rz_cur / pAp_cur) : zero(T)
             dp[i] = dp[i] + alpha * p[i]
-            ri = r[i] - alpha * Ap[i]
+            ri = r[i] - alpha * Ap_z[i]
             zi = ri / d_in[i]
             r[i] = ri
-            z[i] = zi
+            Ap_z[i] = zi
             rz_local = Float64(ri * zi)
         end
     end
@@ -6933,11 +7024,11 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
                 Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, Int32(1), Int32(0), proj_step, periodicity, part_val, spherical_row_clip, fm_val)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
-                ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, proj_step, Val(T), Val(solve_neumann), Val(true))
+                ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, proj_step, Val(T), Val(solve_neumann), Val(true))
         end
     else
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
-            ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, proj_step, Val(T), Val(solve_neumann), Val(false))
+            ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, proj_step, Val(T), Val(solve_neumann), Val(false))
     end
 
     fine_iters = cfg.pressure_projection_iterations
@@ -6949,10 +7040,10 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
             Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
             m₀, n_active, cur, nxt, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_update_kernel!(
-            ppe.dp, ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T), Val(k == fine_iters))
+            ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T), Val(k == fine_iters))
         if k < fine_iters
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_p_update_kernel!(
-                ppe.p, ppe.z, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T))
+                ppe.p, ppe.Ap, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T))
         end
     end
 

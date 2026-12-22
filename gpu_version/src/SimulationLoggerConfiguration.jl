@@ -118,12 +118,25 @@ module SimulationLoggerConfiguration
             label, bytes, bytes / 2.0^20, per_particle)
     end
 
+    function _cuarray_storage_key_and_bytes(x::CuArray)
+        data = getfield(x, :data)
+        if hasproperty(data, :rc)
+            rc = getfield(data, :rc)
+            if hasproperty(rc, :obj)
+                obj = getfield(rc, :obj)
+                return obj, Int(sizeof(obj))
+            end
+        end
+        return UInt(pointer(x)), length(x) * sizeof(eltype(x))
+    end
+
     """
         device_buffer_bytes(x, seen = Base.IdSet())
 
     Count live `CuArray` payload bytes in data containers without downloading
-    their contents. Shared array objects are counted once; host arrays with
-    inline elements, allocator reservations and allocation overhead are excluded.
+    their contents. Shared allocations (including reinterpret/subarray views of
+    the same backing `DeviceMemory`) are counted once; host arrays with inline
+    elements, allocator reservations and allocation overhead are excluded.
     """
     device_buffer_bytes(@nospecialize(x)) = device_buffer_bytes(x, Base.IdSet{Any}())
     function device_buffer_bytes(@nospecialize(x), seen::Base.IdSet{Any})
@@ -132,10 +145,10 @@ module SimulationLoggerConfiguration
         push!(seen, x)
         if x isa CuArray
             isempty(x) && return 0
-            ptr = UInt(pointer(x))
-            ptr in seen && return 0
-            push!(seen, ptr)
-            return length(x) * sizeof(eltype(x))
+            key, nbytes = _cuarray_storage_key_and_bytes(x)
+            key in seen && return 0
+            push!(seen, key)
+            return nbytes
         elseif x isa AbstractArray
             p = parent(x)
             p !== x && return device_buffer_bytes(p, seen)

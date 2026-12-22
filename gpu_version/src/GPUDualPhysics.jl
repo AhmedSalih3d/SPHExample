@@ -1473,8 +1473,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 CUDA.stream!(r.compute_stream) do
                     blocks = cld(Int(a.n_active), GCP._CP_THREADS)
                     @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_diag_init_kernel!(
-                        ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
-                        ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.d_mu,
+                        ws.lambda, ws.r, ws.p, ws.dmat,
+                        ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
                         ws.p_bulk, ws.binv, ws.active, ws.scalars,
                         nothing, nothing, nothing, ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D)),
                         a.pos, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
@@ -1484,9 +1484,9 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             end
         end
 
-        # Global initial <r, z> strictly over owned particles (zero halo double-counting!)
-        rz0, rz_mu0 = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.z,
-            r -> r.cp.ws.r_mu, r -> r.cp.ws.z_mu, r -> r.cp.ws.active, apply_rho)
+        # Global initial <r, z> strictly over owned particles (p == z after diag_init!)
+        rz0, rz_mu0 = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.p,
+            r -> r.cp.ws.r_mu, r -> r.cp.ws.p_mu, r -> r.cp.ws.active, apply_rho)
         _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, 1, rz0)
         apply_rho && _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, 7, rz_mu0)
 
@@ -1530,16 +1530,16 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     CUDA.stream!(r.compute_stream) do
                         vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                         @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks fastmath=true GCP._cp_update_kernel!(
-                            ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
-                            ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                            ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                            ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                             ws.active, ws.scalars, a.n_active, cur, nxt, 0.0, step_pair[r_idx],
                             Val(T), Val(solve_mu_k), Val(false))
                     end
                 end
             end
             if k < eff_iters
-                rz_nxt, rz_mu_nxt = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.z,
-                    r -> r.cp.ws.r_mu, r -> r.cp.ws.z_mu, r -> r.cp.ws.active, solve_mu_k)
+                rz_nxt, rz_mu_nxt = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.Ap,
+                    r -> r.cp.ws.r_mu, r -> r.cp.ws.Ap_mu, r -> r.cp.ws.active, solve_mu_k)
                 _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, Int(1 + nxt), rz_nxt)
                 solve_mu_k && _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, Int(7 + nxt), rz_mu_nxt)
                 for r_idx in 1:2
@@ -1551,7 +1551,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         CUDA.stream!(r.compute_stream) do
                             vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                             @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks fastmath=true GCP._cp_p_update_kernel!(
-                                ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                                ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                                 ws.scalars, a.n_active, cur, nxt, 0.0, step_pair[r_idx],
                                 Val(T), Val(solve_mu_k), Val(false))
                         end
@@ -1851,7 +1851,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
             CUDA.stream!(r.compute_stream) do
                 vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                 @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_fine_init_kernel!(
-                    ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
+                    ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
                     a.n_active, a.proj_step, Val(T), Val(solve_neumann), Val(false))
             end
         end
@@ -1875,7 +1875,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         return vals[1] + vals[2]
     end
 
-    rz0 = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.z)
+    rz0 = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.p)
     _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, 1, rz0)
 
     # 3. Distributed Jacobi-PCG sweeps on scalar dp
@@ -1911,13 +1911,13 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 CUDA.stream!(r.compute_stream) do
                     vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                     @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_update_kernel!(
-                        ppe.dp, ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
+                        ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
                         a.n_active, cur, nxt, a.proj_step, Val(T))
                 end
             end
         end
         if k < fine_iters
-            rz_n = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.z)
+            rz_n = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.Ap)
             _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, Int(1 + nxt), rz_n)
             for r_idx in 1:2
                 r = ranks[r_idx]
@@ -1928,7 +1928,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     CUDA.stream!(r.compute_stream) do
                         vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                         @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_p_update_kernel!(
-                            ppe.p, ppe.z, ppe.active, ppe.scalars, a.n_active, cur, nxt, a.proj_step, Val(T))
+                            ppe.p, ppe.Ap, ppe.active, ppe.scalars, a.n_active, cur, nxt, a.proj_step, Val(T))
                     end
                 end
             end

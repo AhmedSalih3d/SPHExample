@@ -5140,6 +5140,42 @@ the simulation equations, particle order or implicit cell-range neighbor search:
   there is no truncation. Single-argument `AllocateDataStructures(geometries)` and
   `GPUCompactBuffers = false` retain `Int` and `UInt`.
 
+* `SalihBC` + `ConservativePressure` (including `:conservative_ale` and free-surface
+  presets) applies additional zero-accuracy-loss buffer compaction under
+  `RunSimulation` with `GPUCompactBuffers = true`:
+  - `ConservativePressureWorkspace` omits `dinv` (computing the exact 2×2 / 3×3
+    symmetric diagonal inverse on the fly from `dmat`), eliminates separate
+    `z` / `z_mu` / `ppe.z` buffers by sharing `Ap` / `Ap_mu` / `ppe.Ap` across
+    disjoint SpMV and preconditioned-residual phases, aliases `:conservative_ale`
+    `dm_dt` onto `Ap` (disjoint with PCG), and omits `binv` on the single-GPU
+    fused setup path (`prefer_fused = true`, keeping a lazy fallback if unfused
+    `_run_force_pcg!` is invoked).
+  - On partitioned single-GPU runs without open boundaries or periodic image
+    duplication, fluid-only `ConservativePressure` arrays (`lambda`, `dmat`,
+    `vel_grad`, `shift_vel`, `p_bulk`, `pmass`, `pmass_half`, `active`, etc.) are
+    sized to `n_fluid` instead of `N` (keeping `tau` at `N` when
+    `conservative_viscosity > 0`), with `FluidOnlyMass` guarding wall accesses.
+  - Ephemeral PCG/commit scratch (`r`, `p`, `p_bulk_next`, `active_scratch`,
+    `fs_skin_next`) aliases idle non-swapping buffers (`gpu.AccRate` /
+    `gpu.Acceleration` before interaction on the fused path, and the contiguous
+    `2N` `CellListWorkspace.ReorderScratch` backing `(Perm, CellIDScratch)`
+    between rebuilds), while `reorder_conservative_pressure!` uses only `Ap` and
+    `dmat` so rebuilds never clobber aliased scratch.
+  - Partitioned `SalihBC` runs without `GPUFixedGrid` or open boundaries replace
+    `BoundarySlot`, `scratch.BoundarySlot`, and `GhostIndex` (`8.8 B/particle`)
+    with zero-VRAM arithmetic `PartitionedWallSlots` / `PartitionedWallOwners`,
+    omit the redundant `boundary_data.velocity` copy (`SalihBC` always uses
+    `Velocity[i]`), and share `InvDensity`/`Pressure` across half-steps when
+    `!fuse_predictor && updated_mdbc`.
+  - `RunSimulation` includes `conservative_pressure` in `gpu_buffers.auxiliary`,
+    and `device_buffer_bytes` deduplicates views/reinterprets by underlying
+    `DeviceMemory` so live GPU memory reports match `CUDA.used_memory()`.
+  - Measured live GPU buffers on RTX A1000 (`Float32`, `N = 100,000`, pre-rebuild
+    `gpu + support + cells + cp.ws`, excluding output/reductions/allocator pool):
+    - **2D `:conservative_ale` (80% fluid / 20% wall)**: `236.21 → 147.01 B/p` (**-37.8% total**, `cp.ws` `126.00 → 55.20 B/p`, **-56.2%**); `MovingSquare2D_dp0.02` (`N = 128,775`, 94.5% fluid, post-rebuild with full cell grid): `21.25 MiB` (`173.02 B/p`, `1.37 ms/step`).
+    - **3D `:conservative_ale` (80% fluid / 20% wall)**: `326.65 → 198.25 B/p` (**-39.3% total**, `cp.ws` `214.00 → 96.80 B/p`, **-54.8%**); at **60% fluid / 40% wall**: `334.05 → 174.25 B/p` (**-47.8% total**, `cp.ws` `214.00 → 67.80 B/p`, **-68.3%**).
+    - **2D / 3D free-surface (80% fluid / 20% wall)**: `218.21 → 135.01 B/p` (**-38.1%**) and `304.65 → 183.05 B/p` (**-39.9%**); `DamBreak3D_dp0.02` (`171.72 B/p`, `1.33 ms/step`) and `Duckling3D_MDBC_dp0.01` (`176.15 B/p`, `1.49 ms/step`) post-rebuild.
+
 For `Float32` physics with double positions, no mDBC, no kernel output, no
 shifting, no grid-cell export and metadata that fits `Int32`/`UInt8`, inactive
 fields and narrow metadata remove **63 bytes per particle in 2D** (from 105 to 42 bytes, **60.00%**) or
