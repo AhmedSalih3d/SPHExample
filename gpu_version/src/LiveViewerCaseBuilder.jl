@@ -2733,12 +2733,17 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        GPUDoublePosition = $(dbl_pos),")
     println(io, "        GPUOriginShift = $(orig_sh),")
     println(io, "        GPUTensileInstabilityControl = $(tic),")
-    cache_fields = _get_bool(gpu_cfg, "cacheInteractionFields", _conservative_pressure_code(spec) !== nothing)
+    cache_fields = _get_bool(gpu_cfg, "cacheInteractionFields", dims == 2 && _conservative_pressure_code(spec) !== nothing)
     if cache_fields
         println(io, "        GPUCacheInteractionFields = true,")
     end
+    if _get_bool(gpu_cfg, "fuseCorrector", false)
+        println(io, "        GPUFuseCorrector = true,")
+    end
     if b_force
         println(io, "        GPUBoundaryForces = true,")
+    elseif haskey(gpu_cfg, "boundaryForces")
+        println(io, "        GPUBoundaryForces = false,")
     end
     if ts_diag > 0
         println(io, "        GPUTimestepDiagnosticsEvery = $(ts_diag),")
@@ -3506,7 +3511,8 @@ function _build_simulation_objects(spec::AbstractDict; patch = nothing)
         GPUUseGraph = _get_bool(gpu_cfg, "useGraph", true),
         GPUDoublePosition = _get_bool(gpu_cfg, "doublePosition", false),
         GPUOriginShift = _get_bool(gpu_cfg, "originShift", true),
-        GPUCacheInteractionFields = _get_bool(gpu_cfg, "cacheInteractionFields", sim_conservative_pressure !== nothing),
+        GPUCacheInteractionFields = _get_bool(gpu_cfg, "cacheInteractionFields", dims == 2 && sim_conservative_pressure !== nothing),
+        GPUFuseCorrector = _get_bool(gpu_cfg, "fuseCorrector", false),
         GPUTensileInstabilityControl = _get_bool(gpu_cfg, "tensileInstabilityControl", false),
         GPUBoundaryForces = _get_bool(gpu_cfg, "boundaryForces", false),
         GPUTimestepDiagnosticsEvery = max(0, _get_int(gpu_cfg, "timestepDiagnosticsEvery", 0)),
@@ -4613,7 +4619,9 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
 
         gpu_cfg = get!(Dict{String, Any}, spec, "gpu")
         gpu_cfg["tensileInstabilityControl"] = false
-        gpu_cfg["cacheInteractionFields"] = !has_refinement
+        gpu_cfg["cacheInteractionFields"] = !has_refinement && dims == 2
+        gpu_cfg["boundaryForces"] = false
+        gpu_cfg["fuseCorrector"] = !has_refinement
         gpu_cfg["rebuildSkin"] = 0.0
 
         if !has_refinement

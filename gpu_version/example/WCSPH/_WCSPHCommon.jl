@@ -72,8 +72,10 @@ fields for `ConservativePressure`).
 function with_salih_bc(
     meta::SimulationMetaData{D, T, S, K, B, L};
     simulation_name::AbstractString = endswith(meta.SimulationName, "_WCSPH") ? meta.SimulationName : meta.SimulationName * "_WCSPH",
-    cache_interaction_fields::Bool = true,
+    cache_interaction_fields::Bool = (D == 2),
     tensile_instability_control::Bool = false,
+    boundary_forces::Bool = false,
+    fuse_corrector::Bool = true,
     rebuild_skin::Union{Nothing, Real} = nothing,
 ) where {D, T, S, K, B, L}
     fnames = fieldnames(typeof(meta))
@@ -82,6 +84,8 @@ function with_salih_bc(
         SimulationName = String(simulation_name),
         GPUCacheInteractionFields = cache_interaction_fields,
         GPUTensileInstabilityControl = tensile_instability_control,
+        GPUBoundaryForces = boundary_forces,
+        GPUFuseCorrector = fuse_corrector,
     )
     if rebuild_skin !== nothing
         updates = merge(updates, (; GPURebuildSkin = Float64(rebuild_skin)))

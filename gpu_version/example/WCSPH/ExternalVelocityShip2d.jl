@@ -71,6 +71,7 @@ function run_wcsph_external_velocity_ship_2d(;
         ExportSingleVTKHDF = true,
         GPUDoublePosition = false,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUUseGraph = use_graph,
         GPUCacheInteractionFields = true,
         GPUTensileInstabilityControl = false,

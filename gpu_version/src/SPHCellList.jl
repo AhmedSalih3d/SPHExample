@@ -4322,7 +4322,8 @@ end
 
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     skip_wall_outputs = cl.partitioned && boundary_mode isa ClonedPressureBoundary &&
-        (stationary_walls || (boundary_mode isa SalihBC && !fuse_predictor && !fuse_corrector)) &&
+        (stationary_walls || (boundary_mode isa SalihBC && !fuse_predictor &&
+         (!fuse_corrector || !(SimMetaData.TimeSteppingMode isa RK4TimeStepping)))) &&
         bforces isa Val{false} &&
         FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
         (floating === nothing || !floating.active) && divergence_cleaning === nothing

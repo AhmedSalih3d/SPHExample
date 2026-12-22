@@ -194,6 +194,8 @@ let
         GPUDoublePosition = false,
         GPUTensileInstabilityControl = use_tic,
         GPUCacheInteractionFields = use_cp,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = use_cp,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,

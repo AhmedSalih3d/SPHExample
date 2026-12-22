@@ -89,6 +89,8 @@ function run_wcsph_multiple_floating_cylinders(;
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

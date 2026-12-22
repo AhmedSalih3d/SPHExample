@@ -400,6 +400,65 @@ using LinearAlgebra
             ib = sortperm(pb_r.ID); if_ = sortperm(pf_r.ID)
             @test maximum(k -> norm(pb_r.Position[ib[k]] - pf_r.Position[if_[k]]), eachindex(ib)) < 5f-5
             @test maximum(k -> abs(pb_r.Density[ib[k]] - pf_r.Density[if_[k]]), eachindex(ib)) < 5f-2
+
+            # Moving-wall SalihBC + ConservativePressure with GPUBoundaryForces = false
+            # skips partitioned_wall_interaction_kernel! on both predictor and corrector
+            # via copy_cloned_wall_corrector_kernel!(..., Val(true)) and must match
+            # GPUBoundaryForces = true bit-for-bit (and unfused corrector within FP32 tol).
+            cp_mov = ConservativePressure(;
+                iterations = 2, solve_every = 2, free_surface_threshold = 0.0,
+                max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+                shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0,
+                shifting_mode = :conservative_ale, regularization = 0.0,
+                regularization_damping = 0.0, velocity_filter = 0.0,
+                pressure_projection = 0.0, conservative_viscosity = 0.0,
+                salih_consistent_operators = true)
+            for (label, g_case, mot_case) in (
+                ("MotionDetails", geom_m, nothing),
+                ("PrescribedRotation", geom_rot, rot_mot),
+            )
+                function run_salih_moving(bf::Bool, fc::Bool)
+                    dir = mktempdir()
+                    logger = SimulationLogger(dir)
+                    try
+                        consts = SimulationConstants{T}(2; dx, c₀ = T(25), CFL = T(0.2))
+                        kern = SPHKernelInstance{2, T}(WendlandC2(); dx)
+                        meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                            SimulationName = "FCSalihMoving_" * label, SaveLocation = dir,
+                            SimulationTime = 0.006, OutputTimes = 1.0,
+                            VisualizeInParaview = false, OpenLogFile = false,
+                            GPUDoublePosition = false, GPUCacheInteractionFields = true,
+                            GPUFuseCorrector = fc, GPUBoundaryForces = bf,
+                            GPURebuildSkin = 0.0)
+                        parts = AllocateDataStructures(g_case, meta)
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(; SimGeometry = g_case, SimMetaData = meta, SimConstants = consts,
+                                SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                                SimViscosity = ArtificialViscosity(), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                                SimTimeStepping = SymplecticTimeStepping(), SimMotion = mot_case,
+                                SimConservativePressure = cp_mov)
+                        end
+                        return parts, res
+                    finally
+                        close(logger.LoggerIo)
+                        rm(dir; recursive = true, force = true)
+                    end
+                end
+                p_tf, r_tf = run_salih_moving(true,  false)
+                p_tt, r_tt = run_salih_moving(true,  true)
+                p_ft, r_ft = run_salih_moving(false, true)
+                @test !r_tf.configuration.effective.fuse_corrector
+                @test r_tt.configuration.effective.fuse_corrector
+                @test r_ft.configuration.effective.fuse_corrector
+                @test r_ft.configuration.execution.graph_capture_failures == 0
+                @test r_ft.performance.steps == r_tt.performance.steps
+                i_tf = sortperm(p_tf.ID); i_tt = sortperm(p_tt.ID); i_ft = sortperm(p_ft.ID)
+                @test p_ft.Position[i_ft] == p_tt.Position[i_tt]
+                @test p_ft.Velocity[i_ft] == p_tt.Velocity[i_tt]
+                @test p_ft.Density[i_ft] == p_tt.Density[i_tt]
+                @test maximum(k -> norm(p_ft.Position[i_ft[k]] - p_tf.Position[i_tf[k]]), eachindex(i_ft)) < 5f-5
+                @test maximum(k -> abs(p_ft.Density[i_ft[k]] - p_tf.Density[i_tf[k]]), eachindex(i_ft)) < 5f-2
+            end
         end
 
         @testset "finish_squared_kernel! parity across SingleWarp and multi-warp grids" begin

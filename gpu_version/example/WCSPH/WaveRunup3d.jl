@@ -156,7 +156,9 @@ function run_wcsph_wave_runup_3d(;
         OpenLogFile = open_log_file,
         Periodicity = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
         GPUDoublePosition = false,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

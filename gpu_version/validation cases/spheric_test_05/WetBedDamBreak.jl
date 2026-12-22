@@ -173,6 +173,8 @@ let
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
         GPUDoublePosition = !use_salih_cp,
         GPUCacheInteractionFields = use_salih_cp,
+        GPUBoundaryForces = !use_salih_cp,
+        GPUFuseCorrector = use_salih_cp,
         GPUTensileInstabilityControl = false,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
         GPUClipTimeStepToOutput = true,

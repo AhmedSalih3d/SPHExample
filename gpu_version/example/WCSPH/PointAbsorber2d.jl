@@ -129,6 +129,7 @@ function run_wcsph_point_absorber_2d(;
         ExportSingleVTKHDF = true,
         GPUDoublePosition = false,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUUseGraph = use_graph,
         GPUCacheInteractionFields = true,
         GPUTensileInstabilityControl = false,

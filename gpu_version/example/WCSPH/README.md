@@ -15,15 +15,19 @@ configured with our improved Weakly-Compressible SPH formulation:
   down from 8–9) with standard symmetric SPH continuity
   (`apply_to_density = false`, `salih_consistent_operators = true`,
   `conservative_viscosity = 0.0`, `bulk_viscosity = 0.15`, compact 4th-order
-  `velocity_filter`) preserving exact pairwise linear and angular momentum
-  (`GPUCacheInteractionFields = true`). The optional `K = 1` continuity
+  `velocity_filter`) preserving exact pairwise linear and angular momentum,
+  paired with `GPUBoundaryForces = false`, `GPUFuseCorrector = true`, and
+  dimension-aware interaction caching (`GPUCacheInteractionFields = true` in 2D;
+  `false` in 3D, where 16-byte `VelRho{3, Float32}` is faster and saves
+  8 bytes/particle of VRAM). The optional `K = 1` continuity
   projection (`apply_to_density = true`) is not energy-adjoint to the momentum
   correction and amplified particle-scale pressure noise in sloshing (≈3×
   interior, ≈14× wall-probe high-frequency noise), so the presets leave it off.
 - **Regime-tailored regularization:**
-  - *Enclosed & periodic internal flows:* Galilean-invariant dimensionless
-    `:wall_tangential` shifting (constant `V₀`, eliminating vacuum voids on
-    internal walls and wakes) and short-range pair regularization. The
+  - *Enclosed & periodic internal flows:* Galilean-invariant variable-mass
+    `:conservative_ale` shifting (`shifting_pressure_coeff = 0.001`,
+    `shifting_flow_coeff = 12.0`, eliminating vacuum voids on internal walls
+    and wakes while conserving mass, linear momentum, and kinetic energy). The
     screened Helmholtz pressure projection is opt-in (`pressure_projection = 2.0`,
     `pressure_projection_every = 8`; the lid-driven cavity keeps it); combined
     with `apply_to_density = true` it made the near-inviscid moving square diverge.

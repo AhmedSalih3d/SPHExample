@@ -111,6 +111,8 @@ let
         GPUDoublePosition = !(use_isph || use_salih_cp),
         GPUTensileInstabilityControl = !(use_isph || use_salih_cp),
         GPUCacheInteractionFields = use_salih_cp,
+        GPUBoundaryForces = !use_salih_cp,
+        GPUFuseCorrector = use_salih_cp,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,

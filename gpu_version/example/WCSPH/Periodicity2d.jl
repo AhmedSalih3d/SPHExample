@@ -52,6 +52,8 @@ function run_wcsph_periodicity_2d(;
         GPUDoublePosition = false,
         GPUCellSubdivision = 1,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
         ExportGridCells = true,
     )

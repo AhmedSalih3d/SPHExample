@@ -289,6 +289,8 @@ let
         GPUDoublePosition = true,
         GPUTensileInstabilityControl = use_tic,
         GPUCacheInteractionFields = use_cp,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = use_cp,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = open_paraview,
         OpenLogFile = open_log_file,

@@ -98,7 +98,9 @@ function run_wcsph_floating_box_3d(;
         OpenLogFile = open_log_file,
         Periodicity = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
         GPUDoublePosition = false,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

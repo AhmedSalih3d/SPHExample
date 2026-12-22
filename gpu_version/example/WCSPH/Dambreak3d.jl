@@ -61,7 +61,9 @@ function run_wcsph_dambreak_3d(;
         GPUCellSubdivision = 2,
         GPUXCellSubdivision = 4,
         GPUSphericalRowClip = true,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
         GPUDoublePosition = false,
     )

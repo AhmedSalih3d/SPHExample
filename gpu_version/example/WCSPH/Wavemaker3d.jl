@@ -83,9 +83,10 @@ function run_wcsph_wavemaker_3d(;
         GPUPeriodicCellCoordinates = false,
         GPUPeriodicImages = false,
         GPUCellSubdivision = 1,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
         GPUTensileInstabilityControl = false,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
     )
 
     SimViscosity = ArtificialViscosity(α = 0.02)

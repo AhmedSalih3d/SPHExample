@@ -67,6 +67,8 @@ function run_wcsph_sloshing_tank(;
         GPUDoublePosition = false,
         GPUCellSubdivision = 1,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
         ExportGridCells = true,
     )

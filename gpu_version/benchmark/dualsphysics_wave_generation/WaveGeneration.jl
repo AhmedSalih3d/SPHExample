@@ -332,6 +332,8 @@ function run_wave_generation(; visualize = true, reuse_reference = false, theory
         ExportGridCells = false,
         OpenLogFile = false,
         GPUCacheInteractionFields = use_salih_cp || (!use_isph && CONSERVATIVE_PRESSURE),
+        GPUBoundaryForces = !(use_salih_cp || (!use_isph && CONSERVATIVE_PRESSURE)),
+        GPUFuseCorrector = use_salih_cp || (!use_isph && CONSERVATIVE_PRESSURE),
         GPUTensileInstabilityControl = false,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )

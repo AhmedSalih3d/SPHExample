@@ -85,6 +85,8 @@ function run_wcsph_floating_waves_flap_2d(;
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

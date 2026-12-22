@@ -333,7 +333,9 @@ function run_wave_runup()
         OpenLogFile = false,
         Periodicity = PeriodicBoundary{3, FloatType}(2; min = -domain_width_y / 2, max = domain_width_y / 2),
         GPUPeriodicImages = false,
-        GPUCacheInteractionFields = use_salih_cp,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = !use_salih_cp,
+        GPUFuseCorrector = use_salih_cp,
         GPUTensileInstabilityControl = false,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )

@@ -46,7 +46,9 @@ function run_wcsph_external_forces_3d(;
         GPUUseGraph = use_graph,
         GPUCellSubdivision = 2,
         GPUSphericalRowClip = true,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
         ExportSingleVTKHDF = true,
     )

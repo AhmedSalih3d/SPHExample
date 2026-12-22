@@ -72,6 +72,8 @@ function run_wcsph_still_wedge(;
         ExportGridCells = true,
         OpenLogFile = open_log_file,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

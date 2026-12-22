@@ -85,10 +85,11 @@ function run_wcsph_owsc_3d(;
         ExportSingleVTKHDF = true,
         GPUDoublePosition = false,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUUseGraph = use_graph,
         GPUCellSubdivision = 2,
         GPUSphericalRowClip = true,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
         GPUTensileInstabilityControl = false,
         GPUClipTimeStepToOutput = true,
     )

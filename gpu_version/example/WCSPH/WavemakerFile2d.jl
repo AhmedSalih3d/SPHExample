@@ -105,6 +105,8 @@ function run_wcsph_wavemaker_file_2d(;
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

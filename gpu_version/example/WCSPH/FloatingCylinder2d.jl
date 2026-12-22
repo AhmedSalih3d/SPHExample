@@ -92,6 +92,8 @@ function run_wcsph_floating_cylinder_2d(;
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

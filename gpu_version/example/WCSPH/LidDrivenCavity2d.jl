@@ -75,6 +75,7 @@ function run_wcsph_lid_driven_cavity_2d(;
         ExportSingleVTKHDF = true,
         OpenLogFile = open_log_file,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUCacheInteractionFields = true,
         GPUTensileInstabilityControl = false,
     )

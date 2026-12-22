@@ -4590,28 +4590,6 @@ end
         n_fluid_dev !== nothing || throw(ArgumentError("Partitioned interactions require n_fluid_dev"))
         viscous_dt === nothing && density_budget === nothing ||
             throw(ArgumentError("Partitioned interactions do not support viscous_dt or density_budget"))
-        # ClonedPressureBoundary (UpdatedMDBC / DBCPlus) overwrites wall densities
-        # before both gathers and never reads dρdtI[wall]; with stationary walls
-        # (Fixed/Frozen only, zero gravity factor), no wall forces, floating bodies,
-        # or extra wall outputs, wall targets perform zero useful work and the wall
-        # kernel is skipped completely. Callers must keep wall Acceleration/dρdtI
-        # zeroed across startup and freeze rebuilds.
-        skip_wall_targets = boundary_mode isa ClonedPressureBoundary &&
-            boundary_forces isa Val{false} && FlagKernel isa Val{false} &&
-            (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
-            has_floating isa Val{false} &&
-            (stationary_walls isa Val{true} ||
-                (boundary_mode isa SalihBC && predictor_output === nothing && corrector_output === nothing)) &&
-            cleaning === nothing
-        # When wall targets still need continuity (DBC / SimpleMDBC) with no wall
-        # forces, floating bodies or wall-wall diffusion/signals, skip WallCellStart.
-        skip_wall_wall = !skip_wall_targets && boundary_data === nothing &&
-            boundary_forces isa Val{false} && FlagKernel isa Val{false} &&
-            (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
-            has_floating isa Val{false} &&
-            ((pair_signal === nothing && corrector_output === nothing) || stationary_walls isa Val{true}) &&
-            cleaning === nothing &&
-            SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion}
         if inplace_targets isa Val{true}
             nf_launch = target_indices === nothing ? 0 : length(target_indices)
             nw_launch = wall_target_indices === nothing ? 0 : length(wall_target_indices)
@@ -4625,6 +4603,34 @@ end
             nw_launch = n - nf_host
         end
         fluid_blocks = nf_launch == 0 ? 0 : cld(nf_launch * K, threads)
+        wall_copy_blocks = corrector_output === nothing ? 0 :
+            max(1, cld(max(nw_launch, max(0, length(corrector_output.partials) - fluid_blocks)), ELEMENTWISE_THREADS))
+        # ClonedPressureBoundary (UpdatedMDBC / DBCPlus / SalihBC) overwrites wall densities
+        # before both gathers and never reads dρdtI[wall]; with stationary walls
+        # (Fixed/Frozen only, zero gravity factor), or SalihBC moving walls without
+        # predictor fusion or RK4 final stage, no wall forces, floating bodies,
+        # or extra wall outputs, wall targets perform zero useful work and the wall
+        # kernel is skipped completely. Callers must keep wall Acceleration/dρdtI
+        # zeroed across startup and freeze rebuilds.
+        salih_moving_skip_ok = boundary_mode isa SalihBC && predictor_output === nothing &&
+            (corrector_output === nothing ||
+             (!(get(corrector_output, :rk4_final, Val(false)) isa Val{true}) &&
+              fluid_blocks + wall_copy_blocks <= length(corrector_output.partials)))
+        skip_wall_targets = boundary_mode isa ClonedPressureBoundary &&
+            boundary_forces isa Val{false} && FlagKernel isa Val{false} &&
+            (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
+            has_floating isa Val{false} &&
+            (stationary_walls isa Val{true} || salih_moving_skip_ok) &&
+            cleaning === nothing
+        # When wall targets still need continuity (DBC / SimpleMDBC) with no wall
+        # forces, floating bodies or wall-wall diffusion/signals, skip WallCellStart.
+        skip_wall_wall = !skip_wall_targets && boundary_data === nothing &&
+            boundary_forces isa Val{false} && FlagKernel isa Val{false} &&
+            (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
+            has_floating isa Val{false} &&
+            ((pair_signal === nothing && corrector_output === nothing) || stationary_walls isa Val{true}) &&
+            cleaning === nothing &&
+            SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion}
         run_walls = !skip_wall_targets && nw_launch > 0
         wall_blocks = run_walls ? cld(nw_launch * K, threads) : 0
         wall_predictor_output = (predictor_output !== nothing && fluid_blocks > 0 && hasproperty(predictor_output, :reset_signal)) ?
@@ -4746,10 +4752,9 @@ end
 
         if skip_wall_targets && corrector_output !== nothing
             if nw_launch > 0 || length(corrector_output.partials) > fluid_blocks
-                wall_copy_blocks = max(1, cld(max(nw_launch, length(corrector_output.partials) - fluid_blocks), ELEMENTWISE_THREADS))
                 @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_corrector_kernel!(
-                    corrector_output, n_fluid_dev, step, SimConstants, boundary_mode,
-                    Int32(n), Int32(fluid_blocks), frozen_particles,
+                    corrector_output, n_fluid_dev, step, SimConstants, SimKernel, boundary_mode,
+                    Int32(n), Int32(fluid_blocks), frozen_particles, Val(!(stationary_walls isa Val{true})),
                     inplace_targets isa Val{true} ? wall_target_indices : nothing)
             end
         elseif skip_wall_targets && predictor_output !== nothing &&
@@ -6445,58 +6450,81 @@ end
     end
 end
 
-# Stationary ClonedPressureBoundary corrector completion when wall neighbor
-# targets are skipped (`GPUBoundaryForces = false`): copies half-step cloned
-# wall densities to the accepted state (matching `final_step_kernel!`) and
-# zeroes unused trailing slots of `out.partials`.
-function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants, boundary_mode,
+# ClonedPressureBoundary corrector completion when wall neighbor targets are
+# skipped (`GPUBoundaryForces = false`): copies half-step cloned wall densities
+# to the accepted state (matching `final_step_kernel!`), zeroes unused trailing
+# slots of `out.partials`, and when `HasMoving` is true reduces Moving-wall
+# velocity/displacement/overflow stats identically to `correct_after_gather!`.
+function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants, SimKernel, boundary_mode,
                                             n::Int32, fluid_blocks::Int32, ::Val{FrozenParticles},
-                                            wall_targets = nothing) where {FrozenParticles}
+                                            ::Val{HasMoving} = Val(false),
+                                            wall_targets = nothing) where {FrozenParticles, HasMoving}
     step_active(step) || return nothing
     t = thread_index()
     T = eltype(out.density)
     n_part = Int32(length(out.partials))
     stride = blockDim().x * gridDim().x
-    s_idx = fluid_blocks + t
+    clear_base = HasMoving ? (fluid_blocks + gridDim().x) : fluid_blocks
+    s_idx = clear_base + t
     while s_idx <= n_part
         @inbounds out.partials[s_idx] = zero(SVector{4, T})
         s_idx += stride
     end
+    active = false
+    i = Int32(0)
     if wall_targets !== nothing
-        t > Int32(length(wall_targets)) && return nothing
-        i = @inbounds wall_targets[t]
+        if t <= Int32(length(wall_targets))
+            i = @inbounds wall_targets[t]
+            active = true
+        end
     else
         n_cur = step_particle_count(step, n)
         nf = @inbounds n_fluid_dev[1]
         i = nf + t
-        i > n_cur && return nothing
+        active = i <= n_cur
     end
-    canonical_dst = is_canonical_vel_rho(out.vel_rho, out.velocity, out.density)
-    @inbounds begin
-        type = out.types[i]
-        if FrozenParticles && type == Frozen
-            ρ = canonical_dst ? load_vel_rho(out.vel_rho, i).rho : out.density[i]
-        else
-            if out.vel_rho isa AbstractVector{VelRhoP{2, Float32}} && out.vel_rho_half isa AbstractVector{VelRhoP{2, Float32}}
-                vr_h = load_vel_rho(out.vel_rho_half, i)
-                ρ = vr_h.rho
-                v_old = load_vel_rho(out.vel_rho, i).vel
-                store_vel_rho_p!(out.vel_rho, i, v_old, ρ, vr_h.p)
+    v2 = zero(T)
+    d2 = zero(T)
+    ov = zero(T)
+    if active
+        canonical_dst = is_canonical_vel_rho(out.vel_rho, out.velocity, out.density)
+        @inbounds begin
+            type = out.types[i]
+            if FrozenParticles && type == Frozen
+                ρ = canonical_dst ? load_vel_rho(out.vel_rho, i).rho : out.density[i]
             else
-                ρ = out.vel_rho_half !== nothing ? load_vel_rho(out.vel_rho_half, i).rho : out.density_half[i]
-                if canonical_dst
+                if out.vel_rho isa AbstractVector{VelRhoP{2, Float32}} && out.vel_rho_half isa AbstractVector{VelRhoP{2, Float32}}
+                    vr_h = load_vel_rho(out.vel_rho_half, i)
+                    ρ = vr_h.rho
                     v_old = load_vel_rho(out.vel_rho, i).vel
-                    store_vel_rho!(out.vel_rho, i, v_old, ρ)
+                    store_vel_rho_p!(out.vel_rho, i, v_old, ρ, vr_h.p)
                 else
-                    out.density[i] = ρ
+                    ρ = out.vel_rho_half !== nothing ? load_vel_rho(out.vel_rho_half, i).rho : out.density_half[i]
+                    if canonical_dst
+                        v_old = load_vel_rho(out.vel_rho, i).vel
+                        store_vel_rho!(out.vel_rho, i, v_old, ρ)
+                    else
+                        out.density[i] = ρ
+                    end
+                end
+                if HasMoving && type == Moving
+                    v_mov = canonical_dst ? load_vel_rho(out.vel_rho, i).vel : load_vec(out.velocity, i)
+                    x_acc = load_vec(out.position, i)
+                    v2 = dot(v_mov, v_mov)
+                    diff_x = SVector{length(v_mov), T}(load_vec(out.position_half, i) - x_acc)
+                    d2 = dot(diff_x, diff_x)
+                    ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x_acc, out.cell_ids, out.grid, SimKernel.H, Int32(1))
                 end
             end
+            store_inverse_density!(out.next_inverse_density, i, ρ)
+            if out.next_pressure !== nothing
+                (; c₀, ρ₀, BackgroundPressure) = SimConstants
+                store_pressure!(out.next_pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, inv(ρ₀), BackgroundPressure))
+            end
         end
-        store_inverse_density!(out.next_inverse_density, i, ρ)
-        if out.next_pressure !== nothing
-            (; c₀, ρ₀, BackgroundPressure) = SimConstants
-            store_pressure!(out.next_pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, inv(ρ₀), BackgroundPressure))
-        end
+    end
+    if HasMoving
+        store_corrector_block_stats!(out, v2, zero(T), d2, zero(T), ov, DisjointPairOffset(fluid_blocks))
     end
     return nothing
 end

@@ -93,6 +93,7 @@ function run_wcsph_poiseuille_2d(;
         GPUUseGraph = use_graph,
         GPUCellSubdivision = 1,
         GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUFixedGrid = true,
         GPUGridExpansion = ((false, false), (true, true)),
         GPUCacheInteractionFields = true,

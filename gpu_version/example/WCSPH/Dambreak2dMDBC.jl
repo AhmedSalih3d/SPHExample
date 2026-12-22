@@ -76,6 +76,8 @@ function run_wcsph_dambreak_2d(;
         ExportGridCells = true,
         OpenLogFile = open_log_file,
         GPUCacheInteractionFields = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 

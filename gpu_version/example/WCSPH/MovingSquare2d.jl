@@ -86,7 +86,8 @@ function run_wcsph_moving_square_2d(;
         OpenLogFile = open_log_file,
         GPUCacheInteractionFields = true,
         GPUTensileInstabilityControl = false,
-        GPUBoundaryForces = true,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
     )
 
     SimViscosity = LaminarSPS(ν₀ = 1e-6)

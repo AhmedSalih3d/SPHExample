@@ -85,7 +85,9 @@ function run_wcsph_duckling_measurements(;
         OpenLogFile = open_log_file,
         GPUCellSubdivision = 2,
         GPUSphericalRowClip = true,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
+        GPUBoundaryForces = false,
+        GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
     )
 
