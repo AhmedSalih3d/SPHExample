@@ -105,6 +105,7 @@ function run_wcsph_poiseuille_2d(;
     SimTimeStepping = SymplecticTimeStepping()
     SimConservativePressure = wcsph_enclosed_cp(;
         shifting_pressure_coeff = 0.0,
+        shifting_flow_coeff = 0.0,
         regularization = 0.0,
         regularization_damping = 0.0,
         pressure_projection = 0.0,

@@ -13,14 +13,11 @@
 #   4. Physical kinematic wall velocity v_wall is preserved for continuity & ConservativePressure.
 
 @inline function _salih_pair_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
-                                   xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T,
-                                   SimKernel, Cb::T, inv_ρ₀::T) where {D, T}
+                                   xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T, pj::T,
+                                   SimKernel) where {D, T}
     d = sqrt(d2)
     q = d * SimKernel.h⁻¹
     w = Wᵢⱼ(SimKernel, q)
-    r = ρj * inv_ρ₀
-    r2 = r * r
-    pj = Cb * (r2 * r2 * r2 * r - one(T))
     wsum += w
     pnum += w * pj
     mnum += (w * ρj) * xij
@@ -30,71 +27,91 @@
     return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
+@inline function _salih_pair_eos(ρj::T, Cb::T, inv_ρ₀::T) where {T}
+    r = ρj * inv_ρ₀
+    r2 = r * r
+    return Cb * (r2 * r2 * r2 * r - one(T))
+end
+
 @inline function _salih_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
-                                    jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
+                                    jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, xi::SVector{D, TP}, Position,
                                     Density, Velocity, ParticleType, vel_rho,
-                                    SimKernel, Cb::T, inv_ρ₀::T,
-                                    ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
+                                    SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
+                                    ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly}
     H² = SimKernel.H²
-    j = jlo
+    j = jlo + lane
     @inbounds while j <= jhi
         if FluidOnly || ParticleType[j] == Fluid
             xij = SVector{D, T}(xi - Position[j])
             d2 = dot(xij, xij)
             if d2 > zero(T) && d2 < H²
-                if vel_rho !== nothing
+                if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
                     vr = load_vel_rho(vel_rho, j)
                     vj = vr.vel
                     ρj = vr.rho
+                    pj = vr.p - p_bg
+                elseif vel_rho !== nothing
+                    vr = load_vel_rho(vel_rho, j)
+                    vj = vr.vel
+                    ρj = vr.rho
+                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 else
                     vj = Velocity[j]
                     ρj = Density[j]
+                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, Cb, inv_ρ₀)
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, pj, SimKernel)
             end
         end
-        j += Int32(1)
+        j += Int32(K)
     end
     return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
 @inline function _salih_periodic_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
-                                             jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
+                                             jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, xi::SVector{D, TP}, Position,
                                              row, Density, Velocity, ParticleType, vel_rho,
-                                             SimKernel, Cb::T, inv_ρ₀::T,
-                                             ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
+                                             SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
+                                             ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly}
     H² = SimKernel.H²
     shift = SVector{D, TP}(row.shift)
-    j = jlo
+    j = jlo + lane
     @inbounds while j <= jhi
         if FluidOnly || ParticleType[j] == Fluid
             xj = Position[j] + shift
             xij = SVector{D, T}(xi - xj)
             d2 = dot(xij, xij)
             if d2 > zero(T) && d2 < H²
-                if vel_rho !== nothing
+                if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
                     vr = load_vel_rho(vel_rho, j)
                     vj = vr.vel
                     ρj = vr.rho
+                    pj = vr.p - p_bg
+                elseif vel_rho !== nothing
+                    vr = load_vel_rho(vel_rho, j)
+                    vj = vr.vel
+                    ρj = vr.rho
+                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 else
                     vj = Velocity[j]
                     ρj = Density[j]
+                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, Cb, inv_ρ₀)
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, pj, SimKernel)
             end
         end
-        j += Int32(1)
+        j += Int32(K)
     end
     return wsum, pnum, mnum, vnum, rnum, dmin
 end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     SimKernel, Cb::T, inv_ρ₀::T,
+                                     SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
                                      ::Nothing, periodic_bounds, ::Val{FluidOnly},
-                                     cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
+                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K}
     H = SimKernel.H
     H² = SimKernel.H²
     H⁻¹ = SimKernel.H⁻¹
@@ -148,9 +165,9 @@ end
             end
             if jlo <= jhi
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_range_accum(
-                    wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position,
+                    wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, lane, Val(K), xi, Position,
                     Density, Velocity, ParticleType, vel_rho,
-                    SimKernel, Cb, inv_ρ₀, Val(FluidOnly))
+                    SimKernel, Cb, inv_ρ₀, p_bg, Val(FluidOnly))
             end
         end
     end
@@ -159,9 +176,9 @@ end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid::CellGrid{D}, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     SimKernel, Cb::T, inv_ρ₀::T,
+                                     SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
                                      periodicity::PeriodicBoundary, periodic_bounds, ::Val{FluidOnly},
-                                     cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
+                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K}
     H = SimKernel.H
     s = cell_size(grid, H)
     cg = cell_coords(xi, bin_scale(grid, TP(SimKernel.H⁻¹)))
@@ -177,9 +194,9 @@ end
         jlo, jhi = periodic_row_range(grid, CellStart, row)
         if jlo <= jhi
             wsum, pnum, mnum, vnum, rnum, dmin = _salih_periodic_range_accum(
-                wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position, row,
+                wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, lane, Val(K), xi, Position, row,
                 Density, Velocity, ParticleType, vel_rho,
-                SimKernel, Cb, inv_ρ₀, Val(FluidOnly))
+                SimKernel, Cb, inv_ρ₀, p_bg, Val(FluidOnly))
         end
     end
     return wsum, pnum, mnum, vnum, rnum, dmin
@@ -191,19 +208,46 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
                           prescribed_motion, coefficient_slot::Int32,
                           InvDensity, Pressure, nghost::Int32, periodicity, periodic_bounds,
                           floating_state, ::Val{FluidOnly}, vel_rho,
-                          cell_overflow, ::Val{SphClip}) where {T, D, TP, FluidOnly, SphClip}
+                          cell_overflow, ::Val{SphClip}, ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K}
     step_active(step) || return nothing
-    owner = thread_index()
-    owner <= nghost || return nothing
+    t = thread_index()
+    owner = (t - Int32(1)) ÷ Int32(K) + Int32(1)
+    lane = (t - Int32(1)) % Int32(K)
+    valid = owner <= nghost
+    K == 1 && !valid && return nothing
     grid = load_grid(gridarg)
-    @inbounds begin
+    (; ρ₀, c₀, g, dx, Cb, BackgroundPressure) = SimConstants
+    inv_ρ₀ = inv(ρ₀)
+    wsum = zero(T)
+    pnum = zero(T)
+    mnum = zero(SVector{D, T})
+    vnum = zero(SVector{D, T})
+    rnum = zero(SVector{D, T})
+    dmin = SimKernel.H
+    i = Int32(1)
+    ptype = Frozen
+    xi = zero(SVector{D, TP})
+    @inbounds if valid
         i = GhostIndex[owner]
         ptype = ParticleType[i]
-        ptype == Frozen && return nothing
-        xi = Position[i]
+        if ptype != Frozen
+            xi = Position[i]
+            wsum, pnum, mnum, vnum, rnum, dmin = _salih_neighborhood(
+                xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,
+                SimKernel, Cb, inv_ρ₀, BackgroundPressure, periodicity, periodic_bounds, Val(FluidOnly),
+                cell_overflow, Val(SphClip), lane, Val(K))
+        end
+    end
+    if K > 1
+        wsum = lanes_sum(wsum, Val(K))
+        pnum = lanes_sum(pnum, Val(K))
+        mnum = lanes_sum(mnum, Val(K))
+        vnum = lanes_sum(vnum, Val(K))
+        rnum = lanes_sum(rnum, Val(K))
+        dmin = lanes_min(dmin, Val(K))
+    end
+    @inbounds if valid && lane == Int32(0) && ptype != Frozen
         wall_velocity = Velocity[i]
-        (; ρ₀, c₀, g, dx, Cb) = SimConstants
-        inv_ρ₀ = inv(ρ₀)
         gravity = ConstructGravitySVector(wall_velocity, -g)
         acceleration = if ptype == Moving
             SVector{D, T}(wall_acceleration(motion, groups, i, step, wall_velocity)) +
@@ -213,10 +257,6 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         else
             zero(wall_velocity)
         end
-        wsum, pnum, mnum, vnum, rnum, dmin = _salih_neighborhood(
-            xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,
-            SimKernel, Cb, inv_ρ₀, periodicity, periodic_bounds, Val(FluidOnly),
-            cell_overflow, Val(SphClip))
 
         active = isfinite(wsum) && wsum > zero(T)
         state_slot = data.slots === nothing ? i : owner
@@ -253,12 +293,17 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
             ρ_wall, p_wall = inverse_equation_of_state_gamma7_clamped(p_raw, c₀, ρ₀)
         end
 
-        Density[i] = ρ_wall
-        if vel_rho !== nothing && !(Density isa VelRhoRhoView)
-            store_vel_rho!(vel_rho, i, wall_velocity, ρ_wall)
+        p_store = iszero(BackgroundPressure) ? p_wall : p_wall + BackgroundPressure
+        if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+            store_vel_rho_p!(vel_rho, i, wall_velocity, ρ_wall, p_store)
+        else
+            Density[i] = ρ_wall
+            if vel_rho !== nothing && !(Density isa VelRhoRhoView)
+                store_vel_rho!(vel_rho, i, wall_velocity, ρ_wall)
+            end
         end
         store_inverse_density!(InvDensity, i, ρ_wall)
-        store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
+        store_pressure!(Pressure, i, p_store)
         data.velocity[state_slot] = wall_velocity
         data.tangent_velocity[state_slot] = v_visc
         if hasproperty(data, :wall_normals)
@@ -269,7 +314,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
 end
 
 function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType, CellStart, grid, step,
-                          SimKernel, SimConstants, data; threads = 128, motion = nothing, groups = nothing,
+                          SimKernel, SimConstants, data; threads = 128, lanes::Val = Val(1), motion = nothing, groups = nothing,
                           prescribed_motion = nothing, prepared::Bool = false, coefficient_slot::Integer = 1,
                           fraction = 0.0, inverse_density = nothing, pressure = nothing,
                           periodicity = nothing, periodic_bounds = nothing,
@@ -286,12 +331,13 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
     if !prepared && prescribed_motion !== nothing
         prepare_prescribed_mdbc!(prescribed_motion, step, Float64(fraction))
     end
-    blocks = cld(n, threads)
+    K = typeof(lanes).parameters[1]
+    blocks = cld(n * K, threads)
     @cuda threads=threads blocks=blocks fastmath=(eltype(Density) === Float32) salih_bc_kernel!(
         Density, Position, Velocity, GhostIndex, ParticleType, CellStart, grid, step,
         SimKernel, SimConstants, data, motion, groups,
         prescribed_motion, Int32(coefficient_slot),
         inverse_density, pressure, Int32(n), periodicity, periodic_bounds,
-        floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip)
+        floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, lanes)
     return nothing
 end

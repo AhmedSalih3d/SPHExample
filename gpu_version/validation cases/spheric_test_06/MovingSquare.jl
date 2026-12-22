@@ -18,7 +18,7 @@ let
     reynolds = parse(Int, get(ENV, "SPH_RE", "100"))           # Benchmark Reynolds number: 50, 100, or 150
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
-    use_isph = get(ENV, "SPH_ISPH", "true") == "true"          # Matrix-free GPU ISPH (PPE) vs WCSPH
+    use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))
@@ -33,12 +33,14 @@ let
 
     cp_shift_pressure_raw = strip(get(ENV, "SPH_CP_SHIFT_PRESSURE", ""))
     cp_shift_pressure = isempty(cp_shift_pressure_raw) ? 0.0 : parse(Float64, cp_shift_pressure_raw)
-    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", (no_shifting && isempty(cp_shift_pressure_raw)) ? "0.001875" : "0.0"))
-    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "wall_tangential")))
+    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "conservative_ale")))
+    cp_advect = cp_shift_mode in (:conservative_ale, :transport_velocity)
+    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", (no_shifting && isempty(cp_shift_pressure_raw)) ? (cp_advect ? "0.001" : "0.001875") : "0.0"))
+    cp_flow_coeff = parse(Float64, get(ENV, "SPH_CP_FLOW_COEFF", (no_shifting && cp_advect) ? "12.0" : "0.0"))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
-    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
+    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", (no_shifting && !cp_advect) ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
-    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", no_shifting ? "0.25" : "0.0"))
+    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", (no_shifting && !cp_advect) ? "0.25" : "0.0"))
     cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "2.0"))
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
@@ -238,6 +240,7 @@ let
                 bulk_viscosity = cp_bulk,
                 shifting_pressure = cp_shift_pressure,
                 shifting_pressure_coeff = cp_shift_coeff,
+                shifting_flow_coeff = cp_flow_coeff,
                 shifting_mode = cp_shift_mode,
                 shifting_damping = cp_shift_damping,
                 regularization = cp_reg,

@@ -526,6 +526,7 @@ function _cp_parse_fields(cp::AbstractDict)
     bulk = max(0.0, Float64(_cp_get(cp, "bulkViscosity", "bulk_viscosity", 0.0)))
     shift_p = max(0.0, Float64(_cp_get(cp, "shiftingPressure", "shifting_pressure", 0.0)))
     shift_coeff = max(0.0, Float64(_cp_get(cp, "shiftingPressureCoeff", "shifting_pressure_coeff", 0.0)))
+    shift_flow = max(0.0, Float64(_cp_get(cp, "shiftingFlowCoeff", "shifting_flow_coeff", 0.0)))
     shift_mode = Symbol(lowercase(strip(string(_cp_get(cp, "shiftingMode", "shifting_mode", "wall_tangential")))))
     reg = max(0.0, Float64(_cp_get(cp, "regularization", "regularization", 0.0)))
     reg_r = Float64(_cp_get(cp, "regularizationRadius", "regularization_radius", 1.05))
@@ -539,7 +540,7 @@ function _cp_parse_fields(cp::AbstractDict)
     salih_ops = Bool(_cp_get(cp, "salihConsistentOperators", "salih_consistent_operators", false))
     vfilt = max(0.0, Float64(_cp_get(cp, "velocityFilter", "velocity_filter", 0.0)))
     ew = Symbol(lowercase(strip(string(_cp_get(cp, "edgeWeight", "edge_weight", "kernel")))))
-    return (; iters, solve_every, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_mode,
+    return (; iters, solve_every, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_flow, shift_mode,
         reg, reg_r, reg_damp, ppe, ppe_every, ppe_iters, ppe_coarse, ppe_screen,
         cvisc, salih_ops, vfilt, ew)
 end
@@ -555,6 +556,7 @@ function _build_conservative_pressure(root, spec::AbstractDict)
         bulk_viscosity = f.bulk,
         shifting_pressure = f.shift_p,
         shifting_pressure_coeff = f.shift_coeff,
+        shifting_flow_coeff = f.shift_flow,
         shifting_mode = f.shift_mode,
         regularization = f.reg,
         regularization_radius = f.reg_r,
@@ -585,7 +587,8 @@ function _conservative_pressure_code(spec::AbstractDict)
     f.bulk > 0.0 && push!(parts, "bulk_viscosity = $(_fmt_num(f.bulk))")
     f.shift_p > 0.0 && push!(parts, "shifting_pressure = $(_fmt_num(f.shift_p))")
     f.shift_coeff > 0.0 && push!(parts, "shifting_pressure_coeff = $(_fmt_num(f.shift_coeff))")
-    (f.shift_p > 0.0 || f.shift_coeff > 0.0 || f.shift_mode !== :wall_tangential) &&
+    f.shift_flow > 0.0 && push!(parts, "shifting_flow_coeff = $(_fmt_num(f.shift_flow))")
+    (f.shift_p > 0.0 || f.shift_coeff > 0.0 || f.shift_flow > 0.0 || f.shift_mode !== :wall_tangential) &&
         push!(parts, "shifting_mode = :$(f.shift_mode)")
     if f.reg > 0.0 || f.reg_damp > 0.0
         push!(parts, "regularization = $(_fmt_num(f.reg))")
@@ -4625,11 +4628,12 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
                     "maxCorrectionRatio" => 0.5,
                     "applyToDensity" => false,
                     "bulkViscosity" => 0.15,
-                    "shiftingPressureCoeff" => is_tgv ? 0.001875 : 0.001875,
-                    "shiftingMode" => "wall_tangential",
-                    "regularization" => 0.005,
+                    "shiftingPressureCoeff" => 0.001,
+                    "shiftingFlowCoeff" => is_tgv ? 16.0 : 12.0,
+                    "shiftingMode" => "conservative_ale",
+                    "regularization" => is_tgv ? 0.005 : 0.0,
                     "regularizationRadius" => 0.85,
-                    "regularizationDamping" => 0.25,
+                    "regularizationDamping" => 0.0,
                     "pressureProjection" => is_cavity ? 2.0 : 0.0,
                     "pressureProjectionEvery" => 8,
                     "pressureProjectionIterations" => 4,

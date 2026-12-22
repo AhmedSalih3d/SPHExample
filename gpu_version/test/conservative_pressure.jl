@@ -1042,11 +1042,21 @@ end
             @test maximum(k -> norm(sv_uh[k]), int_u) < 1e-12
 
             # (b) :conservative_ale (exact mass, momentum, KE neutrality, Galilean invariance,
-            #     and exact ratchet-free Sun 2019 continuity matching :transport_velocity)
-            st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+            #     and exact ratchet-free Sun 2019 continuity with physical V_j = m_j / ρ_j;
+            #     also verifies Galilean-invariant shifting_flow_coeff > 0)
+            st_ale_u = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
                 shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
+            fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
+            SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
+                st_ale_u, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
+                dρdtI = dr_a, Velocity = gpu_a.Velocity)
+            CUDA.synchronize()
+            @test maximum(abs, Array(dr_a) .- dr_tv) < 1e-12
+
+            st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+                shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
             pm0 = [consts_a.m₀ * (1.0 + 0.08 * sin(1.3 * k)) for k in 1:n_a]
-            copyto!(st_ale.ws.pmass, pm0); st_ale.ws.pmass_ready = true
+            copyto!(st_ale.ws.pmass, pm0); copyto!(st_ale.ws.pmass_half, pm0); st_ale.ws.pmass_ready = true
             fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
             SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
                 st_ale, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
@@ -1058,7 +1068,6 @@ end
             @test abs(sum(dm_ale)) < 1e-12
             @test norm(sum(pm0[k] * a_ale[k] + v_ah[k] * dm_ale[k] for k in 1:n_a)) < 1e-12
             @test abs(sum(pm0[k] * dot(v_ah[k], a_ale[k]) + 0.5 * dot(v_ah[k], v_ah[k]) * dm_ale[k] for k in 1:n_a)) < 1e-12
-            @test maximum(abs, dr_ale .- dr_tv) < 1e-12
             boost_a = SVector(7.3, -4.1)
             vel_ab = CuArray(v_ah .+ Ref(boost_a))
             fill!(acc_a, zero(SVector{2, Float64})); fill!(dr_a, 0.0)
@@ -1531,6 +1540,145 @@ end
                     dpc_ref = Array(cws.dp_c)
                     @test norm(dpc_coop .- dpc_ref) / norm(dpc_ref) < 1e-4
                 end
+            end
+
+            # End-to-end variable-mass :conservative_ale 30-step Float64 conservation,
+            # fused vs unfused equivalence, Galilean invariance with shifting_flow_coeff,
+            # active symmetric pairwise mass-bound limiter, and SalihBC stage fusion.
+            let dx_e = 0.1, h_e = 1.5 * dx_e, rho0_e = 1000.0, c0_e = 20.0
+                kern_e = SPHKernelInstance{2, Float64}(WendlandC2(); h = h_e)
+                consts_e = SimulationConstants{Float64}(2; dx = dx_e, ρ₀ = rho0_e, g = 0.0, c₀ = c0_e, δᵩ = 0.1, CFL = 0.2)
+                pts_e = SVector{2, Float64}[]; vels_e = SVector{2, Float64}[]; rhos_e = Float64[]
+                for j in -4:4, i in -4:4
+                    px = i * dx_e + 0.14 * dx_e * sin(1.7 * i + 2.3 * j)
+                    py = j * dx_e + 0.12 * dx_e * cos(2.1 * i - 1.3 * j)
+                    push!(pts_e, SVector(px, py))
+                    push!(vels_e, SVector(0.8 * sin(3.0 * py) + 0.4 * px, -0.5 * cos(2.5 * px) + 0.3 * py))
+                    push!(rhos_e, rho0_e * (1.0 + 0.02 * sin(2.0 * px + 1.5 * py)))
+                end
+                n_e = length(pts_e); dt_e = 2.0e-4
+                function run_ale_e2e(vel_boost, init_pmass; fused::Bool = true, nsteps::Int = 30)
+                    vs = [v + vel_boost for v in vels_e]
+                    geom_e = [SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_e, rho0_e; Velocity = vs, Density = rhos_e), GroupMarker = 1, Type = Fluid)]
+                    meta_e = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "ALE_E2E", SaveLocation = tempdir(), SimulationTime = 0.01,
+                        GPUDoublePosition = true, GPUCacheInteractionFields = true,
+                        GPUFusePredictor = fused, GPUFuseCorrector = fused,
+                        GPUPartitionedCellList = true,
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, OpenLogFile = false)
+                    pa_e = AllocateDataStructures(geom_e, meta_e)
+                    gpu_e = SPHExampleGPU.SPHCellList.upload_particles(pa_e, meta_e)
+                    cl_e = SPHExampleGPU.SPHCellList.CellListWorkspace{2, Float64}(n_e; partitioned = true)
+                    SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_e, cl_e, kern_e.H⁻¹)
+                    sup_e = SPHExampleGPU.SPHCellList.GPUSupportArrays{2, Float64}(gpu_e, meta_e; kernel = kern_e,
+                        fuse_predictor = fused, fuse_corrector = fused, antuono_diffusion = true)
+                    cp_e = ConservativePressureState(ConservativePressure(;
+                        iterations = 2, solve_every = 1, apply_to_density = false,
+                        bulk_viscosity = 0.15, shifting_pressure_coeff = 0.002, shifting_flow_coeff = 8.0,
+                        shifting_mode = :conservative_ale, regularization = 0.005, regularization_radius = 0.85,
+                        regularization_damping = 0.0, velocity_filter = 0.10), Val(2), Float64, n_e)
+                    copyto!(cp_e.ws.pmass, init_pmass); copyto!(cp_e.ws.pmass_half, init_pmass); cp_e.ws.pmass_ready = true
+                    red_e = SPHExampleGPU.GPUReductions.ReductionWorkspace{SVector{3, Float64}}(n_e)
+                    st_e = SPHExampleGPU.GPUStepState.StepState{Float64}(; time = 0.0, iteration = 0, dt = dt_e, dx = 0.0)
+                    SPHExampleGPU.GPUStepState.resume_after_rebuild!(st_e)
+                    SPHExampleGPU.GPUKernels.launch_prepare_interactions!(gpu_e.Position, st_e;
+                        inverse_density = sup_e.InvDensity, pressure = sup_e.Pressure, Density = gpu_e.Density,
+                        SimConstants = consts_e, ParticleType = gpu_e.Type, boundary_mode = NoMDBC())
+                    SPHExampleGPU.GPUConservativePressure.prepare_conservative_pressure!(
+                        cp_e, gpu_e.Position, gpu_e.Density, gpu_e.Type, cl_e.CellStart,
+                        SPHExampleGPU.SPHCellList.wall_cell_start(cl_e), SPHExampleGPU.SPHCellList.kernel_grid(cl_e),
+                        kern_e, consts_e, cl_e.n_fluid; InvDensity = sup_e.InvDensity, CellID = gpu_e.CellID,
+                        Velocity = gpu_e.Velocity, boundary_data = sup_e.boundary_data)
+                    motion_e = SPHExampleGPU.SPHCellList.MotionArrays(geom_e, pa_e)
+                    M0 = sum(Array(cp_e.ws.pmass))
+                    P0 = sum(Array(cp_e.ws.pmass) .* Array(gpu_e.Velocity))
+                    ctx_e = (;
+                        gpu = gpu_e, cl = cl_e, sup = sup_e, red = red_e, state = st_e,
+                        SimKernel = kern_e, SimConstants = consts_e,
+                        SimDensityDiffusion = AntuonoDensityDiffusion(), SimViscosity = Laminar(ν₀ = 0.01),
+                        FlagKernel = Val(false), FlagShift = Val(false), UseMDBC = false,
+                        threads = 128, lanes = Val(1), bforces = Val(false),
+                        motion = motion_e, boundary_mode = NoMDBC(), HourGlass = meta_e.HourGlass,
+                        SingleNeighbor = false, cache_final_state = true,
+                        fuse_predictor = fused, fuse_corrector = fused,
+                        conservative_pressure = cp_e,
+                        interaction_always_inline = true, interaction_fastmath = false)
+                    for _ in 1:nsteps
+                        SPHExampleGPU.SPHCellList.enqueue_step!(ctx_e, false; finish_current = false, finish_next = false)
+                    end
+                    CUDA.synchronize()
+                    pm_end = Array(cp_e.ws.pmass); v_end = Array(gpu_e.Velocity); id_end = Array(gpu_e.ID)
+                    return (; M0, M1 = sum(pm_end), P0, P1 = sum(pm_end .* v_end), pm_end, v_end, id_end)
+                end
+                pm_u = fill(consts_e.m₀, n_e)
+                rf = run_ale_e2e(SVector(0.0, 0.0), pm_u; fused = true)
+                ru = run_ale_e2e(SVector(0.0, 0.0), pm_u; fused = false)
+                boost_e = SVector(5.3, -3.7)
+                rb = run_ale_e2e(boost_e, pm_u; fused = true)
+                pm_ext = [consts_e.m₀ * (k % 2 == 0 ? 0.54 : 1.46) for k in 1:n_e]
+                rl = run_ale_e2e(SVector(0.0, 0.0), pm_ext; fused = true)
+                idf = sortperm(rf.id_end); idu = sortperm(ru.id_end); idb = sortperm(rb.id_end)
+                @test abs(rf.M1 - rf.M0) / rf.M0 < 1e-13
+                @test norm(rf.P1 - rf.P0) < 1e-12
+                @test abs(ru.M1 - ru.M0) / ru.M0 < 1e-13
+                @test norm(ru.P1 - ru.P0) < 1e-12
+                @test maximum(k -> norm(ru.v_end[idu[k]] - rf.v_end[idf[k]]), 1:n_e) < 1e-14
+                @test maximum(k -> abs(ru.pm_end[idu[k]] - rf.pm_end[idf[k]]), 1:n_e) < 1e-14
+                @test maximum(k -> norm((rb.v_end[idb[k]] - boost_e) - rf.v_end[idf[k]]), 1:n_e) < 1e-13
+                @test maximum(k -> abs(rb.pm_end[idb[k]] - rf.pm_end[idf[k]]), 1:n_e) < 1e-13
+                @test abs(rl.M1 - rl.M0) / rl.M0 < 1e-13
+                @test norm(rl.P1 - rl.P0) < 1e-12
+                @test minimum(rl.pm_end) >= 0.5 * consts_e.m₀
+                @test maximum(rl.pm_end) <= 1.5 * consts_e.m₀
+
+                # Fused SalihBC + :conservative_ale stage fusion (GPUFusePredictor + GPUFuseCorrector) on :cuda_graph
+                dx_s = 0.05f0; ρ₀_s = 1000.0f0
+                kern_s = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx_s)
+                consts_s = SimulationConstants{Float32}(2; dx = dx_s, ρ₀ = ρ₀_s, c₀ = 25.0f0, g = 0.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+                wpts_s = SVector{2, Float32}[]; fpts_s = SVector{2, Float32}[]; fvel_s = SVector{2, Float32}[]
+                for ix in -2:10, iy in -2:10
+                    p = SVector(ix * dx_s, iy * dx_s)
+                    if 1 <= ix <= 8 && 1 <= iy <= 8
+                        push!(fpts_s, p)
+                        push!(fvel_s, SVector(0.5f0 * sin(Float32(pi) * p[2]), -0.5f0 * sin(Float32(pi) * p[1])))
+                    else
+                        push!(wpts_s, p)
+                    end
+                end
+                geom_s = [
+                    SPHGeometry{2, Float32}(wpts_s; Density = ρ₀_s, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(Particles = particle_struct_array(fpts_s, ρ₀_s; Velocity = fvel_s), GroupMarker = 2, Type = Fluid),
+                ]
+                cp_s = ConservativePressure(; iterations = 2, solve_every = 2, free_surface_threshold = 0.0,
+                    max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+                    shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0,
+                    shifting_mode = :conservative_ale, salih_consistent_operators = true, velocity_filter = 0.10)
+                run_s(fp, fc) = mktempdir() do out_dir
+                    meta_s = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_ALE_StageFusion", SaveLocation = out_dir, SimulationTime = 0.02f0, OutputTimes = [0.02f0],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false,
+                        GPUFusePredictor = fp, GPUFuseCorrector = fc, GPUUseGraph = true)
+                    logger_s = SimulationLogger(out_dir)
+                    parts_s = AllocateDataStructures(geom_s, meta_s)
+                    res_s = try
+                        RunSimulation(SimGeometry = geom_s, SimMetaData = meta_s, SimConstants = consts_s, SimKernel = kern_s,
+                            SimLogger = logger_s, SimParticles = parts_s,
+                            SimViscosity = Laminar(ν₀ = 0.01f0), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_s)
+                    finally
+                        isopen(logger_s.LoggerIo) && close(logger_s.LoggerIo)
+                    end
+                    ord = sortperm(parts_s.ID)
+                    return (; res = res_s, pos = copy(parts_s.Position[ord]), vel = copy(parts_s.Velocity[ord]), rho = copy(parts_s.Density[ord]))
+                end
+                rs_u = run_s(false, false); rs_f = run_s(true, true)
+                @test rs_f.res.configuration.effective.fuse_predictor == true
+                @test rs_f.res.configuration.effective.fuse_corrector == true
+                @test rs_f.res.configuration.execution.path == :cuda_graph
+                @test rs_f.res.diagnostics.frozen_particles == 0
+                @test maximum(norm.(rs_f.pos .- rs_u.pos)) < 1f-3 * dx_s
+                @test maximum(abs.(rs_f.rho .- rs_u.rho)) / ρ₀_s < 1f-3
             end
         end
     end

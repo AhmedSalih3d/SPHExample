@@ -64,12 +64,14 @@ let
     cp_solve_every = parse(Int, get(ENV, "SPH_CP_SOLVE_EVERY", "2"))
     cp_density = lowercase(strip(get(ENV, "SPH_CP_DENSITY", "0"))) in ("1", "true")
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
-    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", no_shifting ? "0.001875" : "0.0"))
-    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "wall_tangential")))
+    cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "conservative_ale")))
+    cp_advect = cp_shift_mode in (:conservative_ale, :transport_velocity)
+    cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", no_shifting ? (cp_advect ? "0.001" : "0.001875") : "0.0"))
+    cp_flow_coeff = parse(Float64, get(ENV, "SPH_CP_FLOW_COEFF", (no_shifting && cp_advect) ? "16.0" : "0.0"))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
-    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", no_shifting ? "0.25" : "0.0"))
+    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", (no_shifting && !cp_advect) ? "0.25" : "0.0"))
     cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "0.0"))
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
@@ -305,6 +307,7 @@ let
         apply_to_density = cp_density,
         bulk_viscosity = cp_bulk,
         shifting_pressure_coeff = cp_shift_coeff,
+        shifting_flow_coeff = cp_flow_coeff,
         shifting_mode = cp_shift_mode,
         shifting_damping = cp_shift_damping,
         regularization = cp_reg,

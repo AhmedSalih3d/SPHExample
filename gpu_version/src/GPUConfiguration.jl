@@ -172,7 +172,7 @@ end
         pack_vel_rho = !is_isph && meta.GPUPackVelRho && D == 3 && T === Float32 &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_vel_rho_p = !is_isph && meta.GPUPackVelRhoP && D == 2 && T === Float32 &&
-            (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing &&
+            (B === NoMDBC || B === SimpleMDBC || B === SalihBC) && meta.Periodicity === nothing &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_position = !is_isph && meta.GPUPackPosition && D == 3 && position_type === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),

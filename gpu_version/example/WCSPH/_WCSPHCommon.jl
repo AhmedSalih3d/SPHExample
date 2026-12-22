@@ -95,18 +95,14 @@ end
 Default improved WCSPH `ConservativePressure` configuration for enclosed,
 periodic, and moving-body internal flows paired with `SalihBC`:
 - Strictly-central 1st-order momentum projection (`iterations = 2, solve_every = 2` -> 1.5
-  CP neighbor passes/step on average with fused RHS+Diag+VelFilter and fused interaction
-  apply) with standard symmetric SPH continuity (`apply_to_density = false`),
+  CP neighbor passes/step on average with fused RHS+Diag+VelFilter+ShiftVel and fused
+  interaction+ALE apply) with standard symmetric SPH continuity (`apply_to_density = false`),
 - Consistent `SalihBC` wall operators (`salih_consistent_operators = true`, `conservative_viscosity = 0.0`),
-- Galilean-invariant dimensionless wall-tangential shifting (`shifting_pressure_coeff = 0.001875`, `:wall_tangential`),
-- Short-range Hamiltonian pair regularization + compact 4th-order high-pass velocity filter (`velocity_filter = 0.10`),
+- End-to-end variable-mass `:conservative_ale` shifting (`shifting_pressure_coeff = 0.001`,
+  `shifting_flow_coeff = 12.0`, symmetric pairwise mass-bound limiter, exact global mass,
+  finite-dt linear momentum, kinetic-energy neutrality, and Galilean invariance),
+- Compact 4th-order high-pass velocity filter (`velocity_filter = 0.10`),
 - No screened Helmholtz pressure projection (`pressure_projection = 0.0`).
-
-The `K = 1` continuity projection and the Helmholtz density commit are not energy-adjoint
-to the momentum correction. Together they made the near-inviscid moving-square example
-diverge within 0.15 s; the momentum-only projection is stable, cuts the 95th-percentile
-particle pressure noise from 487 Pa (SalihBC alone) to 124 Pa and is the cheapest option.
-Both remain available as keyword overrides.
 """
 function wcsph_enclosed_cp(;
     iterations::Int = 2,
@@ -114,11 +110,12 @@ function wcsph_enclosed_cp(;
     max_correction_ratio::Real = 0.5,
     apply_to_density::Bool = false,
     bulk_viscosity::Real = 0.15,
-    shifting_pressure_coeff::Real = 0.001875,
-    shifting_mode::Symbol = :wall_tangential,
-    regularization::Real = 0.005,
+    shifting_pressure_coeff::Real = 0.001,
+    shifting_flow_coeff::Real = 12.0,
+    shifting_mode::Symbol = :conservative_ale,
+    regularization::Real = 0.0,
     regularization_radius::Real = 0.85,
-    regularization_damping::Real = 0.25,
+    regularization_damping::Real = 0.0,
     pressure_projection::Real = 0.0,
     pressure_projection_every::Int = 8,
     pressure_projection_iterations::Int = 4,
@@ -137,6 +134,7 @@ function wcsph_enclosed_cp(;
         apply_to_density = apply_to_density,
         bulk_viscosity = bulk_viscosity,
         shifting_pressure_coeff = shifting_pressure_coeff,
+        shifting_flow_coeff = shifting_flow_coeff,
         shifting_mode = shifting_mode,
         regularization = regularization,
         regularization_radius = regularization_radius,

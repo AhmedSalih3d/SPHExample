@@ -45,7 +45,7 @@ using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_c
     cleaning_fields, cleaning_configuration, reorder_cleaning!
 using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
     launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
-    launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift,
+    launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift, _cp_uses_var_mass,
     reorder_conservative_pressure!, prepare_conservative_pressure!,
     launch_conservative_pressure_pre_interaction!,
     launch_conservative_pressure_post_interaction!
@@ -208,7 +208,7 @@ canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
-    meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC) &&
+    meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) &&
     meta.Periodicity === nothing && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
@@ -1274,6 +1274,7 @@ mutable struct _SupportArraysCfg
     dual_time_stepping::Bool; cache_periodic_queries::Bool
     periodic_images::Bool; image_reach::Int; image_x_reach::Int
     image_max_cells::Int; image_deterministic::Bool; partitioned_images::Bool; image_factor::Int
+    periodic_pmass::Bool
     boundary_slots::Any; boundary_count::Int
     _SupportArraysCfg() = new()
 end
@@ -1306,6 +1307,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               image_x_reach::Integer = image_reach,
                               image_max_cells::Integer = 50_000_000, image_deterministic::Bool = true,
                               partitioned_images::Bool = false, image_factor::Integer = 2,
+                              periodic_pmass::Bool = false,
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
@@ -1323,6 +1325,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg.image_reach = Int(image_reach); cfg.image_x_reach = Int(image_x_reach)
     cfg.image_max_cells = Int(image_max_cells); cfg.image_deterministic = image_deterministic
     cfg.partitioned_images = partitioned_images; cfg.image_factor = Int(image_factor)
+    cfg.periodic_pmass = periodic_pmass
     cfg.boundary_slots = boundary_slots
     cfg.boundary_count = Int(boundary_count)
     return _build_gpu_support_arrays(cfg)
@@ -1334,7 +1337,7 @@ end
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
        cache_periodic_queries, periodic_images, image_reach, image_x_reach,
-       image_max_cells, image_deterministic, partitioned_images, image_factor, boundary_slots, boundary_count) = cfg
+       image_max_cells, image_deterministic, partitioned_images, image_factor, periodic_pmass, boundary_slots, boundary_count) = cfg
     !cache_periodic_queries || (periodic && dual_time_stepping) ||
         throw(ArgumentError("Cached periodic queries require periodic DualSPHysicsSymplectic support"))
     !periodic_images || (periodic && !cache_periodic_queries && !updated_mdbc) ||
@@ -1352,7 +1355,7 @@ end
     end
     pcₙ⁺ = (TP === T || isph) ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
-    use_vrp = !use_vr && pack_vel_rho_p && D == 2 && T === Float32 && !dual_time_stepping && !updated_mdbc && !periodic
+    use_vrp = !use_vr && pack_vel_rho_p && D == 2 && T === Float32 && !dual_time_stepping && (!updated_mdbc || salih_bc) && !periodic
     use_any_vr = use_vr || use_vrp
     use_p4 = pack_position && D == 3 && TP === Float32 && !dual_time_stepping
     if use_p4 && !reuse_predictors
@@ -1402,7 +1405,7 @@ end
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
         pack_vel_rho=use_vr, pack_position=use_p4, image_factor=image_factor,
-        shift_velocity=consistent_shifting, density_gradient=antuono_diffusion) : nothing
+        shift_velocity=consistent_shifting, density_gradient=antuono_diffusion, pmass=periodic_pmass) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
@@ -1454,7 +1457,8 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
                               pack_vel_rho_p::Bool = has_canonical_vel_rho_p(gpu) && meta.GPUPackVelRhoP,
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false,
-                              antuono_diffusion::Bool = false) where {D, T}
+                              antuono_diffusion::Bool = false,
+                              periodic_pmass::Bool = false) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
     !fuse_predictor || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused predictors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     !fuse_corrector || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused correctors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
@@ -1479,6 +1483,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         consistent_shifting = !isph && S <: ConsistentShifting,
         non_ale_shifting = !isph && S <: ConsistentShifting && shifting_ricci(S),
         antuono_diffusion,
+        periodic_pmass,
         rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         isph,
         cache_interaction_fields = !isph && meta.GPUCacheInteractionFields,
@@ -1564,7 +1569,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         isph,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
-        pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
+        pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         pack_position = meta.GPUPackPosition && meta.VariableResolution === nothing,
         cache_interaction_fields = !isph && meta.GPUCacheInteractionFields,
         periodic = !isph && meta.Periodicity !== nothing,
@@ -2036,6 +2041,18 @@ function prepare_periodic_bounds!(@nospecialize(ctx), @nospecialize(position), @
     return nothing
 end
 
+function _cp_ale_bundle(@nospecialize(ctx))
+    cp = get(ctx, :conservative_pressure, nothing)
+    _cp_uses_advect_shift(cp) || return nothing
+    ws = cp.ws
+    isempty(ws.shift_vel) && return nothing
+    use_vmas = _cp_uses_var_mass(cp) && !isempty(ws.pmass)
+    return (; shift_vel = ws.shift_vel,
+              pmass = use_vmas ? ws.pmass : nothing,
+              pmass_half = use_vmas ? ws.pmass_half : nothing,
+              dm_dt = use_vmas ? ws.dm_dt : nothing)
+end
+
 function predictor_outputs(@nospecialize(ctx))
     (; gpu, sup, cl, SimKernel) = ctx
     position, velocity = predictor_arrays(sup, gpu)
@@ -2054,7 +2071,8 @@ function predictor_outputs(@nospecialize(ctx))
         shift_velocity = sup.ShiftVelocity,
         shift_velocity_out = sup.ShiftVelocityₙ⁺,
         flag_shift = ctx.FlagShift,
-        h = SimKernel.h)
+        h = SimKernel.h,
+        cp_ale = _cp_ale_bundle(ctx))
 end
 
 function allocate_rk4_state(gpu::GPUParticles{D, T}, sup::GPUSupportArrays, divergence_cleaning, floating;
@@ -2212,7 +2230,8 @@ function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
         zero_wall_partials = Val(zero_wall_partials),
         shift_velocity = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity,
         shift_velocity_out = sup.ShiftVelocity,
-        flag_shift = ctx.FlagShift)
+        flag_shift = ctx.FlagShift,
+        cp_ale = _cp_ale_bundle(ctx))
 end
 
 simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
@@ -2259,7 +2278,6 @@ function _cp_supports_stage_fusion(meta::SimulationMetaData{D,T,S,K,B}, cp, visc
         open_boundary === nothing &&
         !cfg.apply_to_density &&
         !(cfg.conservative_viscosity > zero(cfg.conservative_viscosity) && nu0 > 0) &&
-        !_cp_uses_advect_shift(cfg) &&
         no_fs_masks
     for_corrector || return base_ok
     return base_ok &&
@@ -2477,13 +2495,24 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         icfg.density_gradient = nothing
     end
     cp_state = get(ctx, :conservative_pressure, nothing)
+    cp_pmass = (cp_state !== nothing && _cp_uses_var_mass(cp_state) && !isempty(cp_state.ws.pmass)) ?
+        (cleaning_half ? cp_state.ws.pmass_half : cp_state.ws.pmass) : nothing
+    if cp_pmass !== nothing
+        if images !== nothing
+            gather_periodic_pmass!(images, cp_pmass, length(gpu), step)
+            icfg.interaction_mass = images.pmass
+        elseif icfg.interaction_mass === nothing
+            icfg.interaction_mass = cp_pmass
+        else
+            icfg.interaction_mass = GPUKernels.FluidFloatingMass(cp_pmass, icfg.interaction_mass, Int32(cl.n_fluid))
+        end
+    end
     nu0_cp = hasproperty(icfg.SimViscosity, :ν₀) ? icfg.SimViscosity.ν₀ : 0.0
     can_fuse_cp = cp_state !== nothing &&
         use_partitioned && images === nothing && open_boundary === nothing &&
         icfg.wall_cell_start !== nothing && icfg.n_fluid !== nothing &&
         !cp_state.cfg.apply_to_density &&
         !(cp_state.cfg.conservative_viscosity > zero(cp_state.cfg.conservative_viscosity) && nu0_cp > 0) &&
-        !_cp_uses_advect_shift(cp_state.cfg) &&
         icfg.free_surface_masks === nothing
     cp_commit = nothing
     if can_fuse_cp
@@ -2493,10 +2522,11 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             cp_state, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
             boundary_data = icfg.boundary_data, Velocity = icfg.Velocity, Pressure = icfg.pressure,
-            InvDensity = icfg.inverse_density, CellID = icfg.CellID, cell_overflow = icfg.cell_overflow,
+            InvDensity = icfg.inverse_density, CellID = icfg.CellID,
+            WallRowMask = icfg.wall_row_mask, vel_rho = icfg.vel_rho, cell_overflow = icfg.cell_overflow,
             spherical_row_clip = cp_sph_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
-            step = icfg.step, periodicity = cp_periodicity)
+            step = icfg.step, periodicity = cp_periodicity, pmass = cp_pmass)
         icfg.cp_apply = cp_apply
     else
         icfg.cp_apply = nothing
@@ -2535,10 +2565,13 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             cp_starts, cp_wall_starts, cp_grid, icfg.SimKernel, icfg.SimConstants, cp_n_fluid;
             free_surface_mask = fs_mask, boundary_data = icfg.boundary_data,
             dρdtI = icfg.dρdtI, Velocity = cp_vel, Pressure = cp_press, InvDensity = cp_inv_rho,
-            CellID = cp_cells, cell_overflow = icfg.cell_overflow, spherical_row_clip = cp_sph_clip,
+            CellID = cp_cells,
+            WallRowMask = images === nothing ? icfg.wall_row_mask : nothing,
+            vel_rho = images === nothing ? icfg.vel_rho : nothing,
+            cell_overflow = icfg.cell_overflow, spherical_row_clip = cp_sph_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
             GroupMarker = gpu.GroupMarker, floating = floating, nu0 = nu0_cp, step = icfg.step,
-            periodicity = cp_periodicity)
+            periodicity = cp_periodicity, pmass = cp_pmass)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2618,7 +2651,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     if boundary_mode isa SalihBC
         GPUKernels.launch_salih_bc!(density, position, velocity,
             gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
-            step, SimKernel, SimConstants, sup.boundary_data; threads,
+            step, SimKernel, SimConstants, sup.boundary_data; threads, lanes,
             motion = get(ctx, :motion, nothing), groups = gpu.GroupMarker,
             prescribed_motion = get(ctx, :rotation, nothing), prepared,
             coefficient_slot, fraction,
@@ -2775,6 +2808,7 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
         Pressure = (cache_final && sup.PeriodicImages === nothing) ? sup.Pressure : nothing,
         vel_rho = vel_rho,
         CellID = gpu.CellID,
+        WallRowMask = (cl.partitioned && !isempty(cl.WallRowMask)) ? cl.WallRowMask : nothing,
         cell_overflow = get(ctx, :cell_overflow, nothing),
         spherical_row_clip = cp_sph_clip,
         GroupMarker = gpu.GroupMarker,
@@ -3180,14 +3214,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             acc_source = use_symmetric ? sup.N3LAcc : nothing,
             clear_rate = use_symmetric,
             shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift,
-            shift_velocity_out = sup.ShiftVelocityₙ⁺)
-    end
-    cp_state_half = get(ctx, :conservative_pressure, nothing)
-    if _cp_uses_advect_shift(cp_state_half)
-        launch_conservative_pressure_advect_shift!(
-            cp_state_half, position_half, gpu.Type, sup.PosCellsₙ⁺, gpu.CellID, grid,
-            SimKernel.H, SimConstants.m₀, state, 0.5, cl.partitioned ? cl.n_fluid : nothing;
-            update_mass = false, cell_overflow, overflow_slot = Int32(2))
+            shift_velocity_out = sup.ShiftVelocityₙ⁺,
+            cp_ale = _cp_ale_bundle(ctx))
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), :predictor_stored, ctx, state)
 
@@ -3266,10 +3294,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     # timestep when nothing else of the step follows it.
     open_boundary = get(ctx,:open_boundary,nothing)
     density_observer = get(ctx, :density_observer, nothing)
-    cp_state_end = get(ctx, :conservative_pressure, nothing)
-    cp_advect = _cp_uses_advect_shift(cp_state_end)
     cp_proj = _cp_projection_active(ctx)
-    cp_post = cp_proj || cp_advect
+    cp_post = cp_proj
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_post && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
@@ -3297,13 +3323,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             acc_source = use_symmetric_final ? sup.N3LAcc : nothing,
             clear_rate = use_symmetric_final && !SingleNeighbor,
             shift_velocity = sup.ShiftVelocity,
-            shift_velocity_in = sup.ShiftVelocityₙ⁺)
-    end
-    if cp_advect
-        launch_conservative_pressure_advect_shift!(
-            cp_state_end, gpu.Position, gpu.Type, sup.PosCells, gpu.CellID, grid,
-            SimKernel.H, SimConstants.m₀, state, 1.0, cl.partitioned ? cl.n_fluid : nothing;
-            update_mass = true, cell_overflow, overflow_slot = Int32(1))
+            shift_velocity_in = sup.ShiftVelocityₙ⁺,
+            cp_ale = _cp_ale_bundle(ctx))
     end
     cp_proj && enqueue_cp_projection!(ctx, state, vel_rho)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
@@ -3865,6 +3886,7 @@ end
             cl.CellStart, cl.partitioned ? wall_cell_start(cl) : nothing, kernel_grid(cl),
             SimKernel, SimConstants, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing;
             InvDensity = sup.InvDensity, CellID = gpu.CellID,
+            Velocity = gpu.Velocity, boundary_data = sup.boundary_data,
             spherical_row_clip = cl.periodicity === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false),
             periodicity = cl.periodicity)
         invalidate_graphs!(state)
@@ -4300,7 +4322,8 @@ end
 
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     skip_wall_outputs = cl.partitioned && boundary_mode isa ClonedPressureBoundary &&
-        stationary_walls && bforces isa Val{false} &&
+        (stationary_walls || (boundary_mode isa SalihBC && !fuse_predictor && !fuse_corrector)) &&
+        bforces isa Val{false} &&
         FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
         (floating === nothing || !floating.active) && divergence_cleaning === nothing
     if !state.primed
@@ -5184,6 +5207,7 @@ end
         conservative_pressure = ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, NumberOfPoints)
         if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
             fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
+            fill!(conservative_pressure.ws.pmass_half, FloatType(SimConstants.m₀))
             conservative_pressure.ws.pmass_ready = true
         end
         diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0
@@ -5278,7 +5302,8 @@ end
         sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor,
             fuse_corrector, fused_corrector_blocks = fc_blocks,
             symmetric_interactions, pack_vel_rho, pack_vel_rho_p, pack_position, partitioned_images = cl.partitioned,
-            antuono_diffusion = SimDensityDiffusion isa AntuonoDensityDiffusion)
+            antuono_diffusion = SimDensityDiffusion isa AntuonoDensityDiffusion,
+            periodic_pmass = _cp_uses_var_mass(conservative_pressure))
         launch_refresh_vel_rho_p!(gpu.VelRho, SimConstants)
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)

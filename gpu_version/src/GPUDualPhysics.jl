@@ -1637,7 +1637,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         ws.shift_vel, a.fs_mask, ws.pmass, a.pos, a.rho, a.inv_d, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
-                        a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true), consistent_wall, Val(use_vmas))
+                        a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true), consistent_wall, Val(use_vmas),
+                        a.vel, cfg.shifting_flow_coeff)
                 end
             end
         end
