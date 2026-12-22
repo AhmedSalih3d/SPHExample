@@ -122,7 +122,7 @@ Environment overrides supported by every script:
 
 | # | Script | Dim | Physics & Improved WCSPH highlights |
 | ---: | --- | :---: | --- |
-| 23 | [FloatingCylinder2d.jl](./FloatingCylinder2d.jl) | 2D | Sinking cylinder (`RelativeWeight = 1.2`, `PauseTime = 1.0`), `SalihBC` + `ConservativePressure` |
+| 23 | [FloatingCylinder2d.jl](./FloatingCylinder2d.jl) | 2D | Sinking cylinder (`RelativeWeight = 1.2`, `PauseTime = 1.0`) with `RigidContacts`, `SalihBC` + `ConservativePressure` |
 | 24 | [MultipleFloatingCylinders2d.jl](./MultipleFloatingCylinders2d.jl) | 2D | Four cylinders (`RelativeWeight = 0.7, 1.0, 1.2, 1.5`) in one tank (`SalihBC` + `ConservativePressure`) |
 | 25 | [FloatingBox3d.jl](./FloatingBox3d.jl) | 3D | 3D floating box in periodic piston wave tank (`SalihBC` + `ConservativePressure`) |
 | 26 | [FloatingWavesFlap2d.jl](./FloatingWavesFlap2d.jl) | 2D | Floating box in flap-generated nonlinear waves (`SalihBC` + `ConservativePressure`) |

@@ -101,6 +101,15 @@ function run_wcsph_floating_cylinder_2d(;
     SimDensityDiffusion = LinearDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
     SimConservativePressure = wcsph_free_surface_cp()
+    SimRigidBodyDynamics = RigidBodyDynamics(
+        Contacts = RigidContacts(
+            ParticleDiameter = dx,
+            Margin = 0.5 * dx,
+            Friction = 0.2,
+            Restitution = 0.0,
+            FixedGroups = (1,),
+        ),
+    )
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -121,6 +130,7 @@ function run_wcsph_floating_cylinder_2d(;
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SimTimeStepping,
             SimConservativePressure = SimConservativePressure,
+            SimRigidBodyDynamics = SimRigidBodyDynamics,
             SimLiveViewer = SimLiveViewer,
         )
     finally
