@@ -62,6 +62,30 @@ end
     return dv - dot(dv, n̂) * n̂
 end
 
+# Non-clamping, acoustically stable SalihBC free-surface wall-adhesion cancellation:
+# - Away from walls (g_wall = 0): identically zero (exact fluid-fluid momentum conservation).
+# - On submerged walls (MovingSquare, Cavity, Poiseuille): g_fluid + g_wall ≈ 0 -> alpha = 0,
+#   leaving submerged boundary layers and drag completely undisturbed.
+# - On free-surface walls (DamBreak, Sloshing): alpha -> 1. Whenever the fluid-wall pressure
+#   acceleration a_wall_p pulls fluid INTO the wall (dot(a_wall_p, g_wall) > 0, since g_wall
+#   points into the wall), cancelling only that inward-pulling wall-normal component brings
+#   wall suction to zero without clamping pressure and with ∂a_n/∂ρ_i >= 0 everywhere
+#   (eliminating both wall sticking and anti-restoring cavitation runaways).
+@inline salih_anti_stick_enabled(::Any) = false
+@inline salih_anti_stick_enabled(data::NamedTuple) = hasproperty(data, :wall_normals)
+
+@inline function salih_anti_stick_accel(a_tot_p::SVector{D, T}, a_wall_p::SVector{D, T},
+                                        g_fluid::SVector{D, T}, g_wall::SVector{D, T}) where {D, T}
+    gw2 = dot(g_wall, g_wall)
+    gw2 > zero(T) || return zero(g_wall)
+    pull = min(dot(a_wall_p, g_wall), dot(a_tot_p, g_wall))
+    pull > zero(T) || return zero(g_wall)
+    proj = dot(g_fluid + g_wall, g_wall)
+    proj > zero(T) || return zero(g_wall)
+    alpha = min(one(T), proj / (T(0.15) * gw2))
+    return -(alpha * (pull / gw2)) * g_wall
+end
+
 @inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
 @inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
 

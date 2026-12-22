@@ -4,11 +4,15 @@ Standalone ports of all 37 fluid-coupled GPU examples in [`gpu_version/example/`
 configured with our improved Weakly-Compressible SPH formulation:
 
 - **Geometry-free `SalihBC` boundaries:** layer-resolved cloned pressure, smooth
-  fluid-centroid outward normals, and bounded per-layer no-slip tangential
-  extrapolation across `Fixed`, `Moving`, and `Floating` bodies with **zero
-  `GhostPoints` and zero `GhostNormals`**.
+  fluid-centroid outward normals, non-clamping free-surface wall anti-sticking
+  (cancels inward wall-normal suction on exposed free-surface walls while
+  leaving submerged walls and negative pressures untouched), and bounded
+  per-layer no-slip tangential extrapolation across `Fixed`, `Moving`, and
+  `Floating` bodies with **zero `GhostPoints` and zero `GhostNormals`**.
 - **Strictly-central 1st-order `ConservativePressure`:** matrix-free Block-PCG
-  momentum projection with standard symmetric SPH continuity
+  momentum projection (`iterations = 2, solve_every = 2`, fused setup pass +
+  interaction-fused pair delta = **1.5 CP neighbor passes/step average**,
+  down from 8–9) with standard symmetric SPH continuity
   (`apply_to_density = false`, `salih_consistent_operators = true`,
   `conservative_viscosity = 0.0`, `bulk_viscosity = 0.15`, compact 4th-order
   `velocity_filter`) preserving exact pairwise linear and angular momentum
@@ -18,11 +22,11 @@ configured with our improved Weakly-Compressible SPH formulation:
   interior, ≈14× wall-probe high-frequency noise), so the presets leave it off.
 - **Regime-tailored regularization:**
   - *Enclosed & periodic internal flows:* Galilean-invariant dimensionless
-    shifting (`:wall_tangential` or `:transport_velocity` with constant `V₀` and
-    Sun 2019 Eq. 14 ALE continuity) and short-range pair regularization. The
-    screened Helmholtz pressure projection is opt-in (`pressure_projection = 2.0`;
-    the lid-driven cavity keeps it); combined with `apply_to_density = true` it
-    made the near-inviscid moving square diverge.
+    `:wall_tangential` shifting (constant `V₀`, eliminating vacuum voids on
+    internal walls and wakes) and short-range pair regularization. The
+    screened Helmholtz pressure projection is opt-in (`pressure_projection = 2.0`,
+    `pressure_projection_every = 8`; the lid-driven cavity keeps it); combined
+    with `apply_to_density = true` it made the near-inviscid moving square diverge.
   - *Free-surface, wave, open-boundary & floating flows:* smooth C¹ free-surface
     ramp (`free_surface_threshold = 0.85`) and `:linear2` Graph-Laplacian edge
     weights.
@@ -89,8 +93,8 @@ Environment overrides supported by every script:
 
 | # | Script | Dim | Physics & Improved WCSPH highlights |
 | ---: | --- | :---: | --- |
-| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, `SalihBC` + `ConservativePressure` (`:wall_tangential` + Helmholtz PPE + `velocity_filter = 0.10`) |
-| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SalihBC` + `ConservativePressure` (`:transport_velocity` Sun 2019 Eq. 14 ALE + Helmholtz PPE) |
+| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, `SalihBC` + `ConservativePressure` (`:wall_tangential` + `velocity_filter = 0.10`) |
+| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SalihBC` + `ConservativePressure` (`:wall_tangential` + Helmholtz PPE) |
 | 10 | [Poiseuille2d.jl](./Poiseuille2d.jl) | 2D | Periodic plane Poiseuille flow with `ExternalForce`, `SalihBC` + `ConservativePressure` |
 | 11 | [Periodicity2d.jl](./Periodicity2d.jl) | 2D | Shifted-periodic dam break (`PeriodicBoundary` with vertical seam shift), `SalihBC` + `ConservativePressure` |
 | 12 | [SloshingTank.jl](./SloshingTank.jl) | 2D | Rolling sloshing tank (`PrescribedMotion` rotation) with wall pressure probe, `SalihBC` + `ConservativePressure` |

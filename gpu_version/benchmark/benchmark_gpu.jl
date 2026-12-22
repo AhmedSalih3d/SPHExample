@@ -39,7 +39,7 @@ function _convert_bench_case(kw, ::Val{:salih_wcsph}, case_name)
     enclosed = occursin("MovingSquare", case_name)
     cp = if enclosed
         ConservativePressure(;
-            iterations = 3, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
+            iterations = 2, solve_every = 2, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
             apply_to_density = false, bulk_viscosity = 0.15,
             shifting_pressure_coeff = 0.001875, shifting_mode = :wall_tangential,
             regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
@@ -49,7 +49,7 @@ function _convert_bench_case(kw, ::Val{:salih_wcsph}, case_name)
         )
     else
         ConservativePressure(;
-            iterations = 3, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
+            iterations = 2, solve_every = 2, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
             apply_to_density = false, bulk_viscosity = 0.15,
             regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
             conservative_viscosity = 0.0, salih_consistent_operators = true,

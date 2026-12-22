@@ -519,6 +519,7 @@ end
 
 function _cp_parse_fields(cp::AbstractDict)
     iters = max(0, round(Int, Float64(_cp_get(cp, "iterations", "iterations", 4))))
+    solve_every = max(1, round(Int, Float64(_cp_get(cp, "solveEvery", "solve_every", 1))))
     fs = max(0.0, Float64(_cp_get(cp, "freeSurfaceThreshold", "free_surface_threshold", 0.85)))
     beta = Float64(_cp_get(cp, "maxCorrectionRatio", "max_correction_ratio", 0.5))
     apply_rho = Bool(_cp_get(cp, "applyToDensity", "apply_to_density", true))
@@ -538,7 +539,7 @@ function _cp_parse_fields(cp::AbstractDict)
     salih_ops = Bool(_cp_get(cp, "salihConsistentOperators", "salih_consistent_operators", false))
     vfilt = max(0.0, Float64(_cp_get(cp, "velocityFilter", "velocity_filter", 0.0)))
     ew = Symbol(lowercase(strip(string(_cp_get(cp, "edgeWeight", "edge_weight", "kernel")))))
-    return (; iters, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_mode,
+    return (; iters, solve_every, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_mode,
         reg, reg_r, reg_damp, ppe, ppe_every, ppe_iters, ppe_coarse, ppe_screen,
         cvisc, salih_ops, vfilt, ew)
 end
@@ -549,7 +550,7 @@ function _build_conservative_pressure(root, spec::AbstractDict)
     _get_bool(cp, "enabled", false) || return nothing
     f = _cp_parse_fields(cp)
     return root.GPUConservativePressure.ConservativePressure(;
-        iterations = f.iters, free_surface_threshold = f.fs,
+        iterations = f.iters, solve_every = f.solve_every, free_surface_threshold = f.fs,
         max_correction_ratio = f.beta, apply_to_density = f.apply_rho,
         bulk_viscosity = f.bulk,
         shifting_pressure = f.shift_p,
@@ -580,6 +581,7 @@ function _conservative_pressure_code(spec::AbstractDict)
         "max_correction_ratio = $(_fmt_num(f.beta))",
         "apply_to_density = $(f.apply_rho)",
     ]
+    f.solve_every > 1 && insert!(parts, 2, "solve_every = $(f.solve_every)")
     f.bulk > 0.0 && push!(parts, "bulk_viscosity = $(_fmt_num(f.bulk))")
     f.shift_p > 0.0 && push!(parts, "shifting_pressure = $(_fmt_num(f.shift_p))")
     f.shift_coeff > 0.0 && push!(parts, "shifting_pressure_coeff = $(_fmt_num(f.shift_coeff))")
@@ -4617,18 +4619,19 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
                 is_tgv = base_id == "spheric_test_22"
                 Dict{String, Any}(
                     "enabled" => true,
-                    "iterations" => 3,
+                    "iterations" => 2,
+                    "solveEvery" => 2,
                     "freeSurfaceThreshold" => 0.0,
                     "maxCorrectionRatio" => 0.5,
-                    "applyToDensity" => true,
+                    "applyToDensity" => false,
                     "bulkViscosity" => 0.15,
-                    "shiftingPressureCoeff" => is_tgv ? 0.0 : (is_cavity ? 0.01 : 0.001875),
-                    "shiftingMode" => is_cavity ? "transport_velocity" : "wall_tangential",
-                    "regularization" => (is_cavity || is_tgv) ? (is_tgv ? 0.05 : 0.0) : 0.005,
+                    "shiftingPressureCoeff" => is_tgv ? 0.001875 : 0.001875,
+                    "shiftingMode" => "wall_tangential",
+                    "regularization" => 0.005,
                     "regularizationRadius" => 0.85,
-                    "regularizationDamping" => (is_cavity || is_tgv) ? 0.0 : 0.25,
-                    "pressureProjection" => is_tgv ? 0.0 : 2.0,
-                    "pressureProjectionEvery" => 4,
+                    "regularizationDamping" => 0.25,
+                    "pressureProjection" => is_cavity ? 2.0 : 0.0,
+                    "pressureProjectionEvery" => 8,
                     "pressureProjectionIterations" => 4,
                     "pressureProjectionCoarse" => true,
                     "pressureProjectionScreen" => 20.0,
@@ -4639,10 +4642,11 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
             else
                 Dict{String, Any}(
                     "enabled" => true,
-                    "iterations" => 3,
+                    "iterations" => 2,
+                    "solveEvery" => 2,
                     "freeSurfaceThreshold" => 0.85,
                     "maxCorrectionRatio" => 0.5,
-                    "applyToDensity" => true,
+                    "applyToDensity" => false,
                     "bulkViscosity" => 0.15,
                     "regularization" => 0.005,
                     "regularizationRadius" => 0.85,

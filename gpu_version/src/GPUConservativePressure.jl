@@ -44,7 +44,10 @@ export ConservativePressure, ConservativePressureWorkspace, ConservativePressure
        solve_conservative_pressure_lambda!, launch_conservative_pressure_acceleration!,
        launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
        launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift,
-       reorder_conservative_pressure!, conservative_pressure_reference
+       reorder_conservative_pressure!, prepare_conservative_pressure!,
+       launch_conservative_pressure_pre_interaction!,
+       launch_conservative_pressure_post_interaction!,
+       conservative_pressure_reference
 
 """
     ConservativePressure(; iterations = 4, omega = 2/3, free_surface_threshold = 0.0,
@@ -474,6 +477,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     active_scratch::CuVector{UInt8}
     # Optional outer free-surface skin mask (allocated when free_surface_threshold > 0)
     fs_skin::CuVector{UInt8}
+    fs_skin_next::CuVector{UInt8}
     # Scalars layout (16 Float64s):
     #   1..2:  rz[0..1]
     #   4..5:  pAp[0..1]
@@ -491,6 +495,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     d_mu::CuVector{T}
     # Optional zero-shear 1st-order bulk divergence damping buffers (empty when bulk_viscosity == 0)
     p_bulk::CuVector{T}
+    p_bulk_next::CuVector{T}
     binv::CuVector{SMatrix{D, D, T, L}}
     # Optional 1st-order variational adjoint viscous stress tensor tau_k = mu_k*(G_k+G_k^T)*B_k^{-T} (fluid + wall)
     tau::CuVector{SMatrix{D, D, T, L}}
@@ -501,6 +506,9 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     pmass::CuVector{T}
     dm_dt::CuVector{T}
     pmass_ready::Bool
+    # Set true once prepare_conservative_pressure! has initialized active/fs_skin/p_bulk
+    # so the time-stepping loop can run the single-pass fused RHS+Diag+VelFilter+FS setup.
+    fused_ready::Bool
     # Optional 2-level coarse-grid workspace & Float32 mixed-precision defect-correction workspace
     coarse::Union{Nothing, CoarseCPWorkspace{D, T, S}}
     mixed::Union{Nothing, MixedF32CPWorkspace{D, S}}
@@ -541,6 +549,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(UInt8, n),
         CUDA.zeros(UInt8, n),
         CUDA.zeros(UInt8, n_fs),
+        CUDA.zeros(UInt8, n_fs),
         CUDA.zeros(Float64, 16),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
@@ -549,12 +558,14 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_bk),
+        CUDA.zeros(T, n_bk),
         CUDA.zeros(SMatrix{D, D, T, L}, n_bk),
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
         CUDA.zeros(SVector{D, T}, n_sv),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
+        false,
         false,
         nothing,
         mixed,
@@ -1041,6 +1052,11 @@ function reorder_conservative_pressure!(st::ConservativePressureState, perm, gri
             st.ws.active_scratch, st.ws.fs_skin, perm, n)
         copyto!(st.ws.fs_skin, st.ws.active_scratch)
     end
+    if !isempty(st.ws.p_bulk)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
+            st.ws.p_bulk_next, st.ws.p_bulk, perm, n)
+        copyto!(st.ws.p_bulk, st.ws.p_bulk_next)
+    end
     if !isempty(st.ws.mu)
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
             st.ws.p_mu, st.ws.mu, perm, n)
@@ -1107,6 +1123,15 @@ end
     end
 end
 @inline _cp_wall_tang_dv(::Nothing, dv, w::Int32) = dv
+@inline _cp_wall_pressure_sum(::Any, pf::T, pw::T) where {T} = pf + pw
+
+# Pairwise-symmetric force limiter preserving exact Newton's 3rd law (F_ij = -F_ji)
+# and angular momentum without clamping pressure.
+@inline function _cp_clamp_pair_force(df_over_d::T, p_pair::T, beta::T, p_shift_lim::T, w_lim::T) where {T}
+    lim = beta * (abs(p_pair) + T(2) * p_shift_lim) * w_lim
+    return clamp(df_over_d, -lim, lim)
+end
+
 @inline function _cp_wall_tang_dv(boundary_data, dv, w::Int32)
     hasproperty(boundary_data, :wall_normals) || return dv
     @inbounds begin
@@ -1548,7 +1573,8 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                 wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
                             end
-                            fsph -= (pi + pj) * ((Vi * Vj) * g)
+                            p_sph_j = is_fluid_j ? (pi + pj) : _cp_wall_pressure_sum(boundary_data, pi, pj)
+                            fsph -= p_sph_j * ((Vi * Vj) * g)
                             gp_diff += (Vj * (pj - pi)) * g
                             if use_proj_shift
                                 grad_C += V0 * g
@@ -1616,7 +1642,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                 ww = Wᵢⱼ(SimKernel, q)
                             end
-                            fsph -= (pi + pw) * ((Vi * Vw) * g)
+                            fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * ((Vi * Vw) * g)
                             gp_diff += (Vw * (pw - pi)) * g
                             if use_proj_shift
                                 grad_C += V0 * g
@@ -2047,6 +2073,739 @@ function _cp_diag_init_kernel!(lam_io, r_io, z_out, p_out, dmat_out, dinv_out,
             _block_atomic_add2_f64!(scalars, Int32(1), rz_local, Int32(7), rz_mu_local)
         else
             _block_atomic_add_f64!(scalars, Int32(1), rz_local)
+        end
+    end
+    return nothing
+end
+
+@inline _cp_sym_b_from_mat(B::SMatrix{2, 2, T, 4}) where {T} =
+    SVector{3, T}(B[1, 1], T(0.5) * (B[1, 2] + B[2, 1]), B[2, 2])
+@inline _cp_sym_b_from_mat(B::SMatrix{3, 3, T, 9}) where {T} =
+    SVector{6, T}(B[1, 1], T(0.5) * (B[1, 2] + B[2, 1]), T(0.5) * (B[1, 3] + B[3, 1]),
+                  B[2, 2], T(0.5) * (B[2, 3] + B[3, 2]), B[3, 3])
+
+# Startup one-shot initialization of ws.active (and ws.fs_skin when free_surface_threshold > 0)
+# before entering the CUDA-graph time-stepping loop so every subsequent step runs the
+# single-pass fused RHS + DiagInit + VelFilter + FS-skin update kernel.
+function _cp_init_active_kernel!(active_out, fs_skin_in, Position, Density, InvDensity, ParticleType,
+                                 CellStart, WallCellStart, CellID, gridarg, SimKernel,
+                                 m₀::T, fs_thresh::T, n_active::Int32, periodicity,
+                                 ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath}) where {T, Partitioned, SphClip, FastMath}
+    i = thread_index()
+    i > n_active && return nothing
+    D = length(eltype(Position))
+    L = D * D
+    @inbounds if (!Partitioned && Int32(ParticleType[i]) != Int32(Fluid)) ||
+                 (fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
+        active_out[i] = UInt8(0)
+        return nothing
+    end
+    grid = load_grid(gridarg)
+    TP = eltype(eltype(Position))
+    (; h⁻¹, H, H⁻¹, H²) = SimKernel
+    R = Int32(reach(grid))
+    nx = grid.dims[1]
+    ny = D == 3 ? grid.dims[2] : Int32(1)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    inv_s = bin_scale(grid, TP(H⁻¹))
+    use_clip = SphClip && periodicity === nothing && grid isa CellGrid
+    s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
+    s_clip = use_clip ? cell_size(grid, H) : zero(T)
+    n_img = _cp_periodic_shift_count(periodicity)
+    @inbounds begin
+        xi = Position[i]
+        Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
+        Bi = zero(SMatrix{D, D, T, L})
+        w_sum = fs_thresh > zero(T) ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
+        min_d2_fs = H²
+        WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
+        for img in Int32(1):n_img
+            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+            active_img || continue
+            xq = xi + shift
+            c = _cp_stencil_cell(CellID, i, img, grid, xq, inv_s)
+            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+            for dz in dz_lo:dz_hi
+                r_z² = zero(T); ok_dz = rel_ok
+                if use_clip && D == 3
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, zero(T), dz)
+                    ok_dz && r_z² > H² && continue
+                end
+                zoff = dz * ny
+                for dy in -R:R
+                    rowoff = (dy + zoff) * nx
+                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, zero(T), dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    j = jlo
+                    while j <= jhi
+                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                            xij = SVector{D, T}(xq - Position[j])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                if is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                    min_d2_fs = min(min_d2_fs, r2)
+                                end
+                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                d = r2 * inv_d
+                                q = d * h⁻¹
+                                Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
+                                if fs_thresh > zero(T) && has_radial_gradient(SimKernel)
+                                    wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                    g = rf * xij
+                                    w_sum += Vj * wj
+                                elseif has_radial_gradient(SimKernel)
+                                    g = radial_gradient_factor(SimKernel, q, d) * xij
+                                else
+                                    g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                    fs_thresh > zero(T) && (w_sum += Vj * Wᵢⱼ(SimKernel, q))
+                                end
+                                Bi += -Vj * (xij * g')
+                            end
+                        end
+                        j += Int32(1)
+                    end
+                    if WallStart !== nothing
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        widx = wlo
+                        while widx <= whi
+                            xij = SVector{D, T}(xq - Position[widx])
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                d = r2 * inv_d
+                                q = d * h⁻¹
+                                Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                                if fs_thresh > zero(T) && has_radial_gradient(SimKernel)
+                                    ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                    g = rf * xij
+                                    w_sum += Vw * ww
+                                elseif has_radial_gradient(SimKernel)
+                                    g = radial_gradient_factor(SimKernel, q, d) * xij
+                                else
+                                    g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                    fs_thresh > zero(T) && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
+                                end
+                                Bi += -Vw * (xij * g')
+                            end
+                            widx += Int32(1)
+                        end
+                    end
+                end
+            end
+        end
+        s_fs = fs_skin_in === nothing ? one(T) : _cp_fs_ramp(min_d2_fs, H, H²)
+        si = zero(T)
+        if s_fs > zero(T)
+            if fs_thresh <= zero(T)
+                si = s_fs
+            elseif w_sum > fs_thresh
+                t = clamp((w_sum - fs_thresh) / T(0.10), zero(T), one(T))
+                si = s_fs * t * t * (T(3) - T(2) * t)
+            end
+        end
+        okB, _ = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
+        active_out[i] = okB ? UInt8(1) : UInt8(0)
+    end
+    return nothing
+end
+
+prepare_conservative_pressure!(::Nothing, args...; kwargs...) = nothing
+function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, Position, Density, ParticleType,
+                                        CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
+                                        InvDensity = nothing, CellID = nothing,
+                                        spherical_row_clip::Val = Val(false), periodicity = nothing) where {D, T}
+    (; cfg, ws) = state
+    partitioned = WallCellStart !== nothing && n_fluid !== nothing
+    n_active = Int32(partitioned ? n_fluid : length(Position))
+    n_active <= Int32(0) && return nothing
+    part_val = Val(partitioned)
+    m₀ = T(SimConstants.m₀)
+    blocks = cld(Int(n_active), _CP_THREADS)
+    use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
+    if use_self_fs
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            ws.fs_skin, Position, Density, InvDensity, ParticleType,
+            CellStart, WallCellStart, CellID, grid, nothing, SimKernel,
+            m₀, cfg.free_surface_threshold, n_active, nothing, periodicity,
+            part_val, spherical_row_clip, Val(true))
+    end
+    fs_in = use_self_fs ? ws.fs_skin : nothing
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_init_active_kernel!(
+        ws.active, fs_in, Position, Density, InvDensity, ParticleType,
+        CellStart, WallCellStart, CellID, grid, SimKernel,
+        m₀, cfg.free_surface_threshold, n_active, periodicity,
+        part_val, spherical_row_clip, Val(true))
+    !isempty(ws.p_bulk) && fill!(ws.p_bulk, zero(T))
+    fill!(ws.lambda, zero(SVector{D, T}))
+    ws.fused_ready = true
+    return nothing
+end
+
+# Single-pass fused setup kernel collapsing up to 4 neighbor passes into 1:
+#   1. Outer free-surface skin detection (fs_skin_out from w_sum & B_sym)
+#   2. RHS assembly (F_corr - F_SPH, wall-normal filter, shifting, bulk pressure update)
+#   3. Block-PCG diagonal D_i, inverse D_i^{-1}, warm-start residual r_0 = r_target - A * lam_0
+#   4. Compact 1st-order velocity gradient G_c for the 4th-order high-pass velocity filter
+# Reads active_in (fixed across this fused pass, SpMV, and apply_delta for exact SPD A = A^T
+# and exact Newton's 3rd law F_ij = -F_ji) and writes active_out / fs_skin_out / p_bulk_out
+# committed after apply_delta via _cp_commit_fused_state_kernel! (pointer-invariant for graphs).
+function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_out,
+                                    vel_grad_out, p_bulk_in, p_bulk_out,
+                                    active_in, active_out, fs_skin_in, fs_skin_out, scalars,
+                                    Position, Density, InvDensity, Velocity, Pressure, ParticleType,
+                                    CellStart, WallCellStart, CellID, boundary_data, gridarg, cell_overflow, SimKernel,
+                                    m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T,
+                                    p_shift::T, shift_damp::T, r_g_inv::T,
+                                    n_active::Int32, step, periodicity,
+                                    ::Val{Partitioned}, ::Val{UseBulk}, ::Val{UseVelFilter}, ::Val{SelfFS},
+                                    ::Val{HasDirections}, ::Val{ConsistentWall}, ::Val{SphClip}, ::Val{FastMath},
+                                    ::Val{TrackRef}, ::Val{EdgeWeight}, ::Val{ShiftMode}) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    if i == Int32(1)
+        @inbounds for s in Int32(1):Int32(16)
+            scalars[s] = 0.0
+        end
+    end
+    D = length(eltype(Position))
+    L = D * D
+    S = (D * (D + 1)) ÷ 2
+    rz_local = 0.0
+    rz_ref_local = 0.0
+    if i <= n_active
+        @inbounds begin
+            skip_type = !Partitioned && Int32(ParticleType[i]) != Int32(Fluid)
+            if skip_type
+                active_out[i] = UInt8(0)
+                r_out[i] = zero(SVector{D, T})
+                z_out[i] = zero(SVector{D, T})
+                p_out[i] = zero(SVector{D, T})
+                dmat_out[i] = zero(SVector{S, T})
+                dinv_out[i] = zero(SVector{S, T})
+                lam_io[i] = zero(SVector{D, T})
+                UseBulk && (p_bulk_out[i] = zero(T))
+                UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+                SelfFS && (fs_skin_out[i] = UInt8(0))
+            else
+                act_i = active_in[i] != UInt8(0)
+                ext_fs_i = (!SelfFS && fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
+                skin_i = SelfFS && (fs_skin_in[i] != UInt8(0))
+                grid = load_grid(gridarg)
+                TP = eltype(eltype(Position))
+                (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
+                R = Int32(reach(grid))
+                nx = grid.dims[1]
+                ny = D == 3 ? grid.dims[2] : Int32(1)
+                dz_lo = D == 3 ? -R : Int32(0)
+                dz_hi = D == 3 ? R : Int32(0)
+                inv_s = bin_scale(grid, TP(H⁻¹))
+                use_clip = SphClip && periodicity === nothing && grid isa CellGrid
+                s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
+                s_clip = use_clip ? cell_size(grid, H) : zero(T)
+                δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+                use_proj_shift = ShiftMode !== :none && ShiftMode !== :kernel_potential
+                use_sdamp = use_proj_shift && (shift_damp > zero(T)) && (Velocity !== nothing)
+                need_vel = UseBulk || use_sdamp || UseVelFilter
+                n_img = _cp_periodic_shift_count(periodicity)
+                xi = Position[i]
+                Vi = m₀ * _cp_inv_rho(InvDensity, Density, i, T)
+                WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
+
+                if !act_i
+                    r_out[i] = zero(SVector{D, T})
+                    z_out[i] = zero(SVector{D, T})
+                    p_out[i] = zero(SVector{D, T})
+                    dmat_out[i] = zero(SVector{S, T})
+                    dinv_out[i] = zero(SVector{S, T})
+                    lam_io[i] = zero(SVector{D, T})
+                    UseBulk && (p_bulk_out[i] = zero(T))
+                    UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+                    if ext_fs_i
+                        active_out[i] = UInt8(0)
+                    else
+                        # Lightweight geometric check to update fs_skin_out and re-admit newly submerged particles.
+                        Bi = zero(SMatrix{D, D, T, L})
+                        need_w_inact = SelfFS || (fs_thresh > zero(T))
+                        w_sum = need_w_inact ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
+                        min_d2_fs = H²
+                        for img in Int32(1):n_img
+                            active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                            active_img || continue
+                            xq = xi + shift
+                            c = _cp_stencil_cell(CellID, i, img, grid, xq, inv_s)
+                            relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                            rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                            for dz in dz_lo:dz_hi
+                                δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                                if use_clip && D == 3
+                                    δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                                    ok_dz && r_z² > H² && continue
+                                end
+                                zoff = dz * ny
+                                for dy in -R:R
+                                    rowoff = (dy + zoff) * nx
+                                    dx_lo = Int32(0); dx_hi = Int32(-1)
+                                    if use_clip
+                                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                                        dx_lo > dx_hi && continue
+                                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                                    else
+                                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                    end
+                                    j = jlo
+                                    while j <= jhi
+                                        if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                                            xij = SVector{D, T}(xq - Position[j])
+                                            r2 = dot(xij, xij)
+                                            if r2 <= H² && r2 > zero(T)
+                                                is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                                if is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                                    min_d2_fs = min(min_d2_fs, r2)
+                                                end
+                                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                                d = r2 * inv_d
+                                                q = d * h⁻¹
+                                                Vj = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
+                                                if need_w_inact && has_radial_gradient(SimKernel)
+                                                    wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                                    g = rf * xij
+                                                    w_sum += Vj * wj
+                                                elseif has_radial_gradient(SimKernel)
+                                                    g = radial_gradient_factor(SimKernel, q, d) * xij
+                                                else
+                                                    g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                                    need_w_inact && (w_sum += Vj * Wᵢⱼ(SimKernel, q))
+                                                end
+                                                Bi += -Vj * (xij * g')
+                                            end
+                                        end
+                                        j += Int32(1)
+                                    end
+                                    if WallStart !== nothing
+                                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                                        widx = wlo
+                                        while widx <= whi
+                                            xij = SVector{D, T}(xq - Position[widx])
+                                            r2 = dot(xij, xij)
+                                            if r2 <= H² && r2 > zero(T)
+                                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                                d = r2 * inv_d
+                                                q = d * h⁻¹
+                                                Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                                                if need_w_inact && has_radial_gradient(SimKernel)
+                                                    ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                                    g = rf * xij
+                                                    w_sum += Vw * ww
+                                                elseif has_radial_gradient(SimKernel)
+                                                    g = radial_gradient_factor(SimKernel, q, d) * xij
+                                                else
+                                                    g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                                    need_w_inact && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
+                                                end
+                                                Bi += -Vw * (xij * g')
+                                            end
+                                            widx += Int32(1)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        if SelfFS
+                            is_skin = (w_sum < fs_thresh) || (_cp_sym_min_eigenvalue(_cp_sym_b_from_mat(Bi)) < T(0.69))
+                            fs_skin_out[i] = is_skin ? UInt8(1) : UInt8(0)
+                        end
+                        s_fs = fs_skin_in === nothing ? one(T) : _cp_fs_ramp(min_d2_fs, H, H²)
+                        si = zero(T)
+                        if s_fs > zero(T) && !skin_i
+                            if fs_thresh <= zero(T)
+                                si = s_fs
+                            elseif w_sum > fs_thresh
+                                t = clamp((w_sum - fs_thresh) / T(0.10), zero(T), one(T))
+                                si = s_fs * t * t * (T(3) - T(2) * t)
+                            end
+                        end
+                        okB, _ = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
+                        active_out[i] = okB ? UInt8(1) : UInt8(0)
+                    end
+                else
+                    Vi_m0 = Vi * m₀
+                    V0 = m₀ * ρ₀⁻¹
+                    pi = _cp_pressure(Pressure, Density, i, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                    vi = (need_vel || (ShiftMode === :zero_work && Velocity !== nothing)) ? Velocity[i] : zero(SVector{D, T})
+                    p_bi = UseBulk ? p_bulk_in[i] : zero(T)
+                    fsph = zero(SVector{D, T})
+                    gp_diff = zero(SVector{D, T})
+                    grad_C = zero(SVector{D, T})
+                    v_diff_sum = zero(SVector{D, T})
+                    gb = zero(SVector{D, T})
+                    Di = zero(SMatrix{D, D, T, L})
+                    off_lam = zero(SVector{D, T})
+                    Bi = zero(SMatrix{D, D, T, L})
+                    neumann_bulk = UseBulk && ConsistentWall
+                    B_bulk_deficit = neumann_bulk ? zero(Bi) : nothing
+                    Mw_acc = HasDirections ? zero(SMatrix{D, D, T, L}) : nothing
+                    wall_dir = HasDirections ? nothing : zero(SVector{D, T})
+                    w_wall_sum = HasDirections ? nothing : zero(T)
+                    J_raw = UseBulk ? zero(SMatrix{D, D, T, L}) : nothing
+                    Bi_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
+                    Jv_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
+                    need_w_all = SelfFS || (fs_thresh > zero(T)) || use_sdamp
+                    w_sum = need_w_all ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
+                    wall_directions = HasDirections ? _cp_wall_directions(boundary_data, Val(ConsistentWall)) : nothing
+                    slots = HasDirections ? _cp_boundary_slots(boundary_data) : nothing
+                    min_d2_fs = H²
+                    has_wall = false
+
+                    for img in Int32(1):n_img
+                        active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                        active_img || continue
+                        xq = xi + shift
+                        c = _cp_stencil_cell(CellID, i, img, grid, xq, inv_s)
+                        relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                        rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                        for dz in dz_lo:dz_hi
+                            δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
+                            if use_clip && D == 3
+                                δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                                r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                                ok_dz && r_z² > H² && continue
+                            end
+                            zoff = dz * ny
+                            for dy in -R:R
+                                rowoff = (dy + zoff) * nx
+                                dx_lo = Int32(0); dx_hi = Int32(-1)
+                                if use_clip
+                                    dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                                    dx_lo > dx_hi && continue
+                                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                                else
+                                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                end
+                                j = jlo
+                                while j <= jhi
+                                    if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
+                                        xij = SVector{D, T}(xq - Position[j])
+                                        r2 = dot(xij, xij)
+                                        if r2 <= H² && r2 > zero(T)
+                                            is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                            act_j = is_fluid_j && active_in[j] != UInt8(0)
+                                            if is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                                min_d2_fs = min(min_d2_fs, r2)
+                                            end
+                                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                                            d = r2 * inv_d
+                                            q = d * h⁻¹
+                                            inv_ρj = _cp_inv_rho(InvDensity, Density, j, T)
+                                            Vj = m₀ * inv_ρj
+                                            pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                            need_w = need_w_all || !is_fluid_j
+                                            rf = zero(T)
+                                            if need_w && has_radial_gradient(SimKernel)
+                                                wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                                g = rf * xij
+                                            elseif has_radial_gradient(SimKernel)
+                                                rf = radial_gradient_factor(SimKernel, q, d)
+                                                g = rf * xij
+                                                wj = zero(T)
+                                            else
+                                                g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                                wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
+                                            end
+                                            p_sph_j = is_fluid_j ? (pi + pj) : _cp_wall_pressure_sum(boundary_data, pi, pj)
+                                            fsph -= p_sph_j * ((Vi * Vj) * g)
+                                            gp_diff += (Vj * (pj - pi)) * g
+                                            if use_proj_shift
+                                                grad_C += V0 * g
+                                            end
+                                            Bi += -Vj * (xij * g')
+                                            if neumann_bulk && !is_fluid_j
+                                                B_bulk_deficit += -Vj * (xij * g') - _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
+                                            end
+                                            if UseBulk && is_fluid_j
+                                                gb += (Vj * (p_bulk_in[j] - p_bi)) * g
+                                            end
+                                            if need_vel
+                                                vj = Velocity[j]
+                                                if UseBulk
+                                                    J_raw += Vj * ((vj - vi) * g')
+                                                end
+                                                if use_sdamp
+                                                    v_diff_sum += (Vj * wj) * (vj - vi)
+                                                end
+                                                if UseVelFilter
+                                                    u_g = d * r_g_inv
+                                                    if u_g < one(T)
+                                                        w_g = one(T) - u_g
+                                                        gc = (w_g * w_g) * g
+                                                        vj_f = is_fluid_j ? vj : _cp_wall_visc_vel(boundary_data, Velocity, j)
+                                                        Bi_c += -Vj * (xij * gc')
+                                                        Jv_c += Vj * ((vj_f - vi) * gc')
+                                                    end
+                                                end
+                                            end
+                                            if need_w_all
+                                                w_sum += Vj * wj
+                                            end
+                                            if !is_fluid_j
+                                                has_wall = true
+                                                if HasDirections
+                                                    slot_j = slots === nothing ? j : slots[j]
+                                                    direction_j = slot_j == Int32(0) ? zero(xij) : wall_directions[slot_j]
+                                                    direction_sq = dot(direction_j, direction_j)
+                                                    if direction_sq > zero(T)
+                                                        nw = direction_j * _cp_inv_d(direction_sq, Val(FastMath))
+                                                        Mw_acc += (Vj * wj) * (nw * nw')
+                                                    elseif ConsistentWall
+                                                        nw = xij * inv_d
+                                                        Mw_acc += (Vj * wj) * (nw * nw')
+                                                    end
+                                                else
+                                                    wall_dir += Vj * g
+                                                    w_wall_sum += Vj * wj
+                                                end
+                                            end
+                                            # Fused diag_init (NeumannFS = true: include active fluid + all walls)
+                                            if !is_fluid_j || act_j
+                                                cij = if EdgeWeight === :kernel && has_radial_gradient(SimKernel)
+                                                    (Vi_m0 * inv_ρj) * abs(rf) * inv_d
+                                                else
+                                                    _cp_gl_c(SimKernel, q, xij, d, inv_d, Vi_m0 * inv_ρj, Val(EdgeWeight))
+                                                end
+                                                Di += cij * (xij * xij')
+                                                if act_j
+                                                    off_lam += (cij * dot(xij, lam_io[j])) * xij
+                                                end
+                                            end
+                                        end
+                                    end
+                                    j += Int32(1)
+                                end
+                                if WallStart !== nothing
+                                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                                    widx = wlo
+                                    while widx <= whi
+                                        xij = SVector{D, T}(xq - Position[widx])
+                                        r2 = dot(xij, xij)
+                                        if r2 <= H² && r2 > zero(T)
+                                            has_wall = true
+                                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                                            d = r2 * inv_d
+                                            q = d * h⁻¹
+                                            inv_ρw = _cp_inv_rho(InvDensity, Density, widx, T)
+                                            Vw = m₀ * inv_ρw
+                                            pw = _cp_pressure(Pressure, Density, widx, c₀, ρ₀, ρ₀⁻¹, p_bg)
+                                            rf = zero(T)
+                                            if has_radial_gradient(SimKernel)
+                                                ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
+                                                g = rf * xij
+                                            else
+                                                g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                                ww = Wᵢⱼ(SimKernel, q)
+                                            end
+                                            fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * ((Vi * Vw) * g)
+                                            gp_diff += (Vw * (pw - pi)) * g
+                                            if use_proj_shift
+                                                grad_C += V0 * g
+                                            end
+                                            Bi += -Vw * (xij * g')
+                                            if neumann_bulk
+                                                B_bulk_deficit += -Vw * (xij * g') - _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw)
+                                            end
+                                            if need_vel
+                                                if UseBulk || use_sdamp
+                                                    vw = Velocity[widx]
+                                                    if UseBulk
+                                                        J_raw += Vw * ((vw - vi) * g')
+                                                    end
+                                                    if use_sdamp
+                                                        v_diff_sum += (Vw * ww) * (vw - vi)
+                                                    end
+                                                end
+                                                if UseVelFilter
+                                                    u_g = d * r_g_inv
+                                                    if u_g < one(T)
+                                                        w_g = one(T) - u_g
+                                                        gc = (w_g * w_g) * g
+                                                        vw_f = _cp_wall_visc_vel(boundary_data, Velocity, widx)
+                                                        Bi_c += -Vw * (xij * gc')
+                                                        Jv_c += Vw * ((vw_f - vi) * gc')
+                                                    end
+                                                end
+                                            end
+                                            if need_w_all
+                                                w_sum += Vw * ww
+                                            end
+                                            if HasDirections
+                                                slot_w = slots === nothing ? widx : slots[widx]
+                                                direction_w = slot_w == Int32(0) ? zero(xij) : wall_directions[slot_w]
+                                                direction_sq = dot(direction_w, direction_w)
+                                                if direction_sq > zero(T)
+                                                    nw = direction_w * _cp_inv_d(direction_sq, Val(FastMath))
+                                                    Mw_acc += (Vw * ww) * (nw * nw')
+                                                elseif ConsistentWall
+                                                    nw = xij * inv_d
+                                                    Mw_acc += (Vw * ww) * (nw * nw')
+                                                end
+                                            else
+                                                wall_dir += Vw * g
+                                                w_wall_sum += Vw * ww
+                                            end
+                                            cij = if EdgeWeight === :kernel && has_radial_gradient(SimKernel)
+                                                (Vi_m0 * inv_ρw) * abs(rf) * inv_d
+                                            else
+                                                _cp_gl_c(SimKernel, q, xij, d, inv_d, Vi_m0 * inv_ρw, Val(EdgeWeight))
+                                            end
+                                            Di += cij * (xij * xij')
+                                        end
+                                        widx += Int32(1)
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    if SelfFS
+                        is_skin = (w_sum < fs_thresh) || (_cp_sym_min_eigenvalue(_cp_sym_b_from_mat(Bi)) < T(0.69))
+                        fs_skin_out[i] = is_skin ? UInt8(1) : UInt8(0)
+                    end
+                    s_fs = fs_skin_in === nothing ? one(T) : _cp_fs_ramp(min_d2_fs, H, H²)
+                    si = zero(T)
+                    if s_fs > zero(T) && !skin_i && !ext_fs_i
+                        if fs_thresh <= zero(T)
+                            si = s_fs
+                        elseif w_sum > fs_thresh
+                            t = clamp((w_sum - fs_thresh) / T(0.10), zero(T), one(T))
+                            si = s_fs * t * t * (T(3) - T(2) * t)
+                        end
+                    end
+                    okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
+                    okD, Dreg, Dinv = _reg_sym_inv(Di)
+                    if okD
+                        r_target = zero(SVector{D, T})
+                        if okB
+                            F_corr = -Vi * (Binv * gp_diff)
+                            dF = F_corr - fsph
+                            Mw = zero(SMatrix{D, D, T, L})
+                            if has_wall
+                                Mw = if HasDirections
+                                    Mw_acc
+                                else
+                                    wd2 = dot(wall_dir, wall_dir)
+                                    if wd2 > zero(T) && w_wall_sum > zero(T)
+                                        nw = wall_dir * _cp_inv_d(wd2, Val(FastMath))
+                                        w_wall_sum * (nw * nw')
+                                    else
+                                        zero(SMatrix{D, D, T, L})
+                                    end
+                                end
+                                dF = _wall_normal_filter(Mw, dF, T(0.03))
+                            end
+                            if use_proj_shift
+                                F_sh = -(T(2) * p_shift * Vi) * grad_C
+                                if ShiftMode !== :isotropic && ShiftMode !== :zero_work && has_wall
+                                    F_sh = _wall_normal_filter(Mw, F_sh, T(0.03))
+                                end
+                                if ShiftMode === :isobar_tangential
+                                    gp_corr = -(F_corr / Vi)
+                                    eps_p = T(0.05) * p_shift * h⁻¹
+                                    denom_p = dot(gp_corr, gp_corr) + eps_p * eps_p
+                                    F_sh = F_sh - (dot(F_sh, gp_corr) / denom_p) * gp_corr
+                                elseif ShiftMode === :zero_work
+                                    v_ref2 = T(2.5e-3) * (p_shift * ρ₀⁻¹)
+                                    denom_v = dot(vi, vi) + v_ref2
+                                    F_sh = F_sh - (dot(F_sh, vi) / denom_v) * vi
+                                end
+                                if use_sdamp && w_sum > zero(T)
+                                    gamma_s = T(2) * shift_damp * sqrt(T(2) * p_shift * ρ₀⁻¹) * h⁻¹
+                                    F_sh = F_sh + (gamma_s * m₀ / w_sum) * v_diff_sum
+                                end
+                                dF = dF + F_sh
+                            end
+                            r_target = si * dF
+                            if UseBulk
+                                div_corr = zero(T)
+                                for d_idx in 1:D, k_idx in 1:D
+                                    div_corr += Binv[d_idx, k_idx] * J_raw[k_idx, d_idx]
+                                end
+                                p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr
+                                Binv_b = if neumann_bulk && has_wall
+                                    ok_bulk, Binv_bulk = _safe_B_inv(Bi - B_bulk_deficit)
+                                    ok_bulk ? Binv_bulk : Binv
+                                else
+                                    Binv
+                                end
+                                r_target = r_target - Vi * ((si * Binv_b) * gb)
+                            end
+                            if UseVelFilter
+                                okBc, Binv_c = _safe_B_inv_scaled(Bi_c)
+                                vel_grad_out[i] = okBc ? (si * (Jv_c * Binv_c)) : zero(SMatrix{D, D, T, L})
+                            end
+                        else
+                            UseBulk && (p_bulk_out[i] = zero(T))
+                            UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+                        end
+                        ri = r_target - (_sym_mul(Dreg, lam_io[i]) - off_lam)
+                        zi = _sym_mul(Dinv, ri)
+                        r_out[i] = ri
+                        dmat_out[i] = Dreg
+                        dinv_out[i] = Dinv
+                        z_out[i] = zi
+                        p_out[i] = zi
+                        rz_local = Float64(dot(ri, zi))
+                        if TrackRef
+                            rz_ref_local = Float64(dot(r_target, _sym_mul(Dinv, r_target)))
+                        end
+                        active_out[i] = okB ? UInt8(1) : UInt8(0)
+                    else
+                        r_out[i] = zero(SVector{D, T})
+                        dmat_out[i] = zero(SVector{S, T})
+                        dinv_out[i] = zero(SVector{S, T})
+                        z_out[i] = zero(SVector{D, T})
+                        p_out[i] = zero(SVector{D, T})
+                        lam_io[i] = zero(SVector{D, T})
+                        UseBulk && (p_bulk_out[i] = zero(T))
+                        UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+                        active_out[i] = UInt8(0)
+                    end
+                end
+            end
+        end
+    end
+    if TrackRef
+        _block_atomic_add2_f64!(scalars, Int32(1), rz_local, Int32(13), rz_ref_local)
+    else
+        _block_atomic_add_f64!(scalars, Int32(1), rz_local)
+    end
+    return nothing
+end
+
+function _cp_commit_fused_state_kernel!(active, active_next, lam, fs_skin, fs_skin_next,
+                                        p_bulk, p_bulk_next, n_active::Int32, step,
+                                        ::Val{SelfFS}, ::Val{UseBulk}) where {SelfFS, UseBulk}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n_active && return nothing
+    @inbounds begin
+        a = active_next[i]
+        active[i] = a
+        if a == UInt8(0)
+            lam[i] = zero(eltype(lam))
+        end
+        if SelfFS
+            fs_skin[i] = fs_skin_next[i]
+        end
+        if UseBulk
+            p_bulk[i] = p_bulk_next[i]
         end
     end
     return nothing
@@ -2954,8 +3713,8 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVj)
-                                        lim_over_d = beta * (abs(pi + pj) + T(2) * p_shift_lim) * (cij_lim * d)
-                                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                        p_pair = is_fluid_j ? (pi + pj) : _cp_wall_pressure_sum(boundary_data, pi, pj)
+                                        df_over_d = _cp_clamp_pair_force(df_over_d, p_pair, beta, p_shift_lim, cij_lim * d)
                                     end
                                     if UsePot
                                         cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVj)
@@ -3014,8 +3773,8 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                 if isfinite(beta)
                                     pw = _cp_pressure(Pressure, Density, widx, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                     cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVw)
-                                    lim_over_d = beta * (abs(pi + pw) + T(2) * p_shift_lim) * (cij_lim * d)
-                                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                    p_pair = _cp_wall_pressure_sum(boundary_data, pi, pw)
+                                    df_over_d = _cp_clamp_pair_force(df_over_d, p_pair, beta, p_shift_lim, cij_lim * d)
                                 end
                                 if UsePot
                                     cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xij, d, inv_d, ViVw)
@@ -3143,8 +3902,8 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
-                                        lim_over_d = beta * (abs(pj + pw) + T(2) * p_shift_lim) * (cij_lim * d)
-                                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                                        p_pair = _cp_wall_pressure_sum(boundary_data, pj, pw)
+                                        df_over_d = _cp_clamp_pair_force(df_over_d, p_pair, beta, p_shift_lim, cij_lim * d)
                                     end
                                     if UsePot
                                         cij_pot = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
@@ -3167,7 +3926,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                 end
                                 df_w -= df_over_d * xjw
                             end
-                        end
+                            end
                     end
                     j += Int32(1)
                 end
@@ -3882,12 +4641,53 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     p_shift_pot = use_pot ? p_shift : zero(T)
     use_self_fs = free_surface_mask === nothing && cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
     eff_fs_mask = use_self_fs ? ws.fs_skin : free_surface_mask
+    r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
+    r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     blocks = cld(Int(n_active), _CP_THREADS)
-    if eff_iters > 0
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    use_fused = ws.fused_ready && step !== nothing && eff_iters > 0 && !apply_rho &&
+                !cfg.coarse_grid && !cfg.mixed_precision && !use_visc
+    solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
+    if use_fused
+        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        tol_sq = eff_tol * eff_tol
+        use_tol = Val(tol_sq > 0.0)
+        has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
+            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
+            ws.vel_grad, ws.p_bulk, ws.p_bulk_next,
+            ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
+            Position, Density, InvDensity, Velocity, Pressure, ParticleType,
+            CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
+            p_shift, cfg.shifting_damping, r_g_inv,
+            n_active, solve_step, periodicity,
+            part_val, Val(use_bulk), Val(use_vfilt), Val(use_self_fs),
+            has_directions, consistent_wall, spherical_row_clip, Val(true),
+            use_tol, ew_val, shift_val)
+        for k in 1:eff_iters
+            cur = Int32((k - 1) & 1)
+            nxt = Int32(k & 1)
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_spmv_kernel!(
+                ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
+                ws.active, ws.scalars,
+                Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val)
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
+                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
+                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+            if k < eff_iters
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
+                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+            end
+        end
+        lam = ws.lambda
+    elseif eff_iters > 0
         eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
         tol_sq = eff_tol * eff_tol
         eff_mu = cfg.mu_iterations < 0 ? (T === Float32 ? min(2, eff_iters) : eff_iters) : cfg.mu_iterations
-        solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
         if use_self_fs
             @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
@@ -3913,9 +4713,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         end
         lam = ws.lambda
     end
-    r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
-    r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
-    if use_visc || (use_vfilt && !(is_predictor && cfg.predictor_iterations == 0))
+    if !use_fused && (use_visc || (use_vfilt && !(is_predictor && cfg.predictor_iterations == 0)))
         # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or compact 1st-order velocity
         # gradient G_c (for 4th-order high-pass velocity filter) in a single pass per stage.
         # Like λ/μ, predictor half-steps that reuse the corrector solve also reuse G_c.
@@ -3968,6 +4766,212 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
                 n_fl, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
         end
+    end
+    if use_fused
+        @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_commit_fused_state_kernel!(
+            ws.active, ws.active_scratch, ws.lambda, ws.fs_skin, ws.fs_skin_next,
+            ws.p_bulk, ws.p_bulk_next, n_active, solve_step, Val(use_self_fs), Val(use_bulk))
+    end
+    return nothing
+end
+
+# Split pre-/post-interaction entry points for fusing CP pair acceleration directly into
+# GPUKernels.partitioned_fluid_interaction_kernel! (eliminating both predictor and corrector
+# apply_delta neighbor passes while preserving exact fresh-lambda evaluation and conservation).
+function launch_conservative_pressure_pre_interaction!(state::ConservativePressureState{D, T},
+                                                       Position, Density, ParticleType, CellStart, WallCellStart,
+                                                       grid, SimKernel, SimConstants, n_fluid;
+                                                       boundary_data = nothing,
+                                                       Velocity = nothing,
+                                                       Pressure = nothing,
+                                                       InvDensity = nothing,
+                                                       CellID = nothing,
+                                                       cell_overflow = nothing,
+                                                       spherical_row_clip::Val = Val(false),
+                                                       is_predictor::Bool = false,
+                                                       step = nothing,
+                                                       periodicity = nothing) where {D, T}
+    (; cfg, ws) = state
+    consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
+    use_vfilt = cfg.velocity_filter > zero(T) && Velocity !== nothing && !isempty(ws.vel_grad)
+    if cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) &&
+            cfg.shifting_pressure <= zero(T) && cfg.shifting_pressure_coeff <= zero(T) && !use_vfilt
+        return nothing, nothing
+    end
+    n_active = Int32(n_fluid)
+    n_active <= Int32(0) && return nothing, nothing
+    part_val = Val(true)
+    m₀ = T(SimConstants.m₀)
+    c₀ = T(SimConstants.c₀)
+    ρ₀ = T(SimConstants.ρ₀)
+    ρ₀⁻¹ = inv(ρ₀)
+    p_bg = T(SimConstants.BackgroundPressure)
+    use_bulk = cfg.bulk_viscosity > zero(T) && Velocity !== nothing && !isempty(ws.p_bulk)
+    eff_iters = if is_predictor && cfg.predictor_iterations >= 0
+        cfg.predictor_iterations
+    elseif step === nothing && cfg.solve_every > 1
+        call_idx = ws.call_counter
+        ws.call_counter = call_idx + 1
+        (call_idx % cfg.solve_every) == 0 ? cfg.iterations : 0
+    else
+        cfg.iterations
+    end
+    ew_val = _cp_ew_val(cfg.edge_weight)
+    p_shift = cfg.shifting_pressure + cfg.shifting_pressure_coeff * ρ₀ * (c₀ * c₀)
+    shift_val = _cp_shift_val(p_shift, cfg.shifting_mode)
+    use_pot = p_shift > zero(T) && cfg.shifting_mode === :kernel_potential
+    p_shift_lim = (p_shift > zero(T) && !use_pot) ? p_shift : zero(T)
+    p_shift_pot = use_pot ? p_shift : zero(T)
+    use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
+    eff_fs_mask = use_self_fs ? ws.fs_skin : nothing
+    r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
+    r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
+    blocks = cld(Int(n_active), _CP_THREADS)
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    use_fused = ws.fused_ready && step !== nothing && eff_iters > 0 &&
+                !cfg.coarse_grid && !cfg.mixed_precision
+    solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
+    if use_fused
+        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        tol_sq = eff_tol * eff_tol
+        use_tol = Val(tol_sq > 0.0)
+        has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
+            ws.lambda, ws.r, ws.z, ws.p, ws.dmat, ws.dinv,
+            ws.vel_grad, ws.p_bulk, ws.p_bulk_next,
+            ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
+            Position, Density, InvDensity, Velocity, Pressure, ParticleType,
+            CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
+            p_shift, cfg.shifting_damping, r_g_inv,
+            n_active, solve_step, periodicity,
+            part_val, Val(use_bulk), Val(use_vfilt), Val(use_self_fs),
+            has_directions, consistent_wall, spherical_row_clip, Val(true),
+            use_tol, ew_val, shift_val)
+        for k in 1:eff_iters
+            cur = Int32((k - 1) & 1)
+            nxt = Int32(k & 1)
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_spmv_kernel!(
+                ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
+                ws.active, ws.scalars,
+                Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val)
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
+                ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
+                ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+            if k < eff_iters
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
+                    ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
+                    ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+            end
+        end
+    elseif eff_iters > 0
+        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        tol_sq = eff_tol * eff_tol
+        if use_self_fs
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+                ws.fs_skin, Position, Density, InvDensity, ParticleType,
+                CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+                m₀, cfg.free_surface_threshold, n_active, solve_step, periodicity,
+                part_val, spherical_row_clip, Val(true))
+        end
+        _run_force_pcg!(ws, Position, Density, InvDensity, Velocity, Pressure, ParticleType, CellStart, WallCellStart, boundary_data,
+                        grid, cell_overflow, SimKernel,
+                        m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift, cfg.shifting_damping,
+                        eff_iters, 0, tol_sq, n_active, eff_fs_mask, solve_step,
+                        part_val, Val(true), Val(false), Val(use_bulk), Val(true), Val(true),
+                        spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
+                        mixed_precision = cfg.mixed_precision, consistent_wall, periodicity, CellID)
+        if use_vfilt
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_visc_tau_kernel!(
+                ws.tau, ws.vel_grad, eff_fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
+                CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+                m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, solve_step, periodicity, part_val, spherical_row_clip, Val(true),
+                consistent_wall, Val(false), Val(true))
+        end
+    elseif use_vfilt && cfg.iterations == 0 && !(is_predictor && cfg.predictor_iterations == 0)
+        if use_self_fs
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+                ws.fs_skin, Position, Density, InvDensity, ParticleType,
+                CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+                m₀, cfg.free_surface_threshold, n_active, step, periodicity,
+                part_val, spherical_row_clip, Val(true))
+        end
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_visc_tau_kernel!(
+            ws.tau, ws.vel_grad, eff_fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
+            CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+            m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, step, periodicity, part_val, spherical_row_clip, Val(true),
+            consistent_wall, Val(false), Val(true))
+    end
+    use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
+    r0 = cfg.regularization_radius * T(SimConstants.dx)
+    r0_sq = use_reg ? (r0 * r0) : zero(T)
+    r0_inv = use_reg ? inv(r0) : zero(T)
+    # Acceleration units (divided by m₀) for direct fusion into partitioned_fluid_interaction_kernel!
+    k_el_a = use_reg ? (cfg.regularization * (c₀ * c₀) * r0_inv) : zero(T)
+    k_damp_a = use_reg ? (cfg.regularization_damping * c₀ * r0_inv) : zero(T)
+    nu_hp = use_vfilt ? (cfg.velocity_filter * c₀ * SimKernel.h) : zero(T)
+    cp_apply = (;
+        lam = ws.lambda,
+        active = ws.active,
+        vel_grad = use_vfilt ? ws.vel_grad : nothing,
+        beta = cfg.max_correction_ratio,
+        p_shift_lim = p_shift_lim,
+        p_shift_pot = p_shift_pot,
+        r0_sq = r0_sq,
+        r0_inv = r0_inv,
+        k_el = k_el_a,
+        k_damp = k_damp_a,
+        nu_hp = nu_hp,
+        r_hp_inv = r_hp_inv,
+        edge_weight = ew_val,
+        use_reg = Val(use_reg),
+        use_pot = Val(use_pot),
+        use_vfilt = Val(use_vfilt),
+    )
+    commit_info = (; use_fused, solve_step, n_active, use_self_fs, use_bulk,
+        p_shift_lim, p_shift_pot, r0_sq, r0_inv, k_el = k_el_a * m₀, k_damp = k_damp_a * m₀,
+        ew_val, use_reg, use_pot, consistent_wall)
+    return cp_apply, commit_info
+end
+
+function launch_conservative_pressure_post_interaction!(state::ConservativePressureState{D, T}, commit_info,
+                                                        Acceleration, Position, Density, ParticleType, CellStart,
+                                                        grid, SimKernel, SimConstants;
+                                                        boundary_data = nothing, Velocity = nothing,
+                                                        Pressure = nothing, InvDensity = nothing,
+                                                        CellID = nothing, cell_overflow = nothing,
+                                                        spherical_row_clip::Val = Val(false),
+                                                        GroupMarker = nothing, floating = nothing,
+                                                        step = nothing, periodicity = nothing) where {D, T}
+    commit_info === nothing && return nothing
+    (; cfg, ws) = state
+    if floating !== nothing && floating.active && GroupMarker !== nothing
+        n_fl = Int32(length(floating.indices))
+        if n_fl > Int32(0)
+            m₀ = T(SimConstants.m₀)
+            c₀ = T(SimConstants.c₀)
+            ρ₀ = T(SimConstants.ρ₀)
+            ρ₀⁻¹ = inv(ρ₀)
+            p_bg = T(SimConstants.BackgroundPressure)
+            fl_blocks = cld(Int(n_fl), _CP_THREADS)
+            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=true _cp_solver_floating_reaction_kernel!(
+                Acceleration, ws.lambda, ws.tau, ws.active, Position, Density, InvDensity, Velocity, Pressure, ParticleType,
+                GroupMarker, floating.indices, floating.interaction_mass,
+                CellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
+                commit_info.p_shift_lim, commit_info.p_shift_pot,
+                commit_info.r0_sq, commit_info.r0_inv, commit_info.k_el, commit_info.k_damp, zero(T), zero(T),
+                n_fl, step, periodicity, Val(true), spherical_row_clip, Val(true), Val(commit_info.use_reg),
+                commit_info.ew_val, Val(commit_info.use_pot), Val(false), commit_info.consistent_wall)
+        end
+    end
+    if commit_info.use_fused
+        vec_blocks = cld(Int(commit_info.n_active), _CP_VEC_THREADS)
+        @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_commit_fused_state_kernel!(
+            ws.active, ws.active_scratch, ws.lambda, ws.fs_skin, ws.fs_skin_next,
+            ws.p_bulk, ws.p_bulk_next, commit_info.n_active, commit_info.solve_step,
+            Val(commit_info.use_self_fs), Val(commit_info.use_bulk))
     end
     return nothing
 end

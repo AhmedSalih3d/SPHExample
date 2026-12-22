@@ -1,6 +1,6 @@
 # 2D lid-driven cavity (Re = 100) using improved GPU WCSPH
-# (`SalihBC` + `ConservativePressure` with `:transport_velocity` Sun 2019 Eq. 14 ALE
-# shifting, zero GhostPoints/GhostNormals, and screened Helmholtz PPE).
+# (`SalihBC` + `ConservativePressure` with `:wall_tangential` shifting and
+# zero GhostPoints/GhostNormals).
 #
 # Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/WCSPH/LidDrivenCavity2d.jl
@@ -32,9 +32,11 @@ function run_wcsph_lid_driven_cavity_2d(;
     )
 
     shapes = lid_driven_cavity_2d_shapes()
+    # Sample the lid before the stationary walls so the entire top lid row y = L
+    # (including corner extensions) belongs to the moving lid, matching SPHERIC Test 03.
     regions = [
-        ParticleRegion("Fixed", shapes.walls, Fixed),
         ParticleRegion("Lid", shapes.lid, Moving),
+        ParticleRegion("Fixed", shapes.walls, Fixed),
         ParticleRegion("Fluid", shapes.fluid, Fluid),
     ]
     sampled = sample_particles(regions, dx)
@@ -81,12 +83,10 @@ function run_wcsph_lid_driven_cavity_2d(;
     SimDensityDiffusion = AntuonoDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
     SimConservativePressure = wcsph_enclosed_cp(;
-        shifting_mode = :transport_velocity,
-        shifting_pressure_coeff = 0.01,
-        regularization = 0.0,
-        regularization_damping = 0.0,
-        apply_to_density = true,
+        shifting_mode = :wall_tangential,
+        shifting_pressure_coeff = 0.001875,
         pressure_projection = 2.0,
+        pressure_projection_every = 8,
     )
 
     mkpath(SimMetaData.SaveLocation)

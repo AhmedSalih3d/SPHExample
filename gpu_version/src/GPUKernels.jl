@@ -922,6 +922,12 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     tic_type = Frozen
     tic_P = zero(T)
     tic_inv_rho = zero(T)
+    use_salih_as = salih_anti_stick_enabled(boundary_data) && !TIC
+    as_type = Frozen
+    a_tot_p_as = zero(SVector{D, T})
+    a_wl_p_as = zero(SVector{D, T})
+    g_fl_as = zero(SVector{D, T})
+    g_wl_as = zero(SVector{D, T})
     fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
     fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
     near_fs = false
@@ -958,6 +964,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0 && typeᵢ == Fluid) ?
             inv(Wᵢⱼ(SimKernel, dx * h⁻¹)) : zero(T)
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
+        if use_salih_as
+            as_type = typeᵢ
+        end
         if TIC || corrected_pressure_enabled(Val(FlagShift))
             tic_type = typeᵢ
             tic_P = Pᵢ
@@ -1284,6 +1293,18 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 dvdt = -mass_j * (Pfac + f_ab) * ∇ᵢWᵢⱼ
                                 acc += dvdt + visc
                             end
+                            if use_salih_as && typeᵢ == Fluid
+                                vol_j_as = m₀ * ρⱼ⁻¹
+                                g_as = defer_grad ? ((vol_j_as * radial_factor) * xᵢⱼ) : (vol_j_as * ∇ᵢWᵢⱼ)
+                                ap_as = (-(pressure_sum * ρᵢ⁻¹)) * g_as
+                                a_tot_p_as += ap_as
+                                if is_wall(ParticleType[j])
+                                    g_wl_as += g_as
+                                    a_wl_p_as += ap_as
+                                else
+                                    g_fl_as += g_as
+                                end
+                            end
                         end
 
                         if FlagKernel
@@ -1371,6 +1392,12 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         if fs_in !== nothing
             near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
         end
+        if use_salih_as
+            a_tot_p_as = lanes_sum(a_tot_p_as, Val(K))
+            a_wl_p_as = lanes_sum(a_wl_p_as, Val(K))
+            g_fl_as = lanes_sum(g_fl_as, Val(K))
+            g_wl_as = lanes_sum(g_wl_as, Val(K))
+        end
     end
 
     pred_ov = zero(T)
@@ -1385,6 +1412,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             is_fs = _sym_trace(∇C.B) < (D == 2 ? T(1.7) : T(2.75))
             fs_out[out_i] = UInt8(is_fs)
             in_fs_zone = is_fs | near_fs
+        end
+        if use_salih_as && as_type == Fluid
+            acc += salih_anti_stick_accel(a_tot_p_as, a_wl_p_as, g_fl_as, g_wl_as)
         end
         acc = _finish_pressure(acc, ∇C, tic_type == Fluid, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h, in_fs_zone)
         if density_budget !== nothing
@@ -1496,6 +1526,50 @@ preserving reference pair orientation after sorting periodic sources.
 # Partitioned particle interactions (Fluid in 1:n_fluid, Boundary in n_fluid+1:n)
 #---------------------------------------------------------------
 
+@inline function _cp_fused_edge_c(SimKernel, q::T, d::T, inv_d::T, ViVj_over_m0::T,
+                                  radial_grad::Bool, radial_factor::T, ∇W, xij, ::Val{EW}) where {T, EW}
+    if EW === :kernel
+        if radial_grad
+            return ViVj_over_m0 * abs(radial_factor) * inv_d
+        elseif SPHKernels.has_radial_gradient(SimKernel)
+            return ViVj_over_m0 * abs(SPHKernels.radial_gradient_factor(SimKernel, q, d)) * inv_d
+        else
+            return ViVj_over_m0 * abs(dot(∇W, xij)) * (inv_d * inv_d * inv_d)
+        end
+    end
+    s = max(one(T) - d * SimKernel.H⁻¹, zero(T))
+    scale = T(8) * SimKernel.αD_grad
+    if EW === :linear2
+        return ViVj_over_m0 * scale * (s * s) * inv_d
+    elseif EW === :linear25
+        return ViVj_over_m0 * scale * (s * s * sqrt(s)) * inv_d
+    elseif EW === :linear1
+        return ViVj_over_m0 * scale * s * inv_d
+    elseif EW === :flat2
+        return ViVj_over_m0 * (scale * SimKernel.H) * (s * s) * (inv_d * inv_d)
+    elseif EW === :flat1
+        return ViVj_over_m0 * (scale * SimKernel.H) * s * (inv_d * inv_d)
+    end
+    if radial_grad
+        return ViVj_over_m0 * abs(radial_factor) * inv_d
+    elseif SPHKernels.has_radial_gradient(SimKernel)
+        return ViVj_over_m0 * abs(SPHKernels.radial_gradient_factor(SimKernel, q, d)) * inv_d
+    else
+        return ViVj_over_m0 * abs(dot(∇W, xij)) * (inv_d * inv_d * inv_d)
+    end
+end
+
+@inline function _cp_fused_radial_c_times_d(SimKernel, q::T, d::T, inv_d::T, ViVj_over_m0::T,
+                                            radial_grad::Bool, radial_factor::T, ∇W, xij) where {T}
+    if radial_grad
+        return ViVj_over_m0 * abs(radial_factor)
+    elseif SPHKernels.has_radial_gradient(SimKernel)
+        return ViVj_over_m0 * abs(SPHKernels.radial_gradient_factor(SimKernel, q, d))
+    else
+        return ViVj_over_m0 * abs(dot(∇W, xij)) * (inv_d * inv_d)
+    end
+end
+
 @inline function partitioned_fluid_fluid_pair(
         dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
         i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
@@ -1506,7 +1580,9 @@ preserving reference pair orientation after sorting periodic sources.
         vel_rho = nothing, owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
         ::Val{UnitRadialScale} = Val(false), ::Val{UnitMass} = Val(false),
         δvᵢ = nothing, ShiftVelocity = nothing, inv_W_dx = zero(typeof(ρᵢ)),
-        grad_ρᵢ = nothing, DensityGradient = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
+        grad_ρᵢ = nothing, DensityGradient = nothing,
+        cp_apply = nothing, cp_act_i::Bool = false, cp_li = zero(vᵢ),
+        use_salih_as::Bool = false, g_fl_as = zero(vᵢ), a_fl_p_as = zero(vᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1668,6 +1744,63 @@ preserving reference pair orientation after sorting periodic sources.
         acc += neg_p_term * ∇ᵢWᵢⱼ + visc
     end
 
+    if cp_apply !== nothing && xᵢⱼ² > zero(T)
+        act_j = @inbounds cp_apply.active[j] != UInt8(0)
+        do_cp = cp_act_i && act_j
+        if do_cp || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
+            inv_d = inv(dᵢⱼ)
+            df_over_d = zero(T)
+            if do_cp
+                ViVj_m0 = (m₀ * ρⱼ⁻¹) * ρᵢ⁻¹
+                rf_cp = radial_grad ? radial_factor : zero(T)
+                cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
+                lj = @inbounds cp_apply.lam[j]
+                df_over_d = cij_a * dot(cp_li - lj, xᵢⱼ)
+                if isfinite(cp_apply.beta)
+                    w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                        _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                    lim_over_d = cp_apply.beta * (abs(Pᵢ + Pⱼ) + T(2) * cp_apply.p_shift_lim) * w_lim
+                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                end
+                if cp_apply.use_pot isa Val{true}
+                    w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                        _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                    df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                end
+                if cp_apply.use_vfilt isa Val{true}
+                    u_hp = dᵢⱼ * cp_apply.r_hp_inv
+                    if u_hp < one(T)
+                        w_hp = one(T) - u_hp
+                        x_dot_g = radial_grad ? (radial_factor * xᵢⱼ²) : dot(xᵢⱼ, ∇ᵢWᵢⱼ)
+                        m_base_a = (T(4) * m₀ * x_dot_g) / ((xᵢⱼ² + SimKernel.η²) * (ρᵢ + ρⱼ))
+                        Gi = @inbounds cp_apply.vel_grad[i]
+                        Gj = @inbounds cp_apply.vel_grad[j]
+                        eij = vᵢⱼ - T(0.5) * ((Gi + Gj) * xᵢⱼ)
+                        acc += (m_base_a * cp_apply.nu_hp * (w_hp * w_hp)) * eij
+                    end
+                end
+            end
+            if cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq
+                xi_r = one(T) - dᵢⱼ * cp_apply.r0_inv
+                f_mag_a = cp_apply.k_el * (xi_r * xi_r)
+                if cp_apply.k_damp > zero(T)
+                    vn = dot(vᵢⱼ, xᵢⱼ) * inv_d
+                    if vn < zero(T)
+                        f_mag_a -= cp_apply.k_damp * xi_r * vn
+                    end
+                end
+                df_over_d += f_mag_a * inv_d
+            end
+            acc += df_over_d * xᵢⱼ
+        end
+    end
+
+    if use_salih_as
+        g_f = defer_grad ? ((volume_j * radial_factor) * xᵢⱼ) : (volume_j * ∇ᵢWᵢⱼ)
+        g_fl_as += g_f
+        a_fl_p_as += (-(pressure_sum * ρᵢ⁻¹)) * g_f
+    end
+
     if FlagKernel
         Wsum  += kernel_value
         ∇Wsum += ∇ᵢWᵢⱼ
@@ -1687,7 +1820,7 @@ preserving reference pair orientation after sorting periodic sources.
         ∇C += (m₀ * ρᵢ⁻¹) * ∇ᵢWᵢⱼ
         ∇r += volume_j * dot(-xᵢⱼ, ∇ᵢWᵢⱼ)
     end
-    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate
+    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as
 end
 
 @inline function partitioned_general_pair(
@@ -1705,7 +1838,9 @@ end
         ::Val{UnitRadialScale} = Val(false),
         ::Val{UnitMass} = Val(false),
         δvᵢ = nothing,
-        inv_W_dx = zero(typeof(ρᵢ))) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale, UnitMass}
+        inv_W_dx = zero(typeof(ρᵢ)),
+        cp_apply = nothing, cp_act_i::Bool = false, cp_li = zero(vᵢ),
+        use_salih_as::Bool = false, g_wl_as = zero(vᵢ), a_wl_p_as = zero(vᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1897,6 +2032,48 @@ end
         else
             acc += neg_p_term * ∇ᵢWᵢⱼ + visc
         end
+
+        if cp_apply !== nothing && typeᵢ == Fluid && xᵢⱼ² > zero(T)
+            if cp_act_i || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
+                inv_d = inv(dᵢⱼ)
+                df_over_d = zero(T)
+                if cp_act_i
+                    ViVw_m0 = (m₀ * ρⱼ⁻¹) * ρᵢ⁻¹
+                    rf_cp = radial_grad ? radial_factor : zero(T)
+                    cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
+                    df_over_d = cij_a * dot(cp_li, xᵢⱼ)
+                    if isfinite(cp_apply.beta)
+                        w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                        lim_over_d = cp_apply.beta * (abs(pressure_sum) + T(2) * cp_apply.p_shift_lim) * w_lim
+                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                    end
+                    if cp_apply.use_pot isa Val{true}
+                        w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                        df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                    end
+                end
+                if cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq
+                    xi_r = one(T) - dᵢⱼ * cp_apply.r0_inv
+                    f_mag_a = cp_apply.k_el * (xi_r * xi_r)
+                    if cp_apply.k_damp > zero(T)
+                        vn = dot(vᵢⱼ, xᵢⱼ) * inv_d
+                        if vn < zero(T)
+                            f_mag_a -= cp_apply.k_damp * xi_r * vn
+                        end
+                    end
+                    df_over_d += f_mag_a * inv_d
+                end
+                acc += df_over_d * xᵢⱼ
+            end
+        end
+        if use_salih_as && typeᵢ == Fluid
+            vol_w = m₀ * ρⱼ⁻¹
+            g_w = defer_grad ? ((vol_w * radial_factor) * xᵢⱼ) : (vol_w * ∇ᵢWᵢⱼ)
+            g_wl_as += g_w
+            a_wl_p_as += (-(pressure_sum * ρᵢ⁻¹)) * g_w
+        end
     end
 
     if FlagKernel
@@ -1934,7 +2111,7 @@ end
         ∇C += (mass_j * ρᵢ⁻¹) * ∇ᵢWᵢⱼ
         ∇r += volume_j * dot(-xᵢⱼ, ∇ᵢWᵢⱼ) * MLcond
     end
-    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate
+    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as
 end
 
 function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
@@ -1959,7 +2136,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ShiftVelocity = nothing,
                                                DensityGradient = nothing,
                                                ::Val{InplaceTargets} = Val(false),
-                                               FreeSurfaceMasks = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
+                                               FreeSurfaceMasks = nothing,
+                                               cp_apply = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC, InplaceTargets}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1993,6 +2171,11 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     tic_active = false
     tic_P = zero(T)
     tic_inv_rho = zero(T)
+    use_salih_as = salih_anti_stick_enabled(boundary_data) && !TIC
+    a_fl_p_as = zero(SVector{D, T})
+    a_wl_p_as = zero(SVector{D, T})
+    g_fl_as = zero(SVector{D, T})
+    g_wl_as = zero(SVector{D, T})
     fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
     fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
     near_fs = false
@@ -2011,6 +2194,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
+            cp_act_i = cp_apply !== nothing ? (cp_apply.active[source_i] != UInt8(0)) : false
+            cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
             if TIC || corrected_pressure_enabled(Val(FlagShift))
                 tic_active = true
                 tic_P = Pᵢ
@@ -2091,7 +2276,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                         if fs_in !== nothing
                                             near_fs |= (@inbounds fs_in[j]) != 0x00
                                         end
-                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
+                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as =
                                             partitioned_fluid_fluid_pair(
                                                 dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
                                                 source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
@@ -2101,7 +2286,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                                 pair_signal === nothing ? corrector_output : pair_signal,
                                                 vel_rho, owner_i, anchor_i, pair_order,
-                                                Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient)
+                                                Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                                cp_apply, cp_act_i, cp_li, use_salih_as, g_fl_as, a_fl_p_as)
                                     end
                                 end
                                 if walk_bits
@@ -2166,7 +2352,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                     if fs_in !== nothing
                                         near_fs |= (@inbounds fs_in[j]) != 0x00
                                     end
-                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
                                             source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
@@ -2176,7 +2362,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                             pair_signal === nothing ? corrector_output : pair_signal,
                                             vel_rho, owner_i, anchor_i, pair_order,
-                                            Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient)
+                                            Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                            cp_apply, cp_act_i, cp_li, use_salih_as, g_fl_as, a_fl_p_as)
                                 end
                             end
                             if walk_bits
@@ -2260,7 +2447,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                         end
                                         if boundary_enabled(boundary_data, slotⱼ)
-                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate =
+                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
                                                 partitioned_general_pair(
                                                     dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
                                                     source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
@@ -2272,7 +2459,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                     interaction_mass, ρ₀⁻¹, cleaning,
                                                     pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                     owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                    Val(false), Val(false), Val(false), δvᵢ, inv_W_dx)
+                                                    Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                                    cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
                                         end
                                     end
                                 end
@@ -2350,7 +2538,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                         diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                     end
                                     if boundary_enabled(boundary_data, slotⱼ)
-                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate =
+                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
                                             partitioned_general_pair(
                                                 dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
                                                 source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
@@ -2362,7 +2550,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 interaction_mass, ρ₀⁻¹, cleaning,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                 owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                Val(false), Val(false), Val(false), δvᵢ, inv_W_dx)
+                                                Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                                cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
                                     end
                                 end
                             end
@@ -2408,6 +2597,12 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if fs_in !== nothing
             near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
         end
+        if use_salih_as
+            a_fl_p_as = lanes_sum(a_fl_p_as, Val(K))
+            a_wl_p_as = lanes_sum(a_wl_p_as, Val(K))
+            g_fl_as = lanes_sum(g_fl_as, Val(K))
+            g_wl_as = lanes_sum(g_wl_as, Val(K))
+        end
     end
 
     pred_ov = zero(T)
@@ -2423,6 +2618,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             is_fs = _sym_trace(∇C.B) < (D == 2 ? T(1.7) : T(2.75))
             fs_out[out_i] = UInt8(is_fs)
             in_fs_zone = is_fs | near_fs
+        end
+        if use_salih_as && type_out == Fluid
+            acc += salih_anti_stick_accel(a_fl_p_as + a_wl_p_as, a_wl_p_as, g_fl_as, g_wl_as)
         end
         acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h, in_fs_zone)
         if cleaning !== nothing
@@ -3893,11 +4091,13 @@ mutable struct _InteractionLaunchCfg
     wall_dispatch::Any; stationary_walls::Any; has_floating::Any
     vel_rho::Any; cell_overflow::Any; spherical_row_clip::Any; l2_policy::Any
     tensile_instability_control::Any; shift_velocity::Any; density_gradient::Any; free_surface_masks::Any
+    cp_apply::Any
     function _InteractionLaunchCfg()
         cfg = new()
         cfg.wall_target_indices = nothing
         cfg.inplace_targets = Val(false)
         cfg.free_surface_masks = nothing
+        cfg.cp_apply = nothing
         return cfg
     end
 end
@@ -3931,7 +4131,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               tensile_instability_control::Val = Val(false),
                               shift_velocity = nothing,
                               density_gradient = nothing,
-                              free_surface_masks = nothing)
+                              free_surface_masks = nothing,
+                              cp_apply = nothing)
     cfg = _InteractionLaunchCfg()
     cfg.dρdtI = dρdtI; cfg.Acceleration = Acceleration; cfg.Kernel = Kernel; cfg.KernelGradient = KernelGradient
     cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.Position = Position; cfg.Density = Density
@@ -3960,6 +4161,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     cfg.shift_velocity = shift_velocity
     cfg.density_gradient = density_gradient
     cfg.free_surface_masks = free_surface_masks
+    cfg.cp_apply = cp_apply
     return _launch_interactions_impl!(cfg)
 end
 
@@ -3974,7 +4176,7 @@ end
        pair_signal_precleared, pair_signal_trailing_zeroed, short_row_bit_walk, boundary_mode,
        wall_cell_start, wall_row_mask, n_fluid_dev, n_fluid, wall_dispatch, stationary_walls,
        has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy, tensile_instability_control,
-       shift_velocity, density_gradient, free_surface_masks) = cfg
+       shift_velocity, density_gradient, free_surface_masks, cp_apply) = cfg
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -4164,7 +4366,7 @@ end
             (corrector_output === nothing || fluid_blocks + wall_blocks <= length(corrector_output.partials))
         wall_pair_offset = disjoint_pair_signal ? DisjointPairOffset(Int32(fluid_blocks)) : Int32(fluid_blocks)
         wall_targets_arg = inplace_targets isa Val{true} ? wall_target_indices : target_indices
-        use_unified_dispatch = skip_wall_wall && stationary_walls isa Val{true} &&
+        use_unified_dispatch = cp_apply === nothing && skip_wall_wall && stationary_walls isa Val{true} &&
             (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) &&
             periodicity === nothing && pair_order === nothing &&
             disjoint_pair_signal &&
@@ -4216,7 +4418,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, Val(false), free_surface_masks)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, Val(false), free_surface_masks, cp_apply)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -4259,7 +4461,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, inplace_targets, free_surface_masks)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control, shift_velocity, density_gradient, inplace_targets, free_surface_masks, cp_apply)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end

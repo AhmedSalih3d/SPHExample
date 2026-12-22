@@ -1357,6 +1357,56 @@ end
                 @test abs(T_tot) < 1e-12
                 @test abs(dVol) < 1e-12
             end
+
+            # Fused Stage 2A + 2B path (prepare_conservative_pressure! + _cp_fused_rhs_diag_kernel!
+            # + CP delta fused into partitioned_fluid_interaction_kernel! with solve_every = 2 and
+            # edge_weight = :linear2) preserves exact linear/angular momentum and CUDA-graph execution.
+            let dx_fc = 0.05, ρ₀_fc = 1000.0, m₀_fc = ρ₀_fc * dx_fc^2
+                kern_fc = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx_fc)
+                consts_fc = SimulationConstants{Float64}(2; dx = dx_fc, ρ₀ = ρ₀_fc, c₀ = 25.0, g = 0.0, δᵩ = 0.1, CFL = 0.2)
+                pts_fc = SVector{2, Float64}[]; vels_fc = SVector{2, Float64}[]; rhos_fc = Float64[]
+                R_fc = 5
+                for sgn in (-1, 1)
+                    ctr = SVector(sgn * (R_fc + 1) * dx_fc, sgn * 2 * dx_fc)
+                    v0  = SVector(-sgn * 1.1 + 0.2, -sgn * 0.15)
+                    for ix in -R_fc:R_fc, iy in -R_fc:R_fc
+                        rel = SVector(ix * dx_fc, iy * dx_fc)
+                        norm(rel) <= R_fc * dx_fc + 1e-12 || continue
+                        push!(pts_fc, ctr + rel); push!(vels_fc, v0)
+                        push!(rhos_fc, ρ₀_fc + 1.5 * (1.0 - norm(rel) / ((R_fc + 1) * dx_fc)))
+                    end
+                end
+                P0_fc = sum(m₀_fc .* vels_fc)
+                L0_fc = sum(m₀_fc * (pts_fc[k][1] * vels_fc[k][2] - pts_fc[k][2] * vels_fc[k][1]) for k in eachindex(pts_fc))
+                geom_fc = [SPHGeometry{2, Float64}(Particles = particle_struct_array(pts_fc, ρ₀_fc; Density = rhos_fc, Velocity = vels_fc), GroupMarker = 1, Type = Fluid)]
+                mktempdir() do out_dir
+                    meta_fc = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "CP_Fused_Cons", SaveLocation = out_dir, SimulationTime = 0.05, OutputTimes = [0.05],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUDoublePosition = true, GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false,
+                        GPUUseGraph = true)
+                    logger_fc = SimulationLogger(out_dir)
+                    parts_fc = AllocateDataStructures(geom_fc, meta_fc)
+                    cp_fc = ConservativePressure(; iterations = 2, solve_every = 2, free_surface_threshold = 0.85,
+                        max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+                        regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+                        velocity_filter = 0.05, edge_weight = :linear2)
+                    res_fc = try
+                        RunSimulation(SimGeometry = geom_fc, SimMetaData = meta_fc, SimConstants = consts_fc, SimKernel = kern_fc,
+                            SimLogger = logger_fc, SimParticles = parts_fc,
+                            SimViscosity = ArtificialViscosity(α = 0.02), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_fc)
+                    finally
+                        isopen(logger_fc.LoggerIo) && close(logger_fc.LoggerIo)
+                    end
+                    @test res_fc.configuration.execution.path == :cuda_graph
+                    @test res_fc.diagnostics.frozen_particles == 0
+                    P1_fc = sum(m₀_fc .* parts_fc.Velocity)
+                    L1_fc = sum(m₀_fc * (parts_fc.Position[k][1] * parts_fc.Velocity[k][2] - parts_fc.Position[k][2] * parts_fc.Velocity[k][1]) for k in eachindex(parts_fc.Position))
+                    @test norm(P1_fc - P0_fc) < 1e-11
+                    @test abs(L1_fc - L0_fc) / max(abs(L0_fc), 1.0) < 1e-5
+                end
+            end
         end
     end
 end

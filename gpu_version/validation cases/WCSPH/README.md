@@ -34,7 +34,7 @@ Environment overrides: `SPH_WCSPH_DURATION`, `SPH_WCSPH_SAVE_DIR`,
 
 | # | Script | SPHERIC Test | Dim | Highlights |
 | ---: | --- | :---: | :---: | --- |
-| 1 | [LidDrivenCavity.jl](./LidDrivenCavity.jl) | Test 03 | 2D | `SalihBC` + `ConservativePressure` (`:transport_velocity` ALE + Helmholtz PPE) |
+| 1 | [LidDrivenCavity.jl](./LidDrivenCavity.jl) | Test 03 | 2D | `SalihBC` + `ConservativePressure` (`:wall_tangential` + Helmholtz PPE) |
 | 2 | [RippledBed.jl](./RippledBed.jl) | Test 04 | 2D | Periodic oscillatory channel (`SalihBC` + `ConservativePressure` + Helmholtz PPE) |
 | 3 | [MovingSquare.jl](./MovingSquare.jl) | Test 06 | 2D | Moving square drag benchmark (`SalihBC` + `ConservativePressure` + Helmholtz PPE) |
 | 4 | [TaylorGreenVortex.jl](./TaylorGreenVortex.jl) | Test 22 | 2D | Bi-periodic torus (`ConservativePressure`, no walls) |

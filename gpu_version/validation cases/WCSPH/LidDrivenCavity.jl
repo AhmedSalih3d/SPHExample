@@ -1,4 +1,4 @@
-# SPHERIC Test 03: 2D lid-driven cavity using improved WCSPH (`SalihBC` + `ConservativePressure` :transport_velocity ALE).
+# SPHERIC Test 03: 2D lid-driven cavity using improved WCSPH (`SalihBC` + `ConservativePressure` `:wall_tangential`).
 #
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/WCSPH/LidDrivenCavity.jl"

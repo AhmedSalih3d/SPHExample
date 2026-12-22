@@ -23,8 +23,9 @@ let
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))
     end
-    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "3"))
-    cp_density = get(ENV, "SPH_CP_DENSITY", "1") in ("1", "true")
+    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "2"))
+    cp_solve_every = parse(Int, get(ENV, "SPH_CP_SOLVE_EVERY", "2"))
+    cp_density = get(ENV, "SPH_CP_DENSITY", "0") in ("1", "true")
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
     tank_size = SVector(10.0, 5.0)
     body_center = SVector(1.5, 2.5)
@@ -230,6 +231,7 @@ let
             SimDivergenceCleaning = use_divclean ? DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric) : nothing,
             SimConservativePressure = use_cp ? ConservativePressure(;
                 iterations = cp_iters,
+                solve_every = cp_solve_every,
                 free_surface_threshold = 0.0,
                 max_correction_ratio = 0.5,
                 apply_to_density = cp_density,

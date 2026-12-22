@@ -136,11 +136,11 @@ let
         SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
     SimConservativePressure = use_salih_cp ? ConservativePressure(;
-        iterations = 3, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
-        apply_to_density = true, bulk_viscosity = 0.15,
+        iterations = 2, solve_every = 2, free_surface_threshold = 0.0, max_correction_ratio = 0.5,
+        apply_to_density = false, bulk_viscosity = 0.15,
         shifting_pressure_coeff = 0.001875, shifting_mode = :wall_tangential,
         regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
-        pressure_projection = 2.0, pressure_projection_every = 4,
+        pressure_projection = 2.0, pressure_projection_every = 8,
         pressure_projection_iterations = 4, pressure_projection_coarse = true,
         pressure_projection_screen = 20.0,
         conservative_viscosity = 0.0, salih_consistent_operators = true,

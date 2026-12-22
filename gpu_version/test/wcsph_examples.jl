@@ -103,7 +103,7 @@ end
     cav_tpl = only([t for t in wcsph_tpls if t["id"] == "wcsph_salih_lid_driven_cavity_2d"])
     built_cav = CB._build_simulation_objects(cav_tpl["spec"])
     @test typeof(built_cav.sim_meta).parameters[5] === SalihBC
-    @test built_cav.sim_conservative_pressure.shifting_mode === :transport_velocity
+    @test built_cav.sim_conservative_pressure.shifting_mode === :wall_tangential
     @test built_cav.sim_conservative_pressure.pressure_projection > 0.0
 
     @test_throws ArgumentError CB.run_builder_batch!(nothing, Any[])

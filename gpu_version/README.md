@@ -422,8 +422,26 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
       both half-steps.
     - `solve_every = M` (default `1`): CUDA-graph-safe device-side multi-rate
       scheduling (`step.i[I_ITER] % M == 0`), reusing cached `λ`/`μ` with fresh
-      geometry and exact symmetric limiter on intermediate steps (**2.3×–2.4×**
-      vs `k=8` at `M = 4`, matching raw Sym SPH speed on hydrostatic tanks).
+      geometry and exact symmetric limiter on intermediate steps.
+    - **Fused setup + interaction-kernel delta (`1.5` CP neighbor passes/step):**
+      when `apply_to_density = false`, `conservative_viscosity = 0`, and
+      partitioned cell lists are active, `prepare_conservative_pressure!`
+      initializes the active/free-surface state once at startup so each solve
+      step collapses `fs_skin + rhs_mask + diag_init + velocity_filter` into
+      one `_cp_fused_rhs_diag_kernel!` pass and fuses the pairwise CP delta
+      (`λ`, limiter, pair regularization, and compact velocity filter) directly
+      inside `partitioned_fluid_interaction_kernel!` (`0` extra delta passes).
+      With the WCSPH preset defaults (`iterations = 2, solve_every = 2`), CP
+      drops from `8–9` neighbor passes/step to `3` passes on even steps and `0`
+      on odd steps (**`1.5` CP passes/step average**) while preserving exact
+      linear/angular momentum and CUDA-graph pointer invariance.
+    - **Non-clamping `SalihBC` free-surface wall anti-sticking:** on exposed
+      free-surface walls (`dot(g_fluid + g_wall, g_wall) > 0`),
+      `salih_anti_stick_accel` cancels only the inward wall-normal suction
+      component of the fluid–wall pressure acceleration without clamping
+      pressure or perturbing submerged walls (`g_fluid + g_wall ≈ 0`), reducing
+      stuck wall particles on `Dambreak2dMDBC` from `198` to `5` while keeping
+      `MovingSquare` viscous drag intact.
     - `coarse_grid = true` (default `false`): CUDA-graph-safe 2-level
       cell-aggregate Galerkin coarse-grid warm-start (`A_c = Pᵀ A P` fused into
       `diag_init`, `Cj == Ci` skip, PTX `red.relaxed` assembly; pre-allocated on

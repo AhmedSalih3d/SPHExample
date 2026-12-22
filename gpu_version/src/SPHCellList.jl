@@ -46,7 +46,9 @@ using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_c
 using ..GPUConservativePressure: ConservativePressure, ConservativePressureState,
     launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
     launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift,
-    reorder_conservative_pressure!
+    reorder_conservative_pressure!, prepare_conservative_pressure!,
+    launch_conservative_pressure_pre_interaction!,
+    launch_conservative_pressure_post_interaction!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
     validate_periodic_motion, validate_simple_mdbc_motion
@@ -2449,14 +2451,47 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     else
         icfg.density_gradient = nothing
     end
-    GPUKernels._launch_interactions_impl!(icfg)
     cp_state = get(ctx, :conservative_pressure, nothing)
-    if cp_state !== nothing
+    nu0_cp = hasproperty(icfg.SimViscosity, :ν₀) ? icfg.SimViscosity.ν₀ : 0.0
+    can_fuse_cp = cp_state !== nothing &&
+        use_partitioned && images === nothing && open_boundary === nothing &&
+        icfg.wall_cell_start !== nothing && icfg.n_fluid !== nothing &&
+        !cp_state.cfg.apply_to_density &&
+        !(cp_state.cfg.conservative_viscosity > zero(cp_state.cfg.conservative_viscosity) && nu0_cp > 0) &&
+        !_cp_uses_advect_shift(cp_state.cfg) &&
+        icfg.free_surface_masks === nothing
+    cp_commit = nothing
+    if can_fuse_cp
+        cp_periodicity = cl.periodicity
+        cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
+        cp_apply, cp_commit = launch_conservative_pressure_pre_interaction!(
+            cp_state, icfg.Position, icfg.Density, icfg.ParticleType,
+            icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
+            boundary_data = icfg.boundary_data, Velocity = icfg.Velocity, Pressure = icfg.pressure,
+            InvDensity = icfg.inverse_density, CellID = icfg.CellID, cell_overflow = icfg.cell_overflow,
+            spherical_row_clip = cp_sph_clip,
+            is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
+            step = icfg.step, periodicity = cp_periodicity)
+        icfg.cp_apply = cp_apply
+    else
+        icfg.cp_apply = nothing
+    end
+    GPUKernels._launch_interactions_impl!(icfg)
+    if can_fuse_cp
+        cp_periodicity = cl.periodicity
+        cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
+        launch_conservative_pressure_post_interaction!(
+            cp_state, cp_commit, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
+            icfg.CellStart, icfg.grid, icfg.SimKernel, icfg.SimConstants;
+            boundary_data = icfg.boundary_data, Velocity = icfg.Velocity, Pressure = icfg.pressure,
+            InvDensity = icfg.inverse_density, CellID = icfg.CellID, cell_overflow = icfg.cell_overflow,
+            spherical_row_clip = cp_sph_clip, GroupMarker = gpu.GroupMarker, floating = floating,
+            step = icfg.step, periodicity = cp_periodicity)
+    elseif cp_state !== nothing
         # Pass the freshly updated 2h free-surface zone mask (slot 2 of free_surface_masks,
         # just written by _launch_interactions_impl!) so Layers 1..3 inside the 2h free-surface
         # zone stay strictly undisturbed Sym SPH.
         fs_mask = icfg.free_surface_masks === nothing ? nothing : icfg.free_surface_masks[2]
-        nu0_cp = hasproperty(icfg.SimViscosity, :ν₀) ? icfg.SimViscosity.ν₀ : 0.0
         cp_pos = images === nothing ? icfg.Position : position
         cp_rho = images === nothing ? icfg.Density : density
         cp_vel = images === nothing ? icfg.Velocity : velocity
@@ -3796,6 +3831,16 @@ end
     resume_after_rebuild!(state)
     if cache_final_state
         prepare_state_caches!(ctx, state)
+    end
+    if conservative_pressure !== nothing && !conservative_pressure.ws.fused_ready && open_boundary === nothing
+        prepare_conservative_pressure!(
+            conservative_pressure, gpu.Position, gpu.Density, gpu.Type,
+            cl.CellStart, cl.partitioned ? wall_cell_start(cl) : nothing, kernel_grid(cl),
+            SimKernel, SimConstants, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing;
+            InvDensity = sup.InvDensity, CellID = gpu.CellID,
+            spherical_row_clip = cl.periodicity === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false),
+            periodicity = cl.periodicity)
+        invalidate_graphs!(state)
     end
     if SingleNeighbor || froze_particles || cl.periodicity !== nothing || initialize_external_forces
         enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";

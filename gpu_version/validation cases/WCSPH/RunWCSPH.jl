@@ -35,7 +35,7 @@ const VAL_WCSPH_CASE_GROUPS = (
 
 const VAL_WCSPH_CASE_CATALOG = ValWCSPHCaseEntry[
     # Group 1: Internal & Periodic Shear Flows
-    ValWCSPHCaseEntry(1,  "LidDrivenCavity",     VAL_WCSPH_CASE_GROUPS[1], "LidDrivenCavity.jl",     :run_val_wcsph_lid_driven_cavity,     2, "SPHERIC Test 03: 2D cavity (SalihBC + CP :transport_velocity + Helmholtz PPE)"),
+    ValWCSPHCaseEntry(1,  "LidDrivenCavity",     VAL_WCSPH_CASE_GROUPS[1], "LidDrivenCavity.jl",     :run_val_wcsph_lid_driven_cavity,     2, "SPHERIC Test 03: 2D cavity (SalihBC + CP :wall_tangential + Helmholtz PPE)"),
     ValWCSPHCaseEntry(2,  "RippledBed",          VAL_WCSPH_CASE_GROUPS[1], "RippledBed.jl",          :run_val_wcsph_rippled_bed,           2, "SPHERIC Test 04: 2D oscillatory flow over rippled bed (SalihBC + CP)"),
     ValWCSPHCaseEntry(3,  "MovingSquare",        VAL_WCSPH_CASE_GROUPS[1], "MovingSquare.jl",        :run_val_wcsph_moving_square,         2, "SPHERIC Test 06: 2D moving square drag benchmark (SalihBC + CP + Helmholtz PPE)"),
     ValWCSPHCaseEntry(4,  "TaylorGreenVortex",   VAL_WCSPH_CASE_GROUPS[1], "TaylorGreenVortex.jl",   :run_val_wcsph_taylor_green_vortex,   2, "SPHERIC Test 22: 2D bi-periodic Taylor-Green vortex (ConservativePressure)"),

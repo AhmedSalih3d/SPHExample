@@ -561,4 +561,28 @@ end
         @test !isopen(logger7.LoggerIo)
         @test all(isfinite, parts7.Density)
     end
+
+    # 8) Non-clamping free-surface wall anti-sticking correction:
+    #    - Zero away from walls (g_wall == 0)
+    #    - Zero on submerged walls (g_fluid + g_wall ≈ 0) so internal boundary layers are untouched
+    #    - Cancels inward wall adhesion on free-surface walls without clamping pressure
+    #    - Never boosts outward wall repulsion when wall pressure force is already repulsive
+    let anti = SPHExampleGPU.GPUKernels.salih_anti_stick_accel
+        g_wall = SVector(0.0, -40.0) # Σ V_w ∇_i W_iw points into the wall (-y)
+        # Away from walls: exact zero
+        @test anti(SVector(0.0, -5.0), SVector(0.0, -5.0), SVector(0.0, 20.0), SVector(0.0, 0.0)) == SVector(0.0, 0.0)
+        # Submerged wall (g_fluid ≈ -g_wall => proj <= 0): exact zero even under negative pressure
+        @test anti(SVector(0.0, -5.0), SVector(0.0, -5.0), SVector(0.0, 40.0), g_wall) == SVector(0.0, 0.0)
+        # Free-surface wall (no opposing fluid, g_fluid = 0) with inward suction into wall (a_wall_p along g_wall):
+        # cancels the full inward normal pull so a_wall_p + da has zero normal adhesion
+        a_pull = SVector(1.0, -8.0)
+        da = anti(a_pull, a_pull, SVector(0.0, 0.0), g_wall)
+        @test abs((a_pull + da)[2]) < 1e-12
+        @test da[1] == 0.0
+        # Outward repulsive wall force (a_wall_p opposite to g_wall): exact zero (no amplification / no runaway)
+        a_push = SVector(1.0, 8.0)
+        @test anti(a_push, a_push, SVector(0.0, 0.0), g_wall) == SVector(0.0, 0.0)
+        # Partial free-surface shielding when total pressure acceleration is already repulsive: exact zero
+        @test anti(SVector(0.0, 2.0), SVector(0.0, -5.0), SVector(0.0, 0.0), g_wall) == SVector(0.0, 0.0)
+    end
 end

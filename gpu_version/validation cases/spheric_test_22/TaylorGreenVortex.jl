@@ -60,8 +60,9 @@ let
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
         isempty(raw) ? (!use_isph && !(use_cp && no_shifting)) : (raw in ("1", "true"))
     end
-    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "3"))
-    cp_density = lowercase(strip(get(ENV, "SPH_CP_DENSITY", "1"))) in ("1", "true")
+    cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "2"))
+    cp_solve_every = parse(Int, get(ENV, "SPH_CP_SOLVE_EVERY", "2"))
+    cp_density = lowercase(strip(get(ENV, "SPH_CP_DENSITY", "0"))) in ("1", "true")
     cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
     cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", no_shifting ? "0.001875" : "0.0"))
     cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "wall_tangential")))
@@ -69,7 +70,7 @@ let
     cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
     cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", no_shifting ? "0.25" : "0.0"))
-    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "2.0"))
+    cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "0.0"))
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", "0.0"))
@@ -298,6 +299,7 @@ let
     cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
     SimConservativePressure = use_cp ? ConservativePressure(;
         iterations = cp_iters,
+        solve_every = cp_solve_every,
         free_surface_threshold = 0.0,
         max_correction_ratio = 0.5,
         apply_to_density = cp_density,
