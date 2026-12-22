@@ -51,7 +51,7 @@ const WCSPH_CASE_CATALOG = WCSPHCaseEntry[
     WCSPHCaseEntry(7,  "DucklingMeasurements",       WCSPH_CASE_GROUPS[1], "DucklingMeasurements.jl",       :run_wcsph_duckling_measurements,       3, "3D duckling tank with probes using SalihBC + CP"),
 
     # Group 2: Enclosed, Periodic & Open-Boundary Flows
-    WCSPHCaseEntry(8,  "MovingSquare2d",             WCSPH_CASE_GROUPS[2], "MovingSquare2d.jl",             :run_wcsph_moving_square_2d,            2, "2D moving square (SalihBC + CP + wall-tangential + Helmholtz PPE)"),
+    WCSPHCaseEntry(8,  "MovingSquare2d",             WCSPH_CASE_GROUPS[2], "MovingSquare2d.jl",             :run_wcsph_moving_square_2d,            2, "2D moving square (SalihBC + CP + wall-tangential)"),
     WCSPHCaseEntry(9,  "LidDrivenCavity2d",          WCSPH_CASE_GROUPS[2], "LidDrivenCavity2d.jl",          :run_wcsph_lid_driven_cavity_2d,        2, "2D Re=100 lid-driven cavity (SalihBC + CP + TVF + Helmholtz PPE)"),
     WCSPHCaseEntry(10, "Poiseuille2d",               WCSPH_CASE_GROUPS[2], "Poiseuille2d.jl",               :run_wcsph_poiseuille_2d,               2, "2D periodic plane Poiseuille flow (SalihBC + CP)"),
     WCSPHCaseEntry(11, "Periodicity2d",              WCSPH_CASE_GROUPS[2], "Periodicity2d.jl",              :run_wcsph_periodicity_2d,              2, "2D shifted-periodic dam break over step & baffle (SalihBC + CP)"),

@@ -360,6 +360,11 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   has strictly negative disordered-cloud eigenvalues (`max Re(eig) <= 1e-15`), cuts
   thin-shear-layer (`λ = 0.25 m`) attenuation `5.3×` vs `r < h` wide `G` (eliminating
   separation-bubble damping on `t = 1.2–2.5 s`), and skips `~90%` of outer pairs in 2D.
+  When only the filter is active (`conservative_viscosity = 0`), the pass skips the
+  full-support `B`/`J` moments, and predictor half-steps with `predictor_iterations = 0`
+  reuse the corrector's `G_c` (permuted with the particles at each cell-list rebuild,
+  through the PCG scratch buffers). This removes one of the two neighbor traversals per
+  step while keeping the pair forces exactly antisymmetric.
   On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `8.0 s`, `Symplectic`,
   `NoShifting`, `SalihBC`, `salih_consistent_operators = true`, `cp_visc = 0.5`,
   `velocity_filter = 0.10`, `regularization_damping = 0.25`, `M = 4`, `iterations = 3`):
@@ -444,6 +449,18 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
       `269.4 s`, `0.0550 m` Stokes II aligned RMSE); `apply_to_density = true`
       cuts volume drift `20×` (`-15.9 mm -> -0.81 mm`) and achieves `0.04649 kPa`
       interior pressure residual.
+  - **Sloshing tank and moving square (`SalihBC` stack, Float32):** the `μ`
+    continuity flux is solved independently of the momentum correction and is not
+    energy-adjoint to it. In the rotating sloshing tank (`dx = 0.004`, 3 s) it raised
+    interior particle-pressure noise from `19` to `52 Pa` RMS and wall-probe
+    high-frequency noise from `16` to `287 Pa` (SalihBC alone: `12` / `8.5 Pa`).
+    Combined with the Helmholtz density commit, it made the near-inviscid
+    `MovingSquare2d` example (`dx = 0.02`) diverge before `0.15 s`. The momentum-only
+    projection stays stable, lowers 95th-percentile pressure noise from `487 Pa`
+    (SalihBC alone) to `124 Pa` and runs at `4.83` vs `6.28 ms/step`. Both WCSPH
+    presets therefore use `apply_to_density = false` and `pressure_projection = 0`.
+    Re-enable them per case when long-run volume drift matters more than
+    particle-scale pressure noise.
     - Standalone **`DivClean = off` with `bulk_viscosity = 0.15` (`WendlandC2`)**:
       sets lowest interior velocity residual (`0.00383 m/s`), lowest floor RMS
       (`0.1076 m/s`), and near-exact wave height (`H = 3.001–3.024 m` vs exact

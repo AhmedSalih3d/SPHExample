@@ -8,15 +8,21 @@ configured with our improved Weakly-Compressible SPH formulation:
   extrapolation across `Fixed`, `Moving`, and `Floating` bodies with **zero
   `GhostPoints` and zero `GhostNormals`**.
 - **Strictly-central 1st-order `ConservativePressure`:** matrix-free Block-PCG
-  momentum and continuity projection (`apply_to_density = true`,
-  `salih_consistent_operators = true`, `conservative_viscosity = 0.0`,
-  `bulk_viscosity = 0.15`, compact 4th-order `velocity_filter`) preserving exact
-  pairwise linear and angular momentum (`GPUCacheInteractionFields = true`).
+  momentum projection with standard symmetric SPH continuity
+  (`apply_to_density = false`, `salih_consistent_operators = true`,
+  `conservative_viscosity = 0.0`, `bulk_viscosity = 0.15`, compact 4th-order
+  `velocity_filter`) preserving exact pairwise linear and angular momentum
+  (`GPUCacheInteractionFields = true`). The optional `K = 1` continuity
+  projection (`apply_to_density = true`) is not energy-adjoint to the momentum
+  correction and amplified particle-scale pressure noise in sloshing (≈3×
+  interior, ≈14× wall-probe high-frequency noise), so the presets leave it off.
 - **Regime-tailored regularization:**
   - *Enclosed & periodic internal flows:* Galilean-invariant dimensionless
     shifting (`:wall_tangential` or `:transport_velocity` with constant `V₀` and
-    Sun 2019 Eq. 14 ALE continuity), short-range pair regularization, and
-    screened Helmholtz weakly-compressible pressure projection (`pressure_projection = 2.0`).
+    Sun 2019 Eq. 14 ALE continuity) and short-range pair regularization. The
+    screened Helmholtz pressure projection is opt-in (`pressure_projection = 2.0`;
+    the lid-driven cavity keeps it); combined with `apply_to_density = true` it
+    made the near-inviscid moving square diverge.
   - *Free-surface, wave, open-boundary & floating flows:* smooth C¹ free-surface
     ramp (`free_surface_threshold = 0.85`) and `:linear2` Graph-Laplacian edge
     weights.

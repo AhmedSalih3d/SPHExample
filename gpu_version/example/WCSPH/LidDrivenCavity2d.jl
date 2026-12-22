@@ -85,6 +85,8 @@ function run_wcsph_lid_driven_cavity_2d(;
         shifting_pressure_coeff = 0.01,
         regularization = 0.0,
         regularization_damping = 0.0,
+        apply_to_density = true,
+        pressure_projection = 2.0,
     )
 
     mkpath(SimMetaData.SaveLocation)

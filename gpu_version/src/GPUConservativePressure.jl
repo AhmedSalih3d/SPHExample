@@ -77,7 +77,10 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` via a
   fused `K = 1` pure-Neumann scalar Graph-Laplacian (exact global volume conservation
   `∑ ΔQ_i = 0` + 1st-order continuity consistent with 1st-order momentum). Pass
-  `false` to revert to 0th-order symmetric SPH continuity.
+  `false` to revert to 0th-order symmetric SPH continuity. The `μ` flux is solved
+  independently of the momentum correction `λ`, so it is not energy-adjoint to it
+  and can amplify particle-scale pressure noise in violent free-surface or
+  impulsively started flows; the WCSPH example presets therefore use `false`.
 - `bulk_viscosity`: Optional dimensionless coefficient `α_bulk >= 0` (default `0.0`)
   adding zero-shear 1st-order acoustic divergence damping via
   `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)` (homogeneous Neumann at solid
@@ -189,6 +192,10 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   vanishes identically on uniform, linear-shear, rigid-rotation, AND quadratic
   Poiseuille flows (zero `O(h²)` artificial shear viscosity), while damping
   particle-scale checkerboard and elastic shifting jitter at full strength.
+  With `predictor_iterations = 0`, predictor half-steps also reuse the corrector's
+  compact gradient `G_i` (carried through particle reordering), halving its
+  neighbor traversals. `G_i` is a frozen symmetric pair coefficient, so the
+  pair forces stay antisymmetric and linear momentum remains exactly conserved.
 """
 const _CP_EDGE_WEIGHTS = (:kernel, :flat1, :flat2, :linear1, :linear2, :linear25)
 const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential, :transport_velocity, :conservative_ale)
@@ -992,6 +999,31 @@ function _cp_reorder_lambda_kernel!(dst, src, perm, n::Int32)
     return nothing
 end
 
+# Permute a D×D matrix field column-wise through SVector{D} scratch buffers so the
+# persistent field keeps its device pointer (CUDA-graph safe) without extra memory.
+function _cp_reorder_mat_gather_kernel!(c1, c2, c3, src, perm, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        G = src[perm[i]]
+        D = size(G, 1)
+        c1[i] = G[:, 1]
+        c2[i] = G[:, 2]
+        D == 3 && (c3[i] = G[:, 3])
+    end
+    return nothing
+end
+
+function _cp_reorder_mat_scatter_kernel!(dst, c1, c2, c3, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        D = length(eltype(c1))
+        dst[i] = D == 2 ? hcat(c1[i], c2[i]) : hcat(c1[i], c2[i], c3[i])
+    end
+    return nothing
+end
+
 reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing) = nothing
 function reorder_conservative_pressure!(st::ConservativePressureState, perm, grid_host = nothing)
     n = Int32(length(st.ws.lambda))
@@ -1018,6 +1050,14 @@ function reorder_conservative_pressure!(st::ConservativePressureState, perm, gri
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
             st.ws.r, st.ws.shift_vel, perm, n)
         copyto!(st.ws.shift_vel, st.ws.r)
+    end
+    # PCG scratch r/z/Ap is rebuilt by every solve, so it can carry the cached
+    # velocity gradient reused by predictor half-steps.
+    if !isempty(st.ws.vel_grad)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_mat_gather_kernel!(
+            st.ws.r, st.ws.z, st.ws.Ap, st.ws.vel_grad, perm, n)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_mat_scatter_kernel!(
+            st.ws.vel_grad, st.ws.r, st.ws.z, st.ws.Ap, n)
     end
     if !isempty(st.ws.pmass) && st.ws.pmass_ready
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(
@@ -2708,7 +2748,6 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                     w_sum += Vj * Wᵢⱼ(SimKernel, q)
                                 end
                             end
-                            Bi += -Vj * (xij * g')
                             vj = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
                             dv_full = vj - vi
                             if UseVelFilter
@@ -2720,9 +2759,12 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                     Jv_c += Vj * (dv_full * gc')
                                 end
                             end
-                            dv = (ConsistentWall && is_fluid_i != is_fluid_j) ?
-                                _cp_wall_tang_dv(boundary_data, dv_full, is_fluid_i ? j : i) : dv_full
-                            Jv += Vj * (dv * g')
+                            if UseVisc
+                                Bi += -Vj * (xij * g')
+                                dv = (ConsistentWall && is_fluid_i != is_fluid_j) ?
+                                    _cp_wall_tang_dv(boundary_data, dv_full, is_fluid_i ? j : i) : dv_full
+                                Jv += Vj * (dv * g')
+                            end
                         end
                     end
                     j += Int32(1)
@@ -2751,7 +2793,6 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                         w_sum += Vw * Wᵢⱼ(SimKernel, q)
                                     end
                                 end
-                                Bi += -Vw * (xij * g')
                                 vw = _cp_wall_visc_vel(boundary_data, Velocity, widx)
                                 dv_full = vw - vi
                                 if UseVelFilter
@@ -2763,9 +2804,12 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                         Jv_c += Vw * (dv_full * gc')
                                     end
                                 end
-                                dv = (ConsistentWall && is_fluid_i) ?
-                                    _cp_wall_tang_dv(boundary_data, dv_full, widx) : dv_full
-                                Jv += Vw * (dv * g')
+                                if UseVisc
+                                    Bi += -Vw * (xij * g')
+                                    dv = (ConsistentWall && is_fluid_i) ?
+                                        _cp_wall_tang_dv(boundary_data, dv_full, widx) : dv_full
+                                    Jv += Vw * (dv * g')
+                                end
                             end
                         end
                         widx += Int32(1)
@@ -2790,7 +2834,9 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                 si = s_fs
             end
         end
-        okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
+        # Velocity-filter-only passes skip the full-support B/J moments; a singular
+        # compact moment then leaves the filter on its plain velocity differences.
+        okB, Binv = (UseVisc && si > zero(T)) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
         if UseVisc
             tau_out[i] = okB ? _cp_var_tau(Jv, Binv, si * Density[i] * nu0, Val(ConsistentWall)) :
                 zero(SMatrix{D, D, T, L})
@@ -3869,9 +3915,10 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     end
     r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
-    if use_visc || use_vfilt
+    if use_visc || (use_vfilt && !(is_predictor && cfg.predictor_iterations == 0))
         # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or compact 1st-order velocity
         # gradient G_c (for 4th-order high-pass velocity filter) in a single pass per stage.
+        # Like λ/μ, predictor half-steps that reuse the corrector solve also reuse G_c.
         n_v = use_visc ? Int32(length(Position)) : n_active
         blocks_v = cld(Int(n_v), _CP_THREADS)
         @cuda threads=_CP_THREADS blocks=blocks_v fastmath=true _cp_visc_tau_kernel!(

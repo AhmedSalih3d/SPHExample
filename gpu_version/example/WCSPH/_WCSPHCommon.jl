@@ -94,23 +94,30 @@ end
 
 Default improved WCSPH `ConservativePressure` configuration for enclosed,
 periodic, and moving-body internal flows paired with `SalihBC`:
-- Strictly-central 1st-order momentum & continuity projection (`iterations = 3`),
+- Strictly-central 1st-order momentum projection (`iterations = 3`) with standard symmetric
+  SPH continuity (`apply_to_density = false`),
 - Consistent `SalihBC` wall operators (`salih_consistent_operators = true`, `conservative_viscosity = 0.0`),
 - Galilean-invariant dimensionless wall-tangential shifting (`shifting_pressure_coeff = 0.001875`, `:wall_tangential`),
 - Short-range Hamiltonian pair regularization + compact 4th-order high-pass velocity filter (`velocity_filter = 0.10`),
-- Screened Helmholtz weakly-compressible pressure projection (`pressure_projection = 2.0`, every 4 steps).
+- No screened Helmholtz pressure projection (`pressure_projection = 0.0`).
+
+The `K = 1` continuity projection and the Helmholtz density commit are not energy-adjoint
+to the momentum correction. Together they made the near-inviscid moving-square example
+diverge within 0.15 s; the momentum-only projection is stable, cuts the 95th-percentile
+particle pressure noise from 487 Pa (SalihBC alone) to 124 Pa and is the cheapest option.
+Both remain available as keyword overrides.
 """
 function wcsph_enclosed_cp(;
     iterations::Int = 3,
     max_correction_ratio::Real = 0.5,
-    apply_to_density::Bool = true,
+    apply_to_density::Bool = false,
     bulk_viscosity::Real = 0.15,
     shifting_pressure_coeff::Real = 0.001875,
     shifting_mode::Symbol = :wall_tangential,
     regularization::Real = 0.005,
     regularization_radius::Real = 0.85,
     regularization_damping::Real = 0.25,
-    pressure_projection::Real = 2.0,
+    pressure_projection::Real = 0.0,
     pressure_projection_every::Int = 4,
     pressure_projection_iterations::Int = 4,
     pressure_projection_coarse::Bool = true,
@@ -148,7 +155,11 @@ end
 
 Default improved WCSPH `ConservativePressure` configuration for free-surface,
 wave, dam-break, sloshing, open-boundary, and floating-body flows paired with `SalihBC`:
-- Strictly-central 1st-order momentum & continuity projection with C¹ free-surface ramp (`free_surface_threshold = 0.85`),
+- Strictly-central 1st-order momentum projection with C¹ free-surface ramp (`free_surface_threshold = 0.85`),
+- Standard symmetric SPH continuity (`apply_to_density = false`): the independent `K = 1`
+  continuity projection is not energy-adjoint to the momentum correction and pumps
+  particle-scale pressure noise into violent free-surface flows (≈3× interior and ≈14×
+  wall-probe high-frequency pressure noise in the sloshing tank),
 - Consistent `SalihBC` wall operators (`salih_consistent_operators = true`, `conservative_viscosity = 0.0`),
 - Zero-shear 1st-order acoustic bulk viscosity (`bulk_viscosity = 0.15`),
 - Decoupled `:linear2` edge weights + compact 4th-order high-pass velocity filter (`velocity_filter = 0.05`).
@@ -157,7 +168,7 @@ function wcsph_free_surface_cp(;
     iterations::Int = 3,
     free_surface_threshold::Real = 0.85,
     max_correction_ratio::Real = 0.5,
-    apply_to_density::Bool = true,
+    apply_to_density::Bool = false,
     bulk_viscosity::Real = 0.15,
     regularization::Real = 0.005,
     regularization_radius::Real = 0.85,

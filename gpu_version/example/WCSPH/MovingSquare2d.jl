@@ -1,6 +1,6 @@
 # 2D moving square in a closed fluid domain using improved GPU WCSPH
 # (`SalihBC` + `ConservativePressure` with `:wall_tangential` shifting,
-# consistent SalihBC operators, velocity filter, and screened Helmholtz PPE).
+# consistent SalihBC operators, velocity filter, and momentum-only projection).
 #
 # Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/WCSPH/MovingSquare2d.jl
