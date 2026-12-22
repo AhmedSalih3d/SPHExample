@@ -1,6 +1,6 @@
 # 2D moving square in a closed fluid domain using improved GPU WCSPH
-# (`SalihBC` + `ConservativePressure` with `:wall_tangential` shifting,
-# consistent SalihBC operators, velocity filter, and momentum-only projection).
+# (`SalihBC` + `ConservativePressure` with `:conservative_ale` shifting,
+# consistent SalihBC operators, velocity filter, and infrequent unscreened PPE).
 #
 # Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/WCSPH/MovingSquare2d.jl
@@ -93,7 +93,11 @@ function run_wcsph_moving_square_2d(;
     SimViscosity = LaminarSPS(ν₀ = 1e-6)
     SimDensityDiffusion = AntuonoDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
-    SimConservativePressure = wcsph_enclosed_cp()
+    SimConservativePressure = wcsph_enclosed_cp(;
+        pressure_projection = 0.05,
+        pressure_projection_every = 32,
+        pressure_projection_screen = Inf,
+    )
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
