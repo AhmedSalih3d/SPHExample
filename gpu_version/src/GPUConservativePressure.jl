@@ -31,6 +31,8 @@ using ..SimulationEquations: EquationOfStateGamma7
 using ..SimulationGeometry: Fluid, Frozen, Floating
 using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 using ..GPUStepState: step_active, step_dt, HostStep, I_ITER, F_DT
+using ..GPUReductions: block_reduce
+using ..GPUKernels: _ale_limit_mass_flux, _sym_solve_renorm, TorusSearch, torus_image, torus_image_count, torus_row_range
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      local_coords, global_coords, cell_size, cell_anchor,
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
@@ -141,6 +143,19 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   `u_shift = min(2 C_s c_0 + γ_flow u_rms, 0.1 c_0)`, keeping shifting active at
   hyperbolic stagnation points and wakes while remaining zero in quiescent or
   uniformly translating fluid and independent of artificial `c_0`.
+- `volume_conservation`: Optional gain `κ_V ∈ [0, 2]` (default `0.0`, disabled) of a
+  closed-domain volume constraint. The SPH continuity equation does not conserve the
+  total fluid volume, `d/dt ∑ V_i = -2 ∑ V_i (v_i + δv_i)·∇C_i`, so in a periodic box or
+  sealed tank the mean density drifts away from `M / V` and the mean pressure drifts by
+  `c_0²` times that error. When enabled, every corrector stage adds the uniform rate
+  `dρ_i/dt = κ_V (c_0 / h) ρ_0 (∑ m_j/ρ_j / V_ref - 1)`, with `V_ref` measured from the
+  initial state. It changes no mass, velocity or density gradient. Only valid when the
+  fluid volume is constant: it requires `free_surface_threshold = 0` and rejects open
+  boundaries.
+- `uniform_initial_volume`: Start `:conservative_ale` fluid particles with equal volumes
+  `m_0 / ρ_0`, i.e. masses `ρ_i m_0 / ρ_0`, instead of equal masses (default `false`). Use it
+  when the initial density varies over evenly spaced particles: equal masses then give
+  volumes `m_0 / ρ_i` that do not tile the domain, an `O(Ma²)` error the flow retains.
 - `shifting_mode`: Projection mode for `shifting_pressure > 0`:
   `:wall_tangential` (default: projects `F^shift` tangentially to solid walls via
   `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
@@ -241,6 +256,8 @@ struct ConservativePressure{T <: AbstractFloat}
     velocity_filter::T
     shifting_pressure_coeff::T
     shifting_flow_coeff::T
+    volume_conservation::T
+    uniform_initial_volume::Bool
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
@@ -268,7 +285,9 @@ struct ConservativePressure{T <: AbstractFloat}
                                      salih_consistent_operators::Bool = false,
                                      velocity_filter::Real = zero(T),
                                      shifting_pressure_coeff::Real = zero(T),
-                                     shifting_flow_coeff::Real = zero(T)) where {T <: AbstractFloat}
+                                     shifting_flow_coeff::Real = zero(T),
+                                     volume_conservation::Real = zero(T),
+                                     uniform_initial_volume::Bool = false) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -293,6 +312,12 @@ struct ConservativePressure{T <: AbstractFloat}
         velocity_filter >= 0 || throw(ArgumentError("ConservativePressure velocity_filter must be nonnegative"))
         shifting_pressure_coeff >= 0 || throw(ArgumentError("ConservativePressure shifting_pressure_coeff must be nonnegative"))
         shifting_flow_coeff >= 0 || throw(ArgumentError("ConservativePressure shifting_flow_coeff must be nonnegative"))
+        0 <= volume_conservation <= 2 || throw(ArgumentError("ConservativePressure volume_conservation must lie in [0, 2]"))
+        volume_conservation == 0 || free_surface_threshold == 0 ||
+            throw(ArgumentError("ConservativePressure volume_conservation requires a closed or periodic domain (free_surface_threshold = 0)"))
+        !uniform_initial_volume || (shifting_mode === :conservative_ale &&
+            (shifting_pressure > 0 || shifting_pressure_coeff > 0 || shifting_flow_coeff > 0)) ||
+            throw(ArgumentError("ConservativePressure uniform_initial_volume requires variable particle masses (shifting_mode = :conservative_ale with a positive shifting gain)"))
         new{T}(Int(iterations), T(omega), T(free_surface_threshold), T(max_correction_ratio),
                apply_to_density, T(bulk_viscosity), T(tolerance),
                Int(predictor_iterations), Int(solve_every), Int(mu_iterations),
@@ -301,7 +326,8 @@ struct ConservativePressure{T <: AbstractFloat}
                T(shifting_damping), T(pressure_projection), Int(pressure_projection_every),
                Int(pressure_projection_iterations), pressure_projection_coarse,
                T(pressure_projection_screen), T(conservative_viscosity), salih_consistent_operators,
-               T(velocity_filter), T(shifting_pressure_coeff), T(shifting_flow_coeff))
+               T(velocity_filter), T(shifting_pressure_coeff), T(shifting_flow_coeff), T(volume_conservation),
+               uniform_initial_volume)
     end
 end
 
@@ -332,7 +358,9 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                        salih_consistent_operators::Bool = false,
                        velocity_filter::Real = 0.0,
                        shifting_pressure_coeff::Real = 0.0,
-                       shifting_flow_coeff::Real = 0.0) =
+                       shifting_flow_coeff::Real = 0.0,
+                       volume_conservation::Real = 0.0,
+                       uniform_initial_volume::Bool = false) =
     ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
                                   max_correction_ratio, apply_to_density, bulk_viscosity,
                                   tolerance, predictor_iterations, solve_every, mu_iterations,
@@ -341,7 +369,8 @@ ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
                                   shifting_damping, pressure_projection, pressure_projection_every,
                                   pressure_projection_iterations, pressure_projection_coarse,
                                   pressure_projection_screen, conservative_viscosity, salih_consistent_operators,
-                                  velocity_filter, shifting_pressure_coeff, shifting_flow_coeff)
+                                  velocity_filter, shifting_pressure_coeff, shifting_flow_coeff,
+                                  volume_conservation, uniform_initial_volume)
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -520,6 +549,11 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     pmass_half::CuVector{T}
     dm_dt::CuVector{T}
     pmass_ready::Bool
+    # Closed-domain volume constraint: per-block Σ m/ρ, the resulting uniform density
+    # rate, and the initial fluid volume (empty when volume_conservation == 0)
+    volume_partials::CuVector{Float64}
+    volume_rate::CuVector{T}
+    volume_reference::Float64
     # Set true once prepare_conservative_pressure! has initialized active/fs_skin/p_bulk
     # so the time-stepping loop can run the single-pass fused RHS+Diag+VelFilter+FS setup.
     fused_ready::Bool
@@ -548,6 +582,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              velocity_filter::Bool = false,
                                              advect_shift::Bool = false,
                                              variable_mass::Bool = false,
+                                             volume_conservation::Bool = false,
                                              free_surface::Bool = false,
                                              n_tau::Integer = n,
                                              n_total::Integer = n,
@@ -631,6 +666,9 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(T, n_pm),
         dm_dt_vec,
         false,
+        CUDA.zeros(Float64, volume_conservation ? cld(n, _CP_VEC_THREADS) : 0),
+        CUDA.zeros(T, volume_conservation ? 1 : 0),
+        0.0,
         false,
         prefer_fused,
         false,
@@ -665,20 +703,20 @@ end
 # Smooth C¹ pairwise-symmetric mass-bound flux limiter keeping every particle strictly
 # inside [0.5 m₀, 1.5 m₀] without breaking q_ij = -q_ji (exact global mass, linear
 # momentum, kinetic-energy neutrality, and Galilean invariance to machine precision).
-@inline function _cp_mass_limit_factors(m::T, m0::T) where {T}
-    r = m / m0
-    t_lo = clamp((r - T(0.5)) * (one(T) / T(0.15)), zero(T), one(T))
-    t_hi = clamp((T(1.5) - r) * (one(T) / T(0.15)), zero(T), one(T))
-    am = t_lo * t_lo * (T(3) - T(2) * t_lo)
-    ap = t_hi * t_hi * (T(3) - T(2) * t_hi)
-    return ap, am
-end
+const _cp_limit_mass_flux = _ale_limit_mass_flux
 
-@inline function _cp_limit_mass_flux(q_raw::T, mi::T, mj::T, m0::T) where {T}
-    ap_i, am_i = _cp_mass_limit_factors(mi, m0)
-    ap_j, am_j = _cp_mass_limit_factors(mj, m0)
-    phi = q_raw >= zero(T) ? min(ap_i, am_j) : min(ap_j, am_i)
-    return phi * q_raw
+"""
+Reject options that the selected driver would otherwise silently ignore.
+"""
+validate_conservative_pressure(::Nothing; kwargs...) = nothing
+function validate_conservative_pressure(cfg::ConservativePressure; rk4::Bool = false, open_boundaries::Bool = false, dual_gpu::Bool = false)
+    rk4 && _cp_uses_advect_shift(cfg) &&
+        throw(ArgumentError("ConservativePressure shifting_mode = :$(cfg.shifting_mode) requires SymplecticTimeStepping or SingleNeighborTimeStepping: RK4 stages do not advect particles with the shifting velocity"))
+    open_boundaries && cfg.volume_conservation > 0 &&
+        throw(ArgumentError("ConservativePressure volume_conservation requires a constant fluid volume and cannot be combined with open boundaries"))
+    dual_gpu && (cfg.volume_conservation > 0 || cfg.uniform_initial_volume) &&
+        throw(ArgumentError("ConservativePressure volume_conservation and uniform_initial_volume are not available in dual-GPU runs"))
+    return nothing
 end
 
 ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer; kwargs...) where {D, T} = nothing
@@ -699,7 +737,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.pressure_projection_every, cfg.pressure_projection_iterations,
                                     cfg.pressure_projection_coarse, cfg.pressure_projection_screen,
                                     cfg.conservative_viscosity, cfg.salih_consistent_operators,
-                                    cfg.velocity_filter, cfg.shifting_pressure_coeff, cfg.shifting_flow_coeff)
+                                    cfg.velocity_filter, cfg.shifting_pressure_coeff, cfg.shifting_flow_coeff,
+                                    cfg.volume_conservation, cfg.uniform_initial_volume)
     adv_shift = _cp_uses_advect_shift(cfg)
     var_mass = adv_shift && cfg.shifting_mode === :conservative_ale
     ws = ConservativePressureWorkspace{D, T}(n;
@@ -713,6 +752,7 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         velocity_filter = cfg.velocity_filter > zero(cfg.velocity_filter),
         advect_shift = adv_shift,
         variable_mass = var_mass,
+        volume_conservation = cfg.volume_conservation > zero(cfg.volume_conservation),
         free_surface = cfg.free_surface_threshold > zero(cfg.free_surface_threshold),
         n_tau = n_tau,
         n_total = n_total,
@@ -1353,16 +1393,32 @@ end
 @inline _cp_periodic_shift_count(::PeriodicBoundary) = Int32(3)
 @inline _cp_periodic_shift_count(::PeriodicBox{2}) = Int32(9)
 @inline _cp_periodic_shift_count(::PeriodicBox{3}) = Int32(27)
+@inline _cp_periodic_shift_count(p::TorusSearch) = torus_image_count(p)
+
+# Periodic queries visit one more cell per side and derive each row from the translated query
+# position. Binned cells would miss pairs across a face between rebuilds, and only from one side,
+# which breaks momentum conservation. Nonperiodic searches keep the symmetric binned stencil.
+const _PositionSearch = Union{TorusSearch, PeriodicBox, PeriodicBoundary}
+@inline _cp_stencil_reach(grid, periodicity) = Int32(reach(grid))
+@inline _cp_stencil_reach(grid::CellGrid, ::_PositionSearch) = Int32(reach(grid)) + Int32(1)
+@inline _cp_row_range(periodicity, grid, starts, c, rowoff, xq, dy, dz, cell_overflow, H) =
+    row_range(grid, starts, c, rowoff)
+@inline _cp_row_range(::_PositionSearch, grid::CellGrid, starts, c, rowoff, xq, dy, dz, cell_overflow, H) =
+    torus_row_range(grid, starts, xq, dy, dz, cell_overflow, H)
+@inline _cp_periodic_shift(xi::SVector{D, TP}, H::TP, p::TorusSearch{D, TP}, img::Int32) where {D, TP} =
+    torus_image(p, xi, img - Int32(1))
 
 @inline _cp_periodic_shift(xi::SVector{D, TP}, H::TP, ::Nothing, img::Int32) where {D, TP} =
     (img == Int32(1), zero(SVector{D, TP}))
 
+# An image is needed within 2.3 H of a face: the support radius, the part of the outermost cell
+# past that face (up to one cell of size H) and the drift allowed before a rebuild.
 @inline function _cp_periodic_shift(xi::SVector{D, TP}, H::TP, per::PeriodicBoundary{D}, img::Int32) where {D, TP}
     img == Int32(1) && return (true, zero(SVector{D, TP}))
     ax = per.axis
     lo = TP(per.lower)
     hi = TP(per.upper)
-    margin = TP(1.5) * H
+    margin = TP(2.3) * H
     tr = SVector{D, TP}(per.translation)
     if img == Int32(2)
         return xi[ax] - lo <= margin ? (true, -tr) : (false, zero(SVector{D, TP}))
@@ -1377,7 +1433,7 @@ end
     idx = k >= Int32(5) ? k : k - Int32(1)
     ox = (idx % Int32(3)) - Int32(1)
     oy = (idx ÷ Int32(3)) - Int32(1)
-    margin = TP(1.5) * H
+    margin = TP(2.3) * H
     ok_x = ox == Int32(0) || (ox == Int32(1) && xi[1] - TP(per.lower[1]) <= margin) || (ox == Int32(-1) && TP(per.upper[1]) - xi[1] <= margin)
     ok_y = oy == Int32(0) || (oy == Int32(1) && xi[2] - TP(per.lower[2]) <= margin) || (oy == Int32(-1) && TP(per.upper[2]) - xi[2] <= margin)
     (ok_x && ok_y) || return (false, zero(SVector{2, TP}))
@@ -1392,7 +1448,7 @@ end
     rem1 = idx ÷ Int32(3)
     oy = (rem1 % Int32(3)) - Int32(1)
     oz = (rem1 ÷ Int32(3)) - Int32(1)
-    margin = TP(1.5) * H
+    margin = TP(2.3) * H
     ok_x = ox == Int32(0) || (ox == Int32(1) && xi[1] - TP(per.lower[1]) <= margin) || (ox == Int32(-1) && TP(per.upper[1]) - xi[1] <= margin)
     ok_y = oy == Int32(0) || (oy == Int32(1) && xi[2] - TP(per.lower[2]) <= margin) || (oy == Int32(-1) && TP(per.upper[2]) - xi[2] <= margin)
     ok_z = oz == Int32(0) || (oz == Int32(1) && xi[3] - TP(per.lower[3]) <= margin) || (oz == Int32(-1) && TP(per.upper[3]) - xi[3] <= margin)
@@ -1492,7 +1548,7 @@ function _cp_detect_fs_skin_kernel!(fs_skin_out, Position, Density, InvDensity, 
     S = (D * (D + 1)) ÷ 2
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -1532,7 +1588,7 @@ function _cp_detect_fs_skin_kernel!(fs_skin_out, Position, Density, InvDensity, 
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -1556,7 +1612,7 @@ function _cp_detect_fs_skin_kernel!(fs_skin_out, Position, Density, InvDensity, 
                         j += Int32(1)
                     end
                     if WallStart !== nothing
-                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                         widx = wlo
                         while widx <= whi
                             xij = SVector{D, T}(xq - Position[widx])
@@ -1633,7 +1689,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
     grid = load_grid(gridarg)
     TP = eltype(eltype(Position))
     (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -1702,7 +1758,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -1781,7 +1837,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                     j += Int32(1)
                 end
                 if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     widx = wlo
                     while widx <= whi
                         xij = SVector{D, T}(xq - Position[widx])
@@ -1980,7 +2036,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
             grid = load_grid(gridarg)
             TP = eltype(eltype(Position))
             (; h⁻¹, H, H⁻¹, H²) = SimKernel
-            R = Int32(reach(grid))
+            R = _cp_stencil_reach(grid, periodicity)
             nx = grid.dims[1]
             ny = D == 3 ? grid.dims[2] : Int32(1)
             dz_lo = D == 3 ? -R : Int32(0)
@@ -2034,7 +2090,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                 dx_lo > dx_hi && continue
                                 jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                             else
-                                jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                             end
                             j = jlo
                             while j <= jhi
@@ -2115,7 +2171,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                             j += Int32(1)
                         end
                         if WallStart !== nothing
-                            wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                            wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                             widx = wlo
                             while widx <= whi
                                 xij = SVector{D, T}(xq - Position[widx])
@@ -2273,7 +2329,7 @@ function _cp_init_active_kernel!(active_out, fs_skin_in, Position, Density, InvD
     grid = load_grid(gridarg)
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -2312,7 +2368,7 @@ function _cp_init_active_kernel!(active_out, fs_skin_in, Position, Density, InvD
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, nothing, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -2344,7 +2400,7 @@ function _cp_init_active_kernel!(active_out, fs_skin_in, Position, Density, InvD
                         j += Int32(1)
                     end
                     if WallStart !== nothing
-                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, nothing, H)
                         widx = wlo
                         while widx <= whi
                             xij = SVector{D, T}(xq - Position[widx])
@@ -2388,6 +2444,86 @@ function _cp_init_active_kernel!(active_out, fs_skin_in, Position, Density, InvD
     return nothing
 end
 
+# ---------------------------------------------------------------------------
+# Closed-domain volume constraint
+# ---------------------------------------------------------------------------
+
+# Σ m/ρ per block. Overwriting the partials keeps repeated launches within one
+# iteration (RK4 stages, rebuild derivatives) and graph replays correct.
+function _cp_volume_partial_kernel!(partials, pmass, Density, InvDensity, ParticleType, m₀::T,
+                                    n_active::Int32, step, ::Val{Partitioned}) where {T, Partitioned}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    volume = 0.0
+    @inbounds if i <= n_active && (Partitioned || Int32(ParticleType[i]) == Int32(Fluid))
+        volume = Float64(_cp_mass(pmass, i, m₀) * _cp_inv_rho(InvDensity, Density, i, T))
+    end
+    total = block_reduce(SVector(volume), +)
+    threadIdx().x == Int32(1) && (@inbounds partials[blockIdx().x] = total[1])
+    return nothing
+end
+
+function _cp_volume_rate_kernel!(rate_out::AbstractVector{T}, partials, nblocks::Int32,
+                                 inv_reference::Float64, gain::Float64, step) where {T}
+    _cp_step_active(step) || return nothing
+    b = threadIdx().x
+    volume = 0.0
+    @inbounds while b <= nblocks
+        volume += partials[b]
+        b += blockDim().x
+    end
+    total = block_reduce(SVector(volume), +)
+    threadIdx().x == Int32(1) && (@inbounds rate_out[1] = T(gain * (total[1] * inv_reference - 1.0)))
+    return nothing
+end
+
+function _cp_apply_volume_rate_kernel!(dρdtI, volume_rate, ParticleType, n_active::Int32, step,
+                                       ::Val{Partitioned}) where {Partitioned}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n_active && return nothing
+    @inbounds if Partitioned || Int32(ParticleType[i]) == Int32(Fluid)
+        dρdtI[i] += volume_rate[1]
+    end
+    return nothing
+end
+
+"""
+Measure the fluid volume of the evaluated state and return the device buffer holding the
+uniform density rate that restores the initial volume, or `nothing` when disabled.
+"""
+function launch_closed_volume_rate!(state::ConservativePressureState{D, T}, Density, InvDensity, ParticleType,
+                                    SimKernel, SimConstants, n_active::Int32, partitioned::Val, pmass, step) where {D, T}
+    (; cfg, ws) = state
+    (cfg.volume_conservation > zero(T) && ws.volume_reference > 0.0) || return nothing
+    nblocks = cld(Int(n_active), _CP_VEC_THREADS)
+    gain = Float64(cfg.volume_conservation) * Float64(SimConstants.ρ₀) * Float64(SimConstants.c₀) / Float64(SimKernel.h)
+    @cuda threads=_CP_VEC_THREADS blocks=nblocks _cp_volume_partial_kernel!(
+        ws.volume_partials, pmass, Density, InvDensity, ParticleType, T(SimConstants.m₀), n_active, step, partitioned)
+    @cuda threads=_CP_VEC_THREADS blocks=1 _cp_volume_rate_kernel!(
+        ws.volume_rate, ws.volume_partials, Int32(nblocks), inv(ws.volume_reference), gain, step)
+    return ws.volume_rate
+end
+
+function _cp_equal_volume_mass_kernel!(pmass, pmass_half, Density, ParticleType, V₀::T, n_active::Int32, ::Val{Partitioned}) where {T, Partitioned}
+    i = thread_index()
+    i > n_active && return nothing
+    @inbounds if Partitioned || Int32(ParticleType[i]) == Int32(Fluid)
+        pmass[i] = pmass_half[i] = Density[i] * V₀
+    end
+    return nothing
+end
+
+"""
+Give the fluid particles of a sorted initial state equal volumes `m₀ / ρ₀`, i.e. masses `ρᵢ m₀ / ρ₀`.
+"""
+function equalize_particle_volumes!(ws::ConservativePressureWorkspace{D, T}, Density, ParticleType, m₀::T, ρ₀::T,
+                                    n_active::Int32, partitioned::Val) where {D, T}
+    @cuda threads=_CP_VEC_THREADS blocks=cld(Int(n_active), _CP_VEC_THREADS) _cp_equal_volume_mass_kernel!(
+        ws.pmass, ws.pmass_half, Density, ParticleType, m₀ / ρ₀, n_active, partitioned)
+    return nothing
+end
+
 prepare_conservative_pressure!(::Nothing, args...; kwargs...) = nothing
 function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, Position, Density, ParticleType,
                                         CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
@@ -2409,6 +2545,14 @@ function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, 
         fill!(ws.pmass, m₀)
         fill!(ws.pmass_half, m₀)
         ws.pmass_ready = true
+    end
+    use_vmas && cfg.uniform_initial_volume && equalize_particle_volumes!(ws, Density, ParticleType, m₀, ρ₀, n_active, part_val)
+    if cfg.volume_conservation > zero(T)
+        nblocks = cld(Int(n_active), _CP_VEC_THREADS)
+        @cuda threads=_CP_VEC_THREADS blocks=nblocks _cp_volume_partial_kernel!(
+            ws.volume_partials, use_vmas ? ws.pmass : nothing, Density, InvDensity, ParticleType,
+            m₀, n_active, nothing, part_val)
+        ws.volume_reference = sum(Array(view(ws.volume_partials, 1:nblocks)))
     end
     use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
     if use_self_fs
@@ -2491,7 +2635,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     ::Val{TrackRef}, ::Val{EdgeWeight}, ::Val{ShiftMode},
                                     pmass = nothing, shift_vel_out = nothing,
                                     alpha_tv::T = zero(T), flow_coeff::T = zero(T), dx_shift::T = zero(T),
-                                    ::Val{AdvectShift} = Val(false)) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift}
+                                    ::Val{AdvectShift} = Val(false),
+                                    density_gradient_out = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -2517,6 +2662,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                 UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
                 SelfFS && (fs_skin_out[i] = UInt8(0))
                 AdvectShift && (shift_vel_out[i] = zero(SVector{D, T}))
+                density_gradient_out === nothing || (density_gradient_out[i] = zero(SVector{D, T}))
             else
                 act_i = active_in[i] != UInt8(0)
                 ext_fs_i = (!SelfFS && fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
@@ -2524,7 +2670,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                 grid = load_grid(gridarg)
                 TP = eltype(eltype(Position))
                 (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
-                R = Int32(reach(grid))
+                R = _cp_stencil_reach(grid, periodicity)
                 nx = grid.dims[1]
                 ny = D == 3 ? grid.dims[2] : Int32(1)
                 dz_lo = D == 3 ? -R : Int32(0)
@@ -2551,6 +2697,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     dmat_out[i] = zero(SVector{S, T})
                     lam_io[i] = zero(SVector{D, T})
                     UseBulk && (p_bulk_out[i] = zero(T))
+                    density_gradient_out === nothing || (density_gradient_out[i] = zero(SVector{D, T}))
                     UseVelFilter && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
                     AdvectShift && (shift_vel_out[i] = zero(SVector{D, T}))
                     if ext_fs_i
@@ -2583,7 +2730,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                         dx_lo > dx_hi && continue
                                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                                     else
-                                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                     end
                                     j = jlo
                                     while j <= jhi
@@ -2676,7 +2823,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 dx_lo > dx_hi && continue
                                                 clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                             else
-                                                row_range(grid, WallStart, c, rowoff)
+                                                _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                             end
                                             widx = wlo
                                             while widx <= whi
@@ -2779,7 +2926,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     dx_lo > dx_hi && continue
                                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                                 else
-                                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                    jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                 end
                                 j = jlo
                                 while j <= jhi
@@ -2909,6 +3056,13 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                 end
                             end
                         end
+                    end
+
+                    if density_gradient_out !== nothing
+                        # Only fluid pairs are summed so far (Partitioned): ∇ρ = ∇p / c² with c² = c₀² (ρ/ρ₀)⁶.
+                        s_c = inv(ρ₀ * _cp_inv_rho(InvDensity, Density, i, T))
+                        s_c2 = s_c * s_c
+                        density_gradient_out[i] = _sym_solve_renorm(Bi, gp_diff) * inv((c₀ * c₀) * (s_c2 * s_c2 * s_c2))
                     end
 
                     # Pass 2 (Partitioned WallStart): skipped in 1 instruction when WallRowMask[c] == 0.
@@ -3061,7 +3215,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             dx_lo > dx_hi && continue
                                             clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                         else
-                                            row_range(grid, WallStart, c, rowoff)
+                                            _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                         end
                                         widx = wlo
                                         while widx <= whi
@@ -3360,7 +3514,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
             grid = load_grid(gridarg)
             TP = GridPosition === nothing ? eltype(eltype(Position)) : eltype(eltype(GridPosition))
             (; h⁻¹, H, H⁻¹, H²) = SimKernel
-            R = Int32(reach(grid))
+            R = _cp_stencil_reach(grid, periodicity)
             nx = grid.dims[1]
             ny = D == 3 ? grid.dims[2] : Int32(1)
             dz_lo = D == 3 ? -R : Int32(0)
@@ -3408,7 +3562,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                             dx_lo > dx_hi && continue
                             jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                         else
-                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                            jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq_grid, dy, dz, cell_overflow, H)
                         end
                         j = jlo
                         while j <= jhi
@@ -3849,7 +4003,7 @@ function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressur
     D = length(eltype(Position))
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -3871,7 +4025,7 @@ function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressur
             for dz in dz_lo:dz_hi
                 zoff = dz * ny
                 for dy in -R:R
-                    jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                    jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, (dy + zoff) * nx, xq, dy, dz, nothing, H)
                     j = jlo
                     while j <= jhi
                         if j != i
@@ -3975,7 +4129,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
     grid = load_grid(gridarg)
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -4025,7 +4179,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -4076,7 +4230,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                     j += Int32(1)
                 end
                 if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     widx = wlo
                     while widx <= whi
                         if widx != i
@@ -4184,7 +4338,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
     D = length(eltype(Position))
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H², η²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -4237,7 +4391,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -4305,7 +4459,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                     j += Int32(1)
                 end
                 if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     widx = wlo
                     while widx <= whi
                         xij = SVector{D, T}(xq - Position[widx])
@@ -4384,7 +4538,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
     D = length(eltype(Position))
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H², η²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -4430,7 +4584,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xqw, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -4762,7 +4916,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
     TP = eltype(eltype(Position))
     L = D * D
     (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -4817,7 +4971,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -4895,7 +5049,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
                     j += Int32(1)
                 end
                 if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     widx = wlo
                     while widx <= whi
                         xij = SVector{D, T}(xq - Position[widx])
@@ -4990,7 +5144,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
     D = length(eltype(Position))
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -5037,7 +5191,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -5070,7 +5224,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                                     q_ij = _cp_limit_mass_flux(q_raw, mi, mj, m₀)
                                     dm_acc += q_ij
                                     f_acc += (T(0.5) * q_ij) * (vj - vi)
-                                    drho_acc += Vj * (ρi * dot(dvi - dvj, g) + dot(ρi * dvi + ρj * dvj, g))
+                                    drho_acc += Vj * (ρi * dot(dvi - dvj, g)) + q_ij * (ρi / mi)
                                 else
                                     # Adami et al. (2013) Transport-Velocity Formulation (constant mass m₀)
                                     # paired with Sun et al. (2019) Eq. 14 ratchet-free ALE continuity.
@@ -5078,17 +5232,18 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                                     drho_acc += Vj_m0 * (ρi * dot(dvi - dvj, g) + dot(ρi * dvi + ρj * dvj, g))
                                 end
                             else
-                                # Wall neighbor (dv_w = 0): exact geometric continuity partner
-                                # ρ_i V_w (dv_i · ∇W) + half-support tangential advection.
+                                # Wall neighbor (dv_w = 0, no mass exchange): variable-mass particles
+                                # only dilate, ρ_i V_w (dv_i · ∇W). Constant-mass TVF adds the
+                                # half-support tangential advection.
                                 Vw = m₀ * _cp_inv_rho(InvDensity, Density, j, T)
-                                drho_acc += (T(0.5) * (ρi + ρj)) * Vw * dot(dvi, g)
+                                drho_acc += (VarMass ? ρi : T(0.5) * (ρi + ρj)) * Vw * dot(dvi, g)
                             end
                         end
                     end
                     j += Int32(1)
                 end
                 if WallStart !== nothing
-                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                    wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     widx = wlo
                     while widx <= whi
                         xij = SVector{D, T}(xq - Position[widx])
@@ -5100,7 +5255,7 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                             g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                             ρw = Density[widx]
                             Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
-                            drho_acc += (T(0.5) * (ρi + ρw)) * Vw * dot(dvi, g)
+                            drho_acc += (VarMass ? ρi : T(0.5) * (ρi + ρw)) * Vw * dot(dvi, g)
                         end
                         widx += Int32(1)
                     end
@@ -5206,7 +5361,8 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                                              nu0::Real = zero(T),
                                              step = nothing,
                                              periodicity = nothing,
-                                             pmass = nothing) where {D, T}
+                                             pmass = nothing,
+                                             constrain_volume::Bool = false) where {D, T}
     (; cfg, ws) = state
     consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     nu0_t = T(nu0)
@@ -5214,7 +5370,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     use_vfilt = cfg.velocity_filter > zero(T) && Velocity !== nothing && !isempty(ws.vel_grad)
     cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) &&
         cfg.shifting_pressure <= zero(T) && cfg.shifting_pressure_coeff <= zero(T) &&
-        cfg.shifting_flow_coeff <= zero(T) && !use_visc && !use_vfilt && return nothing
+        cfg.shifting_flow_coeff <= zero(T) && cfg.volume_conservation <= zero(T) && !use_visc && !use_vfilt && return nothing
     partitioned = WallCellStart !== nothing && n_fluid !== nothing
     n_active = Int32(partitioned ? n_fluid : length(Position))
     n_active <= Int32(0) && return nothing
@@ -5374,6 +5530,13 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
             m₀, n_active, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_vmas))
     end
+    if dρdtI !== nothing
+        volume_rate = !constrain_volume ? nothing :
+            launch_closed_volume_rate!(state, Density, InvDensity, ParticleType, SimKernel, SimConstants,
+                n_active, part_val, eff_pmass, step)
+        volume_rate === nothing || @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_apply_volume_rate_kernel!(
+            dρdtI, volume_rate, ParticleType, n_active, step, part_val)
+    end
     if floating !== nothing && floating.active && GroupMarker !== nothing
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
@@ -5398,6 +5561,15 @@ end
 # Split pre-/post-interaction entry points for fusing CP pair acceleration directly into
 # GPUKernels.partitioned_fluid_interaction_kernel! (eliminating both predictor and corrector
 # apply_delta neighbor passes while preserving exact fresh-lambda evaluation and conservation).
+# Whether the corrector's fused setup pass also yields the renormalized density gradient. All
+# fluid particles must be processed there, which excludes free-surface masks.
+provides_density_gradient(::Nothing, step) = false
+function provides_density_gradient(state::ConservativePressureState, step)
+    (; cfg, ws) = state
+    return (ws.fused_ready || ws.prefer_fused) && step !== nothing && cfg.iterations > 0 && cfg.solve_every <= 2 &&
+        !cfg.coarse_grid && !cfg.mixed_precision && cfg.free_surface_threshold == 0
+end
+
 function launch_conservative_pressure_pre_interaction!(state::ConservativePressureState{D, T},
                                                        Position, Density, ParticleType, CellStart, WallCellStart,
                                                        grid, SimKernel, SimConstants, n_fluid;
@@ -5413,13 +5585,15 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                                                        is_predictor::Bool = false,
                                                        step = nothing,
                                                        periodicity = nothing,
-                                                       pmass = nothing) where {D, T}
+                                                       pmass = nothing,
+                                                       constrain_volume::Bool = false,
+                                                       density_gradient = nothing) where {D, T}
     (; cfg, ws) = state
     consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
     use_vfilt = cfg.velocity_filter > zero(T) && Velocity !== nothing && !isempty(ws.vel_grad)
     if cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) &&
             cfg.shifting_pressure <= zero(T) && cfg.shifting_pressure_coeff <= zero(T) &&
-            cfg.shifting_flow_coeff <= zero(T) && !use_vfilt
+            cfg.shifting_flow_coeff <= zero(T) && cfg.volume_conservation <= zero(T) && !use_vfilt
         return nothing, nothing
     end
     n_active = Int32(n_fluid)
@@ -5483,7 +5657,8 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             has_directions, consistent_wall, spherical_row_clip, Val(true),
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
-            alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift))
+            alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
+            density_gradient)
         shift_vel_fused = use_advect_shift
         for k in 1:eff_iters
             cur = Int32((k - 1) & 1)
@@ -5585,6 +5760,9 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         shift_vel = use_advect_shift ? ws.shift_vel : nothing,
         pmass = eff_pmass,
         dm_dt = use_vmas ? ws.dm_dt : nothing,
+        volume_rate = !constrain_volume ? nothing :
+            launch_closed_volume_rate!(state, Density, InvDensity, ParticleType, SimKernel, SimConstants,
+                n_active, part_val, eff_pmass, step),
         use_ale = Val(use_advect_shift ? (use_vmas ? :conservative_ale : :transport_velocity) : :none),
     )
     commit_info = (; use_fused, solve_step, n_active, use_self_fs, use_bulk,
@@ -5675,7 +5853,7 @@ function _cp_ppe_mark_fs_kernel!(active_out, free_surface_mask, Position, Densit
     D = length(eltype(Position))
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -5715,7 +5893,7 @@ function _cp_ppe_mark_fs_kernel!(active_out, free_surface_mask, Position, Densit
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -5734,7 +5912,7 @@ function _cp_ppe_mark_fs_kernel!(active_out, free_surface_mask, Position, Densit
                         j += Int32(1)
                     end
                     if WallStart !== nothing
-                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : row_range(grid, WallStart, c, rowoff)
+                        wlo, whi = use_clip ? clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi) : _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                         widx = wlo
                         while widx <= whi
                             xij = SVector{D, T}(xq - Position[widx])
@@ -5827,7 +6005,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                 grid = load_grid(gridarg)
                 TP = eltype(eltype(Position))
                 (; h⁻¹, H, H⁻¹, H²) = SimKernel
-                R = Int32(reach(grid))
+                R = _cp_stencil_reach(grid, periodicity)
                 nx = grid.dims[1]
                 ny = D == 3 ? grid.dims[2] : Int32(1)
                 dz_lo = D == 3 ? -R : Int32(0)
@@ -5879,7 +6057,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                                 dx_lo > dx_hi && continue
                                 jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                             else
-                                jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                                jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                             end
                             j = jlo
                             while j <= jhi
@@ -5978,7 +6156,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                                     dx_lo > dx_hi && continue
                                     clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                 else
-                                    row_range(grid, WallStart, c, rowoff)
+                                    _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                 end
                                 widx = wlo
                                 while widx <= whi
@@ -6412,7 +6590,7 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
             grid = load_grid(gridarg)
             TP = eltype(eltype(Position))
             (; h⁻¹, H, H⁻¹, H²) = SimKernel
-            R = Int32(reach(grid))
+            R = _cp_stencil_reach(grid, periodicity)
             nx = grid.dims[1]
             ny = D == 3 ? grid.dims[2] : Int32(1)
             dz_lo = D == 3 ? -R : Int32(0)
@@ -6450,7 +6628,7 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
                             dx_lo > dx_hi && continue
                             jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                         else
-                            jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                            jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                         end
                         j = jlo
                         while j <= jhi
@@ -6589,7 +6767,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
     L = D * D
     TP = eltype(eltype(Position))
     (; h⁻¹, H, H⁻¹, H²) = SimKernel
-    R = Int32(reach(grid))
+    R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? -R : Int32(0)
@@ -6643,7 +6821,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
-                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                        jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                     end
                     j = jlo
                     while j <= jhi
@@ -6721,7 +6899,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
                                 dx_lo > dx_hi && continue
                                 clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                             else
-                                row_range(grid, WallStart, c, rowoff)
+                                _cp_row_range(periodicity, grid, WallStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                             end
                             widx = wlo
                             while widx <= whi

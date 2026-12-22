@@ -1051,7 +1051,19 @@ end
                 st_ale_u, acc_a, gpu_a.Position, gpu_a.Density, gpu_a.Type, cl_a.CellStart, nothing, cl_a.grid_dev, kern_a, consts_a, n_a;
                 dρdtI = dr_a, Velocity = gpu_a.Velocity)
             CUDA.synchronize()
-            @test maximum(abs, Array(dr_a) .- dr_tv) < 1e-12
+            # The density receives the limited mass flux, so V = m/ρ changes only through the
+            # divergence of the shifting velocity: dVᵢ/dt = Vᵢ ∑ⱼ Vⱼ (δvⱼ - δvᵢ)·∇ᵢWᵢⱼ.
+            x_u = Array(gpu_a.Position); ρ_u = Array(gpu_a.Density); sv_u = Array(st_ale_u.ws.shift_vel)
+            dm_u = Array(st_ale_u.ws.dm_dt); dr_u = Array(dr_a)
+            V_u = consts_a.m₀ ./ ρ_u
+            dV_u = map(1:n_a) do i
+                V_u[i] * sum(1:n_a) do j
+                    xij = x_u[i] - x_u[j]; d = norm(xij)
+                    0 < d <= kern_a.H || return 0.0
+                    V_u[j] * dot(sv_u[j] - sv_u[i], ∇Wᵢⱼ(kern_a, d * kern_a.h⁻¹, xij))
+                end
+            end
+            @test maximum(abs, (dm_u .- V_u .* dr_u) ./ ρ_u .- dV_u) < 1e-5 * maximum(abs, dV_u)
 
             st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
                 shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
@@ -1540,6 +1552,69 @@ end
                     dpc_ref = Array(cws.dp_c)
                     @test norm(dpc_coop .- dpc_ref) / norm(dpc_ref) < 1e-4
                 end
+            end
+
+            # Pure mass exchange must leave the volume m/ρ of a full step unchanged.
+            let ρ_old = 1010.0, m_old = 1.3, m_half = 1.4, m_new = 1.55
+                ε = -(m_new - m_old) / m_half
+                @test SPHExampleGPU.GPUKernels.ale_final_density(ρ_old, ε, m_old, m_half, m_new) / m_new ≈ ρ_old / m_old rtol = 1e-14
+                @test SPHExampleGPU.GPUKernels.ale_final_density(ρ_old, 0.02, m_old, m_old, m_old) ≈ ρ_old * (2 - 0.02) / (2 + 0.02) rtol = 1e-14
+            end
+
+            # Options a driver would silently ignore are rejected.
+            let ale = ConservativePressure(shifting_mode = :conservative_ale, shifting_flow_coeff = 8.0, volume_conservation = 1.0)
+                check(cp; kwargs...) = SPHExampleGPU.GPUConservativePressure.validate_conservative_pressure(cp; kwargs...)
+                @test check(ale) === nothing
+                @test_throws "RK4" check(ale; rk4 = true)
+                @test_throws "open boundaries" check(ale; open_boundaries = true)
+                @test_throws "dual-GPU" check(ale; dual_gpu = true)
+                @test check(ConservativePressure(); rk4 = true, open_boundaries = true, dual_gpu = true) === nothing
+                @test_throws ArgumentError ConservativePressure(volume_conservation = 1.0, free_surface_threshold = 0.85)
+                @test_throws ArgumentError ConservativePressure(uniform_initial_volume = true)
+            end
+
+            # The closed-domain constraint keeps ∑ m₀/ρ of a sealed tank. SalihBC fills the reciprocal
+            # density cache only after the reference volume is measured, which once disabled it.
+            let dx_v = 0.05f0, rho_v = 1000.0f0
+                kern_v = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx_v)
+                consts_v = SimulationConstants{Float32}(2; dx = dx_v, ρ₀ = rho_v, c₀ = 20.0f0, g = 0.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+                inside(p) = 0 < p[1] < 0.6 && 0 < p[2] < 0.6
+                tank = [SVector((ix + 0.5f0) * dx_v, (iy + 0.5f0) * dx_v) for ix in -4:15 for iy in -4:15]
+                swirl = [SVector{2, Float32}(sinpi(p[1] / 0.6) * cospi(p[2] / 0.6), -cospi(p[1] / 0.6) * sinpi(p[2] / 0.6)) for p in filter(inside, tank)]
+                geom_v = [SPHGeometry{2, Float32}(filter(!inside, tank); Density = rho_v, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(Particles = particle_struct_array(filter(inside, tank), rho_v; Velocity = swirl), GroupMarker = 2, Type = Fluid)]
+                volume_drift(gain) = mktempdir() do out_dir
+                    meta_v = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_Volume", SaveLocation = out_dir, SimulationTime = 0.15, OutputTimes = 0.15,
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true)
+                    logger_v = SimulationLogger(out_dir); parts_v = AllocateDataStructures(geom_v, meta_v)
+                    try
+                        RunSimulation(SimGeometry = geom_v, SimMetaData = meta_v, SimConstants = consts_v, SimKernel = kern_v,
+                            SimLogger = logger_v, SimParticles = parts_v, SimViscosity = Laminar(ν₀ = 0.01f0),
+                            SimDensityDiffusion = AntuonoDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping(),
+                            SimConservativePressure = ConservativePressure(; iterations = 2, apply_to_density = false,
+                                bulk_viscosity = 0.15, shifting_pressure_coeff = 0.002, shifting_flow_coeff = 12.0,
+                                shifting_mode = :transport_velocity, volume_conservation = gain))
+                    finally
+                        isopen(logger_v.LoggerIo) && close(logger_v.LoggerIo)
+                    end
+                    fluid = parts_v.Type .== Fluid
+                    return abs(sum(1000.0 ./ Float64.(parts_v.Density[fluid])) / count(fluid) - 1)
+                end
+                free, constrained = volume_drift(0.0), volume_drift(1.0)
+                @test free > 1e-3
+                @test constrained < free / 10
+            end
+
+            # Equal initial volumes: mᵢ = ρᵢ m₀/ρ₀ for fluid, m₀ elsewhere.
+            let cp_m = ConservativePressure(shifting_mode = :conservative_ale, shifting_flow_coeff = 8.0, uniform_initial_volume = true)
+                state_m = ConservativePressureState(cp_m, Val(2), Float64, 3)
+                fill!(state_m.ws.pmass, 10.0); fill!(state_m.ws.pmass_half, 10.0)
+                SPHExampleGPU.GPUConservativePressure.equalize_particle_volumes!(state_m.ws, CuArray([990.0, 1020.0, 1020.0]),
+                    CuArray([Fluid, Fluid, Fixed]), 10.0, 1000.0, Int32(3), Val(false))
+                @test Array(state_m.ws.pmass) ≈ [9.9, 10.2, 10.0]
+                @test Array(state_m.ws.pmass_half) == Array(state_m.ws.pmass)
             end
 
             # End-to-end variable-mass :conservative_ale 30-step Float64 conservation,

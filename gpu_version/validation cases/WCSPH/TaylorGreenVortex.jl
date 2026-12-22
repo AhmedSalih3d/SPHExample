@@ -1,4 +1,4 @@
-# SPHERIC Test 22: 2D bi-periodic Taylor-Green vortex using improved WCSPH (`ConservativePressure` + Helmholtz PPE).
+# SPHERIC Test 22: 2D bi-periodic Taylor-Green vortex using improved WCSPH (`ConservativePressure` with variable-mass ALE shifting).
 #
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/WCSPH/TaylorGreenVortex.jl"
@@ -23,7 +23,7 @@ function run_val_wcsph_taylor_green_vortex(;
             ("SPH_CP_SHIFT_MODE", "conservative_ale"),
             ("SPH_CP_SHIFT_COEFF", "0.001"),
             ("SPH_CP_FLOW_COEFF", "16.0"),
-            ("SPH_CP_REG", "0.005"),
+            ("SPH_CP_REG", "0.0"),
             ("SPH_CP_REG_DAMP", "0.0"),
             ("SPH_CP_VEL_FILTER", "0.10"),
         ),

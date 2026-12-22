@@ -256,6 +256,7 @@ let
                 conservative_viscosity = cp_visc,
                 salih_consistent_operators,
                 velocity_filter = cp_vel_filter,
+                volume_conservation = 1.0,
             ) : nothing,
             SimLiveViewer = SimLiveViewer,
         )

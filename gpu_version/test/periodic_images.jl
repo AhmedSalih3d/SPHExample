@@ -5,6 +5,39 @@ const CL = SPHExampleGPU.SPHCellList
 const GRID = SPHExampleGPU.GPUCellGrid
 const GK = SPHExampleGPU.GPUKernels
 
+# Neighbour count and offset sum of every particle through both torus search interfaces.
+function torus_probe_kernel!(iterated, direct, X, starts, grid::GRID.CellGrid{D}, cells, H::T, torus, overflow, n::Int32) where {D,T}
+    i = GK.thread_index()
+    i > n && return nothing
+    @inbounds begin
+        x = X[i]; s = GRID.cell_size(grid, H); H² = H * H
+        total = zero(SVector{D + 1,T})
+        for row in GK.neighbor_rows(torus, grid, cells[i], s, x, overflow, i)
+            lo, hi = GK.periodic_row_range(grid, starts, row)
+            for j in lo:hi
+                d = (x - X[j]) + row.shift
+                j != i && dot(d, d) <= H² && (total += SVector{D + 1,T}(one(T), d...))
+            end
+        end
+        iterated[i] = total
+        total = zero(SVector{D + 1,T})
+        R = GRID.reach(grid) + Int32(1)
+        for image in Int32(0):(GK.torus_image_count(torus) - Int32(1))
+            active, shift = GK.torus_image(torus, x, image)
+            active || continue
+            for dz in (D == 3 ? (-R:R) : (Int32(0):Int32(0))), dy in -R:R
+                lo, hi = GK.torus_row_range(grid, starts, x + shift, dy, dz, overflow, H)
+                for j in lo:hi
+                    d = (x + shift) - X[j]
+                    j != i && dot(d, d) <= H² && (total += SVector{D + 1,T}(one(T), d...))
+                end
+            end
+        end
+        direct[i] = total
+    end
+    return nothing
+end
+
 @testset "periodic copies are the DBC default" begin
     kernel=SPHKernelInstance{2,Float32}(WendlandC2();h=0.04f0)
     function metadata(;kwargs...)
@@ -178,6 +211,80 @@ if CUDA.functional()
         SPHExampleGPU.GPUStepState.readback!(state)
         @test state.ih[SPHExampleGPU.GPUStepState.I_STOP] == SPHExampleGPU.GPUStepState.STOP_PERIODIC_IMAGES
         @test only(Array(sup.PeriodicImages.builds)) == 1
+    end
+    @testset "torus search finds every periodic pair with stale bins ($(D)D, R=$R, Rx=$Rx)" for
+            (D, R, Rx) in ((2, 1, 4), (2, 2, 2), (3, 1, 4)), drift in (0.0f0, 0.2f0)
+        T = Float32
+        lower = SVector{D,T}(ntuple(d -> (-0.31f0, 0.113f0, 0.2f0)[d], D))
+        lengths = SVector{D,T}(ntuple(d -> (0.97f0, 0.713f0, 0.83f0)[d], D)) .* (D == 2 ? 1 : 0.6f0)
+        dx = D == 2 ? 0.04f0 : 0.06f0; H = 3dx
+        noise(k) = T(mod(sinpi(12.9898k) * 43758.5453, 1.0))
+        cells_per_side = ntuple(d -> round(Int, lengths[d] / dx), D)
+        points = [lower + SVector{D,T}(ntuple(d -> mod((I[d] - noise(17q + d)) * dx, lengths[d]), D)) for (q, I) in enumerate(vec(collect(CartesianIndices(cells_per_side))))]
+        box = PeriodicBox{D,T}(Tuple(lower), Tuple(lower + lengths)); n = length(points)
+        cl = CellListWorkspace{D,T}(n; reach = R, x_reach = Rx, periodicity = box)
+        GRID.prepare_cell_grid!(cl, CuArray(points), inv(H)); GRID.sync_cell_grid!(cl)
+        grid = cl.grid
+        cells = [GRID.linear_cell(grid, GRID.cell_coords(x, GRID.bin_scale(grid, inv(H)))) for x in points]
+        order = sortperm(cells); points = points[order]; cells = Int32.(cells[order])
+        starts = zeros(Int32, prod(Int, grid.dims) + 2)
+        foreach(c -> starts[c + 1] += 1, cells); cumsum!(starts, starts)
+        # Drift without rebinning: only the overflow bound tells the search about it.
+        moved = [x + drift * H / sqrt(T(D)) * SVector{D,T}(ntuple(d -> 2noise(31q + d) - 1, D)) for (q, x) in enumerate(points)]
+        s = GRID.cell_size(grid, H)
+        overflow = maximum(GRID.cell_overflow_distance(GRID.pos_cell(moved[i], cells[i], grid, s).rel, s) for i in 1:n)
+        iterated = CUDA.zeros(SVector{D + 1,T}, n); direct = similar(iterated)
+        CUDA.@sync @cuda threads = 128 blocks = cld(n, 128) torus_probe_kernel!(iterated, direct, CuArray(moved), CuArray(starts),
+            grid, CuArray(cells), H, GK.TorusSearch(box, H, grid), CuArray(UInt32[reinterpret(UInt32, overflow), 0]), Int32(n))
+        reference = map(1:n) do i
+            sum(1:n) do j
+                d = Float64.(moved[i]) - Float64.(moved[j])
+                d -= lengths .* round.(d ./ lengths)
+                i != j && dot(d, d) <= Float64(H)^2 ? SVector{D + 1,Float64}(1.0, d...) : zero(SVector{D + 1,Float64})
+            end
+        end
+        for found in (Array(iterated), Array(direct))
+            @test first.(found) == first.(reference)
+            @test maximum(norm.(found .- reference)) < 1e-4 * H * maximum(first, reference)
+        end
+    end
+    @testset "torus search matches periodic images with fused conservative pressure ($(D)D)" for D in (2, 3)
+        side = D == 2 ? 20 : 9; dx = 1.0 / side
+        c = SimulationConstants{Float32}(D; dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, δᵩ = 0.1, CFL = 0.2)
+        k = SPHKernelInstance{D,Float32}(WendlandC2(); h = Float32((D == 2 ? 2.0 : 1.5) * dx))
+        lattice = vec(collect(Iterators.product(ntuple(_ -> 0:(side - 1), D)...)))
+        points = [SVector{D,Float64}(ntuple(d -> mod((I[d] + 0.5 + 0.15sin(3.1q + 1.7d)) * dx, 1.0), D)) for (q, I) in enumerate(lattice)]
+        velocity = [SVector{D,Float32}(ntuple(d -> d == 1 ? sinpi(2x[1]) * cospi(2x[2]) : d == 2 ? -cospi(2x[1]) * sinpi(2x[2]) : 0.0, D)) for x in points]
+        density = [Float32(1000.0 * (1.0 + 0.07 * 0.25 * (cospi(4x[1]) + cospi(4x[2])))^(1 / 7)) for x in points]
+        geometry = [SPHGeometry{D,Float32}(Particles = particle_struct_array(points, 1000.0f0; Velocity = velocity, Density = density), GroupMarker = 1, Type = Fluid)]
+        pressure = ConservativePressure(; iterations = 2, apply_to_density = false, bulk_viscosity = 0.5,
+            shifting_pressure_coeff = 0.001, shifting_flow_coeff = 16.0, shifting_mode = :conservative_ale,
+            velocity_filter = 0.1, volume_conservation = 1.0, uniform_initial_volume = true)
+        run_box(images; scheme = SymplecticTimeStepping()) = mktempdir() do save
+            meta = SimulationMetaData{D,Float32,NoShifting,NoKernelOutput,NoMDBC,NoLog}(SimulationName = "TorusParity", SaveLocation = save,
+                SimulationTime = 0.05, OutputTimes = 0.05, OutputVariables = ["Velocity", "Density"], Periodicity = PeriodicBox{D}(ntuple(_ -> 0.0, D), ntuple(_ -> 1.0, D)),
+                GPUPeriodicImages = images, GPUDoublePosition = false, GPUBoundaryForces = false, GPUCacheInteractionFields = true,
+                GPUFuseCorrector = true, ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false)
+            host = AllocateDataStructures(geometry, meta); logger = SimulationLogger(save)
+            try
+                result = redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = geometry, SimMetaData = meta, SimConstants = c, SimKernel = k, SimLogger = logger,
+                        SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                        SimTimeStepping = scheme, SimConservativePressure = scheme isa SymplecticTimeStepping ? pressure : nothing)
+                end
+                return host[sortperm(host.ID)], meta.Iteration, result.configuration.effective
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+        end
+        images, image_steps, _ = run_box(true)
+        torus, torus_steps, effective = run_box(false)
+        @test effective.torus_search && effective.fuse_predictor && effective.fuse_corrector
+        @test image_steps == torus_steps
+        @test maximum(d -> norm(d .- round.(d)), images.Position .- torus.Position) < 1e-4dx
+        @test maximum(norm.(images.Velocity .- torus.Velocity)) < 2e-4
+        @test maximum(abs.(images.Density .- torus.Density)) < 2e-3
+        @test_throws "SymplecticTimeStepping" run_box(false; scheme = RK4TimeStepping())
     end
     @testset "periodic image fused predictor and corrector parity (PeriodicBox + ConsistentShifting + TIC)" begin
         n_side = 16; L = 1.0; dx = L / n_side

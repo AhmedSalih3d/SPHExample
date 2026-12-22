@@ -24,7 +24,7 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
     periodic_min_span, periodic_inside, shift_periodic_origin, periodic_image_factor
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
+using ..SimulationMetaDataConfiguration: periodic_images_enabled, torus_search_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_ale, shifting_ricci, host_position_float_type, WallContactMDBC
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
@@ -47,7 +47,7 @@ using ..GPUConservativePressure: ConservativePressure, ConservativePressureState
     launch_conservative_pressure_delta!, launch_conservative_pressure_projection!,
     launch_conservative_pressure_advect_shift!, _cp_uses_advect_shift, _cp_uses_var_mass,
     reorder_conservative_pressure!, prepare_conservative_pressure!,
-    launch_conservative_pressure_pre_interaction!,
+    launch_conservative_pressure_pre_interaction!, provides_density_gradient, validate_conservative_pressure,
     launch_conservative_pressure_post_interaction!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
 using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
@@ -209,7 +209,7 @@ canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
     meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) &&
-    meta.Periodicity === nothing && meta.VariableResolution === nothing &&
+    (meta.Periodicity === nothing || torus_search_enabled(meta)) && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
@@ -1514,7 +1514,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         pack_vel_rho_p = pack_vel_rho_p && meta.VariableResolution === nothing,
         pack_position = pack_position && meta.VariableResolution === nothing,
         acc_rate = gpu.AccRate,
-        periodic = !isph && meta.Periodicity !== nothing,
+        periodic = !isph && meta.Periodicity !== nothing && !torus_search_enabled(meta, kernel),
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
         pairwise_timestep = !isph && !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         cache_periodic_queries = meta.TimeSteppingMode isa DualSPHysicsSymplectic && meta.TimeSteppingMode.cache_periodic_queries,
@@ -1588,7 +1588,8 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         isph,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
-        pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
+        pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) &&
+            (meta.Periodicity === nothing || torus_search_enabled(meta, kernel)) && meta.VariableResolution === nothing,
         pack_position = meta.GPUPackPosition && meta.VariableResolution === nothing,
         cache_interaction_fields = !isph && meta.GPUCacheInteractionFields,
         periodic = !isph && meta.Periodicity !== nothing,
@@ -2024,6 +2025,7 @@ mutable struct StepContext
     l2_policy::Any
     tensile_instability_control::Any
     rk4_state::Any
+    torus_search::Any
     StepContext() = new()
 end
 
@@ -2049,6 +2051,12 @@ function prepare_state_caches!(@nospecialize(ctx), @nospecialize(step))
         pressure = sup.Pressure, Density = gpu.Density, ParticleType = gpu.Type,
         SimConstants, boundary_mode)
     return nothing
+end
+
+# Periodic neighbour search of the interaction and pressure-correction kernels.
+function search_periodicity(@nospecialize(ctx))
+    torus = get(ctx, :torus_search, nothing)
+    return torus === nothing ? ctx.cl.periodicity : torus
 end
 
 # Recompute scratch boundary data after every reorder and at both evaluated states.
@@ -2293,7 +2301,7 @@ function _cp_supports_stage_fusion(meta::SimulationMetaData{D,T,S,K,B}, cp, visc
     base_ok = meta.GPUPartitionedCellList &&
         (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
         !(meta.VariableResolution === nothing && D == 2 && B === NoMDBC && meta.GPUBoundaryForces) &&
-        meta.Periodicity === nothing &&
+        (meta.Periodicity === nothing || torus_search_enabled(meta)) &&
         open_boundary === nothing &&
         !cfg.apply_to_density &&
         !(cfg.conservative_viscosity > zero(cfg.conservative_viscosity) && nu0 > 0) &&
@@ -2312,7 +2320,8 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
-    periodic_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
+    periodic_ok = meta.Periodicity === nothing || torus_search_enabled(meta, kernel) ||
+        (periodic_images_enabled(meta, kernel) && lanes == 1)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 ((meta.TimeSteppingMode isa SymplecticTimeStepping && shift_ok && periodic_ok) ||
                  (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
@@ -2335,7 +2344,8 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
     ordinary_floating = floating === nothing || !floating.active || !hasproperty(floating, :mechanics)
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
-    periodic_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
+    periodic_ok = meta.Periodicity === nothing || torus_search_enabled(meta, kernel) ||
+        (periodic_images_enabled(meta, kernel) && lanes == 1)
     rk4_floating_ok = ordinary_floating && !(B <: ClonedPressureBoundary && floating !== nothing && floating.active)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
@@ -2352,7 +2362,7 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
         diagnostics === nothing && meta.GPUTimestepDiagnosticsEvery == 0
 end
 
-function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position), @nospecialize(density), @nospecialize(velocity), @nospecialize(pairs), @nospecialize(step); @nospecialize(include_gravity = Val(false)), @nospecialize(predictor_output = nothing), @nospecialize(corrector_output = nothing), cleaning_half::Bool = false, collect_pair_signal::Bool = true, pair_signal_precleared::Bool = false, @nospecialize(flag_shift = ctx.FlagShift), @nospecialize(shift_velocity = nothing))
+function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position), @nospecialize(density), @nospecialize(velocity), @nospecialize(pairs), @nospecialize(step); @nospecialize(include_gravity = Val(false)), @nospecialize(predictor_output = nothing), @nospecialize(corrector_output = nothing), cleaning_half::Bool = false, collect_pair_signal::Bool = true, pair_signal_precleared::Bool = false, @nospecialize(flag_shift = ctx.FlagShift), @nospecialize(shift_velocity = nothing), refresh_density_gradient::Bool = false)
     (;gpu,cl,sup,SimKernel,SimConstants,SimDensityDiffusion,SimViscosity,FlagKernel,threads,lanes,bforces)=ctx
     floating = get(ctx, :floating, nothing)
     native_rigid = floating !== nothing && hasproperty(floating, :mechanics)
@@ -2369,7 +2379,8 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     if images === nothing
         source=(;Position=position,Density=density,Velocity=velocity,Type=gpu.Type)
         cells,starts,grid=gpu.CellID,cl.CellStart,kernel_grid(cl)
-        periodicity,bounds=cl.periodicity,periodic_bounds(sup)
+        torus = get(ctx,:torus_search,nothing)
+        periodicity,bounds = torus === nothing ? (cl.periodicity,periodic_bounds(sup)) : (torus,get(ctx,:cell_overflow,nothing))
         rk4_ctx = get(ctx, :rk4_state, nothing)
         inverse_density,pressure = if density === gpu.Density
             (sup.InvDensity,sup.Pressure)
@@ -2400,7 +2411,8 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         throw(ArgumentError("Partitioned PeriodicImageWorkspace requires a partitioned CellListWorkspace"))
     end
     use_partitioned = cl.partitioned && (images === nothing || images.cl.partitioned)
-    wall_cell_start_arg = use_partitioned ? wall_cell_start(images === nothing ? cl : images.cl) : nothing
+    wall_cell_start_arg = periodicity isa GPUKernels.TorusSearch ? GPUKernels.NoWallCells() :
+        use_partitioned ? wall_cell_start(images === nothing ? cl : images.cl) : nothing
     wall_row_mask_arg = (use_partitioned && images === nothing) ? wall_row_mask(cl) : nothing
     n_fluid_dev = use_partitioned ? cl.n_fluid_dev : nothing
     open_boundary = get(ctx, :open_boundary, nothing)
@@ -2485,34 +2497,6 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.shift_velocity = images === nothing ? (shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity) : images.sorted.ShiftVelocity
     icfg.free_surface_masks = (sup.FreeSurfaceMasks === nothing || images !== nothing) ? nothing :
         (cleaning_half ? (sup.FreeSurfaceMasks[2], sup.FreeSurfaceMasks[1]) : (sup.FreeSurfaceMasks[1], sup.FreeSurfaceMasks[2]))
-    if SimDensityDiffusion isa AntuonoDensityDiffusion
-        sup.DensityGradient !== nothing ||
-            throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
-        launch_renormalized_density_gradient!(
-            sup.DensityGradient, source.Position, source.Density, source.Type,
-            starts, cells, grid, step, SimKernel, SimConstants;
-            threads = Int(threads), lanes, pos_cells = pairs, inverse_density,
-            frozen_particles = get(ctx, :frozen_particles, Val(true)),
-            periodicity, periodic_bounds = bounds, periodic_cell_coordinates = periodic_coordinates,
-            target_indices = targets, target_count = Int(length(gpu)), vel_rho,
-            fluid_only = Val(use_partitioned && open_boundary === nothing && images === nothing),
-            n_fluid_dev = images === nothing ? n_fluid_dev : nothing,
-            n_fluid = images === nothing ? n_fluid : nothing,
-            cell_overflow,
-            spherical_row_clip,
-            short_row_bit_walk = Val(false),
-            accepted_overflow = Val(GPUKernels.is_accepted_gather_overflow(predictor_output)),
-            always_inline = get(ctx, :interaction_always_inline, true),
-            fastmath = get(ctx, :interaction_fastmath, true))
-        if images !== nothing
-            gather_periodic_density_gradient!(images, sup.DensityGradient, length(gpu), step)
-            icfg.density_gradient = images.density_gradient
-        else
-            icfg.density_gradient = sup.DensityGradient
-        end
-    else
-        icfg.density_gradient = nothing
-    end
     cp_state = get(ctx, :conservative_pressure, nothing)
     cp_pmass = (cp_state !== nothing && _cp_uses_var_mass(cp_state) && !isempty(cp_state.ws.pmass)) ?
         (cleaning_half ? cp_state.ws.pmass_half : cp_state.ws.pmass) : nothing
@@ -2534,26 +2518,63 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         !cp_state.cfg.apply_to_density &&
         !(cp_state.cfg.conservative_viscosity > zero(cp_state.cfg.conservative_viscosity) && nu0_cp > 0) &&
         icfg.free_surface_masks === nothing
+    cp_density_gradient = nothing
+    if SimDensityDiffusion isa AntuonoDensityDiffusion
+        sup.DensityGradient !== nothing ||
+            throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
+        frozen_gradient = SimDensityDiffusion.frozen && get(ctx, :rk4_state, nothing) === nothing
+        if frozen_gradient && cleaning_half && can_fuse_cp && provides_density_gradient(cp_state, step)
+            cp_density_gradient = sup.DensityGradient
+        elseif !frozen_gradient || cleaning_half || refresh_density_gradient
+            launch_renormalized_density_gradient!(
+                sup.DensityGradient, source.Position, source.Density, source.Type,
+                starts, cells, grid, step, SimKernel, SimConstants;
+                threads = Int(threads), lanes, pos_cells = pairs, inverse_density,
+                frozen_particles = get(ctx, :frozen_particles, Val(true)),
+                periodicity, periodic_bounds = bounds, periodic_cell_coordinates = periodic_coordinates,
+                target_indices = targets, target_count = Int(length(gpu)), vel_rho,
+                fluid_only = Val(use_partitioned && open_boundary === nothing && images === nothing),
+                n_fluid_dev = images === nothing ? n_fluid_dev : nothing,
+                n_fluid = images === nothing ? n_fluid : nothing,
+                cell_overflow,
+                spherical_row_clip,
+                short_row_bit_walk = Val(false),
+                accepted_overflow = Val(GPUKernels.is_accepted_gather_overflow(predictor_output)),
+                always_inline = get(ctx, :interaction_always_inline, true),
+                fastmath = get(ctx, :interaction_fastmath, true))
+        end
+        if images !== nothing
+            gather_periodic_density_gradient!(images, sup.DensityGradient, length(gpu), step)
+            icfg.density_gradient = images.density_gradient
+        else
+            icfg.density_gradient = sup.DensityGradient
+        end
+    else
+        icfg.density_gradient = nothing
+    end
+    # The corrector rate decides the accepted density; RK4 weights all four stages.
+    constrain_volume = cleaning_half || get(ctx, :rk4_state, nothing) !== nothing
     cp_commit = nothing
     if can_fuse_cp
-        cp_periodicity = cl.periodicity
+        cp_periodicity = search_periodicity(ctx)
         cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
         cp_apply, cp_commit = launch_conservative_pressure_pre_interaction!(
             cp_state, icfg.Position, icfg.Density, icfg.ParticleType,
-            icfg.CellStart, icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
+            icfg.CellStart, cp_periodicity isa GPUKernels.TorusSearch ? nothing : icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
             boundary_data = icfg.boundary_data, Velocity = icfg.Velocity, Pressure = icfg.pressure,
             InvDensity = icfg.inverse_density, CellID = icfg.CellID,
             WallRowMask = icfg.wall_row_mask, vel_rho = icfg.vel_rho, cell_overflow = icfg.cell_overflow,
             spherical_row_clip = cp_sph_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
-            step = icfg.step, periodicity = cp_periodicity, pmass = cp_pmass)
+            step = icfg.step, periodicity = cp_periodicity, pmass = cp_pmass, constrain_volume,
+            density_gradient = cp_density_gradient)
         icfg.cp_apply = cp_apply
     else
         icfg.cp_apply = nothing
     end
     GPUKernels._launch_interactions_impl!(icfg)
     if can_fuse_cp
-        cp_periodicity = cl.periodicity
+        cp_periodicity = search_periodicity(ctx)
         cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
         launch_conservative_pressure_post_interaction!(
             cp_state, cp_commit, icfg.Acceleration, icfg.Position, icfg.Density, icfg.ParticleType,
@@ -2572,13 +2593,14 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         cp_vel = images === nothing ? icfg.Velocity : velocity
         cp_type = images === nothing ? icfg.ParticleType : gpu.Type
         cp_starts = images === nothing ? icfg.CellStart : cl.CellStart
-        cp_wall_starts = images === nothing ? icfg.wall_cell_start : (cl.partitioned ? wall_cell_start(cl) : nothing)
+        cp_periodicity = search_periodicity(ctx)
+        cp_wall_starts = cp_periodicity isa GPUKernels.TorusSearch ? nothing :
+            images === nothing ? icfg.wall_cell_start : (cl.partitioned ? wall_cell_start(cl) : nothing)
         cp_grid = images === nothing ? icfg.grid : kernel_grid(cl)
         cp_n_fluid = images === nothing ? icfg.n_fluid : (cl.partitioned && open_boundary === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
         cp_inv_rho = images === nothing ? icfg.inverse_density : nothing
         cp_press = images === nothing ? icfg.pressure : nothing
         cp_cells = images === nothing ? icfg.CellID : gpu.CellID
-        cp_periodicity = cl.periodicity
         cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
         launch_conservative_pressure_delta!(
             cp_state, icfg.Acceleration, cp_pos, cp_rho, cp_type,
@@ -2588,12 +2610,36 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             CellID = cp_cells,
             WallRowMask = images === nothing ? icfg.wall_row_mask : nothing,
             vel_rho = images === nothing ? icfg.vel_rho : nothing,
-            cell_overflow = icfg.cell_overflow, spherical_row_clip = cp_sph_clip,
+            cell_overflow = images === nothing ? icfg.cell_overflow : get(ctx, :cell_overflow, nothing),
+            spherical_row_clip = cp_sph_clip,
             is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
             GroupMarker = gpu.GroupMarker, floating = floating, nu0 = nu0_cp, step = icfg.step,
-            periodicity = cp_periodicity, pmass = cp_pmass)
+            periodicity = cp_periodicity, pmass = cp_pmass, constrain_volume)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
+    return nothing
+end
+
+# Sorting invalidates the gradient carried from the previous corrector. Unless a rebuild
+# derivative follows (periodic images), evaluate it for the accepted state here.
+function refresh_frozen_density_gradient!(@nospecialize(ctx), @nospecialize(step))
+    (; gpu, cl, sup, SimKernel, SimConstants) = ctx
+    torus = get(ctx, :torus_search, nothing)
+    cl.periodicity === nothing || torus !== nothing || return nothing
+    cell_overflow = get(ctx, :cell_overflow, nothing)
+    fluid_only = cl.partitioned && get(ctx, :open_boundary, nothing) === nothing
+    launch_renormalized_density_gradient!(
+        sup.DensityGradient, gpu.Position, gpu.Density, gpu.Type,
+        cl.CellStart, gpu.CellID, kernel_grid(cl), step, SimKernel, SimConstants;
+        threads = Int(ctx.threads), lanes = ctx.lanes, pos_cells = sup.PosCells,
+        frozen_particles = get(ctx, :frozen_particles, Val(true)),
+        vel_rho = get(ctx, :use_vel_rho, false) ? accepted_vel_rho(gpu) : nothing,
+        fluid_only = Val(fluid_only), n_fluid_dev = cl.partitioned ? cl.n_fluid_dev : nothing,
+        n_fluid = fluid_only && cl.n_fluid >= 0 ? cl.n_fluid : nothing,
+        periodicity = torus, periodic_bounds = torus === nothing ? nothing : cell_overflow, cell_overflow,
+        spherical_row_clip = get(ctx, :spherical_row_clip, Val(false)),
+        always_inline = get(ctx, :interaction_always_inline, true),
+        fastmath = get(ctx, :interaction_fastmath, true))
     return nothing
 end
 
@@ -2729,7 +2775,8 @@ gates every kernel; `mdbc_name` and `loop_name` are the timer labels.
 """
 function enqueue_state_derivative!(@nospecialize(ctx), @nospecialize(step), timed::Bool, mdbc_name::AbstractString, loop_name::AbstractString;
                                    prepare_motion::Bool = false, total_acceleration::Bool = get(ctx, :SingleNeighbor, false),
-                                   prepared_forces::Bool = false, @nospecialize(predictor_output = nothing), collect_pair_signal::Bool = true)
+                                   prepared_forces::Bool = false, @nospecialize(predictor_output = nothing), collect_pair_signal::Bool = true,
+                                   refresh_density_gradient::Bool = !prepared_forces)
     (; gpu, cl, sup, SimKernel, SimConstants, SimDensityDiffusion, SimViscosity,
        FlagKernel, FlagShift, UseMDBC, threads, lanes, bforces, HourGlass) = ctx
     grid      = kernel_grid(cl)
@@ -2759,7 +2806,7 @@ function enqueue_state_derivative!(@nospecialize(ctx), @nospecialize(step), time
         end
         flag_shift = is_planar_shifting(FlagShift) ? Val(false) : FlagShift
         launch_solver_interactions!(ctx,gpu.Position,gpu.Density,gpu.Velocity,sup.PosCells,step;
-            include_gravity=Val(total_acceleration), predictor_output, collect_pair_signal, flag_shift)
+            include_gravity=Val(total_acceleration), predictor_output, collect_pair_signal, flag_shift, refresh_density_gradient)
     end
     launch_external_forces!(get(ctx, :external_forces, ()), gpu.Acceleration, gpu.Position, gpu.Velocity,
         gpu.Type, gpu.GroupMarker, step, SimConstants.g; prepared = prepared_forces)
@@ -2822,7 +2869,7 @@ function enqueue_cp_projection!(@nospecialize(ctx), @nospecialize(state), vel_rh
     fs_mask = (cp.cfg.free_surface_threshold > zero(cp.cfg.free_surface_threshold) && sup.FreeSurfaceMasks !== nothing) ?
         sup.FreeSurfaceMasks[2] : nothing
     floating = get(ctx, :floating, nothing)
-    cp_periodicity = cl.periodicity
+    cp_periodicity = search_periodicity(ctx)
     cp_sph_clip = cp_periodicity === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false)
     launch_conservative_pressure_projection!(
         cp, gpu.Position, gpu.Velocity, gpu.Density, gpu.Type,
@@ -3745,10 +3792,12 @@ floating bodies (`FloatingArrays`), or `nothing` for a case without them.
         base === :absolute && return :origin_shifted
         base === :periodic_images_absolute && return :periodic_images_origin_shifted
         base === :translated_absolute && return :periodic_origin_shifted
+        base === :torus_absolute && return :torus_origin_shifted
     else
         base === :origin_shifted && return :absolute
         base === :periodic_images_origin_shifted && return :periodic_images_absolute
         base === :periodic_origin_shifted && return :translated_absolute
+        base === :torus_origin_shifted && return :torus_absolute
     end
     return base
 end
@@ -3910,15 +3959,21 @@ end
             conservative_pressure, gpu.Position, gpu.Density, gpu.Type,
             cl.CellStart, cl.partitioned ? wall_cell_start(cl) : nothing, kernel_grid(cl),
             SimKernel, SimConstants, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing;
-            InvDensity = sup.InvDensity, CellID = gpu.CellID,
+            # Mirrored and moving walls fill the reciprocal cache only in the next evaluation.
+            InvDensity = cache_final_state ? sup.InvDensity : nothing, CellID = gpu.CellID,
             Velocity = gpu.Velocity, boundary_data = sup.boundary_data,
             spherical_row_clip = cl.periodicity === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false),
-            periodicity = cl.periodicity)
+            periodicity = search_periodicity(ctx))
         invalidate_graphs!(state)
     end
-    if SingleNeighbor || froze_particles || cl.periodicity !== nothing || initialize_external_forces
+    if ctx.SimDensityDiffusion isa AntuonoDensityDiffusion && ctx.SimDensityDiffusion.frozen
+        refresh_frozen_density_gradient!(ctx, state)
+    end
+    # The torus search keeps the accepted derivative and timestep reduction across wrapping.
+    rederive = cl.periodicity !== nothing && get(ctx, :torus_search, nothing) === nothing
+    if SingleNeighbor || froze_particles || rederive || initialize_external_forces
         enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
-            total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
+            total_acceleration = SingleNeighbor || rederive || initialize_external_forces)
         if sup.PeriodicImages !== nothing && Array(sup.PeriodicImages.invalid)[1] == Int32(2)
             needed = Int(Array(sup.PeriodicImages.count)[1])
             if ensure_periodic_image_capacity!(sup.PeriodicImages, needed)
@@ -3926,11 +3981,11 @@ end
                 image_generation = sup.PeriodicImages.cl.generation
                 GPUStepState.set_slot!(state.i, state.ih, I_STOP, STOP_NONE)
                 enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
-                    total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
+                    total_acceleration = SingleNeighbor || rederive || initialize_external_forces)
             end
         end
     end
-    if froze_particles || cl.periodicity !== nothing || initialize_external_forces
+    if froze_particles || rederive || initialize_external_forces
         launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position, SimKernel;
             diagnostics, particle_ids = gpu.ID, cleaning_state = divergence_cleaning, density = gpu.Density,
             types = gpu.Type, constants = SimConstants, pair_signal)
@@ -4261,7 +4316,8 @@ end
     rebuild_limit = h
     batch_rebuild_limit = rebuild_skin > zero(FloatType) ?
         min(h, (use_net_disp_rebuild ? FloatType(2) : FloatType(4)) * rebuild_skin) : h
-    cell_overflow = (use_sph_clip || use_net_disp_rebuild) ? cl.cell_overflow : nothing
+    use_torus = torus_search_enabled(SimMetaData, SimKernel)
+    cell_overflow = (use_sph_clip || use_net_disp_rebuild || use_torus) ? cl.cell_overflow : nothing
     spherical_row_clip = Val(use_sph_clip)
 
     ctx = StepContext()
@@ -4320,6 +4376,7 @@ end
     ctx.net_disp_rebuild = use_net_disp_rebuild
     ctx.l2_policy = l2_policy
     ctx.tensile_instability_control = Val(effective.tensile_instability_control)
+    ctx.torus_search = use_torus ? GPUKernels.TorusSearch(cl.periodicity, SimKernel.H, cl.grid) : nothing
     ctx.rk4_state = if SimMetaData.TimeSteppingMode isa RK4TimeStepping
         rk4_state !== nothing ? rk4_state :
             allocate_rk4_state(gpu, sup, divergence_cleaning, floating; fuse_stages = fuse_predictor)
@@ -5043,6 +5100,8 @@ end
         SimMetaData.VariableResolution === nothing ||
             throw(ArgumentError("RK4TimeStepping currently requires uniform resolution"))
     end
+    validate_conservative_pressure(SimConservativePressure; rk4 = SimTimeStepping isa RK4TimeStepping,
+        open_boundaries = SimOpenBoundaries !== nothing)
     if SimMetaData.VariableResolution !== nothing
         return run_variable_resolution(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
             SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
@@ -5198,7 +5257,11 @@ end
         p = SimMetaData.Periodicity
         periodic_min_span(p) > 2SimKernel.H || throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
         if p isa PeriodicBox && !periodic_images_enabled(SimMetaData, SimKernel) && !(SimTimeStepping isa ISPHTimeStepping)
-            throw(ArgumentError("PeriodicBox requires GPUPeriodicImages = true and NoMDBC"))
+            torus_search_enabled(SimMetaData, SimKernel) && all(==(Fluid), SimParticles.Type) && SimDensityObserver === nothing &&
+                SimDivergenceCleaning === nothing ||
+                throw(ArgumentError("PeriodicBox requires GPUPeriodicImages = true and NoMDBC. GPUPeriodicImages = false is " *
+                    "available for all-fluid SymplecticTimeStepping cases with GPUDoublePosition = false and " *
+                    "GPUBoundaryForces = false, without particle shifting, kernel output or divergence cleaning"))
         end
         for i in eachindex(SimParticles.Position)
             x = SimParticles.Position[i]

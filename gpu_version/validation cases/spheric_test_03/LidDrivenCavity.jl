@@ -154,7 +154,7 @@ let
         pressure_projection_iterations = 4, pressure_projection_coarse = true,
         pressure_projection_screen = 20.0,
         conservative_viscosity = 0.0, salih_consistent_operators = true,
-        velocity_filter = 0.10,
+        velocity_filter = 0.10, volume_conservation = 1.0,
     ) : nothing
 
     mkpath(SimMetaData.SaveLocation)

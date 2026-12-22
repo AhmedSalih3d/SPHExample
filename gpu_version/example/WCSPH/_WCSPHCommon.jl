@@ -106,6 +106,8 @@ periodic, and moving-body internal flows paired with `SalihBC`:
   `shifting_flow_coeff = 12.0`, symmetric pairwise mass-bound limiter, exact global mass,
   finite-dt linear momentum, kinetic-energy neutrality, and Galilean invariance),
 - Compact 4th-order high-pass velocity filter (`velocity_filter = 0.10`),
+- Closed-domain volume constraint (`volume_conservation = 1.0`), which keeps the mean pressure of
+  a sealed or periodic domain from drifting,
 - No screened Helmholtz pressure projection (`pressure_projection = 0.0`).
 """
 function wcsph_enclosed_cp(;
@@ -128,6 +130,7 @@ function wcsph_enclosed_cp(;
     conservative_viscosity::Real = 0.0,
     salih_consistent_operators::Bool = true,
     velocity_filter::Real = 0.10,
+    volume_conservation::Real = 1.0,
     edge_weight::Symbol = :kernel,
 )
     return ConservativePressure(;
@@ -151,6 +154,7 @@ function wcsph_enclosed_cp(;
         conservative_viscosity = conservative_viscosity,
         salih_consistent_operators = salih_consistent_operators,
         velocity_filter = velocity_filter,
+        volume_conservation = volume_conservation,
         edge_weight = edge_weight,
     )
 end

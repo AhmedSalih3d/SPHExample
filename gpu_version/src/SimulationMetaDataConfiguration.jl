@@ -800,7 +800,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUDoublePosition::Bool      # integrate positions in Float64 (pair loops use cell relative positions in FloatType)
     GPUOriginShift::Bool         # subtract Float64 domain center on upload and add back on output so device positions stay Float32
     GPUPeriodicCellCoordinates::Bool # opt-in cell-relative arithmetic for periodic force pairs
-    GPUPeriodicImages::Bool      # dense periodic force sources for supported DBC runs
+    GPUPeriodicImages::Bool      # dense periodic force sources for supported DBC runs; false searches all-fluid PeriodicBox cases directly
     GPUCacheInteractionFields::Bool # cache reciprocal density for interaction loops
     GPUFusePredictor::Bool       # fuse stationary DBC prediction into the first symplectic gather
     GPUFuseCorrector::Bool       # fuse stationary final integration and squared-norm reduction into the corrector gather
@@ -1032,6 +1032,16 @@ function periodic_images_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel=not
     return meta.GPUPeriodicImages && meta.Periodicity !== nothing && B === NoMDBC &&
         !(mode isa ISPHTimeStepping) &&
         (!(mode isa DualSPHysicsSymplectic) || (mode.periodic_images && !mode.cache_periodic_queries)) &&
+        (kernel === nothing || periodic_min_span(meta.Periodicity) > 2kernel.H)
+end
+
+# `GPUPeriodicImages = false` searches an all-fluid `PeriodicBox` directly
+# (`GPUKernels.TorusSearch`), which keeps the fused interaction passes available.
+function torus_search_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel=nothing) where {D,T,S,K,B}
+    return !meta.GPUPeriodicImages && meta.Periodicity isa PeriodicBox && B === NoMDBC &&
+        S === NoShifting && K === NoKernelOutput && meta.TimeSteppingMode isa SymplecticTimeStepping &&
+        position_float_type(meta) === T && meta.GPUPartitionedCellList && !meta.GPUBoundaryForces &&
+        !meta.GPUFixedGrid && !meta.GPULegacyTimestep && meta.VariableResolution === nothing &&
         (kernel === nothing || periodic_min_span(meta.Periodicity) > 2kernel.H)
 end
 

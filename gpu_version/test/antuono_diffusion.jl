@@ -218,6 +218,45 @@ if CUDA.functional()
         @test abs(mean(dens_by_scheme[SymplecticTimeStepping]) - mean(dens_by_scheme[RK4TimeStepping])) < 0.01
     end
 
+    @testset "frozen density gradient follows the per-stage gradient" begin
+        # A closed swirling tank. With ConservativePressure the frozen gradient comes from the
+        # pressure gradient of its setup pass instead of a separate neighbor pass.
+        dx = 0.05f0; ρ0 = 1000.0f0
+        c = SimulationConstants{Float32}(2; dx, ρ₀ = ρ0, c₀ = 20.0f0, g = 0.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx)
+        inside(p) = 0 < p[1] < 0.6 && 0 < p[2] < 0.6
+        points = [SVector((i + 0.5f0) * dx, (j + 0.5f0) * dx) for i in -4:15 for j in -4:15]
+        swirl = [SVector{2, Float32}(sinpi(p[1] / 0.6) * cospi(p[2] / 0.6), -cospi(p[1] / 0.6) * sinpi(p[2] / 0.6)) for p in filter(inside, points)]
+        density = [ρ0 * (1.0f0 + 5.0f-4 * Float32(cospi(2p[1] / 0.6) + cospi(2p[2] / 0.6))) for p in filter(inside, points)]
+        geometry = [SPHGeometry{2, Float32}(filter(!inside, points); Density = ρ0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(Particles = particle_struct_array(filter(inside, points), ρ0; Velocity = swirl, Density = density), GroupMarker = 2, Type = Fluid)]
+        pressure = ConservativePressure(; iterations = 2, apply_to_density = false, bulk_viscosity = 0.15,
+            shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0, shifting_mode = :conservative_ale)
+        run_tank(model, cp) = mktempdir() do save
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(SimulationName = "FrozenGradient",
+                SaveLocation = save, SimulationTime = 0.05, OutputTimes = 0.05, VisualizeInParaview = false,
+                ExportSingleVTKHDF = false, OpenLogFile = false, GPUCacheInteractionFields = true)
+            host = AllocateDataStructures(geometry, meta); logger = SimulationLogger(save)
+            try
+                RunSimulation(SimGeometry = geometry, SimMetaData = meta, SimConstants = c, SimKernel = k, SimLogger = logger,
+                    SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01f0), SimDensityDiffusion = model,
+                    SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp)
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            return host[sortperm(host.ID)]
+        end
+        for cp in (nothing, pressure)
+            current = run_tank(AntuonoDensityDiffusion(), cp)
+            frozen = run_tank(AntuonoDensityDiffusion(; frozen = true), cp)
+            # Reference scale: the same tank without any gradient correction.
+            uncorrected = run_tank(ZeroGravityLinearDensityDiffusion(), cp)
+            deviation(a) = norm(Float64.(a.Density) .- Float64.(current.Density))
+            @test 0 < deviation(frozen) < 0.05 * deviation(uncorrected)
+            @test maximum(norm.(frozen.Position .- current.Position)) < 1e-3 * dx
+        end
+    end
+
     @testset "renormalized_density_gradient_kernel! FluidOnly, SphClip, and multi-lane parity" begin
         for D in (2, 3)
             dx = 0.05

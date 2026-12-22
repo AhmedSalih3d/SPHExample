@@ -6,7 +6,7 @@ Base.Experimental.@optlevel 1
 using Logging
 using LoggingExtras: FormatLogger
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: periodic_images_enabled
+using ..SimulationMetaDataConfiguration: periodic_images_enabled, torus_search_enabled
 using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, TaylorComplexDensityDiffusion, AntuonoDensityDiffusion, AbstractFourtakasDiffusion
 using ..SPHKernels: has_radial_gradient
 using ..SPHViscosityModels: ZeroViscosity, Laminar, LaminarSPS, ArtificialViscosity
@@ -111,7 +111,8 @@ end
         !meta.GPUSparseGrid
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     consistent_shift_fusion_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
-    periodic_fusion_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
+    torus_search = torus_search_enabled(meta, kernel)
+    periodic_fusion_ok = meta.Periodicity === nothing || torus_search || (periodic_images_enabled(meta, kernel) && lanes == 1)
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
             (; method=:two_domain_mls,region=meta.VariableResolution.region,follow=meta.VariableResolution.follow,
@@ -145,9 +146,10 @@ end
         viscosity_path = viscosity isa ZeroViscosity ? :disabled : options.scalar_sps ? :scalar_sps :
             options.radial && !(viscosity isa LaminarSPS) ? :radial_symmetric : :reference_ordered,
         dimensions = D, float_type = T, position_type, origin_shift,
-        periodic_images = periodic_images_enabled(meta,kernel),
+        periodic_images = periodic_images_enabled(meta,kernel), torus_search,
         pair_coordinates = periodic_images_enabled(meta,kernel) ?
             (position_type === T ? (origin_shift ? :periodic_images_origin_shifted : :periodic_images_absolute) : :periodic_images_cell_relative) :
+            torus_search ? (origin_shift ? :torus_origin_shifted : :torus_absolute) :
             meta.Periodicity !== nothing ?
                 (meta.GPUPeriodicCellCoordinates ? :periodic_cell_relative : (origin_shift ? :periodic_origin_shifted : :translated_absolute)) :
             position_type === T ? (origin_shift ? :origin_shifted : :absolute) : :cell_relative,
@@ -172,7 +174,7 @@ end
         pack_vel_rho = !is_isph && meta.GPUPackVelRho && D == 3 && T === Float32 &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_vel_rho_p = !is_isph && meta.GPUPackVelRhoP && D == 2 && T === Float32 &&
-            (B === NoMDBC || B === SimpleMDBC || B === SalihBC) && meta.Periodicity === nothing &&
+            (B === NoMDBC || B === SimpleMDBC || B === SalihBC) && (meta.Periodicity === nothing || torus_search) &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_position = !is_isph && meta.GPUPackPosition && D == 3 && position_type === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),

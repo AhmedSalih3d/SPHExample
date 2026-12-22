@@ -66,7 +66,7 @@ using ..SPHDensityDiffusionModels
 using ..SimulationEquations
 using ..SimulationEquations: inverse_equation_of_state_gamma7_clamped
 using ..SimulationGeometry
-using ..PeriodicBoundaries: PeriodicBoundary
+using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 using ..GPUCellGrid
 using ..GPUReductions
 using ..GPUStepState
@@ -923,6 +923,18 @@ end
     phi = q_raw >= zero(T) ? min(ap_i, am_j) : min(ap_j, am_i)
     return phi * q_raw
 end
+
+# Corrector density of a variable-mass ALE particle. Mass and volume advance
+# separately and ρ = m/V, so exchanging mass cannot create volume. Integrating the
+# total density rate instead loses ½(Δt ṁ/m)² of volume on every step. The
+# increment form rounds only once at the magnitude of ρ.
+@inline function ale_final_density(ρ_old::T, epsi::T, m_old::T, m_half::T, m_new::T) where {T}
+    θ = epsi + (m_new - m_old) / m_half
+    growth = (m_new - m_old) / m_old
+    dilution = -T(2) * θ / (T(2) + θ)
+    return muladd(ρ_old, growth + dilution + growth * dilution, ρ_old)
+end
+
 @inline load_pair_point(Pairs, i) = @inbounds Pairs[i]
 @inline load_pair_point(Pairs::AbstractVector{<:PosCell}, i) = load_pos_cell(Pairs, i)
 
@@ -1906,7 +1918,9 @@ end
                 q_ij = _ale_limit_mass_flux(q_raw, cp_mi, mass_eff, m₀)
                 dm_dt += q_ij
                 acc += (T(0.5) * q_ij / cp_mi) * (vⱼ - vᵢ)
-                dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale) + dot(ρᵢ * cp_dvi + ρⱼ * dvj, g_ale))
+                # The density gains the same limited mass flux, so V = m/ρ changes only
+                # through the divergence of the transport velocity.
+                dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale)) + q_ij * (ρᵢ / cp_mi)
             else
                 acc += ((Vi_ale * Vj_ale) / cp_mi) * (ρᵢ * vᵢ * dot(cp_dvi, g_ale) + ρⱼ * vⱼ * dot(dvj, g_ale))
                 dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale) + dot(ρᵢ * cp_dvi + ρⱼ * dvj, g_ale))
@@ -2220,7 +2234,9 @@ end
             end
             if !(cp_apply.use_ale isa Val{:none})
                 g_ale = radial_grad ? (radial_factor * xᵢⱼ) : ∇ᵢWᵢⱼ
-                dρdt += (T(0.5) * (ρᵢ + ρⱼ)) * volume_j * dot(cp_dvi, g_ale)
+                # Walls exchange no mass, so a variable-mass particle only dilates here.
+                ρ_ale = cp_apply.use_ale isa Val{:conservative_ale} ? ρᵢ : T(0.5) * (ρᵢ + ρⱼ)
+                dρdt += ρ_ale * volume_j * dot(cp_dvi, g_ale)
             end
         end
         if use_salih_as && typeᵢ == Fluid
@@ -2281,6 +2297,8 @@ end
         vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
         predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, use_salih_as,
         cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀) where {FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk}
+    WallCellStart isa NoWallCells &&
+        return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as
     T = typeof(ρᵢ)
     D = length(vᵢ)
     @inbounds if WallRowMask !== nothing && periodicity === nothing
@@ -2904,6 +2922,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         end
         if cp_apply !== nothing && cp_apply.dm_dt !== nothing
             cp_apply.dm_dt[out_i] = dm_dt
+        end
+        if cp_apply !== nothing && cp_apply.volume_rate !== nothing
+            dρdt += cp_apply.volume_rate[1]
         end
         known_dm = (cp_apply !== nothing && cp_apply.use_ale isa Val{:conservative_ale}) ? dm_dt : nothing
         grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift), in_fs_zone) : nothing
@@ -4500,9 +4521,10 @@ end
     end
     K = typeof(lanes).parameters[1]
     include_gravity_flag = _flag_bool(include_gravity)
+    direct_search = periodicity === nothing || periodicity isa TorusSearch
     if predictor_output !== nothing
-        periodicity === nothing &&
-            !include_gravity_flag || throw(ArgumentError("Fused prediction requires nonperiodic or periodic-image targets without included gravity"))
+        direct_search &&
+            !include_gravity_flag || throw(ArgumentError("Fused prediction requires nonperiodic, torus-search or periodic-image targets without included gravity"))
         vr_out = get(predictor_output, :vel_rho, nothing)
         canonical_out = vel_rho_pair(predictor_output.velocity, predictor_output.density)
         if vr_out === nothing
@@ -4534,9 +4556,9 @@ end
     end
     if corrector_output !== nothing
         predictor_output === nothing || throw(ArgumentError("Fused predictor and fused corrector are mutually exclusive"))
-        periodicity === nothing &&
+        direct_search &&
             !include_gravity_flag && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
-            throw(ArgumentError("Fused corrector requires nonperiodic or periodic-image targets without classic/planar shifting, cleaning, or included gravity"))
+            throw(ArgumentError("Fused corrector requires nonperiodic, torus-search or periodic-image targets without classic/planar shifting, cleaning, or included gravity"))
         expected_out_n = inplace_targets isa Val{true} ? length(Position) : n
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (corrector_output.position, corrector_output.velocity, corrector_output.density,
@@ -6358,11 +6380,22 @@ end
             end
         end
 
+        cp_ale = get(out, :cp_ale, nothing)
+        ale_mass = cp_ale !== nothing && cp_ale.pmass !== nothing && type == Fluid
+        dm_i = zero(T)
+        m_old = m_half = m_new = SimConstants.m₀
+        if ale_mass
+            m_old = cp_ale.pmass[i]
+            m_half = cp_ale.pmass_half[i]
+            dm_i = known_dm_dt !== nothing ? known_dm_dt : cp_ale.dm_dt[i]
+            m_new = max(m_old + dm_i * dt, T(0.25) * SimConstants.m₀)
+        end
         if boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type)
             ρ = ρ_half
         else
             epsi = -divide_by_density(rate_in, out.inverse_density, i, ρ_half) * dt
-            ρ = ρ_old * ((T(2) - epsi) / (T(2) + epsi))
+            ρ = ale_mass ? ale_final_density(ρ_old, epsi, m_old, m_half, m_new) :
+                ρ_old * ((T(2) - epsi) / (T(2) + epsi))
             ρ = limit_density(ρ, ρ₀, ML)
         end
         store_inverse_density!(out.next_inverse_density, i, ρ)
@@ -6374,17 +6407,12 @@ end
         a2 = dot(acc, acc)
         if ML != zero(T)
             old_x = load_vec(out.position, i)
-            cp_ale = get(out, :cp_ale, nothing)
             flag_shift = get(out, :flag_shift, Val(false))
             sv_in = get(out, :shift_velocity, nothing)
             if cp_ale !== nothing && type == Fluid
                 δv_cp = cp_ale.shift_vel[i]
                 x = old_x + (vₙ⁺ + δv_cp) * dt
                 if cp_ale.pmass !== nothing
-                    m_old = cp_ale.pmass[i]
-                    m_half = cp_ale.pmass_half[i]
-                    dm_i = known_dm_dt !== nothing ? known_dm_dt : cp_ale.dm_dt[i]
-                    m_new = max(m_old + dm_i * dt, T(0.25) * SimConstants.m₀)
                     cp_ale.pmass[i] = m_new
                     v = (m_old * v_old + dt * (m_half * acc + dm_i * vₙ⁺)) / m_new
                 else
@@ -6936,7 +6964,18 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
             acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
         end
         epsi = -divide_by_density(rate_in, InvDensity, i, ρ_half) * dt
-        ρ   *= (2 - epsi) / (2 + epsi)
+        ale_mass = cp_ale !== nothing && cp_ale.pmass !== nothing && type == Fluid
+        dm_i = zero(T)
+        m_old = m_half = m_new = SimConstants.m₀
+        if ale_mass
+            m_old = cp_ale.pmass[i]
+            m_half = cp_ale.pmass_half[i]
+            dm_i = cp_ale.dm_dt[i]
+            m_new = max(m_old + dm_i * dt, T(0.25) * SimConstants.m₀)
+            ρ = ale_final_density(ρ, epsi, m_old, m_half, m_new)
+        else
+            ρ *= (2 - epsi) / (2 + epsi)
+        end
         ρ    = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_half : limit_density(ρ, ρ₀, ML)
         if !canonical_dst
             Density[i] = ρ
@@ -6964,10 +7003,6 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
             δv_cp = cp_ale.shift_vel[i]
             x += (vₙ⁺ + δv_cp) * dt * ML
             if cp_ale.pmass !== nothing
-                m_old = cp_ale.pmass[i]
-                m_half = cp_ale.pmass_half[i]
-                dm_i = cp_ale.dm_dt[i]
-                m_new = max(m_old + dm_i * dt, T(0.25) * SimConstants.m₀)
                 cp_ale.pmass[i] = m_new
                 v = (m_old * v_old + (dt * ML) * (m_half * acc + dm_i * vₙ⁺)) / m_new
             else

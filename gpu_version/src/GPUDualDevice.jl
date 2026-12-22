@@ -5542,6 +5542,8 @@ function SPHCellList.run_dual_gpu(;
     has_cleaning = SimDivergenceCleaning !== nothing
     has_cp = SimConservativePressure !== nothing
     has_open = SimOpenBoundaries !== nothing
+    GPUConservativePressure.validate_conservative_pressure(SimConservativePressure; dual_gpu = true,
+        rk4 = SimTimeStepping isa RK4TimeStepping, open_boundaries = has_open)
     has_fixed_grid = SimMetaData.GPUFixedGrid
     has_frozen_support = has_fixed_grid || has_open || is_dual_symp || any(==(Frozen), SimParticles.Type)
     has_diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery > 0

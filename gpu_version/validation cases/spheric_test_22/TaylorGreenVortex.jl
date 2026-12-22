@@ -32,7 +32,7 @@ let
     SimDensityDiffusion = if dd_name in ("zero", "none", "off", "0")
         ZeroDensityDiffusion()
     elseif dd_name == "antuono"
-        AntuonoDensityDiffusion()
+        AntuonoDensityDiffusion(; frozen = use_cp)
     elseif dd_name in ("linear", "zero_gravity_linear")
         ZeroGravityLinearDensityDiffusion()
     elseif dd_name == "fourtakas"
@@ -61,15 +61,15 @@ let
         isempty(raw) ? (!use_isph && !(use_cp && no_shifting)) : (raw in ("1", "true"))
     end
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "2"))
-    cp_solve_every = parse(Int, get(ENV, "SPH_CP_SOLVE_EVERY", "2"))
+    cp_solve_every = parse(Int, get(ENV, "SPH_CP_SOLVE_EVERY", "1"))
     cp_density = lowercase(strip(get(ENV, "SPH_CP_DENSITY", "0"))) in ("1", "true")
-    cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.15"))
+    cp_bulk = parse(Float64, get(ENV, "SPH_CP_BULK", "0.5"))
     cp_shift_mode = Symbol(strip(get(ENV, "SPH_CP_SHIFT_MODE", "conservative_ale")))
     cp_advect = cp_shift_mode in (:conservative_ale, :transport_velocity)
     cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", no_shifting ? (cp_advect ? "0.001" : "0.001875") : "0.0"))
     cp_flow_coeff = parse(Float64, get(ENV, "SPH_CP_FLOW_COEFF", (no_shifting && cp_advect) ? "16.0" : "0.0"))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
-    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", no_shifting ? "0.005" : "0.0"))
+    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", (no_shifting && !cp_advect) ? "0.005" : "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
     cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", (no_shifting && !cp_advect) ? "0.25" : "0.0"))
     cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "0.0"))
@@ -77,8 +77,16 @@ let
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", "0.0"))
     cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", "0.10"))
-    lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
-    relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
+    cp_volume = parse(Float64, get(ENV, "SPH_CP_VOLUME", "1.0")) # Closed-domain volume constraint gain (0 disables)
+    cp_equal_volumes = cp_shift_mode === :conservative_ale && lowercase(strip(get(ENV, "SPH_CP_EQUAL_VOLUMES", "1"))) in ("1", "true")
+    # Search the periodic box directly in fused Float32 passes instead of building image particles.
+    use_torus = use_cp && no_shifting && stepping isa SymplecticTimeStepping &&
+        lowercase(strip(get(ENV, "SPH_TORUS_SEARCH", "1"))) in ("1", "true")
+    # Particle packing (Colagrossi et al. 2012) from a perturbed lattice (`lattice_jitter` in dx).
+    # WCSPH needs a disordered packing: a nearly Cartesian one collapses everywhere at once near
+    # t U₀/L = 0.15 and the pressure pulse rings through the box.
+    lattice_jitter = parse(Float64, get(ENV, "SPH_LATTICE_JITTER", use_isph ? "0.25" : "1.0"))
+    relax_iterations = parse(Int, get(ENV, "SPH_RELAX_ITERATIONS", use_isph ? "15" : "150"))
     open_paraview = lowercase(strip(get(ENV, "TGV_OPEN_PARAVIEW", get(ENV, "SPH_OPEN_PARAVIEW", "true")))) in ("1", "true", "yes") # Open animated vortex + analytical KE & center-pressure charts in ParaView
     open_log_file = lowercase(strip(get(ENV, "SPH_OPEN_LOG", string(open_paraview)))) in ("1", "true", "yes")
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
@@ -92,7 +100,9 @@ let
     dx = L / N
     p_bg = 0.0 # Zero background pressure; TIC + ConsistentShifting (Sun et al. 2019 δ⁺-SPH) handles negative vortex cores cleanly
 
-    # SPHERIC Test 22 weakly-compressible analytical solution on D = [0, 1]².
+    # SPHERIC Test 22 weakly-compressible analytical solution on D = [0, 1]². It assumes the
+    # linear equation of state p = c₀²(ρ - ρ₀). The solver's Tait equation (γ = 7) is stiffer in
+    # compression, so conserving mass lowers the mean pressure by (γ - 1)/2 ε (⟨p₀²⟩(0) - ⟨p₀²⟩(t)).
     function tg_state(x, y, t)
         F = isfinite(Re) ? exp(-8 * π^2 * (ν / (U0 * L)) * (U0 * t / L)) : 1.0
         s2x, c2x = sin(2π * x), cos(2π * x)
@@ -113,7 +123,7 @@ let
         if weakly_compressible_ic
             u = U0 * (u0 + ε * u1)
             v = U0 * (v0 + ε * v1)
-            p = ρ0 * U0^2 * (p0 + ε * p1)
+            p = ρ0 * U0^2 * (p0 + ε * (p1 - 3.0 / 16.0 * (1.0 - F^4)))
         else
             u = U0 * u0
             v = U0 * v0
@@ -128,7 +138,7 @@ let
         g = 0.0,
         c₀ = c0,
         δᵩ = 0.1,
-        CFL = 0.2,
+        CFL = parse(Float64, get(ENV, "SPH_CFL", use_cp ? "0.4" : "0.2")),
         BackgroundPressure = p_bg,
     )
 
@@ -138,9 +148,8 @@ let
     )
 
     # Packed, isotropic particle distribution on the bi-periodic torus [0, L)²:
-    # start from a deterministically jittered lattice and run lightweight O(N)
-    # kernel-gradient relaxation (Colagrossi et al. 2012) so Cartesian stagnation-line
-    # rows are broken while initial ∑ Vⱼ ∇Wᵢⱼ ≈ 0 (preventing t = 0⁺ acoustic shocks).
+    # start from a deterministically jittered lattice and run O(N) kernel-gradient
+    # relaxation (Colagrossi et al. 2012) until ∑ Vⱼ ∇Wᵢⱼ ≈ 0 (no t = 0⁺ acoustic shock).
     @inline function jitter_unit(i::Int, j::Int, salt::UInt64)
         z = hash((UInt64(i), UInt64(j), salt))
         return 2.0 * (Float64(z & 0x001f_ffff_ffff_ffff) / Float64(0x0020_0000_0000_0000)) - 1.0
@@ -175,7 +184,7 @@ let
                 next[i] = head[c]
                 head[c] = i
             end
-            for i in 1:n
+            Threads.@threads for i in 1:n
                 xi = pts[i][1]
                 yi = pts[i][2]
                 cx = clamp(floor(Int, xi * inv_cs), 0, nc - 1)
@@ -286,7 +295,8 @@ let
         OutputTimes = min(0.005, duration),
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
-        GPUDoublePosition = true,
+        GPUPeriodicImages = !use_torus,
+        GPUDoublePosition = !use_torus,
         GPUTensileInstabilityControl = use_tic,
         GPUCacheInteractionFields = use_cp,
         GPUBoundaryForces = false,
@@ -322,6 +332,8 @@ let
         pressure_projection_screen = cp_ppe_screen,
         conservative_viscosity = cp_visc,
         velocity_filter = cp_vel_filter,
+        volume_conservation = cp_volume,
+        uniform_initial_volume = cp_equal_volumes,
     ) : nothing
     SimMeasurements = MeasurementConfig(
         pressure_probes = [MeasurementProbe("center", (0.5 * L, 0.5 * L))],

@@ -429,7 +429,7 @@ end
 # Antuono et al. (2010, 2012) renormalized-gradient δ-SPH diffusion
 #---------------------------------------------------------------
 """
-    AntuonoDensityDiffusion()
+    AntuonoDensityDiffusion(; frozen = false)
 
 Antuono et al. (2010, 2012) renormalized-gradient δ-SPH density diffusion.
 Uses the MLS-renormalized density gradient `⟨∇ρ⟩ᵢᴸ = Bᵢ⁻¹ ∑ⱼ (ρⱼ - ρᵢ) ∇ᵢWᵢⱼ Vⱼ`
@@ -445,11 +445,20 @@ or hydrostatic stratification. Acts on fluid–fluid pairs and falls back to
 `⟨∇ρ⟩ᵢᴸ = 0` for isolated/under-resolved particles where `Bᵢ` is ill-conditioned
 (`λ_min(Bᵢ) < 0.1`).
 
+`frozen = true` evaluates `⟨∇ρ⟩ᴸ` once per symplectic step, at the corrector state, and
+reuses it in the next predictor. The flux stays antisymmetric, so mass is still conserved
+exactly. In closed domains with a fused `ConservativePressure` correction the gradient then
+follows from the pressure gradient of its setup pass, `⟨∇p⟩ᴸ / c²`, without any pre-pass.
+RK4 stages and dual-GPU runs always evaluate the current gradient.
+
 References:
 - Antuono, Colagrossi, Marrone & Molteni (2010), *Comput. Phys. Commun.* 181(3): 532–549.
 - Antuono, Colagrossi & Marrone (2012), *Comput. Phys. Commun.* 183(12): 2570–2580.
 """
-struct AntuonoDensityDiffusion <: SPHDensityDiffusion end
+struct AntuonoDensityDiffusion <: SPHDensityDiffusion
+    frozen::Bool
+end
+AntuonoDensityDiffusion(; frozen::Bool = false) = AntuonoDensityDiffusion(frozen)
 
 @inline function antuono_density_diffusion(
         ::AntuonoDensityDiffusion, kernel, constants, xᵢⱼ, ∇ᵢWᵢⱼ, d²,

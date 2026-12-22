@@ -239,24 +239,38 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     and exact finite-`Δt` conservative momentum integration (`v^{n+1} = (m^n v^n + Δt(m^{n+1/2} a + dm/dt v^{n+1/2})) / m^{n+1}`),
     preserving exact global mass (`< 1e-15`), multi-step finite-`Δt` linear momentum (`< 1e-13`),
     kinetic-energy neutrality, and exact Galilean invariance (`< 1e-14`), fused directly into
-    `_cp_fused_rhs_diag_kernel!` and `partitioned_fluid_interaction_kernel!`.
+    `_cp_fused_rhs_diag_kernel!` and `partitioned_fluid_interaction_kernel!`. The density gains
+    exactly the limited mass flux and is integrated as `ρ = m / V`, so exchanging mass between
+    particles never changes their volume. `uniform_initial_volume = true` starts from masses
+    `ρ_i m_0 / ρ_0`; use it when the initial density varies over evenly spaced particles.
+    RK4 stages do not advect particles with `δv`, so both modes require symplectic or
+    single-neighbor stepping.
   Cross-benchmark validation with `SalihBC + ConservativePressure` (`conservative_viscosity = 0.0`,
   `iterations = 2, solve_every = 2`, zero `GhostPoints`/`GhostNormals`):
-  - **SPHERIC Test 22 (`TaylorGreenVortex`, `Re = 100`, `Ma = 0.1`, `N = 100`, `WendlandC2`, `1.5 s`):**
-    fused `:conservative_ale` (`Cs = 0.001, flow = 16, reg = 0.005, reg_damp = 0`) achieves
-    center-pressure `p_RMSE = 0.0090`, `ρ_mean = 1000.11` (**7.5× lower** pressure error than
-    `:wall_tangential`'s `0.0679` / `ρ_mean = 1000.36`); with `reg = 0`, achieves `KE_RMSE = 0.000277`
-    (**7.2× lower** than `:wall_tangential`'s `0.00200`).
+  - **SPHERIC Test 22 (`TaylorGreenVortex`, `Ma = 0.1`, `N = 100`, `WendlandC2`, `1.5 s`):**
+    `:conservative_ale` (`Cs = 0.001, flow = 16, reg = 0, volume_conservation = 1`,
+    `uniform_initial_volume = true`) achieves center-pressure and kinetic-energy RMSE of
+    `0.0018 / 3.5e-4` at `Re = 100` and `0.0023 / 2.1e-5` at `Re = 1000`. The convergence study is in the
+    [case README](<validation cases/spheric_test_22/README.md#accuracy>).
   - **SPHERIC Test 03 (`LidDrivenCavity`, `Re = 1000`, `N = 100`, `35 s`, `out = 0`):**
-    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0`) achieves `u_RMSE = 0.0067`,
-    `v_RMSE = 0.0068`, `ρ_mean = 1002.26` (**3.0×–3.2× better** than `:wall_tangential`'s
-    `0.0198 / 0.0220`, `ρ_mean = 1005.61`, and **5.4× better** than `SimpleMDBC + RK4 + ConsistentShifting`'s
-    `0.0364 / 0.0442` without ghost normals); with `reg = 0.005, reg_damp = 0`, runs in `58.5 s`
-    (faster than fused `:wall_tangential`'s `71.1 s`) at `u_RMSE = 0.0093`, `v_RMSE = 0.0093`.
+    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
+    `u_RMSE = 0.0078`, `v_RMSE = 0.0086`, `ρ_mean = 999.99` (`0.0066 / 0.0080` and `1000.82`, a
+    `+82 Pa` mean-pressure offset, without the volume constraint; the velocity errors scatter by
+    about `0.0007` between runs). `:wall_tangential` gave `0.0198 / 0.0220` and `ρ_mean = 1005.61`,
+    and `SimpleMDBC + RK4 + ConsistentShifting` gave `0.0364 / 0.0442`. With `reg = 0.005, reg_damp = 0`
+    it ran in `58.5 s` (fused `:wall_tangential`: `71.1 s`) at `u_RMSE = 0.0093`, `v_RMSE = 0.0093`.
   - **SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `c_0 = 40`, `8.0 s`):**
-    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0`) achieves `Cd_p = 0.1709`,
-    `Cd_v = 0.0572`, `Cd_tot = 0.2050` (beating `:wall_tangential`'s `Cd_p = 0.1819`,
+    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
+    `Cd_p = 0.1710`, `Cd_v = 0.0572`, `Cd_tot = 0.2058` and removes a `+290 Pa` mean-pressure offset that
+    exceeds the pressure variation in the tank (beating `:wall_tangential`'s `Cd_p = 0.1819`,
     `Cd_v = 0.0640` while cutting runtime from `197.8 s` unfused down to `~129 s`).
+- **Closed-domain volume constraint (`volume_conservation`):** Optional gain `κ_V ∈ [0, 2]`
+  (default `0.0`; `1.0` recommended for sealed tanks and periodic boxes). SPH continuity does not
+  conserve the total particle volume, and the sound speed turns the drift into a mean-pressure
+  offset that does not converge with resolution. Every corrector adds the uniform rate
+  `κ_V (c_0 / h) ρ_0 (∑ V_j / V_ref - 1)`, which leaves masses, velocities and density
+  gradients unchanged and costs two small reductions. It requires `free_surface_threshold = 0` and
+  is rejected with open boundaries and in dual-GPU runs.
 - **WCSPH–ISPH weakly-compressible Helmholtz pressure projection (`pressure_projection`):**
   Optional post-step scalar Morris–Cummins Helmholtz-PPE projection (`pressure_projection`
   damping gain `ω_p >= 0`, default `0.0`; density relaxation
@@ -3595,6 +3609,10 @@ the standard *gather* formulation:
   annihilating constant, linear, and smooth quadratic density profiles while
   retaining full fourth-order damping of high-frequency acoustic noise (see
   [test/antuono_diffusion.jl](test/antuono_diffusion.jl)).
+  `AntuonoDensityDiffusion(; frozen = true)` evaluates the gradient once per symplectic step. In
+  closed domains with a fused `ConservativePressure` correction it follows from the pressure
+  gradient of the correction's setup pass, which removes the pre-pass altogether. On SPHERIC
+  Test 22 all errors agree to three digits; on Test 06 the pressure-drag error grew by 3 %.
 * **Fluid gating of density diffusion by select, not early exit.** The
   `LinearDensityDiffusion` and `ComplexDensityDiffusion` terms act only between
   two fluid particles. The CPU code returns early when either particle is not
@@ -4060,7 +4078,14 @@ grows outside graph capture when needed, and source-build diagnostics count
 active graph replays rather than queued or stopped work. The source grid is
 derived from the original grid, or finite reference domain bounds when supplied.
 
-`GPUPeriodicImages = false` retains the legacy translated-query backend.
+`GPUPeriodicImages = false` searches an all-fluid `PeriodicBox` directly
+(`GPUKernels.TorusSearch`) when positions use the working precision
+(`GPUDoublePosition = false`), stepping is symplectic, and shifting modes, kernel output and
+boundary forces are off. Each query is centered on the particle's current position and
+widened by the live cell-overflow bound, so both particles of a pair find each other between
+cell-list rebuilds. It needs no image particles and keeps the fused predictor, corrector and
+conservative-pressure passes, which makes SPHERIC Test 22 with `ConservativePressure` 2.1 to 2.7
+times faster per step. Other periodic cases retain the legacy translated-query backend.
 The reference scheme also accepts `periodic_images = false`. mDBC and periods
 no larger than twice the support radius retain queries automatically, with
 the reason recorded in the resolved configuration. Nonperiodic cases allocate
@@ -4116,7 +4141,7 @@ weighting with its own free-surface scaling and accepts the bare
 | `GPUSyncTimers` | `false` | Synchronize after every phase so the `TimerOutputs` table shows real per kernel times (costs a few percent). |
 | `GPUDeterministicSort` | `true` | Sort particles inside each cell after the counting sort; results become bitwise reproducible between runs. |
 | `GPUMaxCells` | `50_000_000` | Abort with a clear message if the neighbour grid would need more cells (a particle escaped). |
-| `GPUPeriodicImages` | `true` | Dense periodic sources for supported DBC runs. `false` selects legacy translated queries. mDBC and short periods retain queries automatically; nonperiodic runs allocate no copies. The legacy selection is intended for future deprecation after compatibility and trajectory validation. |
+| `GPUPeriodicImages` | `true` | Dense periodic sources for supported DBC runs. `false` searches all-fluid `PeriodicBox` cases directly in fused passes when supported, and otherwise selects legacy translated queries. mDBC and short periods retain queries automatically; nonperiodic runs allocate no copies. The legacy selection is intended for future deprecation after compatibility and trajectory validation. |
 | `GPUFixedGrid` | `false` | Retain the initial particle-grid bounds. Particles crossing locked sides freeze and are logged at rebuilds; allowed sides grow without shrinking. See "Fixed grid and directional expansion". |
 | `GPUGridExpansion` | `((false, false), ...)` | One `(negative, positive)` Boolean pair per axis, selecting which sides of a fixed grid may expand. Requires `GPUFixedGrid = true`. |
 | `GPUInteractionThreads` | `128` | Threads per block of the force gather. Uniform mDBC inherits this value when `GPUMDBCThreads = 0`. |
