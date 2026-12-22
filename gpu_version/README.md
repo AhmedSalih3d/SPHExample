@@ -434,14 +434,26 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
       With the WCSPH preset defaults (`iterations = 2, solve_every = 2`), CP
       drops from `8–9` neighbor passes/step to `3` passes on even steps and `0`
       on odd steps (**`1.5` CP passes/step average**) while preserving exact
-      linear/angular momentum and CUDA-graph pointer invariance.
-    - **Non-clamping `SalihBC` free-surface wall anti-sticking:** on exposed
-      free-surface walls (`dot(g_fluid + g_wall, g_wall) > 0`),
-      `salih_anti_stick_accel` cancels only the inward wall-normal suction
-      component of the fluid–wall pressure acceleration without clamping
-      pressure or perturbing submerged walls (`g_fluid + g_wall ≈ 0`), reducing
-      stuck wall particles on `Dambreak2dMDBC` from `198` to `5` while keeping
-      `MovingSquare` viscous drag intact.
+      linear/angular momentum and CUDA-graph pointer invariance. Fused CP also
+      supports `GPUFusePredictor = true` and `GPUFuseCorrector = true` directly
+      inside `partitioned_fluid_interaction_kernel!`, compacts symmetric `D×D`
+      matrices into `SVector{S, T}` (zero `lmem` spills), skips `r/z/reduction`
+      on the final PCG iteration (`Val(IsLast)`), and runs the screened
+      Helmholtz PPE coarse-grid solve in one multi-block cooperative kernel
+      (`_cp_ppe_coarse_coop_solve_kernel!`, replacing 84 launches/step across
+      all SMs inside CUDA graphs).
+    - **Non-clamping `SalihBC` free-surface wall anti-sticking & wall-pass
+      fast path:** on exposed free-surface walls (`dot(g_fluid + g_wall, g_wall) > 0`),
+      `salih_anti_stick_accel` / `salih_anti_stick_accel_proj` cancels only the
+      inward wall-normal suction component of the fluid–wall pressure
+      acceleration without clamping pressure or perturbing submerged walls
+      (`g_fluid + g_wall ≈ 0`), reducing stuck wall particles on
+      `Dambreak2dMDBC` from `198` to `5` while keeping `MovingSquare` viscous
+      drag intact. `partitioned_fluid_interaction_kernel!` runs the wall pass
+      first for `SalihBC` so >99% of fluid particles skip fluid–fluid
+      anti-stick projections, `salih_bc_kernel!` uses hoisted `Cb`/`inv(ρ₀)`
+      with `Float32` `fastmath`, and `SalihBC` skips unphysical solid–solid
+      Wall–Wall pairs in both partitioned and unpartitioned interaction kernels.
     - `coarse_grid = true` (default `false`): CUDA-graph-safe 2-level
       cell-aggregate Galerkin coarse-grid warm-start (`A_c = Pᵀ A P` fused into
       `diag_init`, `Cj == Ci` skip, PTX `red.relaxed` assembly; pre-allocated on

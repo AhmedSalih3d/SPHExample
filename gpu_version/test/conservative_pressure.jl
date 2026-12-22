@@ -1407,6 +1407,131 @@ end
                     @test abs(L1_fc - L0_fc) / max(abs(L0_fc), 1.0) < 1e-5
                 end
             end
+
+            # Fused SalihBC + ConservativePressure with GPUFusePredictor = true & GPUFuseCorrector = true:
+            # verifies both stage fusions engage on :cuda_graph and match unfused predictor/corrector.
+            let dx_fp = 0.05f0, ρ₀_fp = 1000.0f0
+                kern_fp = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx_fp)
+                consts_fp = SimulationConstants{Float32}(2; dx = dx_fp, ρ₀ = ρ₀_fp, c₀ = 25.0f0, g = 9.81f0, δᵩ = 0.1f0, CFL = 0.2f0)
+                wpts = SVector{2, Float32}[]; fpts = SVector{2, Float32}[]
+                for ix in -2:10, iy in -2:10
+                    if 1 <= ix <= 8 && 1 <= iy <= 6
+                        push!(fpts, SVector(ix * dx_fp, iy * dx_fp))
+                    elseif ix <= 0 || ix >= 9 || iy <= 0
+                        push!(wpts, SVector(ix * dx_fp, iy * dx_fp))
+                    end
+                end
+                geom_fp = [
+                    SPHGeometry{2, Float32}(wpts; Density = ρ₀_fp, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(fpts; Density = hydrostatic_density(fpts, consts_fp; water_level = 6 * dx_fp), GroupMarker = 2, Type = Fluid),
+                ]
+                cp_fp = ConservativePressure(; iterations = 2, solve_every = 2, free_surface_threshold = 0.85,
+                    max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
+                    regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+                    conservative_viscosity = 0.0, salih_consistent_operators = true,
+                    velocity_filter = 0.05, edge_weight = :linear2)
+                run_fp(fp, fc) = mktempdir() do out_dir
+                    meta_fp = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_StageFusion", SaveLocation = out_dir, SimulationTime = 0.03f0, OutputTimes = [0.03f0],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false,
+                        GPUFusePredictor = fp, GPUFuseCorrector = fc, GPUUseGraph = true)
+                    logger_fp = SimulationLogger(out_dir)
+                    parts_fp = AllocateDataStructures(geom_fp, meta_fp)
+                    res_fp = try
+                        RunSimulation(SimGeometry = geom_fp, SimMetaData = meta_fp, SimConstants = consts_fp, SimKernel = kern_fp,
+                            SimLogger = logger_fp, SimParticles = parts_fp,
+                            SimViscosity = ArtificialViscosity(α = 0.02f0), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_fp)
+                    finally
+                        isopen(logger_fp.LoggerIo) && close(logger_fp.LoggerIo)
+                    end
+                    ord = sortperm(parts_fp.ID)
+                    return (; res = res_fp, pos = copy(parts_fp.Position[ord]), vel = copy(parts_fp.Velocity[ord]), rho = copy(parts_fp.Density[ord]))
+                end
+                r_unfused = run_fp(false, false)
+                r_fused = run_fp(true, true)
+                @test r_fused.res.configuration.effective.fuse_predictor == true
+                @test r_fused.res.configuration.effective.fuse_corrector == true
+                @test r_fused.res.configuration.execution.path == :cuda_graph
+                @test r_fused.res.diagnostics.frozen_particles == 0
+                @test maximum(norm.(r_fused.pos .- r_unfused.pos)) < 1f-3 * dx_fp
+                @test maximum(abs.(r_fused.rho .- r_unfused.rho)) / ρ₀_fp < 1f-3
+            end
+
+            # Cooperative multi-block coarse-grid PPE matches multi-kernel coarse PPE solve.
+            if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+                let dx_cp = 0.05f0, ρ₀_cp = 1000.0f0, c₀_cp = 25.0f0
+                    kern_cp = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx_cp)
+                    consts_cp = SimulationConstants{Float32}(2; dx = dx_cp, ρ₀ = ρ₀_cp, c₀ = c₀_cp, g = 0.0f0)
+                    wpts = SVector{2, Float32}[]; fpts = SVector{2, Float32}[]; fvel = SVector{2, Float32}[]; frho = Float32[]
+                    for ix in -2:18, iy in -2:18
+                        p = SVector(ix * dx_cp, iy * dx_cp)
+                        if 1 <= ix <= 16 && 1 <= iy <= 16
+                            push!(fpts, p)
+                            push!(fvel, SVector(0.5f0 * sin(Float32(pi) * p[1]), 0.3f0 * cos(Float32(pi) * p[2])))
+                            push!(frho, ρ₀_cp + 2.0f0 * sin(2.0f0 * p[1]) * cos(3.0f0 * p[2]))
+                        else
+                            push!(wpts, p)
+                        end
+                    end
+                    geom_cp = [
+                        SPHGeometry{2, Float32}(wpts; Density = ρ₀_cp, GroupMarker = 1, Type = Fixed),
+                        SPHGeometry{2, Float32}(Particles = particle_struct_array(fpts, ρ₀_cp; Density = frho, Velocity = fvel), GroupMarker = 2, Type = Fluid),
+                    ]
+                    meta_cp = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_CoopPPE", SaveLocation = tempdir(), GPUCacheInteractionFields = true)
+                    host_cp = AllocateDataStructures(geom_cp, meta_cp)
+                    gpu_cp = upload_particles(host_cp, meta_cp)
+                    cl_cp = CellListWorkspace{2, Float32}(length(gpu_cp); partitioned = true, x_reach = 4)
+                    sup_cp = SPHExampleGPU.SPHCellList.GPUSupportArrays{2, Float32}(gpu_cp, meta_cp; kernel = kern_cp)
+                    SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_cp, cl_cp, kern_cp.H⁻¹; boundary_mode = SalihBC(), support = sup_cp, kernel = kern_cp)
+                    copyto!(sup_cp.InvDensity, inv.(Array(gpu_cp.Density)))
+                    cfg_cp = ConservativePressure(; pressure_projection = 2.0, pressure_projection_every = 1,
+                        pressure_projection_iterations = 4, pressure_projection_coarse = true,
+                        pressure_projection_screen = 20.0, free_surface_threshold = 0.0)
+                    st_cp = ConservativePressureState(cfg_cp, Val(2), Float32, length(gpu_cp))
+                    rho_0 = copy(gpu_cp.Density); vel_0 = copy(gpu_cp.Velocity)
+                    SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_projection!(
+                        st_cp, gpu_cp.Position, gpu_cp.Velocity, gpu_cp.Density, gpu_cp.Type,
+                        cl_cp.CellStart, SPHExampleGPU.SPHCellList.wall_cell_start(cl_cp),
+                        SPHExampleGPU.SPHCellList.kernel_grid(cl_cp), kern_cp, consts_cp, cl_cp.n_fluid;
+                        InvDensity = sup_cp.InvDensity, Pressure = sup_cp.Pressure, CellID = gpu_cp.CellID, step = nothing, dt = 1.0f-3)
+                    CUDA.synchronize()
+                    dpc_coop = copy(Array(st_cp.ws.ppe.coarse.dp_c))
+                    @test norm(dpc_coop) > 1.0f0
+                    copyto!(gpu_cp.Density, rho_0); copyto!(gpu_cp.Velocity, vel_0)
+                    ppe = st_cp.ws.ppe; cws = ppe.coarse
+                    nc = cws.n_coarse; cblocks = cld(Int(nc), 256)
+                    @cuda threads=256 blocks=cblocks SPHExampleGPU.GPUConservativePressure._cp_ppe_coarse_zero_kernel!(
+                        cws.r_c, cws.dp_c, cws.d_c, cws.cnt_c, cws.off_c, cws.scalars_c, ppe.scalars, nc, nothing, Val(2), Val(Float32))
+                    ell = 20.0f0 * kern_cp.h
+                    @cuda threads=128 blocks=cld(cl_cp.n_fluid, 128) fastmath=true SPHExampleGPU.GPUConservativePressure._cp_ppe_rhs_diag_kernel!(
+                        ppe.dp, ppe.r, ppe.d, ppe.active, ppe.scalars,
+                        cws.r_c, cws.d_c, cws.cnt_c, cws.off_c, cws.dims, cws.shifts,
+                        gpu_cp.Position, gpu_cp.Density, sup_cp.InvDensity, gpu_cp.Velocity, gpu_cp.Type,
+                        cl_cp.CellStart, SPHExampleGPU.SPHCellList.wall_cell_start(cl_cp), gpu_cp.CellID,
+                        SPHExampleGPU.SPHCellList.kernel_grid(cl_cp), cl_cp.cell_overflow, kern_cp,
+                        consts_cp.m₀, ell / c₀_cp, inv(ell * ell), 1.0f0, 1.0f-3, Int32(cl_cp.n_fluid), nothing, nothing,
+                        Val(true), Val(false), Val(false), Val(true), Val(true))
+                    @cuda threads=256 blocks=cblocks SPHExampleGPU.GPUConservativePressure._cp_ppe_coarse_init_kernel!(
+                        cws.r_c, cws.z_c, cws.p_c, cws.d_c, cws.cnt_c, cws.scalars_c, ppe.scalars, nc, nothing, Val(Float32), Val(false))
+                    for ck in 1:28
+                        ccur = Int32((ck - 1) & 1); cnxt = Int32(ck & 1)
+                        @cuda threads=256 blocks=cblocks fastmath=true SPHExampleGPU.GPUConservativePressure._cp_ppe_coarse_spmv_kernel!(
+                            cws.Ap_c, cws.p_c, cws.d_c, cws.off_c, cws.scalars_c, cws.dims, nc, ccur, cnxt, nothing, Val(Float32))
+                        @cuda threads=256 blocks=cblocks fastmath=true SPHExampleGPU.GPUConservativePressure._cp_ppe_coarse_update_kernel!(
+                            cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, nothing, Val(Float32), Val(ck == 28))
+                        if ck < 28
+                            @cuda threads=256 blocks=cblocks fastmath=true SPHExampleGPU.GPUConservativePressure._cp_ppe_coarse_p_update_kernel!(
+                                cws.p_c, cws.z_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, nothing, Val(Float32))
+                        end
+                    end
+                    CUDA.synchronize()
+                    dpc_ref = Array(cws.dp_c)
+                    @test norm(dpc_coop .- dpc_ref) / norm(dpc_ref) < 1e-4
+                end
+            end
         end
     end
 end

@@ -221,6 +221,21 @@ end
     return SMatrix{N, M, T, L}(ntuple(k -> lanes_sum(x[k], Val(K)), Val(L)))
 end
 
+@inline function lanes_allreduce(x::T, ::Val{K}) where {T <: Real, K}
+    K == 1 && return x
+    s = K ÷ 2
+    while s >= 1
+        x += CUDA.shfl_xor_sync(FULL_MASK, x, s, K)
+        s ÷= 2
+    end
+    return x
+end
+
+@inline function lanes_allreduce(x::SVector{N, T}, ::Val{K}) where {N, T, K}
+    K == 1 && return x
+    return SVector{N, T}(ntuple(k -> lanes_allreduce(x[k], Val(K)), Val(N)))
+end
+
 #---------------------------------------------------------------
 # Free-surface detection and normal projection for ConsistentShifting
 # (Marrone et al. 2010; Sun et al. 2019, Eq. 20–21).
@@ -1043,7 +1058,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         diffusion_blocked |= !SimDensityDiffusion.full && xᵢⱼ² <= H² && is_wall(ParticleType[j])
                     end
                     skip_wall_pair = viscous_dt !== nothing && wallᵢ && is_wall(ParticleType[j])
-                    skip_solid_pair = (NativeRigid || (boundary_data !== nothing &&
+                    skip_salih_wall = !(FlagKernel || FlagShift === true) && salih_anti_stick_enabled(boundary_data)
+                    skip_solid_pair = (NativeRigid || skip_salih_wall || (boundary_data !== nothing &&
                         (typeᵢ == Floating || ParticleType[j] == Floating))) && typeᵢ != Fluid && ParticleType[j] != Fluid
                     if xᵢⱼ² <= H² && boundary_enabled(boundary_data, slotⱼ) && !skip_wall_pair && !skip_solid_pair
                         if fs_in !== nothing && typeᵢ == Fluid && ParticleType[j] == Fluid
@@ -1582,7 +1598,7 @@ end
         δvᵢ = nothing, ShiftVelocity = nothing, inv_W_dx = zero(typeof(ρᵢ)),
         grad_ρᵢ = nothing, DensityGradient = nothing,
         cp_apply = nothing, cp_act_i::Bool = false, cp_li = zero(vᵢ),
-        use_salih_as::Bool = false, g_fl_as = zero(vᵢ), a_fl_p_as = zero(vᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
+        has_wall_as::Bool = false, g_wl_as = zero(vᵢ), g_fl_dot_gw = zero(ρᵢ), a_fl_dot_gw = zero(ρᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1748,34 +1764,47 @@ end
         act_j = @inbounds cp_apply.active[j] != UInt8(0)
         do_cp = cp_act_i && act_j
         if do_cp || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
-            inv_d = inv(dᵢⱼ)
+            inv_d = FastMath ? CUDA.rsqrt(xᵢⱼ²) : inv(dᵢⱼ)
             df_over_d = zero(T)
             if do_cp
                 ViVj_m0 = (m₀ * ρⱼ⁻¹) * ρᵢ⁻¹
                 rf_cp = radial_grad ? radial_factor : zero(T)
-                cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
                 lj = @inbounds cp_apply.lam[j]
-                df_over_d = cij_a * dot(cp_li - lj, xᵢⱼ)
-                if isfinite(cp_apply.beta)
-                    w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
-                        _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
-                    lim_over_d = cp_apply.beta * (abs(Pᵢ + Pⱼ) + T(2) * cp_apply.p_shift_lim) * w_lim
-                    df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
-                end
-                if cp_apply.use_pot isa Val{true}
-                    w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
-                        _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
-                    df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                if cp_apply.edge_weight isa Val{:kernel} && radial_grad
+                    w_lim = ViVj_m0 * abs(rf_cp)
+                    s_cp = inv_d * dot(cp_li - lj, xᵢⱼ)
+                    if isfinite(cp_apply.beta)
+                        lim_s = cp_apply.beta * (abs(Pᵢ + Pⱼ) + T(2) * cp_apply.p_shift_lim)
+                        s_cp = clamp(s_cp, -lim_s, lim_s)
+                    end
+                    if cp_apply.use_pot isa Val{true}
+                        s_cp += T(2) * cp_apply.p_shift_pot
+                    end
+                    df_over_d = w_lim * s_cp
+                else
+                    cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
+                    df_over_d = cij_a * dot(cp_li - lj, xᵢⱼ)
+                    if isfinite(cp_apply.beta)
+                        w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                        lim_over_d = cp_apply.beta * (abs(Pᵢ + Pⱼ) + T(2) * cp_apply.p_shift_lim) * w_lim
+                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                    end
+                    if cp_apply.use_pot isa Val{true}
+                        w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVj_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                        df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                    end
                 end
                 if cp_apply.use_vfilt isa Val{true}
                     u_hp = dᵢⱼ * cp_apply.r_hp_inv
                     if u_hp < one(T)
                         w_hp = one(T) - u_hp
                         x_dot_g = radial_grad ? (radial_factor * xᵢⱼ²) : dot(xᵢⱼ, ∇ᵢWᵢⱼ)
-                        m_base_a = (T(4) * m₀ * x_dot_g) / ((xᵢⱼ² + SimKernel.η²) * (ρᵢ + ρⱼ))
+                        m_base_a = (T(4) * m₀ * x_dot_g * inverse_distance) * inv(ρᵢ + ρⱼ)
                         Gi = @inbounds cp_apply.vel_grad[i]
                         Gj = @inbounds cp_apply.vel_grad[j]
-                        eij = vᵢⱼ - T(0.5) * ((Gi + Gj) * xᵢⱼ)
+                        eij = vᵢⱼ - T(0.5) * (Gi * xᵢⱼ + Gj * xᵢⱼ)
                         acc += (m_base_a * cp_apply.nu_hp * (w_hp * w_hp)) * eij
                     end
                 end
@@ -1795,10 +1824,10 @@ end
         end
     end
 
-    if use_salih_as
-        g_f = defer_grad ? ((volume_j * radial_factor) * xᵢⱼ) : (volume_j * ∇ᵢWᵢⱼ)
-        g_fl_as += g_f
-        a_fl_p_as += (-(pressure_sum * ρᵢ⁻¹)) * g_f
+    if has_wall_as
+        gf_dot_gw = defer_grad ? ((volume_j * radial_factor) * dot(xᵢⱼ, g_wl_as)) : (volume_j * dot(∇ᵢWᵢⱼ, g_wl_as))
+        g_fl_dot_gw += gf_dot_gw
+        a_fl_dot_gw += (-(pressure_sum * ρᵢ⁻¹)) * gf_dot_gw
     end
 
     if FlagKernel
@@ -1820,7 +1849,7 @@ end
         ∇C += (m₀ * ρᵢ⁻¹) * ∇ᵢWᵢⱼ
         ∇r += volume_j * dot(-xᵢⱼ, ∇ᵢWᵢⱼ)
     end
-    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as
+    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_dot_gw, a_fl_dot_gw
 end
 
 @inline function partitioned_general_pair(
@@ -2040,18 +2069,31 @@ end
                 if cp_act_i
                     ViVw_m0 = (m₀ * ρⱼ⁻¹) * ρᵢ⁻¹
                     rf_cp = radial_grad ? radial_factor : zero(T)
-                    cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
-                    df_over_d = cij_a * dot(cp_li, xᵢⱼ)
-                    if isfinite(cp_apply.beta)
-                        w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
-                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
-                        lim_over_d = cp_apply.beta * (abs(pressure_sum) + T(2) * cp_apply.p_shift_lim) * w_lim
-                        df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
-                    end
-                    if cp_apply.use_pot isa Val{true}
-                        w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
-                            _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
-                        df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                    if cp_apply.edge_weight isa Val{:kernel} && radial_grad
+                        w_lim = ViVw_m0 * abs(rf_cp)
+                        s_cp = inv_d * dot(cp_li, xᵢⱼ)
+                        if isfinite(cp_apply.beta)
+                            lim_s = cp_apply.beta * (abs(pressure_sum) + T(2) * cp_apply.p_shift_lim)
+                            s_cp = clamp(s_cp, -lim_s, lim_s)
+                        end
+                        if cp_apply.use_pot isa Val{true}
+                            s_cp += T(2) * cp_apply.p_shift_pot
+                        end
+                        df_over_d = w_lim * s_cp
+                    else
+                        cij_a = _cp_fused_edge_c(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ, cp_apply.edge_weight)
+                        df_over_d = cij_a * dot(cp_li, xᵢⱼ)
+                        if isfinite(cp_apply.beta)
+                            w_lim = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                                _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                            lim_over_d = cp_apply.beta * (abs(pressure_sum) + T(2) * cp_apply.p_shift_lim) * w_lim
+                            df_over_d = clamp(df_over_d, -lim_over_d, lim_over_d)
+                        end
+                        if cp_apply.use_pot isa Val{true}
+                            w_pot = cp_apply.edge_weight isa Val{:kernel} ? (cij_a * dᵢⱼ) :
+                                _cp_fused_radial_c_times_d(SimKernel, q, dᵢⱼ, inv_d, ViVw_m0, radial_grad, rf_cp, ∇ᵢWᵢⱼ, xᵢⱼ)
+                            df_over_d += (T(2) * cp_apply.p_shift_pot) * w_pot
+                        end
                     end
                 end
                 if cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq
@@ -2114,6 +2156,211 @@ end
     return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as
 end
 
+@inline function _partitioned_fluid_wall_pass(
+        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as,
+        source_i, pᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, psi_i, c, own_lo, own_hi, owner_i, anchor_i,
+        relᵢ, lzᵢ, rel_ok, nb, lane, s, H², δ_ov, use_clip,
+        Pairs, Density, Velocity, ParticleType, SimParticles, WallCellStart, WallRowMask, CellID, grid,
+        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+        ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{K}, ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles},
+        ::Val{FuseReferenceForces}, ::Val{ShortRowBitWalk},
+        boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
+        vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
+        predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, use_salih_as) where {FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk}
+    T = typeof(ρᵢ)
+    D = length(vᵢ)
+    @inbounds if WallRowMask !== nothing && periodicity === nothing
+        wmask = WallRowMask[c]
+        if wmask != zero(wmask)
+            WallStart = resolve_wall_cell_start(WallCellStart, grid)
+            offsets = contact_offsets(boundary_data)
+            wfz = FrozenParticles ? (WallStart[Int32(2)] + Int32(1)) : Int32(1)
+            while wmask != zero(wmask)
+                bit = Int32(trailing_zeros(wmask))
+                wmask &= wmask - one(wmask)
+                row = wall_mask_row(grid, bit)
+                dx_lo = -x_reach(grid)
+                dx_hi = x_reach(grid)
+                if use_clip
+                    δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
+                    dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
+                    dx_lo > dx_hi && continue
+                end
+                b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
+                row_has_wall_bricks(b0, b1) || continue
+                wlo0, whi0, wrc0 = use_clip ?
+                    row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
+                    row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                wlo1, whi1, wrc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
+                    (use_clip ?
+                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
+                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
+                    (Int32(1), Int32(0), Int32(0))
+                if FrozenParticles
+                    wlo0 = max(wlo0, wfz)
+                    wlo1 = max(wlo1, wfz)
+                end
+                whas0 = wlo0 <= whi0
+                whas1 = wlo1 <= whi1
+                if whas0 | whas1
+                    wlo = whas0 ? wlo0 : wlo1
+                    whi = whas0 ? whi0 : whi1
+                    rowcell = whas0 ? wrc0 : wrc1
+                    wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
+                    wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
+                    walk_bits_w = ShortRowBitWalk && (max_row_piece(grid) == Int32(0)) && K <= 32 && 32 % K == 0 && whi - wlo < 32
+                    pending_w = UInt32(0)
+                    j = wlo + lane
+                    if walk_bits_w
+                        pending_w = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
+                        j = wlo + Int32(trailing_zeros(pending_w))
+                    elseif j > whi && wrem_lo <= wrem_hi
+                        j = wrem_lo + lane
+                        whi = wrem_hi
+                        rowcell = wrc1
+                        wrem_hi = Int32(0)
+                    end
+                    while j <= whi
+                        typeⱼ = ParticleType[j]
+                        if !FrozenParticles || typeⱼ != Frozen
+                            xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                            if xᵢⱼ² <= H²
+                                slotⱼ = boundary_slot(boundary_data, ParticleType, j)
+                                wallⱼ = is_wall(typeⱼ)
+                                if SimDensityDiffusion isa AbstractFourtakasDiffusion
+                                    diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
+                                end
+                                if boundary_enabled(boundary_data, slotⱼ)
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
+                                        partitioned_general_pair(
+                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
+                                            source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
+                                            ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, psi_i, c, CellID, own_lo, own_hi, false,
+                                            Density, Velocity, ParticleType, SimParticles,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
+                                            interaction_mass, ρ₀⁻¹, cleaning,
+                                            pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
+                                            owner_i, anchor_i, pair_order, boundary_visc_factor,
+                                            Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                            cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
+                                end
+                            end
+                        end
+                        if walk_bits_w
+                            pending_w &= pending_w - UInt32(1)
+                            j = wlo + Int32(trailing_zeros(pending_w))
+                        else
+                            j += Int32(K)
+                            if j > whi && wrem_lo <= wrem_hi
+                                j = wrem_lo + lane
+                                whi = wrem_hi
+                                rowcell = wrc1
+                                wrem_hi = Int32(0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    else
+        @inbounds begin
+            WallStart = resolve_wall_cell_start(WallCellStart, grid)
+            offsets = contact_offsets(boundary_data)
+            for row in neighbor_rows(periodicity, grid, c, s, pair_position(pᵢ), periodic_bounds, source_i)
+                b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                row_has_wall_bricks(b0, b1) || continue
+                dx_lo = -x_reach(grid)
+                dx_hi = x_reach(grid)
+                if use_clip
+                    δ_row = (D == 3 && periodicity === nothing) ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
+                    dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
+                    dx_lo > dx_hi && continue
+                end
+                wlo0, whi0, wrc0 = use_clip ?
+                    row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
+                    row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                wlo1, whi1, wrc1 = max_row_piece(grid) > Int32(0) ?
+                    (use_clip ?
+                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
+                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
+                    (Int32(1), Int32(0), Int32(0))
+                if FrozenParticles
+                    wfz = WallStart[Int32(2)] + Int32(1)
+                    wlo0 = max(wlo0, wfz)
+                    wlo1 = max(wlo1, wfz)
+                end
+                whas0 = wlo0 <= whi0
+                whas1 = wlo1 <= whi1
+                if whas0 | whas1
+                    wlo = whas0 ? wlo0 : wlo1
+                    whi = whas0 ? whi0 : whi1
+                    rowcell = whas0 ? wrc0 : wrc1
+                    wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
+                    wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
+                    walk_bits_w = ShortRowBitWalk && (max_row_piece(grid) == Int32(0)) && K <= 32 && 32 % K == 0 && whi - wlo < 32
+                    pending_w = UInt32(0)
+                    j = wlo + lane
+                    if walk_bits_w
+                        pending_w = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
+                        j = wlo + Int32(trailing_zeros(pending_w))
+                    elseif j > whi && wrem_lo <= wrem_hi
+                        j = wrem_lo + lane
+                        whi = wrem_hi
+                        rowcell = wrc1
+                        wrem_hi = Int32(0)
+                    end
+                    while j <= whi
+                        typeⱼ = ParticleType[j]
+                        if !FrozenParticles || typeⱼ != Frozen
+                            xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                            if xᵢⱼ² <= H²
+                                slotⱼ = boundary_slot(boundary_data, ParticleType, j)
+                                wallⱼ = is_wall(typeⱼ)
+                                if SimDensityDiffusion isa AbstractFourtakasDiffusion
+                                    diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
+                                end
+                                if boundary_enabled(boundary_data, slotⱼ)
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
+                                        partitioned_general_pair(
+                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
+                                            source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
+                                            ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, psi_i, c, CellID, own_lo, own_hi, false,
+                                            Density, Velocity, ParticleType, SimParticles,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
+                                            interaction_mass, ρ₀⁻¹, cleaning,
+                                            pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
+                                            owner_i, anchor_i, pair_order, boundary_visc_factor,
+                                            Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                            cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
+                                end
+                            end
+                        end
+                        if walk_bits_w
+                            pending_w &= pending_w - UInt32(1)
+                            j = wlo + Int32(trailing_zeros(pending_w))
+                        else
+                            j += Int32(K)
+                            if j > whi && wrem_lo <= wrem_hi
+                                j = wrem_lo + lane
+                                whi = wrem_hi
+                                rowcell = wrc1
+                                wrem_hi = Int32(0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as
+end
+
 function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
                                                Pairs, Position, Density,
                                                Velocity::AbstractVector{SVector{D, T}}, ParticleType, SimParticles,
@@ -2172,15 +2419,65 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     tic_P = zero(T)
     tic_inv_rho = zero(T)
     use_salih_as = salih_anti_stick_enabled(boundary_data) && !TIC
-    a_fl_p_as = zero(SVector{D, T})
-    a_wl_p_as = zero(SVector{D, T})
-    g_fl_as = zero(SVector{D, T})
     g_wl_as = zero(SVector{D, T})
+    a_wl_p_as = zero(SVector{D, T})
+    gw2_as = zero(T)
+    aw_g_as = zero(T)
+    has_wall_as = false
+    g_fl_dot_gw = zero(T)
+    a_fl_dot_gw = zero(T)
     fs_in = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[1]
     fs_out = FreeSurfaceMasks === nothing ? nothing : FreeSurfaceMasks[2]
     near_fs = false
 
     source_i = i
+
+    # For SalihBC with multi-lane K > 1, run the wall pass first in a separate block so
+    # all warp lanes reach `lanes_allreduce` unconditionally before entering the fluid pass.
+    if use_salih_as && K > 1
+        @inbounds if valid
+            source_i = target_indices === nothing ? i : target_indices[i]
+            if !FrozenParticles || ParticleType[source_i] != Frozen
+                pᵢ = load_pair_point(Pairs, source_i)
+                c = pair_cell(pᵢ, CellID, source_i)
+                if WallRowMask === nothing || periodicity !== nothing || WallRowMask[c] != zero(eltype(WallRowMask))
+                    vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, source_i,
+                        Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
+                    δvᵢ = ShiftVelocity !== nothing ? ShiftVelocity[source_i] : nothing
+                    inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
+                        inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
+                    ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
+                    cp_act_i = cp_apply !== nothing ? (cp_apply.active[source_i] != UInt8(0)) : false
+                    cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
+                    psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
+                    own_lo = FluidCellStart[c] + Int32(1)
+                    own_hi = FluidCellStart[c + Int32(1)]
+                    owner_i = pair_order === nothing ? source_i : pair_order.owners[source_i]
+                    anchor_i = pair_order === nothing ? c : pair_order.cells[source_i]
+                    relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
+                    rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
+                    nb = row_neighborhood(grid, c)
+                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
+                        _partitioned_fluid_wall_pass(
+                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as,
+                            source_i, pᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, psi_i, c, own_lo, own_hi, owner_i, anchor_i,
+                            relᵢ, lzᵢ, rel_ok, nb, lane, s, H², δ_ov, use_clip,
+                            Pairs, Density, Velocity, ParticleType, SimParticles, WallCellStart, WallRowMask, CellID, grid,
+                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                            Val(FlagKernel), Val(FlagShift), Val(K), Val(Radial), Val(ScalarSPS), Val(FrozenParticles),
+                            Val(FuseReferenceForces), Val(ShortRowBitWalk),
+                            boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
+                            vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
+                            predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, true)
+                end
+            end
+        end
+        g_wl_as = lanes_allreduce(g_wl_as, Val(K))
+        a_wl_p_as = lanes_allreduce(a_wl_p_as, Val(K))
+        gw2_as = dot(g_wl_as, g_wl_as)
+        aw_g_as = dot(a_wl_p_as, g_wl_as)
+        has_wall_as = (gw2_as > zero(T)) && (aw_g_as > zero(T))
+    end
 
     @inbounds if valid
         source_i = target_indices === nothing ? i : target_indices[i]
@@ -2210,6 +2507,27 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
             rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
             nb = row_neighborhood(grid, c)
+
+            # For SalihBC with K == 1, run the wall pass first (skipped in 1 cycle when
+            # WallRowMask[c] == 0) so `has_wall_as` is false for >99% of fluid particles and
+            # `a_wl_p_as` dies before entering the Fluid–Fluid loop.
+            if use_salih_as && K == 1
+                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
+                    _partitioned_fluid_wall_pass(
+                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as,
+                        source_i, pᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, psi_i, c, own_lo, own_hi, owner_i, anchor_i,
+                        relᵢ, lzᵢ, rel_ok, nb, lane, s, H², δ_ov, use_clip,
+                        Pairs, Density, Velocity, ParticleType, SimParticles, WallCellStart, WallRowMask, CellID, grid,
+                        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                        Val(FlagKernel), Val(FlagShift), Val(K), Val(Radial), Val(ScalarSPS), Val(FrozenParticles),
+                        Val(FuseReferenceForces), Val(ShortRowBitWalk),
+                        boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
+                        vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
+                        predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, true)
+                gw2_as = dot(g_wl_as, g_wl_as)
+                aw_g_as = dot(a_wl_p_as, g_wl_as)
+                has_wall_as = (gw2_as > zero(T)) && (aw_g_as > zero(T))
+            end
 
             # Pass 1: Fluid–Fluid pairs only (keeps wall pointers/boundary_data out of live registers).
             if periodicity === nothing
@@ -2276,7 +2594,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                         if fs_in !== nothing
                                             near_fs |= (@inbounds fs_in[j]) != 0x00
                                         end
-                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as =
+                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_dot_gw, a_fl_dot_gw =
                                             partitioned_fluid_fluid_pair(
                                                 dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
                                                 source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
@@ -2287,7 +2605,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 pair_signal === nothing ? corrector_output : pair_signal,
                                                 vel_rho, owner_i, anchor_i, pair_order,
                                                 Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
-                                                cp_apply, cp_act_i, cp_li, use_salih_as, g_fl_as, a_fl_p_as)
+                                                cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw)
                                     end
                                 end
                                 if walk_bits
@@ -2352,7 +2670,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                     if fs_in !== nothing
                                         near_fs |= (@inbounds fs_in[j]) != 0x00
                                     end
-                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_as, a_fl_p_as =
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_dot_gw, a_fl_dot_gw =
                                         partitioned_fluid_fluid_pair(
                                             dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
                                             source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
@@ -2363,7 +2681,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             pair_signal === nothing ? corrector_output : pair_signal,
                                             vel_rho, owner_i, anchor_i, pair_order,
                                             Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
-                                            cp_apply, cp_act_i, cp_li, use_salih_as, g_fl_as, a_fl_p_as)
+                                            cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw)
                                 end
                             end
                             if walk_bits
@@ -2383,193 +2701,20 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                 end
             end
 
-            # Pass 2: Fluid–Wall pairs, skipped completely when WallRowMask[c] == 0.
-            if WallRowMask !== nothing && periodicity === nothing
-                wmask = WallRowMask[c]
-                if wmask != zero(wmask)
-                    WallStart = resolve_wall_cell_start(WallCellStart, grid)
-                    offsets = contact_offsets(boundary_data)
-                    wfz = FrozenParticles ? (WallStart[Int32(2)] + Int32(1)) : Int32(1)
-                    while wmask != zero(wmask)
-                        bit = Int32(trailing_zeros(wmask))
-                        wmask &= wmask - one(wmask)
-                        row = wall_mask_row(grid, bit)
-                        dx_lo = -x_reach(grid)
-                        dx_hi = x_reach(grid)
-                        if use_clip
-                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
-                            dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
-                            dx_lo > dx_hi && continue
-                        end
-                        b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
-                        row_has_wall_bricks(b0, b1) || continue
-                        wlo0, whi0, wrc0 = use_clip ?
-                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
-                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
-                        wlo1, whi1, wrc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
-                            (use_clip ?
-                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
-                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
-                            (Int32(1), Int32(0), Int32(0))
-                        if FrozenParticles
-                            wlo0 = max(wlo0, wfz)
-                            wlo1 = max(wlo1, wfz)
-                        end
-                        whas0 = wlo0 <= whi0
-                        whas1 = wlo1 <= whi1
-                        if whas0 | whas1
-                            wlo = whas0 ? wlo0 : wlo1
-                            whi = whas0 ? whi0 : whi1
-                            rowcell = whas0 ? wrc0 : wrc1
-                            wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
-                            wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
-                            walk_bits_w = ShortRowBitWalk && (max_row_piece(grid) == Int32(0)) && K <= 32 && 32 % K == 0 && whi - wlo < 32
-                            pending_w = UInt32(0)
-                            j = wlo + lane
-                            if walk_bits_w
-                                pending_w = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
-                                j = wlo + Int32(trailing_zeros(pending_w))
-                            elseif j > whi && wrem_lo <= wrem_hi
-                                j = wrem_lo + lane
-                                whi = wrem_hi
-                                rowcell = wrc1
-                                wrem_hi = Int32(0)
-                            end
-                            while j <= whi
-                                typeⱼ = ParticleType[j]
-                                if !FrozenParticles || typeⱼ != Frozen
-                                    xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                                    xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                                    if xᵢⱼ² <= H²
-                                        slotⱼ = boundary_slot(boundary_data, ParticleType, j)
-                                        wallⱼ = is_wall(typeⱼ)
-                                        if SimDensityDiffusion isa AbstractFourtakasDiffusion
-                                            diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
-                                        end
-                                        if boundary_enabled(boundary_data, slotⱼ)
-                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
-                                                partitioned_general_pair(
-                                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
-                                                    source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
-                                                    ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, psi_i, c, CellID, own_lo, own_hi, false,
-                                                    Density, Velocity, ParticleType, SimParticles,
-                                                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                                    Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                                    Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                                    interaction_mass, ρ₀⁻¹, cleaning,
-                                                    pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                    owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                    Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
-                                                    cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
-                                        end
-                                    end
-                                end
-                                if walk_bits_w
-                                    pending_w &= pending_w - UInt32(1)
-                                    j = wlo + Int32(trailing_zeros(pending_w))
-                                else
-                                    j += Int32(K)
-                                    if j > whi && wrem_lo <= wrem_hi
-                                        j = wrem_lo + lane
-                                        whi = wrem_hi
-                                        rowcell = wrc1
-                                        wrem_hi = Int32(0)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            else
-                WallStart = resolve_wall_cell_start(WallCellStart, grid)
-                offsets = contact_offsets(boundary_data)
-                for row in neighbor_rows(periodicity, grid, c, s, pair_position(pᵢ), periodic_bounds, source_i)
-                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
-                    row_has_wall_bricks(b0, b1) || continue
-                    dx_lo = -x_reach(grid)
-                    dx_hi = x_reach(grid)
-                    if use_clip
-                        δ_row = (D == 3 && periodicity === nothing) ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
-                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
-                        dx_lo > dx_hi && continue
-                    end
-                    wlo0, whi0, wrc0 = use_clip ?
-                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
-                        row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
-                    wlo1, whi1, wrc1 = max_row_piece(grid) > Int32(0) ?
-                        (use_clip ?
-                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
-                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
-                        (Int32(1), Int32(0), Int32(0))
-                    if FrozenParticles
-                        wfz = WallStart[Int32(2)] + Int32(1)
-                        wlo0 = max(wlo0, wfz)
-                        wlo1 = max(wlo1, wfz)
-                    end
-                    whas0 = wlo0 <= whi0
-                    whas1 = wlo1 <= whi1
-                    if whas0 | whas1
-                        wlo = whas0 ? wlo0 : wlo1
-                        whi = whas0 ? whi0 : whi1
-                        rowcell = whas0 ? wrc0 : wrc1
-                        wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
-                        wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
-                        walk_bits_w = ShortRowBitWalk && (max_row_piece(grid) == Int32(0)) && K <= 32 && 32 % K == 0 && whi - wlo < 32
-                        pending_w = UInt32(0)
-                        j = wlo + lane
-                        if walk_bits_w
-                            pending_w = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
-                            j = wlo + Int32(trailing_zeros(pending_w))
-                        elseif j > whi && wrem_lo <= wrem_hi
-                            j = wrem_lo + lane
-                            whi = wrem_hi
-                            rowcell = wrc1
-                            wrem_hi = Int32(0)
-                        end
-                        while j <= whi
-                            typeⱼ = ParticleType[j]
-                            if !FrozenParticles || typeⱼ != Frozen
-                                xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                                xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                                if xᵢⱼ² <= H²
-                                    slotⱼ = boundary_slot(boundary_data, ParticleType, j)
-                                    wallⱼ = is_wall(typeⱼ)
-                                    if SimDensityDiffusion isa AbstractFourtakasDiffusion
-                                        diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
-                                    end
-                                    if boundary_enabled(boundary_data, slotⱼ)
-                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
-                                            partitioned_general_pair(
-                                                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate,
-                                                source_i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, slotⱼ, xᵢⱼ, xᵢⱼ²,
-                                                ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, psi_i, c, CellID, own_lo, own_hi, false,
-                                                Density, Velocity, ParticleType, SimParticles,
-                                                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                                Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                                Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                                interaction_mass, ρ₀⁻¹, cleaning,
-                                                pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
-                                                cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as)
-                                    end
-                                end
-                            end
-                            if walk_bits_w
-                                pending_w &= pending_w - UInt32(1)
-                                j = wlo + Int32(trailing_zeros(pending_w))
-                            else
-                                j += Int32(K)
-                                if j > whi && wrem_lo <= wrem_hi
-                                    j = wrem_lo + lane
-                                    whi = wrem_hi
-                                    rowcell = wrc1
-                                    wrem_hi = Int32(0)
-                                end
-                            end
-                        end
-                    end
-                end
+            # Pass 2: Fluid–Wall pairs (skipped here if already executed wall-first for SalihBC).
+            if !use_salih_as
+                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as =
+                    _partitioned_fluid_wall_pass(
+                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as,
+                        source_i, pᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, psi_i, c, own_lo, own_hi, owner_i, anchor_i,
+                        relᵢ, lzᵢ, rel_ok, nb, lane, s, H², δ_ov, use_clip,
+                        Pairs, Density, Velocity, ParticleType, SimParticles, WallCellStart, WallRowMask, CellID, grid,
+                        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                        Val(FlagKernel), Val(FlagShift), Val(K), Val(Radial), Val(ScalarSPS), Val(FrozenParticles),
+                        Val(FuseReferenceForces), Val(ShortRowBitWalk),
+                        boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
+                        vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
+                        predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, false)
             end
         end
     end
@@ -2598,10 +2743,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             near_fs = lanes_sum(near_fs ? Int32(1) : Int32(0), Val(K)) > Int32(0)
         end
         if use_salih_as
-            a_fl_p_as = lanes_sum(a_fl_p_as, Val(K))
-            a_wl_p_as = lanes_sum(a_wl_p_as, Val(K))
-            g_fl_as = lanes_sum(g_fl_as, Val(K))
-            g_wl_as = lanes_sum(g_wl_as, Val(K))
+            g_fl_dot_gw = lanes_sum(g_fl_dot_gw, Val(K))
+            a_fl_dot_gw = lanes_sum(a_fl_dot_gw, Val(K))
         end
     end
 
@@ -2619,8 +2762,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             fs_out[out_i] = UInt8(is_fs)
             in_fs_zone = is_fs | near_fs
         end
-        if use_salih_as && type_out == Fluid
-            acc += salih_anti_stick_accel(a_fl_p_as + a_wl_p_as, a_wl_p_as, g_fl_as, g_wl_as)
+        if use_salih_as && has_wall_as && type_out == Fluid
+            acc += salih_anti_stick_accel_proj(aw_g_as, a_fl_dot_gw, g_fl_dot_gw, gw2_as, g_wl_as)
         end
         acc = _finish_pressure(acc, ∇C, tic_active, tic_P, tic_inv_rho, Val(FlagShift), Val(TIC), boundary_data, SimKernel.h, in_fs_zone)
         if cleaning !== nothing
@@ -2841,9 +2984,10 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                         dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
                         dx_lo > dx_hi && continue
                     end
+                    skip_salih_wall_pass = !(FlagKernel || FlagShift === true) && salih_anti_stick_enabled(boundary_data)
                     for pass in Int32(0):Int32(1)
                         is_fluid_pass = pass == Int32(0)
-                        NativeRigid && !is_fluid_pass && continue
+                        (NativeRigid || skip_salih_wall_pass) && !is_fluid_pass && continue
                         (is_fluid_pass ? row_has_fluid_bricks(b0, b1) : row_has_wall_bricks(b0, b1)) || continue
                         jlo0, jhi0, rc0 = if use_clip
                             is_fluid_pass ?

@@ -14,11 +14,13 @@
 
 @inline function _salih_pair_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                    xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T,
-                                   SimKernel, c₀::T, ρ₀::T) where {D, T}
+                                   SimKernel, Cb::T, inv_ρ₀::T) where {D, T}
     d = sqrt(d2)
     q = d * SimKernel.h⁻¹
     w = Wᵢⱼ(SimKernel, q)
-    pj = EquationOfStateGamma7(ρj, c₀, ρ₀)
+    r = ρj * inv_ρ₀
+    r2 = r * r
+    pj = Cb * (r2 * r2 * r2 * r - one(T))
     wsum += w
     pnum += w * pj
     mnum += (w * ρj) * xij
@@ -31,7 +33,7 @@ end
 @inline function _salih_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                     jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
                                     Density, Velocity, ParticleType, vel_rho,
-                                    SimKernel, c₀::T, ρ₀::T,
+                                    SimKernel, Cb::T, inv_ρ₀::T,
                                     ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
     H² = SimKernel.H²
     j = jlo
@@ -49,7 +51,7 @@ end
                     ρj = Density[j]
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, c₀, ρ₀)
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, Cb, inv_ρ₀)
             end
         end
         j += Int32(1)
@@ -60,7 +62,7 @@ end
 @inline function _salih_periodic_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                              jlo::Int32, jhi::Int32, xi::SVector{D, TP}, Position,
                                              row, Density, Velocity, ParticleType, vel_rho,
-                                             SimKernel, c₀::T, ρ₀::T,
+                                             SimKernel, Cb::T, inv_ρ₀::T,
                                              ::Val{FluidOnly}) where {D, T, TP, FluidOnly}
     H² = SimKernel.H²
     shift = SVector{D, TP}(row.shift)
@@ -80,7 +82,7 @@ end
                     ρj = Density[j]
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
-                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, c₀, ρ₀)
+                    wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, SimKernel, Cb, inv_ρ₀)
             end
         end
         j += Int32(1)
@@ -90,7 +92,7 @@ end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     SimKernel, c₀::T, ρ₀::T,
+                                     SimKernel, Cb::T, inv_ρ₀::T,
                                      ::Nothing, periodic_bounds, ::Val{FluidOnly},
                                      cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
     H = SimKernel.H
@@ -148,7 +150,7 @@ end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_range_accum(
                     wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position,
                     Density, Velocity, ParticleType, vel_rho,
-                    SimKernel, c₀, ρ₀, Val(FluidOnly))
+                    SimKernel, Cb, inv_ρ₀, Val(FluidOnly))
             end
         end
     end
@@ -157,7 +159,7 @@ end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid::CellGrid{D}, CellStart,
                                      Density, Velocity, ParticleType, vel_rho,
-                                     SimKernel, c₀::T, ρ₀::T,
+                                     SimKernel, Cb::T, inv_ρ₀::T,
                                      periodicity::PeriodicBoundary, periodic_bounds, ::Val{FluidOnly},
                                      cell_overflow, ::Val{SphClip}) where {D, T, TP, FluidOnly, SphClip}
     H = SimKernel.H
@@ -177,7 +179,7 @@ end
             wsum, pnum, mnum, vnum, rnum, dmin = _salih_periodic_range_accum(
                 wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, xi, Position, row,
                 Density, Velocity, ParticleType, vel_rho,
-                SimKernel, c₀, ρ₀, Val(FluidOnly))
+                SimKernel, Cb, inv_ρ₀, Val(FluidOnly))
         end
     end
     return wsum, pnum, mnum, vnum, rnum, dmin
@@ -200,7 +202,8 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         ptype == Frozen && return nothing
         xi = Position[i]
         wall_velocity = Velocity[i]
-        (; ρ₀, c₀, g, dx) = SimConstants
+        (; ρ₀, c₀, g, dx, Cb) = SimConstants
+        inv_ρ₀ = inv(ρ₀)
         gravity = ConstructGravitySVector(wall_velocity, -g)
         acceleration = if ptype == Moving
             SVector{D, T}(wall_acceleration(motion, groups, i, step, wall_velocity)) +
@@ -212,7 +215,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         end
         wsum, pnum, mnum, vnum, rnum, dmin = _salih_neighborhood(
             xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,
-            SimKernel, c₀, ρ₀, periodicity, periodic_bounds, Val(FluidOnly),
+            SimKernel, Cb, inv_ρ₀, periodicity, periodic_bounds, Val(FluidOnly),
             cell_overflow, Val(SphClip))
 
         active = isfinite(wsum) && wsum > zero(T)
@@ -284,7 +287,7 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
         prepare_prescribed_mdbc!(prescribed_motion, step, Float64(fraction))
     end
     blocks = cld(n, threads)
-    @cuda threads=threads blocks=blocks salih_bc_kernel!(
+    @cuda threads=threads blocks=blocks fastmath=(eltype(Density) === Float32) salih_bc_kernel!(
         Density, Position, Velocity, GhostIndex, ParticleType, CellStart, grid, step,
         SimKernel, SimConstants, data, motion, groups,
         prescribed_motion, Int32(coefficient_slot),

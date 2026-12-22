@@ -2246,9 +2246,31 @@ function symmetric_interactions_enabled(meta::SimulationMetaData{D,T,S,K,B}, ker
         divergence_cleaning === nothing && conservative_pressure === nothing && density_observer === nothing
 end
 
+function _cp_supports_stage_fusion(meta::SimulationMetaData{D,T,S,K,B}, cp, viscosity, open_boundary;
+                                   floating = nothing, for_corrector::Bool = false) where {D,T,S,K,B}
+    cp === nothing && return true
+    cfg = hasproperty(cp, :cfg) ? cp.cfg : cp
+    nu0 = (viscosity !== nothing && hasproperty(viscosity, :ν₀)) ? Float64(viscosity.ν₀) : 0.0
+    no_fs_masks = !(S <: ConsistentShifting && S.parameters[4])
+    base_ok = meta.GPUPartitionedCellList &&
+        (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
+        !(meta.VariableResolution === nothing && D == 2 && B === NoMDBC && meta.GPUBoundaryForces) &&
+        meta.Periodicity === nothing &&
+        open_boundary === nothing &&
+        !cfg.apply_to_density &&
+        !(cfg.conservative_viscosity > zero(cfg.conservative_viscosity) && nu0 > 0) &&
+        !_cp_uses_advect_shift(cfg) &&
+        no_fs_masks
+    for_corrector || return base_ok
+    return base_ok &&
+        !(cfg.pressure_projection > zero(cfg.pressure_projection)) &&
+        (floating === nothing || !floating.active)
+end
+
 function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
                                   divergence_cleaning = nothing, conservative_pressure = nothing,
+                                  viscosity = nothing,
                                   symmetric_interactions::Bool = false,
                                   lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
@@ -2258,8 +2280,9 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                 ((meta.TimeSteppingMode isa SymplecticTimeStepping && shift_ok && periodic_ok) ||
                  (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
                   divergence_cleaning === nothing && !rk4_3d_cloned_sph))
+    cp_ok = _cp_supports_stage_fusion(meta, conservative_pressure, viscosity, open_boundary; for_corrector = false)
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
-        scheme_ok && conservative_pressure === nothing &&
+        scheme_ok && cp_ok &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing
@@ -2268,6 +2291,7 @@ end
 function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
                                   damping = (), divergence_cleaning = nothing, conservative_pressure = nothing,
+                                  viscosity = nothing,
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false,
                                   lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
@@ -2281,8 +2305,9 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                     shift_ok && periodic_ok && ordinary_floating) ||
                  (meta.TimeSteppingMode isa RK4TimeStepping && shift_ok && meta.Periodicity === nothing &&
                     rk4_floating_ok && !rk4_3d_cloned_sph))
+    cp_ok = _cp_supports_stage_fusion(meta, conservative_pressure, viscosity, open_boundary; floating, for_corrector = true)
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-        !meta.GPULegacyTimestep && scheme_ok && conservative_pressure === nothing &&
+        !meta.GPULegacyTimestep && scheme_ok && cp_ok &&
         meta.VariableResolution === nothing &&
         isempty(external_forces) &&
         open_boundary === nothing &&
@@ -2796,6 +2821,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
         ctx.SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion} &&
         divergence_cleaning === nothing &&
+        get(ctx, :conservative_pressure, nothing) === nothing &&
         boundary_mode isa Union{NoMDBC, SimpleMDBC}
     fluid_blocks_u = use_unified_fluid_partials ? cld(cl.n_fluid * typeof(ctx.lanes).parameters[1], ctx.threads) : 0
     use_unified_fluid_partials = use_unified_fluid_partials &&
@@ -3062,6 +3088,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion} &&
         get(ctx, :divergence_cleaning, nothing) === nothing &&
+        get(ctx, :conservative_pressure, nothing) === nothing &&
         get(ctx, :boundary_mode, NoMDBC()) isa Union{NoMDBC, SimpleMDBC}
     fluid_blocks_u = use_unified_fluid_partials ? cld(cl.n_fluid * typeof(lanes).parameters[1], threads) : 0
     use_unified_fluid_partials = use_unified_fluid_partials &&
@@ -4111,11 +4138,12 @@ end
         floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure, density_observer)
     fuse_predictor = !use_symmetric && sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure,
+        viscosity = SimViscosity,
         symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     fuse_corrector = !use_symmetric && sup.FuseCorrector && sup.FusedStepPartials !== nothing &&
         corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping,
-            divergence_cleaning, conservative_pressure, density_observer, diagnostics,
+            divergence_cleaning, conservative_pressure, viscosity = SimViscosity, density_observer, diagnostics,
             symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     use_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
@@ -5233,10 +5261,11 @@ end
         fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure,
+            viscosity = SimViscosity,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
-            divergence_cleaning, conservative_pressure, density_observer = SimDensityObserver, diagnostics,
+            divergence_cleaning, conservative_pressure, viscosity = SimViscosity, density_observer = SimDensityObserver, diagnostics,
             symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)

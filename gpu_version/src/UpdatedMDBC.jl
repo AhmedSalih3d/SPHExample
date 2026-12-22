@@ -86,6 +86,16 @@ end
     return -(alpha * (pull / gw2)) * g_wall
 end
 
+@inline function salih_anti_stick_accel_proj(aw_g::T, af_g::T, gf_g::T, gw2::T, g_wall::SVector{D, T}) where {D, T}
+    gw2 > zero(T) || return zero(g_wall)
+    pull = min(aw_g, af_g + aw_g)
+    pull > zero(T) || return zero(g_wall)
+    proj = gf_g + gw2
+    proj > zero(T) || return zero(g_wall)
+    alpha = min(one(T), proj / (T(0.15) * gw2))
+    return -(alpha * (pull / gw2)) * g_wall
+end
+
 @inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
 @inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
 

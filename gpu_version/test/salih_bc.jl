@@ -584,5 +584,16 @@ end
         @test anti(a_push, a_push, SVector(0.0, 0.0), g_wall) == SVector(0.0, 0.0)
         # Partial free-surface shielding when total pressure acceleration is already repulsive: exact zero
         @test anti(SVector(0.0, 2.0), SVector(0.0, -5.0), SVector(0.0, 0.0), g_wall) == SVector(0.0, 0.0)
+        # Projected scalar helper matches vector salih_anti_stick_accel identically
+        anti_p = SPHExampleGPU.GPUKernels.salih_anti_stick_accel_proj
+        for (af, aw, gf) in (
+            (SVector(0.5, -1.0), SVector(1.0, -8.0), SVector(0.2, 5.0)),
+            (SVector(0.5, 4.0), SVector(1.0, -8.0), SVector(0.2, 35.0)),
+            (SVector(0.0, 2.0), SVector(0.0, 5.0), SVector(0.0, 0.0)),
+            (SVector(-0.3, -2.5), SVector(0.4, -3.0), SVector(0.1, 45.0)),
+        )
+            gw2 = dot(g_wall, g_wall)
+            @test anti_p(dot(aw, g_wall), dot(af, g_wall), dot(gf, g_wall), gw2, g_wall) ≈ anti(af + aw, aw, gf, g_wall) atol = 1e-13
+        end
     end
 end

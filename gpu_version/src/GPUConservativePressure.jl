@@ -2083,6 +2083,25 @@ end
 @inline _cp_sym_b_from_mat(B::SMatrix{3, 3, T, 9}) where {T} =
     SVector{6, T}(B[1, 1], T(0.5) * (B[1, 2] + B[2, 1]), T(0.5) * (B[1, 3] + B[3, 1]),
                   B[2, 2], T(0.5) * (B[2, 3] + B[3, 2]), B[3, 3])
+@inline _cp_sym_to_mat(m::SVector{3, T}) where {T} =
+    SMatrix{2, 2, T, 4}(m[1], m[2], m[2], m[3])
+@inline _cp_sym_to_mat(m::SVector{6, T}) where {T} =
+    SMatrix{3, 3, T, 9}(m[1], m[2], m[3], m[2], m[4], m[5], m[3], m[5], m[6])
+@inline function _cp_neumann_wall_moment_sym(boundary_data, w, xij::SVector{D, T}, g::SVector{D, T}, Vw::T) where {D, T}
+    if hasproperty(boundary_data, :wall_normals)
+        @inbounds begin
+            slots = boundary_data.slots
+            slot = slots === nothing ? w : slots[w]
+            if slot != Int32(0)
+                n = boundary_data.wall_normals[slot]
+                if dot(n, n) > zero(T)
+                    return _cp_sym_outer(-(Vw * dot(n, xij) * dot(n, g)), n)
+                end
+            end
+        end
+    end
+    return _cp_sym_b_accum(zero(SVector{D == 2 ? 3 : 6, T}), xij, g, Vw)
+end
 
 # Startup one-shot initialization of ws.active (and ws.fs_skin when free_surface_threshold > 0)
 # before entering the CUDA-graph time-stepping loop so every subsequent step runs the
@@ -2448,16 +2467,16 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                     grad_C = zero(SVector{D, T})
                     v_diff_sum = zero(SVector{D, T})
                     gb = zero(SVector{D, T})
-                    Di = zero(SMatrix{D, D, T, L})
+                    Di = zero(SVector{S, T})
                     off_lam = zero(SVector{D, T})
-                    Bi = zero(SMatrix{D, D, T, L})
+                    Bi = zero(SVector{S, T})
                     neumann_bulk = UseBulk && ConsistentWall
-                    B_bulk_deficit = neumann_bulk ? zero(Bi) : nothing
-                    Mw_acc = HasDirections ? zero(SMatrix{D, D, T, L}) : nothing
+                    B_bulk_deficit = neumann_bulk ? zero(SVector{S, T}) : nothing
+                    Mw_acc = HasDirections ? zero(SVector{S, T}) : nothing
                     wall_dir = HasDirections ? nothing : zero(SVector{D, T})
                     w_wall_sum = HasDirections ? nothing : zero(T)
                     J_raw = UseBulk ? zero(SMatrix{D, D, T, L}) : nothing
-                    Bi_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
+                    Bi_c = UseVelFilter ? zero(SVector{S, T}) : nothing
                     Jv_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
                     need_w_all = SelfFS || (fs_thresh > zero(T)) || use_sdamp
                     w_sum = need_w_all ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
@@ -2527,9 +2546,16 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                             if use_proj_shift
                                                 grad_C += V0 * g
                                             end
-                                            Bi += -Vj * (xij * g')
-                                            if neumann_bulk && !is_fluid_j
-                                                B_bulk_deficit += -Vj * (xij * g') - _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
+                                            if has_radial_gradient(SimKernel)
+                                                Bi += _cp_sym_outer(-Vj * rf, xij)
+                                                if neumann_bulk && !is_fluid_j
+                                                    B_bulk_deficit += _cp_sym_outer(-Vj * rf, xij) - _cp_neumann_wall_moment_sym(boundary_data, j, xij, g, Vj)
+                                                end
+                                            else
+                                                Bi = _cp_sym_b_accum(Bi, xij, g, Vj)
+                                                if neumann_bulk && !is_fluid_j
+                                                    B_bulk_deficit += _cp_sym_b_accum(zero(SVector{S, T}), xij, g, Vj) - _cp_neumann_wall_moment_sym(boundary_data, j, xij, g, Vj)
+                                                end
                                             end
                                             if UseBulk && is_fluid_j
                                                 gb += (Vj * (p_bulk_in[j] - p_bi)) * g
@@ -2546,9 +2572,14 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                                     u_g = d * r_g_inv
                                                     if u_g < one(T)
                                                         w_g = one(T) - u_g
-                                                        gc = (w_g * w_g) * g
+                                                        w_g2 = w_g * w_g
+                                                        gc = w_g2 * g
                                                         vj_f = is_fluid_j ? vj : _cp_wall_visc_vel(boundary_data, Velocity, j)
-                                                        Bi_c += -Vj * (xij * gc')
+                                                        if has_radial_gradient(SimKernel)
+                                                            Bi_c += _cp_sym_outer(-Vj * w_g2 * rf, xij)
+                                                        else
+                                                            Bi_c = _cp_sym_b_accum(Bi_c, xij, gc, Vj)
+                                                        end
                                                         Jv_c += Vj * ((vj_f - vi) * gc')
                                                     end
                                                 end
@@ -2564,10 +2595,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                                     direction_sq = dot(direction_j, direction_j)
                                                     if direction_sq > zero(T)
                                                         nw = direction_j * _cp_inv_d(direction_sq, Val(FastMath))
-                                                        Mw_acc += (Vj * wj) * (nw * nw')
+                                                        Mw_acc += _cp_sym_outer(Vj * wj, nw)
                                                     elseif ConsistentWall
                                                         nw = xij * inv_d
-                                                        Mw_acc += (Vj * wj) * (nw * nw')
+                                                        Mw_acc += _cp_sym_outer(Vj * wj, nw)
                                                     end
                                                 else
                                                     wall_dir += Vj * g
@@ -2581,7 +2612,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                                 else
                                                     _cp_gl_c(SimKernel, q, xij, d, inv_d, Vi_m0 * inv_ρj, Val(EdgeWeight))
                                                 end
-                                                Di += cij * (xij * xij')
+                                                Di += _cp_sym_outer(cij, xij)
                                                 if act_j
                                                     off_lam += (cij * dot(xij, lam_io[j])) * xij
                                                 end
@@ -2617,9 +2648,16 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                             if use_proj_shift
                                                 grad_C += V0 * g
                                             end
-                                            Bi += -Vw * (xij * g')
-                                            if neumann_bulk
-                                                B_bulk_deficit += -Vw * (xij * g') - _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw)
+                                            if has_radial_gradient(SimKernel)
+                                                Bi += _cp_sym_outer(-Vw * rf, xij)
+                                                if neumann_bulk
+                                                    B_bulk_deficit += _cp_sym_outer(-Vw * rf, xij) - _cp_neumann_wall_moment_sym(boundary_data, widx, xij, g, Vw)
+                                                end
+                                            else
+                                                Bi = _cp_sym_b_accum(Bi, xij, g, Vw)
+                                                if neumann_bulk
+                                                    B_bulk_deficit += _cp_sym_b_accum(zero(SVector{S, T}), xij, g, Vw) - _cp_neumann_wall_moment_sym(boundary_data, widx, xij, g, Vw)
+                                                end
                                             end
                                             if need_vel
                                                 if UseBulk || use_sdamp
@@ -2635,9 +2673,14 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                                     u_g = d * r_g_inv
                                                     if u_g < one(T)
                                                         w_g = one(T) - u_g
-                                                        gc = (w_g * w_g) * g
+                                                        w_g2 = w_g * w_g
+                                                        gc = w_g2 * g
                                                         vw_f = _cp_wall_visc_vel(boundary_data, Velocity, widx)
-                                                        Bi_c += -Vw * (xij * gc')
+                                                        if has_radial_gradient(SimKernel)
+                                                            Bi_c += _cp_sym_outer(-Vw * w_g2 * rf, xij)
+                                                        else
+                                                            Bi_c = _cp_sym_b_accum(Bi_c, xij, gc, Vw)
+                                                        end
                                                         Jv_c += Vw * ((vw_f - vi) * gc')
                                                     end
                                                 end
@@ -2651,10 +2694,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                                 direction_sq = dot(direction_w, direction_w)
                                                 if direction_sq > zero(T)
                                                     nw = direction_w * _cp_inv_d(direction_sq, Val(FastMath))
-                                                    Mw_acc += (Vw * ww) * (nw * nw')
+                                                    Mw_acc += _cp_sym_outer(Vw * ww, nw)
                                                 elseif ConsistentWall
                                                     nw = xij * inv_d
-                                                    Mw_acc += (Vw * ww) * (nw * nw')
+                                                    Mw_acc += _cp_sym_outer(Vw * ww, nw)
                                                 end
                                             else
                                                 wall_dir += Vw * g
@@ -2665,7 +2708,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                             else
                                                 _cp_gl_c(SimKernel, q, xij, d, inv_d, Vi_m0 * inv_ρw, Val(EdgeWeight))
                                             end
-                                            Di += cij * (xij * xij')
+                                            Di += _cp_sym_outer(cij, xij)
                                         end
                                         widx += Int32(1)
                                     end
@@ -2675,7 +2718,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                     end
 
                     if SelfFS
-                        is_skin = (w_sum < fs_thresh) || (_cp_sym_min_eigenvalue(_cp_sym_b_from_mat(Bi)) < T(0.69))
+                        is_skin = (w_sum < fs_thresh) || (_cp_sym_min_eigenvalue(Bi) < T(0.69))
                         fs_skin_out[i] = is_skin ? UInt8(1) : UInt8(0)
                     end
                     s_fs = fs_skin_in === nothing ? one(T) : _cp_fs_ramp(min_d2_fs, H, H²)
@@ -2688,8 +2731,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                             si = s_fs * t * t * (T(3) - T(2) * t)
                         end
                     end
-                    okB, Binv = si > zero(T) ? _safe_B_inv(Bi) : (false, zero(SMatrix{D, D, T, L}))
-                    okD, Dreg, Dinv = _reg_sym_inv(Di)
+                    okB, Binv = si > zero(T) ? _safe_B_inv(_cp_sym_to_mat(Bi)) : (false, zero(SMatrix{D, D, T, L}))
+                    okD, Dreg, Dinv = _reg_sym_inv_vec(Di)
                     if okD
                         r_target = zero(SVector{D, T})
                         if okB
@@ -2698,7 +2741,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                             Mw = zero(SMatrix{D, D, T, L})
                             if has_wall
                                 Mw = if HasDirections
-                                    Mw_acc
+                                    _cp_sym_to_mat(Mw_acc)
                                 else
                                     wd2 = dot(wall_dir, wall_dir)
                                     if wd2 > zero(T) && w_wall_sum > zero(T)
@@ -2733,13 +2776,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                             end
                             r_target = si * dF
                             if UseBulk
-                                div_corr = zero(T)
-                                for d_idx in 1:D, k_idx in 1:D
-                                    div_corr += Binv[d_idx, k_idx] * J_raw[k_idx, d_idx]
-                                end
+                                div_corr = sum(Binv .* transpose(J_raw))
                                 p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr
                                 Binv_b = if neumann_bulk && has_wall
-                                    ok_bulk, Binv_bulk = _safe_B_inv(Bi - B_bulk_deficit)
+                                    ok_bulk, Binv_bulk = _safe_B_inv(_cp_sym_to_mat(Bi - B_bulk_deficit))
                                     ok_bulk ? Binv_bulk : Binv
                                 else
                                     Binv
@@ -2747,7 +2787,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, z_out, p_out, dmat_out, dinv_
                                 r_target = r_target - Vi * ((si * Binv_b) * gb)
                             end
                             if UseVelFilter
-                                okBc, Binv_c = _safe_B_inv_scaled(Bi_c)
+                                okBc, Binv_c = _safe_B_inv_scaled(_cp_sym_to_mat(Bi_c))
                                 vel_grad_out[i] = okBc ? (si * (Jv_c * Binv_c)) : zero(SMatrix{D, D, T, L})
                             end
                         else
@@ -2949,10 +2989,33 @@ function _cp_update_kernel!(lam, r, z, p, Ap, dinv,
                             mu, r_mu, z_mu, p_mu, Ap_mu, d_mu,
                             active, scalars, n_active::Int32,
                             cur::Int32, nxt::Int32, tol_sq::Float64, step,
-                            ::Val{T}, ::Val{SolveMu}, ::Val{UseTol}) where {T, SolveMu, UseTol}
+                            ::Val{T}, ::Val{SolveMu}, ::Val{UseTol},
+                            ::Val{IsLast} = Val(false)) where {T, SolveMu, UseTol, IsLast}
     _cp_step_active(step) || return nothing
     _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol)) && return nothing
     i = thread_index()
+    if IsLast
+        if i <= n_active
+            @inbounds if active[i] != UInt8(0)
+                rz_cur = scalars[Int32(1) + cur]
+                pAp_cur = scalars[Int32(4) + cur]
+                lam_conv = UseTol && (rz_cur <= tol_sq * scalars[Int32(13)])
+                alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
+                lam[i] = lam[i] + alpha * p[i]
+                if SolveMu
+                    d_sc = d_mu[i]
+                    if d_sc > zero(T)
+                        rz_m = scalars[Int32(7) + cur]
+                        pAp_m = scalars[Int32(10) + cur]
+                        mu_conv = UseTol && (rz_m <= tol_sq * scalars[Int32(14)])
+                        alpha_m = (pAp_m > 1e-30 && rz_m > 1e-30 && !mu_conv) ? T(rz_m / pAp_m) : zero(T)
+                        mu[i] = mu[i] + alpha_m * p_mu[i]
+                    end
+                end
+            end
+        end
+        return nothing
+    end
     if i == Int32(1)
         @inbounds scalars[Int32(4) + nxt] = 0.0
         if SolveMu
@@ -4085,7 +4148,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 mx.lam32, mx.r32, mx.z32, mx.p32, mx.Ap32, mx.dinv32,
                 mx.mu32, mx.r_mu32, mx.z_mu32, mx.p_mu32, mx.Ap_mu32, mx.d_mu32,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol)
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     mx.p32, mx.z32, mx.p_mu32, mx.z_mu32, ws.active,
@@ -4110,7 +4173,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol)
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
@@ -4125,7 +4188,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol)
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu_k, use_tol, Val(k == iterations))
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_p_update_kernel!(
                     ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
@@ -4676,7 +4739,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters))
             if k < eff_iters
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
@@ -4859,7 +4922,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.z, ws.p, ws.Ap, ws.dinv,
                 ws.mu, ws.r_mu, ws.z_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol)
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters))
             if k < eff_iters
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     ws.p, ws.z, ws.p_mu, ws.z_mu, ws.active,
@@ -5295,11 +5358,7 @@ function _cp_ppe_rhs_diag_kernel!(dp_out, r_out, d_out, active, scalars,
                 if Di > d_min
                     okB, Binv = _safe_B_inv(Bi)
                     div_v = if okB
-                        tr_v = zero(T)
-                        for d_idx in 1:D, k_idx in 1:D
-                            tr_v += Binv[d_idx, k_idx] * J_raw[k_idx, d_idx]
-                        end
-                        tr_v
+                        sum(Binv .* transpose(J_raw))
                     else
                         div_sph
                     end
@@ -5427,9 +5486,20 @@ function _cp_ppe_coarse_spmv_kernel!(Ap_c, p_c, d_c, off_c, scalars_c, cdims::NT
 end
 
 function _cp_ppe_coarse_update_kernel!(dp_c, r_c, z_c, p_c, Ap_c, d_c, scalars_c, nc::Int32,
-                                       cur::Int32, nxt::Int32, step, ::Val{T}) where {T}
+                                       cur::Int32, nxt::Int32, step, ::Val{T}, ::Val{IsLast} = Val(false)) where {T, IsLast}
     _cp_step_active(step) || return nothing
     i = thread_index()
+    if IsLast
+        if i <= nc
+            @inbounds if d_c[i] > zero(T)
+                rz_cur = scalars_c[Int32(1) + cur]
+                pAp_cur = scalars_c[Int32(3) + cur]
+                alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30) ? T(rz_cur / pAp_cur) : zero(T)
+                dp_c[i] = dp_c[i] + alpha * p_c[i]
+            end
+        end
+        return nothing
+    end
     if i == Int32(1)
         @inbounds scalars_c[Int32(3) + nxt] = 0.0
     end
@@ -5464,6 +5534,158 @@ function _cp_ppe_coarse_p_update_kernel!(p_c, z_c, d_c, scalars_c, nc::Int32,
         rz_nxt = scalars_c[Int32(1) + nxt]
         beta_cg = (rz_cur > 1e-30 && rz_nxt > 1e-30) ? T(rz_nxt / rz_cur) : zero(T)
         p_c[i] = z_c[i] + beta_cg * p_c[i]
+    end
+    return nothing
+end
+
+# Multi-block cooperative coarse-grid PPE PCG solver: runs init + all coarse PCG
+# iterations in ONE kernel launch across all SMs using hardware grid synchronization
+# (CUDA.CG.sync). Eliminates ~84 tiny kernel launches per step (including on skipped
+# ppe_every steps) and exits early once coarse residual drops below tol_sq * rz0.
+function _cp_ppe_coarse_coop_solve_kernel!(dp_c, r_c, z_c, p_c, Ap_c, d_c, cnt_c, off_c,
+                                           scalars_c, fine_scalars, cdims::NTuple{D, Int32}, nc::Int32,
+                                           coarse_iters::Int32, step, ::Val{T}, ::Val{PureNeumann}) where {D, T, PureNeumann}
+    _cp_step_active(step) || return nothing
+    g = CUDA.CG.this_grid()
+    tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    stride = gridDim().x * blockDim().x
+
+    # 1) Coarse init: regularize diagonal, subtract Neumann mean if needed, build z_c = p_c = r_c / d_c.
+    rz_local = 0.0
+    i = tid
+    @inbounds while i <= nc
+        di = d_c[i]
+        if di > zero(T)
+            reg = T === Float32 ? T(1e-5) : T(1e-8)
+            d_reg = di * (one(T) + reg)
+            d_c[i] = d_reg
+            ri = r_c[i]
+            if PureNeumann
+                cnt_tot = fine_scalars[6]
+                q_mean = cnt_tot > 0.0 ? T(fine_scalars[5] / cnt_tot) : zero(T)
+                ri = ri - q_mean * cnt_c[i]
+                r_c[i] = ri
+            end
+            zi = ri / d_reg
+            z_c[i] = zi
+            p_c[i] = zi
+            rz_local += Float64(ri * zi)
+        else
+            d_c[i] = zero(T)
+            z_c[i] = zero(T)
+            p_c[i] = zero(T)
+        end
+        i += stride
+    end
+    _block_atomic_add_f64!(scalars_c, Int32(1), rz_local, Val(8))
+    CUDA.CG.sync(g)
+
+    rz0 = @inbounds scalars_c[Int32(1)]
+    rz0 > 1e-30 || return nothing
+
+    # 2) Coarse PCG loop across all SMs with on-chip grid barriers (exact match to multi-kernel solve).
+    for ck in Int32(1):coarse_iters
+        cur = (ck - Int32(1)) & Int32(1)
+        nxt = ck & Int32(1)
+        rz_cur = @inbounds scalars_c[Int32(1) + cur]
+        rz_cur > 1e-30 || break
+        if tid == Int32(1)
+            @inbounds scalars_c[Int32(1) + nxt] = 0.0
+        end
+        pAp_local = 0.0
+        i = tid
+        @inbounds while i <= nc
+            di = d_c[i]
+            if di > zero(T)
+                pi = p_c[i]
+                acc = di * pi
+                idx0 = i - Int32(1)
+                if D == 2
+                    nx_c = cdims[1]; ny_c = cdims[2]
+                    cx = idx0 % nx_c; cy = idx0 ÷ nx_c
+                    slot = Int32(0)
+                    for oy in Int32(-1):Int32(1), ox in Int32(-1):Int32(1)
+                        (ox == Int32(0) && oy == Int32(0)) && continue
+                        slot += Int32(1)
+                        tx = cx + ox; ty = cy + oy
+                        if tx >= Int32(0) && tx < nx_c && ty >= Int32(0) && ty < ny_c
+                            w = off_c[i, slot]
+                            if w > zero(T)
+                                j = Int32(1) + tx + nx_c * ty
+                                acc -= w * p_c[j]
+                            end
+                        end
+                    end
+                else
+                    nx_c = cdims[1]; ny_c = cdims[2]; nz_c = cdims[3]
+                    cx = idx0 % nx_c; tmp = idx0 ÷ nx_c; cy = tmp % ny_c; cz = tmp ÷ ny_c
+                    slot = Int32(0)
+                    for oz in Int32(-1):Int32(1), oy in Int32(-1):Int32(1), ox in Int32(-1):Int32(1)
+                        (ox == Int32(0) && oy == Int32(0) && oz == Int32(0)) && continue
+                        slot += Int32(1)
+                        tx = cx + ox; ty = cy + oy; tz = cz + oz
+                        if tx >= Int32(0) && tx < nx_c && ty >= Int32(0) && ty < ny_c && tz >= Int32(0) && tz < nz_c
+                            w = off_c[i, slot]
+                            if w > zero(T)
+                                j = Int32(1) + tx + nx_c * (ty + ny_c * tz)
+                                acc -= w * p_c[j]
+                            end
+                        end
+                    end
+                end
+                Ap_c[i] = acc
+                pAp_local += Float64(pi * acc)
+            else
+                Ap_c[i] = zero(T)
+            end
+            i += stride
+        end
+        _block_atomic_add_f64!(scalars_c, Int32(3) + cur, pAp_local, Val(8))
+        CUDA.CG.sync(g)
+
+        pAp_cur = @inbounds scalars_c[Int32(3) + cur]
+        alpha = pAp_cur > 1e-30 ? T(rz_cur / pAp_cur) : zero(T)
+        if ck == coarse_iters
+            i = tid
+            @inbounds while i <= nc
+                if d_c[i] > zero(T)
+                    dp_c[i] = dp_c[i] + alpha * p_c[i]
+                end
+                i += stride
+            end
+            break
+        end
+        if tid == Int32(1)
+            @inbounds scalars_c[Int32(3) + nxt] = 0.0
+        end
+        rz_next_local = 0.0
+        i = tid
+        @inbounds while i <= nc
+            di = d_c[i]
+            if di > zero(T)
+                dp_c[i] = dp_c[i] + alpha * p_c[i]
+                ri = r_c[i] - alpha * Ap_c[i]
+                zi = ri / di
+                r_c[i] = ri
+                z_c[i] = zi
+                rz_next_local += Float64(ri * zi)
+            end
+            i += stride
+        end
+        _block_atomic_add_f64!(scalars_c, Int32(1) + nxt, rz_next_local, Val(8))
+        CUDA.CG.sync(g)
+
+        rz_nxt = @inbounds scalars_c[Int32(1) + nxt]
+        rz_nxt > 1e-30 || break
+        beta_cg = T(rz_nxt / rz_cur)
+        i = tid
+        @inbounds while i <= nc
+            if d_c[i] > zero(T)
+                p_c[i] = z_c[i] + beta_cg * p_c[i]
+            end
+            i += stride
+        end
+        CUDA.CG.sync(g)
     end
     return nothing
 end
@@ -5611,9 +5833,20 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
 end
 
 function _cp_ppe_update_kernel!(dp, r, z, p, Ap, d_in, active, scalars, n_active::Int32,
-                                cur::Int32, nxt::Int32, step, ::Val{T}) where {T}
+                                cur::Int32, nxt::Int32, step, ::Val{T}, ::Val{IsLast} = Val(false)) where {T, IsLast}
     _cp_step_active(step) || return nothing
     i = thread_index()
+    if IsLast
+        if i <= n_active
+            @inbounds if active[i] != UInt8(0) && d_in[i] > zero(T)
+                rz_cur = scalars[Int32(1) + cur]
+                pAp_cur = scalars[Int32(3) + cur]
+                alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30) ? T(rz_cur / pAp_cur) : zero(T)
+                dp[i] = dp[i] + alpha * p[i]
+            end
+        end
+        return nothing
+    end
     if i == Int32(1)
         @inbounds scalars[Int32(3) + nxt] = 0.0
     end
@@ -6030,19 +6263,47 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
     if use_coarse
         nc = cws.n_coarse
         cblocks = cld(Int(nc), _CP_VEC_THREADS)
-        @cuda threads=_CP_VEC_THREADS blocks=cblocks _cp_ppe_coarse_init_kernel!(
-            cws.r_c, cws.z_c, cws.p_c, cws.d_c, cws.cnt_c, cws.scalars_c, ppe.scalars, nc, proj_step, Val(T), Val(solve_neumann))
         coarse_iters = 28
-        for ck in 1:coarse_iters
-            ccur = Int32((ck - 1) & 1)
-            cnxt = Int32(ck & 1)
-            @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_spmv_kernel!(
-                cws.Ap_c, cws.p_c, cws.d_c, cws.off_c, cws.scalars_c, cws.dims, nc, ccur, cnxt, proj_step, Val(T))
-            @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_update_kernel!(
-                cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T))
-            if ck < coarse_iters
-                @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_p_update_kernel!(
-                    cws.p_c, cws.z_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T))
+        if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+            k_coop = @cuda launch=false fastmath=(T === Float32) _cp_ppe_coarse_coop_solve_kernel!(
+                cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.cnt_c, cws.off_c,
+                cws.scalars_c, ppe.scalars, cws.dims, nc, Int32(coarse_iters), proj_step, Val(T), Val(solve_neumann))
+            max_coop_blocks = CUDA.launch_configuration(k_coop.fun; max_threads = _CP_VEC_THREADS).blocks
+            if max_coop_blocks >= 1
+                coop_blocks = max(1, min(max_coop_blocks, cblocks))
+                k_coop(cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.cnt_c, cws.off_c,
+                    cws.scalars_c, ppe.scalars, cws.dims, nc, Int32(coarse_iters), proj_step, Val(T), Val(solve_neumann);
+                    threads = _CP_VEC_THREADS, blocks = coop_blocks, cooperative = true)
+            else
+                @cuda threads=_CP_VEC_THREADS blocks=cblocks _cp_ppe_coarse_init_kernel!(
+                    cws.r_c, cws.z_c, cws.p_c, cws.d_c, cws.cnt_c, cws.scalars_c, ppe.scalars, nc, proj_step, Val(T), Val(solve_neumann))
+                for ck in 1:coarse_iters
+                    ccur = Int32((ck - 1) & 1)
+                    cnxt = Int32(ck & 1)
+                    @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_spmv_kernel!(
+                        cws.Ap_c, cws.p_c, cws.d_c, cws.off_c, cws.scalars_c, cws.dims, nc, ccur, cnxt, proj_step, Val(T))
+                    @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_update_kernel!(
+                        cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T), Val(ck == coarse_iters))
+                    if ck < coarse_iters
+                        @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_p_update_kernel!(
+                            cws.p_c, cws.z_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T))
+                    end
+                end
+            end
+        else
+            @cuda threads=_CP_VEC_THREADS blocks=cblocks _cp_ppe_coarse_init_kernel!(
+                cws.r_c, cws.z_c, cws.p_c, cws.d_c, cws.cnt_c, cws.scalars_c, ppe.scalars, nc, proj_step, Val(T), Val(solve_neumann))
+            for ck in 1:coarse_iters
+                ccur = Int32((ck - 1) & 1)
+                cnxt = Int32(ck & 1)
+                @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_spmv_kernel!(
+                    cws.Ap_c, cws.p_c, cws.d_c, cws.off_c, cws.scalars_c, cws.dims, nc, ccur, cnxt, proj_step, Val(T))
+                @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_update_kernel!(
+                    cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T), Val(ck == coarse_iters))
+                if ck < coarse_iters
+                    @cuda threads=_CP_VEC_THREADS blocks=cblocks fastmath=(T === Float32) _cp_ppe_coarse_p_update_kernel!(
+                        cws.p_c, cws.z_c, cws.d_c, cws.scalars_c, nc, ccur, cnxt, proj_step, Val(T))
+                end
             end
         end
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_coarse_prolong_kernel!(
@@ -6071,7 +6332,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
             Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
             m₀, n_active, cur, nxt, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_update_kernel!(
-            ppe.dp, ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T))
+            ppe.dp, ppe.r, ppe.z, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T), Val(k == fine_iters))
         if k < fine_iters
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_p_update_kernel!(
                 ppe.p, ppe.z, ppe.active, ppe.scalars, n_active, cur, nxt, proj_step, Val(T))
