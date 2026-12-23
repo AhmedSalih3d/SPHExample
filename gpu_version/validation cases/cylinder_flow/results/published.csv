@@ -1,0 +1,18 @@
+reynolds,source,type,cd,lift_peak,strouhal,wake_length,quoted_by
+20,Tritton 1959,experiment,2.22,,,,Wolf Dynamics
+20,Coutanceau and Bouard 1977,experiment,,,,0.73,Wolf Dynamics
+20,Dennis and Chang 1970,computation,2.05,,,0.94,MFC
+20,Fornberg 1980,computation,2.0,,,0.92,Wolf Dynamics
+20,Ye et al. 1999,computation,2.03,,,0.92,Wolf Dynamics
+20,Calhoun and Wang 2002,computation,2.19,,,0.91,Wolf Dynamics
+20,Russell and Wang 2003,computation,2.13,,,0.94,Wolf Dynamics
+20,Guerrero 2009,computation,2.2,,,0.92,Wolf Dynamics
+100,Braza et al. 1986,computation,1.386,0.25,,,Wolf Dynamics
+100,Park et al. 1998,computation,1.33,0.332,0.165,,MFC
+100,Henderson 1995,computation,1.35,,,,MFC
+100,Williamson 1989,experiment,,,0.1643,,MFC
+100,Liu et al. 1998,computation,1.35,0.339,,,Wolf Dynamics
+100,Calhoun and Wang 2002,computation,1.35,0.3,,,Wolf Dynamics
+100,Russell and Wang 2003,computation,1.38,0.322,,,Wolf Dynamics
+100,Choi et al. 2007,computation,1.34,0.315,,,Wolf Dynamics
+100,Guerrero 2009,computation,1.38,0.333,,,Wolf Dynamics

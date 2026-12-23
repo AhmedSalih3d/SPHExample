@@ -6,7 +6,7 @@
 #
 # Settings (environment variables; comma-separated lists run every combination):
 #     SPH_SOLVER=wcsph,isph   SPH_RE=20   SPH_N=20 (particles per diameter)   SPH_DURATION (in D/U)
-#     SPH_BOUNDARY_MODE, SPH_CONSERVATIVE_PRESSURE (WCSPH), SPH_H_OVER_DX=1.5, SPH_TANK=1, SPH_OUTPUT_DIR, SPH_KEEP_FIELDS=false
+#     SPH_BOUNDARY_MODE, SPH_CONSERVATIVE_PRESSURE (WCSPH), SPH_H_OVER_DX=1.5, SPH_TANK=1, SPH_SIDES=moving|periodic, SPH_OUTPUT_DIR, SPH_KEEP_FIELDS=false
 using SPHExampleGPU
 using SPHExampleGPU: SVector, StructArray
 
@@ -41,8 +41,10 @@ end
 
 function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::AbstractString, h_over_dx::Real = 1.5, tank::Real = 1,
         duration::Real = reynolds < 47 ? 30 : 120, boundary_mode = solver === :isph ? UpdatedMDBC : SalihBC, keep_fields::Bool = false,
-        conservative_pressure::Bool = boundary_mode === SalihBC)
+        conservative_pressure::Bool = boundary_mode === SalihBC, sides::Symbol = :moving)
     solver in (:wcsph, :isph) || throw(ArgumentError("SPH_SOLVER must be wcsph or isph"))
+    sides in (:moving, :periodic) || throw(ArgumentError("SPH_SIDES must be moving or periodic"))
+    solver === :wcsph && sides === :periodic && throw(ArgumentError("WCSPH with SalihBC or UpdatedMDBC cannot be periodic in both directions; use SPH_SOLVER=isph"))
     iseven(n) || throw(ArgumentError("SPH_N must be even"))
     T = Float32
     use_isph = solver === :isph
@@ -66,8 +68,8 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
         return SPHGeometry{2, T}(Particles = StructArray((; Position = points, Density = fill(SimConstants.ρ₀, length(points)),
             GhostPoints = ghosts, GhostNormals = SVector{2, T}.(ghosts .- points))), GroupMarker = marker, Type = type, Motion = motion)
     end
-    # The side walls move with the stream.
-    sides = reduce(vcat, row.([-layers:-1; rows:rows+layers-1]))
+    # The side walls move with the stream; periodic sides need none.
+    side_points = reduce(vcat, row.([-layers:-1; rows:rows+layers-1]))
     motion = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T), Duration = T(2duration * D), Direction = SVector{2, T}(1, 0), MoveParticles = false)
     # Above the critical Reynolds number a short transverse push behind the cylinder starts the shedding.
     push(p) = reynolds < 47 ? 0.0 : 0.3exp(-sum(abs2, p - SVector(1.5D, 0.0)) / D^2)
@@ -76,19 +78,21 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
     ideal_density(p) = SimConstants.ρ₀ * (1 + 7 * (1 - sum(abs2, ideal(p))) / 2 / 15.0^2)^(1 / 7)
     SimGeometry = [
         wall(solid, [(D / hypot(p...) - 1) * p for p in solid], 1, Fixed),
-        wall(sides, [SVector(p[1], (p[2] < 0 ? 2y0 : 2y1) - p[2]) for p in sides], 2, Moving; motion),
+        wall(side_points, [SVector(p[1], (p[2] < 0 ? 2y0 : 2y1) - p[2]) for p in side_points], 2, Moving; motion),
         SPHGeometry{2, T}(Particles = StructArray((; Position = water, Density = T.(ideal_density.(water)),
             Velocity = [SVector{2, T}(ideal(p) + SVector(0.0, push(p))) for p in water])), GroupMarker = 3, Type = Fluid),
     ]
+    sides === :periodic && deleteat!(SimGeometry, 2)
 
     name = "$(solver)_$(nameof(boundary_mode))_Re$(reynolds)_n$(n)" * (h_over_dx == 1.5 ? "" : "_h$(h_over_dx)") * (tank == 1 ? "" : "_tank$(tank)") *
-        (use_isph || conservative_pressure == (boundary_mode === SalihBC) ? "" : conservative_pressure ? "_cp" : "_nocp")
+        (use_isph || conservative_pressure == (boundary_mode === SalihBC) ? "" : conservative_pressure ? "_cp" : "_nocp") *
+        (sides === :periodic ? "_periodic" : "")
     folder = joinpath(output_dir, name)
     SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, boundary_mode, StoreLog}(
         SimulationName = "CylinderFlow", SaveLocation = folder, SimulationTime = duration * D, OutputTimes = 0.5D,
         OutputVariables = ["Velocity", "Pressure", "Density", "Type", "GroupMarker"], ExportSingleVTKHDF = true,
-        VisualizeInParaview = false, OpenLogFile = false, Periodicity = PeriodicBoundary{2}(1; min = x0, max = x1),
-        GPUFixedGrid = true, GPUGridExpansion = ((false, false), (true, true)), GPUBoundaryForces = false,
+        VisualizeInParaview = false, OpenLogFile = false, Periodicity = sides === :periodic ? PeriodicBox{2}((x0, y0), (x1, y1)) : PeriodicBoundary{2}(1; min = x0, max = x1),
+        GPUFixedGrid = true, GPUGridExpansion = ((false, false), sides === :periodic ? (false, false) : (true, true)), GPUBoundaryForces = false,
         GPUCacheInteractionFields = !use_isph)
     # ISPH: settings of the channel-flow case. WCSPH: settings of the moving square (SPHERIC Test 06). No setting depends on the Reynolds number.
     SimTimeStepping = use_isph ? ISPHTimeStepping(rtol = 1e-3, maxiter = 100, free_surface = false, density_invariant = false,
@@ -125,7 +129,7 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
     CSV.write(joinpath(folder, "history.csv"), history)
     CSV.write(joinpath(folder, "centreline.csv"), profile)
     CSV.write(joinpath(folder, "field.csv"), field)
-    summary = (; solver, boundary = nameof(boundary_mode), conservative_pressure = !use_isph && conservative_pressure, reynolds, n, h_over_dx, tank, particles = length(water) + length(solid) + length(sides),
+    summary = (; solver, boundary = nameof(boundary_mode), conservative_pressure = !use_isph && conservative_pressure, reynolds, n, h_over_dx, tank, sides, particles = sum(length(group.Particles) for group in SimGeometry),
         steps = Int(result.final_state.iteration), seconds, flow_measures(history, profile, duration, reynolds)...)
     println(summary)
     csv = joinpath(output_dir, "summary.csv")
@@ -195,7 +199,7 @@ end
 if abspath(PROGRAM_FILE) == @__FILE__
     list(key, default) = strip.(split(get(ENV, key, default), ','))
     options = Dict{Symbol, Any}(:h_over_dx => parse(Float64, get(ENV, "SPH_H_OVER_DX", "1.5")), :tank => parse(Float64, get(ENV, "SPH_TANK", "1")),
-        :keep_fields => get(ENV, "SPH_KEEP_FIELDS", "false") == "true",
+        :sides => Symbol(get(ENV, "SPH_SIDES", "moving")), :keep_fields => get(ENV, "SPH_KEEP_FIELDS", "false") == "true",
         :output_dir => abspath(get(ENV, "SPH_OUTPUT_DIR", joinpath(@__DIR__, "runs"))))
     haskey(ENV, "SPH_BOUNDARY_MODE") && (options[:boundary_mode] = getproperty(SPHExampleGPU, Symbol(ENV["SPH_BOUNDARY_MODE"])))
     haskey(ENV, "SPH_CONSERVATIVE_PRESSURE") && (options[:conservative_pressure] = ENV["SPH_CONSERVATIVE_PRESSURE"] in ("1", "true"))

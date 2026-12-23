@@ -2,10 +2,11 @@
 
 A uniform stream past a cylinder at Re = 20 (steady wake) and Re = 100 (vortex
 shedding). Unlike the moving square of [SPHERIC Test 06](../spheric_test_06/README.md) it
-has no corners, and independent published values agree within a few percent.
+has no corners, and many published values exist. They spread by 11 % for the drag at Re = 20.
 
 The tank is 25 diameters long and 20 wide, with the cylinder 8 diameters from the
-upstream end. The side walls move with the stream. The tank is periodic in the flow direction, and
+upstream end. The side walls move with the stream, or the sides are periodic
+(`SPH_SIDES=periodic`, ISPH only). The tank is periodic in the flow direction, and
 the last four diameters restore the uniform stream (`UniformFlowZone`).
 
 ## Results
@@ -14,11 +15,15 @@ the last four diameters restore the uniform stream (`UniformFlowZone`).
 
 ![Drag and lift](forces.png)
 
+The grey bands in this figure show only part of the published values (drag 2.00–2.05 and
+1.33–1.35, lift 0.332–0.339). The complete ranges are in the tables below.
+
 ### Re = 20
 
 | 20 particles per diameter | Drag | Pressure part | Friction part | Wake length / D |
 |---|---|---|---|---|
-| Published, unlimited stream | 2.00–2.05 | not found | not found | 0.92–0.94 |
+| Measured (Tritton 1959; Coutanceau and Bouard 1977) | 2.22 | not found | not found | 0.73 |
+| Published computations (six) | 2.00–2.20 | not found | not found | 0.91–0.94 |
 | Body-fitted solver, unlimited stream | 2.01 | 1.21 | 0.80 | 0.91 |
 | WCSPH | 2.26 | 1.38 | 0.88 | 0.95 |
 | WCSPH, tank twice as long and wide | 2.15 | 1.31 | 0.84 | 0.94 |
@@ -30,16 +35,39 @@ the last four diameters restore the uniform stream (`UniformFlowZone`).
 ![Pressure and friction drag](drag.png)
 
 - With 10, 20 and 40 particles per diameter the drag is 2.25, 2.26 and 2.28 for WCSPH
-  and 2.19, 2.20 and 2.20 for ISPH. The rest of the excess is therefore not due to the
-  particle spacing.
-- Doubling the tank removes 44 % of the excess over 2.01 for WCSPH and 66 % for
-  ISPH. Compare total drag with the published values only with this in mind.
-- The plain wall of ISPH gives a drag closer to the published value, but a wake that is
-  20 % too short. The lower drag is an error that offsets the effect of the tank.
+  and 2.19, 2.20 and 2.20 for ISPH, so the spacing hardly matters.
+- The room around the cylinder matters more (next section). Compare a drag with a
+  published value only if the width is known.
+- The plain wall of ISPH gives a drag inside the published range, but a wake 20 % shorter
+  than every computation. The measured wake length of 0.73 also differs from all
+  computations; the original paper was not checked.
 
-### Is the wall treatment responsible?
+### Side walls, periodic sides and room
 
 ![Effect of the tank and the wall](wall_test.png)
+
+Drag at Re = 20. All dimensions of the tank grow together:
+
+| Width | 20 D | 40 D | 80 D |
+|---|---|---|---|
+| ISPH, periodic sides, 10 particles per diameter | 2.18 | 2.07 | 2.02 |
+| ISPH, periodic sides, 20 particles per diameter | 2.19 | 2.07 | not run |
+| ISPH, moving side walls, 20 particles per diameter | 2.20 | 2.08 | not run |
+| WCSPH, moving side walls, 10 particles per diameter | 2.25 | 2.12 | 2.10 |
+| DualSPHysics, moving side walls, 20 particles per diameter | 2.06 | 1.95 | not run |
+
+- **Periodic sides give the same drag as moving side walls** within 0.3 %. They describe an
+  endless row of cylinders, each squeezed by its neighbours, so they do not remove the
+  effect of the limited width.
+- **With more room ISPH approaches the body-fitted value** (2.01, unlimited stream): 2.02 with a
+  wake of 0.92 D. WCSPH stays 4 % above it.
+- The published drag of 2.00–2.20 spans the values found here between 20 and more than
+  80 diameters. The widths used by those studies were not checked.
+- A free-slip wall (`FreeSlipMDBC`) applies to every wall, so it would also remove the friction of
+  the cylinder. It was not run.
+- WCSPH with `SalihBC` or `UpdatedMDBC` cannot be periodic in both directions.
+
+### Wall treatment and pressure correction
 
 Re = 20, 20 particles per diameter:
 
@@ -54,12 +82,12 @@ Re = 20, 20 particles per diameter:
 
 - **`SalihBC` is not the cause.** `UpdatedMDBC` gives 1 % more drag and 5 % more friction
   with everything else unchanged.
-- **The drag of DualSPHysics agrees by compensation.** The side walls raise the drag, so
-  a correct result in this tank lies above the published range. In the larger tank
-  DualSPHysics falls below the range, and its friction is 14 % below the body-fitted value.
+- **DualSPHysics** lies inside the published range in this tank, but its drag is 6 % below ISPH
+  and falls below every published value in the larger tank. Its friction there is 14 % below
+  the body-fitted value, and its wake is 13 % longer.
 - **Without the pressure correction** (`ConservativePressure`, including its particle
-  shifting) the drag also looks better, but the wake is almost twice as long as it should
-  be. Drag alone does not show whether the flow is right.
+  shifting) the drag is inside the published range, but the wake is almost twice as long as
+  published. Drag alone does not show whether the flow is right.
 - **Time.** Without the correction WCSPH is 1.2 to 1.5 times faster than DualSPHysics.
   The correction and the 31 % more steps at `h = 1.5 dx` account for the longer time.
 - WCSPH keeps 3 % more drag than ISPH in the same tank. Switching off the velocity filter
@@ -70,14 +98,14 @@ Re = 20, 20 particles per diameter:
 
 | 20 particles per diameter | Mean drag | Friction part | Lift, RMS | Strouhal number |
 |---|---|---|---|---|
-| Published, unlimited stream | 1.33–1.35 | not found | 0.235–0.240 | 0.164–0.165 |
+| Published (eight) | 1.33–1.39 | not found | 0.18–0.24 | 0.164–0.165 |
 | WCSPH | 1.50 | 0.36 | 0.33 | 0.174 |
 | ISPH, mirrored wall | 1.39 | 0.33 | 0.28 | 0.174 |
 | DualSPHysics, mDBC no-slip | 1.50 | 0.33 | 0.37 | 0.171 |
 
-The published lift is a peak of 0.332–0.339, divided by √2 here. Values are averages over
-80–120 D/U. The side walls raise all of them; published calculations with slip walls also
-give higher Strouhal numbers (0.175 for a width of 12 D). The larger tank and other
+The published lift is a peak of 0.25–0.339, divided by √2 here. Values are averages over
+80–120 D/U. The limited width is expected to raise all of them; a published calculation with slip walls also
+gives a higher Strouhal number (0.175 for a width of 12 D). The larger tank and other
 spacings were not run at Re = 100.
 
 ### Solving time
@@ -117,15 +145,16 @@ during the ISPH and DualSPHysics runs at Re = 20. DualSPHysics uses `h = 2 dx`, 
 
 ## Published values
 
-Quoted from secondary sources; the original papers were not checked.
+All values are in [`results/published.csv`](results/published.csv). They are quoted from two secondary sources; the
+original papers were not checked:
 
-- Re = 20: drag 2.05 and wake 0.94 (Dennis and Chang 1970), drag 2.00 (Fornberg 1980), both in the
-  [MFC validation](https://mflowcode.github.io/documentation/validation_cyl_drag_nu.html); drag 2.03 and
-  wake 0.92 (Ye et al. 1999) in the [Wolf Dynamics tutorial](https://www.wolfdynamics.com/wiki/tut_2D_cylinder.pdf).
-- Re = 100: drag 1.33, lift 0.332, Strouhal number 0.165 (Park et al. 1998), drag 1.35 (Henderson 1995) and
-  Strouhal number 0.1643 (Williamson 1989) in the MFC validation; drag 1.35 and lift ±0.339 (Liu et al.) in the
-  Wolf Dynamics tutorial.
-- Re = 100 between slip walls 12 D apart: Strouhal number 0.175 ([GALES](https://gales.pi.ingv.it/fixed-cylinder-re-100/)).
+- The [Wolf Dynamics tutorial](https://www.wolfdynamics.com/wiki/tut_2D_cylinder.pdf), pages 4 and 5: the measurements of
+  Tritton (drag 2.22 at Re = 20) and of Coutanceau and Bouard, and most computations.
+- The [MFC validation](https://mflowcode.github.io/documentation/validation_cyl_drag_nu.html): Dennis and Chang, Park et al.,
+  Henderson, and Williamson.
+
+A calculation at Re = 100 between slip walls 12 D apart gives a Strouhal number of 0.175
+([GALES](https://gales.pi.ingv.it/fixed-cylinder-re-100/)).
 
 ## Run
 
@@ -138,6 +167,7 @@ julia --project=gpu_version "gpu_version/validation cases/cylinder_flow/Cylinder
 
 - `SPH_SOLVER`: `wcsph`, `isph` (default both). `SPH_RE`: default `20`.
 - `SPH_N`: particles per diameter, default `20`. `SPH_TANK`: tank size factor, default `1`.
+- `SPH_SIDES`: `moving` (default) or `periodic` (ISPH only).
 - `SPH_DURATION` in D/U (default 30, or 120 with shedding), `SPH_BOUNDARY_MODE`,
   `SPH_CONSERVATIVE_PRESSURE` (WCSPH, default `1` with `SalihBC`, otherwise `0`),
   `SPH_H_OVER_DX` (default `1.5`), `SPH_OUTPUT_DIR`.
