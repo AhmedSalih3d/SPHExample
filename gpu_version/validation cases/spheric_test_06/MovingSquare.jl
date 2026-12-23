@@ -20,7 +20,7 @@ let
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
     # The layer of slow fluid on the square is only a few particles thick; a compact kernel resolves it (README.md).
-    h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", use_isph ? string(2.0 * sqrt(2)) : "1.5"))
+    h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", "1.5"))
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))

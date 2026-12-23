@@ -8,10 +8,11 @@ Official benchmark motion and finite-difference drag reference tables are stored
 in [reference/](reference/README.md).
 
 Both solver modes in `MovingSquare.jl` and the standalone ISPH runner use
-Wendland C2 with support radius `H = 2h`. ISPH uses `h = 2√2 × dx`. WCSPH uses
-`h = 1.5 × dx`, because the layer of slow fluid on the square is only a few
+Wendland C2 with support radius `H = 2h`. The standalone runner uses
+`h = 2√2 × dx`. `MovingSquare.jl` uses `h = 1.5 × dx`, because the layer of slow fluid on the square is only a few
 particles thick (see [Viscous drag](#viscous-drag)). The wall thickness is
-`ceil(H / dx) + 1` particle layers: seven for ISPH, five for WCSPH.
+`ceil(H / dx) + 1` particle layers: seven in the standalone runner, five in
+`MovingSquare.jl`.
 
 ## Run
 
@@ -26,7 +27,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
-- `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5` for WCSPH, `2√2` for ISPH).
+- `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
 - `SPH_BOUNDARY_MODE`: `NoMDBC` (default for ISPH), `SalihBC` (default for WCSPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
 - `SPH_CP_SALIH_CONSISTENCY`: enable the consistent SalihBC pressure and shear operators (default `1` for SalihBC; set `0` for the previous formulation).
 - `SPH_CP_VISC`: conservative viscous stress blend (default `0.0` for the consistent SalihBC formulation, `0.25` with the previous formulation). At Re = 100, `0.5` lowers the peak viscous drag from `1.08` to `0.98`: closer to the official table, but further from the friction on the wall (`1.05`).
@@ -98,6 +99,29 @@ Reynolds number):
 julia -t 4 wall_resolved_reference.jl 100 0.005 7.0
 ```
 
+### Smoothing length for ISPH
+
+ISPH uses the full velocity difference between fluid and wall, so it needs no wall
+direction for the friction. It does need the slow layer to be resolved. With the
+previous `h = 2√2 dx` its viscous drag was close to the official table, but not to the
+friction on the wall. `h = 1.5 dx` moves both drag components towards the
+wall-resolved solution (`dx = 0.025 m`, one run each):
+
+| ISPH, RMS error against the wall-resolved solution | Re = 50 | Re = 100 | Re = 150 |
+|---|---|---|---|
+| Viscous drag over 0.2–3 s, `h = 2√2 dx` | 0.171 | 0.170 | 0.167 |
+| Viscous drag over 0.2–3 s, `h = 1.5 dx` | 0.108 | 0.106 | 0.105 |
+| Pressure drag over 0.8–7 s, `h = 2√2 dx` | 0.310 | 0.339 | 0.341 |
+| Pressure drag over 0.8–7 s, `h = 1.5 dx` | 0.166 | 0.177 | 0.176 |
+
+![ISPH drag with both smoothing lengths](isph_smoothing_length.png)
+
+The sample-to-sample noise of the pressure drag is 3 to 4 times larger with
+`h = 1.5 dx`. The viscous drag moves away from the official table: the RMS difference
+over 0.2–7 s rises from 0.012–0.017 to 0.044–0.052. Set `SPH_H_OVER_DX=2.8284271247461903`
+for the previous setting. At this spacing WCSPH is still closer to the wall-resolved
+solution.
+
 ### Why the official table differs
 
 The official solver is described in
@@ -134,7 +158,7 @@ reuse (**1,468** cell-list rebuilds over **4,611** steps, down from **35.86 s**
 and **4,612** rebuilds without skin, **1.093×** faster), versus **174.79 s**
 with `SPH_ISPH=false`. The default ISPH drag history had **1.172%** total NRMSE
 (`1.295%` pressure, `1.160%` viscous) against the official reference at the
-0.02 s output times. These timings and errors predate the compact WCSPH kernel
+0.02 s output times. These timings and errors predate the compact kernel
 and the wall-resolved reference.
 
 ## Force post-processing
