@@ -98,6 +98,33 @@ Reynolds number):
 julia -t 4 wall_resolved_reference.jl 100 0.005 7.0
 ```
 
+### Why the official table differs
+
+The official solver is described in
+[Colicchio, Greco and Faltinsen (2006)](http://iwwwfb.org/Abstracts/iwwwfb21/iwwwfb21_06.pdf).
+It uses a fixed Cartesian grid and blends the fluid and body velocities across a thin
+layer around the surface, which the paper calls a "relaxed no-slip condition".
+[`smeared_wall_solver.jl`](smeared_wall_solver.jl) follows that description on the
+official grid spacing (60 cells per side, blending over ?0.75 cells):
+
+![Official table, wall-resolved solution and smeared-wall solver](smeared_wall.png)
+
+| RMS difference from the official viscous drag, 0.2?2 s | Re = 50 | Re = 100 | Re = 150 |
+|---|---|---|---|
+| Wall-resolved, on the wall | 0.192 | 0.175 | 0.164 |
+| Smeared wall, read on the wall | 0.129 | 0.117 | 0.108 |
+| Smeared wall, read one cell away | 0.031 | 0.017 | 0.013 |
+
+The smeared wall lowers the peak, and reading the friction one cell away explains the
+higher values after 1 s. At Re = 100, the peak read on the smeared wall rises with
+27, 40, 60 and 100 cells per side (0.44, 0.72, 0.80, 0.89), towards the wall-resolved
+1.05.
+
+The paper does not include the moving square and does not say where the drag is
+evaluated, so the one-cell distance is inferred from the match. At Re = 100, the
+one-cell RMS difference is 0.030 with half the time step and 0.055 with a layer twice
+as thick.
+
 ## Speed and accuracy
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration

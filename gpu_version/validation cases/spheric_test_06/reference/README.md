@@ -16,6 +16,7 @@ Individual SHA-256 values are in `sha256.toml`; the runner verifies them.
 - `Force_Re050.dat`, `Force_Re100.dat`, `Force_Re150.dat`: time, pressure Cd,
   viscous Cd. The reference is a finite difference / level set computation,
   not experimental measurements. Its finest mesh is 600 × 300.
+  The method is described in [Colicchio, Greco and Faltinsen (2006)](http://iwwwfb.org/Abstracts/iwwwfb21/iwwwfb21_06.pdf).
 
 The source warns of small high-frequency numerical oscillations in the force
 records. The coefh and resolution-study plots show the supplied reference
