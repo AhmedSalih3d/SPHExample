@@ -34,6 +34,9 @@ rates contribute to the acoustic denominator. This replaces the old expression
 based on a particle's absolute position. It preserves the ordinary integrator,
 pressure, viscosity and diffusion operators, including mDBC, caches and graphs.
 Uniform, two-level and nested variable-resolution simulations use this default.
+With `Laminar` or `LaminarSPS` viscosity, uniform single-GPU simulations (symplectic,
+single-neighbor and RK4) also keep `Δt ≤ h²/(8ν)`. It only acts when `c₀h/ν < 1/(8 CFL)`;
+the dual-GPU and variable-resolution drivers do not apply it yet.
 The initial derivative is evaluated before selecting the first step. Later steps
 use the most recent corrector pair rates and accepted-state maximum speed.
 Existing output, cleaning and rigid-body timestep policies remain in place. This is an
@@ -2792,7 +2795,9 @@ julia --project=. -t 2,0 test/poiseuille.jl
 
 See the [measured accuracy and performance comparison](benchmark/poiseuille_results.md)
 for results, including the different time integrators. This case uses the
-main example's geometry, resolution and physical parameters.
+main example's geometry, resolution and physical parameters. The
+[channel-flow validation case](<validation cases/analytical_channel_flow/README.md>) compares
+WCSPH and ISPH with the exact start-up of Poiseuille and Couette flow at Re = 1, 10 and 100.
 
 
 ### Floating bodies: the 2D falling cylinder and 3D rigid bodies

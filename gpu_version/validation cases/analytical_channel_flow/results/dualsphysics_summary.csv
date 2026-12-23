@@ -1,0 +1,5 @@
+boundary,dx,velocity_rms,velocity_rms_final
+mDBC no-slip,0.04,0.043174,0.0392641
+mDBC no-slip,0.01,0.0335244,0.0362671
+DBC,0.04,0.0859384,0.118709
+DBC,0.01,0.039253,0.054545

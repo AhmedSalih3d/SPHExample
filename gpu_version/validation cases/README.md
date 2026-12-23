@@ -29,3 +29,4 @@ Dedicated solver-specific folders with interactive & CLI list-group launchers
 | [SPHERIC Test 13](spheric_test_13/README.md) | [PerforatedBreakwater.jl](spheric_test_13/PerforatedBreakwater.jl) | 2D regular wave interaction with perforated wall-caisson breakwaters |
 | [SPHERIC Test 14](spheric_test_14/README.md) | [FreeHeave3D.jl](spheric_test_14/FreeHeave3D.jl), [FreeHeave2D.jl](spheric_test_14/FreeHeave2D.jl) | 3D and 2D planar free heave of rounded floats |
 | [SPHERIC Test 22](spheric_test_22/README.md) | [TaylorGreenVortex.jl](spheric_test_22/TaylorGreenVortex.jl) | 2D weakly-compressible Taylor-Green vortex on a bi-periodic torus vs Antuono & Marrone (2024) |
+| [Channel flow](analytical_channel_flow/README.md) | [ChannelFlow.jl](analytical_channel_flow/ChannelFlow.jl) | 2D start-up of plane Poiseuille and Couette flow vs the exact solution and DualSPHysics |
