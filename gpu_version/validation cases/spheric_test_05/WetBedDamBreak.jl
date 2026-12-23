@@ -5,6 +5,8 @@
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_05/WetBedDamBreak.jl"
 using SPHExampleGPU
 
+Base.include(@__MODULE__, joinpath(@__DIR__, "free_surface.jl"))
+
 let
     SVector = SPHExampleGPU.SVector
     StructArray = SPHExampleGPU.StructArray
@@ -246,56 +248,29 @@ let
             ts = Float64.(read(root["Steps/Values"]))
             offs = read(root["Steps/PointOffsets"])
             cnts = read(root["NumberOfPoints"])
-            dx_bin = max(0.006, 2.5 * dx)
-            xs_grid = collect(0.38:dx_bin:1.04)
-
             println("\n=== SPHERIC Test 05 (d = $(wet_depth_mm) mm, $(nameof(boundary_mode)), dx = $(dx) m): Free-Surface Comparison ===")
             all_err = Float64[]
             for (snap_idx, t_snap) in enumerate(snapshot_times)
-                ref_file = joinpath(ref_dir, "d$(wet_depth_mm)_$(snap_idx)")
-                isfile(ref_file) || continue
-                exp_x, exp_y = Float64[], Float64[]
-                for line in eachline(ref_file)
-                    s = strip(line)
-                    isempty(s) && continue
-                    cols = parse.(Float64, split(s))
-                    push!(exp_x, cols[1] / 100.0) # cm -> m
-                    push!(exp_y, cols[2] / 100.0)
-                end
+                isfile(joinpath(ref_dir, "d$(wet_depth_mm)_$(snap_idx)")) || continue
+                exp_x, exp_y = experiment(wet_depth_mm, snap_idx; folder = ref_dir)
                 CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_exp.csv"), (; x_m = exp_x, y_m = exp_y))
 
                 fi = argmin(abs.(ts .- t_snap))
                 cols = offs[fi] + 1 : offs[fi] + cnts[fi]
                 pts = root["Points"][:, cols]
-                types = root["PointData/Type"][cols]
+                water = findall(==(Int(Fluid)), root["PointData/Type"][cols])
 
-                # Physical upper free-surface envelope y_sim(x) (+0.5 dx above particle centers) in [0.38, 1.04] m.
-                y_sim = fill(0.0, length(xs_grid))
-                for p_i in eachindex(types)
-                    types[p_i] == Int(Fluid) || continue
-                    px, py = Float64(pts[1, p_i]), Float64(pts[2, p_i]) + 0.5 * dx
-                    (0.38 <= px <= 1.04 && py >= 0.0) || continue
-                    b = clamp(round(Int, (px - 0.38) / dx_bin) + 1, 1, length(xs_grid))
-                    py > y_sim[b] && (y_sim[b] = py)
-                end
-                CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_sim.csv"), (; x_m = xs_grid, y_m = y_sim))
-
-                # Compare upper free-surface envelopes (excluding overhanging jet undersides and entrapped air-pocket loops).
-                y_exp_bin = fill(-1.0, length(xs_grid))
-                for (xe, ye) in zip(exp_x, exp_y)
-                    0.38 <= xe <= 1.04 || continue
-                    b = clamp(round(Int, (xe - 0.38) / dx_bin) + 1, 1, length(xs_grid))
-                    ye > y_exp_bin[b] && (y_exp_bin[b] = ye)
-                end
-                keep_bins = findall(>=(0.0), y_exp_bin)
+                # Top of the water connected to the bed, in the simulation and in the photograph (see free_surface.jl).
+                # Drops, spray and the upper branch of an overturning wave are not the surface.
+                errors, profile = score(wet_depth_mm, snap_idx, Float64.(pts[1, water]), Float64.(pts[2, water]), dx)
+                CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_sim.csv"), (; x_m = profile.x, y_m = profile.simulated))
+                keep_bins = findall(!isnan, profile.measured)
                 CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_exp_env.csv"),
-                    (; x_m = xs_grid[keep_bins], y_m = y_exp_bin[keep_bins]))
-                errs = [abs(y_sim[b] - y_exp_bin[b]) for b in keep_bins]
-                mae_mm = 1000.0 * sum(errs) / max(1, length(errs))
-                push!(all_err, mae_mm)
-                println("  Snapshot $snap_idx (t = $(t_snap) s): mean |Δy| = $(round(mae_mm; digits = 2)) mm")
+                    (; x_m = profile.x[keep_bins], y_m = profile.measured[keep_bins]))
+                push!(all_err, errors.rmse_mm)
+                println("  Snapshot $snap_idx (t = $(t_snap) s): RMSE = $(round(errors.rmse_mm; digits = 2)) mm, mean |Δy| = $(round(errors.mae_mm; digits = 2)) mm")
             end
-            !isempty(all_err) && println("  Overall mean free-surface error = $(round(sum(all_err) / length(all_err); digits = 2)) mm")
+            !isempty(all_err) && println("  Mean RMSE of the free surface = $(round(sum(all_err) / length(all_err); digits = 2)) mm")
         end
 
         py_path(p) = repr(replace(abspath(p), '\\' => '/'))
