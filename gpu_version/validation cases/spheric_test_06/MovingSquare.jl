@@ -19,6 +19,8 @@ let
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
+    # The layer of slow fluid on the square is only a few particles thick; a compact kernel resolves it (README.md).
+    h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", use_isph ? string(2.0 * sqrt(2)) : "1.5"))
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
     no_shifting = !use_isph && let raw = lowercase(strip(get(ENV, "SPH_NO_SHIFTING", "")))
         isempty(raw) ? use_cp : (raw in ("1", "true"))
@@ -45,7 +47,7 @@ let
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_ppe_coarse = get(ENV, "SPH_CP_PPE_COARSE", "1") in ("1", "true")
-    default_ppe_screen = round((tank_size[1] / π) / (2.0 * sqrt(2) * dx); digits = 1)
+    default_ppe_screen = round((tank_size[1] / π) / (h_over_dx * dx); digits = 1)
     cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
     c0_override = strip(get(ENV, "SPH_C0", ""))
     c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 40.0) : parse(Float64, c0_override)
@@ -90,7 +92,7 @@ let
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(2.0 * sqrt(2) * dx),
+        h = FloatType(h_over_dx * dx),
     )
 
     nx, ny = round.(Int, tank_size ./ dx)

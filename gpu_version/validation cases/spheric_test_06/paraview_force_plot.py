@@ -2,6 +2,8 @@
 
 The state contains side-by-side pressure and viscous drag charts. Each available
 SPH resolution in the selected results directory is plotted without filtering.
+The wall-resolved reference is the drag on the square itself; the viscous drag in
+the official tables is the shear about one of their grid cells away (README.md).
 An optional generated simulation state places the particles above the charts.
 """
 import argparse
@@ -37,6 +39,7 @@ RESOLUTION_COLORS = {
     60: (0.36, 0.32, 0.68),
 }
 REFERENCE_COLOR = (0.12, 0.12, 0.12)
+WALL_RESOLVED_COLOR = (0.10, 0.30, 0.90)
 
 
 def read_drag_history(path: Path):
@@ -132,7 +135,7 @@ def find_histories(results: Path, reynolds: int, resolution):
     return histories
 
 
-def make_chart_view(layout, anchor, reynolds, component, histories, reference_reader, end_time,
+def make_chart_view(layout, anchor, reynolds, component, histories, references, end_time,
                     location=0):
     view = CreateView("XYChartView")
     if anchor is None:
@@ -174,13 +177,14 @@ def make_chart_view(layout, anchor, reynolds, component, histories, reference_re
         display.SeriesColor = [component_column, *(str(value) for value in color)]
         display.SeriesLineStyle = [component_column, "1"]
 
-    reference_display = Show(reference_reader, view, "XYChartRepresentation")
-    reference_display.UseIndexForXAxis = 0
-    reference_display.XArrayName = "time"
-    reference_display.SeriesVisibility = [component_column]
-    reference_display.SeriesLabel = [component_column, "Official finite-difference reference"]
-    reference_display.SeriesColor = [component_column, *(str(value) for value in REFERENCE_COLOR)]
-    reference_display.SeriesLineStyle = [component_column, "2"]
+    for reader, label, color, line_style in references:
+        display = Show(reader, view, "XYChartRepresentation")
+        display.UseIndexForXAxis = 0
+        display.XArrayName = "time"
+        display.SeriesVisibility = [component_column]
+        display.SeriesLabel = [component_column, label]
+        display.SeriesColor = [component_column, *(str(value) for value in color)]
+        display.SeriesLineStyle = [component_column, line_style]
     return view
 
 
@@ -253,6 +257,8 @@ def make_force_plot(reynolds: int, args):
     if any(not math.isclose(delay, delays[0], abs_tol=1e-9) for delay in delays):
         raise ValueError("All force histories in one comparison must have the same initial hold")
     reference_rows = [(time + delays[0], pressure, viscous) for time, pressure, viscous in reference_rows]
+    wall_rows = [(time + delays[0], pressure, viscous) for time, pressure, viscous in
+                 read_drag_history(CASE / "wall_resolved" / f"Re{reynolds:03d}.csv")]
     if args.simulation_state is not None:
         if not args.simulation_state.is_file():
             raise FileNotFoundError(f"Simulation state does not exist: {args.simulation_state}")
@@ -268,14 +274,19 @@ def make_force_plot(reynolds: int, args):
         layout = CreateLayout(name=f"SPHERIC Test 06 Re{reynolds:03d} force comparison")
         chart_location = 0
     args.output.mkdir(parents=True, exist_ok=True)
-    reference_csv = args.output / f"Force_Re{reynolds:03d}_reference.csv"
-    write_reference_csv(reference_rows, reference_csv)
-
-    reference_reader = CSVReader(
-        registrationName=f"Official_FD_reference_Re{reynolds:03d}",
-        FileName=[str(reference_csv.resolve())],
-    )
-    reference_reader.UpdatePipeline()
+    references = []
+    for rows, name, stem, label, color, line_style in (
+        (reference_rows, "Official_FD_reference", "reference", "Official finite-difference reference", REFERENCE_COLOR, "2"),
+        (wall_rows, "Wall_resolved_FD_reference", "wall_resolved", "Wall-resolved finite differences", WALL_RESOLVED_COLOR, "1"),
+    ):
+        reference_csv = args.output / f"Force_Re{reynolds:03d}_{stem}.csv"
+        write_reference_csv(rows, reference_csv)
+        reader = CSVReader(
+            registrationName=f"{name}_Re{reynolds:03d}",
+            FileName=[str(reference_csv.resolve())],
+        )
+        reader.UpdatePipeline()
+        references.append((reader, label, color, line_style))
     readers = []
     for n, path, end_time in histories:
         reader = CSVReader(
@@ -290,10 +301,10 @@ def make_force_plot(reynolds: int, args):
     end_time = max(sample_end for _, _, sample_end in readers)
     for component in components:
         view = make_chart_view(
-            layout, first_view, reynolds, component, readers, reference_reader, end_time,
+            layout, first_view, reynolds, component, readers, references, end_time,
             location=chart_location,
         )
-        add_time_cursor(view, component, histories, reference_rows)
+        add_time_cursor(view, component, histories, reference_rows + wall_rows)
         if first_view is None:
             first_view = view
 
@@ -341,4 +352,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # ParaView runs programmable sources in __main__ and replaces all, min and max there; keep these functions out of it.
+    runpy.run_path(__file__, run_name="paraview_force_plot")["main"]()

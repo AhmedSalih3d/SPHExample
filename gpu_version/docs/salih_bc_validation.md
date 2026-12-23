@@ -97,6 +97,8 @@ This guide documents the complete `Testing BC'` validation and formulation campa
 
 ## Part III — Moving-Body Drag & Wake: SPHERIC Test 06 (Moving Square)
 
+> **Reference note:** The official viscous table is the shear about one grid cell away from the square, not the friction on it. The figures below compare against that table and predate the compact kernel. The [case README](<../validation cases/spheric_test_06/README.md#viscous-drag>) has a wall-resolved reference and current results.
+
 ### Figure 07 — SPHERIC Test 06 Moving Square Operator Evolution (Re = 100)
 
 ![Figure 07 — SPHERIC Test 06 Operator Evolution](./images/salih_bc_validation/07_test06_movingsquare_evolution.png)

@@ -8,8 +8,10 @@ Official benchmark motion and finite-difference drag reference tables are stored
 in [reference/](reference/README.md).
 
 Both solver modes in `MovingSquare.jl` and the standalone ISPH runner use
-Wendland C2 with smoothing length `h = 2√2 × dx` and support radius `H = 2h`.
-The wall thickness is `ceil(H / dx) + 1` particle layers (seven layers).
+Wendland C2 with support radius `H = 2h`. ISPH uses `h = 2√2 × dx`. WCSPH uses
+`h = 1.5 × dx`, because the layer of slow fluid on the square is only a few
+particles thick (see [Viscous drag](#viscous-drag)). The wall thickness is
+`ceil(H / dx) + 1` particle layers: seven for ISPH, five for WCSPH.
 
 ## Run
 
@@ -24,14 +26,77 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
+- `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5` for WCSPH, `2√2` for ISPH).
 - `SPH_BOUNDARY_MODE`: `NoMDBC` (default for ISPH), `SalihBC` (default for WCSPH), `SimpleMDBC`, `UpdatedMDBC`, or `DBCPlus`.
 - `SPH_CP_SALIH_CONSISTENCY`: enable the consistent SalihBC pressure and shear operators (default `1` for SalihBC; set `0` for the previous formulation).
-- `SPH_CP_VISC`: conservative viscous stress blend. The example uses `0.5` for the consistent SalihBC formulation at `dx <= 0.025`, and `0.25` at coarser spacing or with the previous formulation.
+- `SPH_CP_VISC`: conservative viscous stress blend (default `0.0` for the consistent SalihBC formulation, `0.25` with the previous formulation). At Re = 100, `0.5` lowers the peak viscous drag from `1.08` to `0.98`: closer to the official table, but further from the friction on the wall (`1.05`).
 - `SPH_CP_VEL_FILTER`: compact (`r < min(h, 1.8 dx)` with compact `r_g = min(H, 2.85 dx)` gradient) 4th-order conservative high-pass velocity filter gain (default `0.10` with consistent SalihBC; `0.0` otherwise) that suppresses particle-scale velocity jitter while preserving linear/quadratic shear, thin separation bubbles, and wake flow.
 - `SPH_CP_REG_DAMP`: radial dashpot damping on the short-range pair regularizer (default `0.25` with `NoShifting`).
-- `SPH_CP_ITERS` / `SPH_CP_PPE_EVERY`: CP Block-PCG iterations (default `3`) and Helmholtz PPE cadence `M` (default `4`).
+- `SPH_CP_ITERS` / `SPH_CP_PPE_EVERY`: CP Block-PCG iterations (default `2`) and Helmholtz PPE cadence `M` (default `4`).
 - `SPH_C0`: sound-speed override in m/s. Set it to `40` to reproduce the Re = 100 SalihBC formulation comparisons.
-- `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official finite-difference reference curves. Set to `false` for headless runs.
+- `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official and the wall-resolved finite-difference curves. Set to `false` for headless runs.
+
+## Viscous drag
+
+The viscous drag in the official tables is not the friction on the square. At all
+three Reynolds numbers it matches the viscous drag 17–25 mm away from the wall, which
+is 1 to 1.5 cells of their `600 × 300` grid. A solver that resolves the wall
+therefore seems to overshoot the initial peak by 20–40 %.
+
+[`wall_resolved_reference.jl`](wall_resolved_reference.jl) solves the same problem
+with finite differences on a grid fitted to the square, with 5 mm cells at the
+faces. It needs no GPU. `wall_resolved/Re050.csv`, `Re100.csv` and `Re150.csv`
+hold the pressure drag, the viscous drag on the wall, and the viscous drag on
+boxes 17 mm and 25 mm outside the square, up to 7 s.
+
+![Viscous drag at Re = 50, 100 and 150](viscous_drag.png)
+
+| | Re = 50 | Re = 100 | Re = 150 |
+|---|---|---|---|
+| Peak, official table | 1.230 | 0.788 | 0.601 |
+| Peak, wall-resolved, 25 mm from the wall | 1.308 | 0.812 | 0.602 |
+| Peak, wall-resolved, on the wall | 1.507 | 1.047 | 0.846 |
+| Peak, WCSPH | 1.589 | 1.084 | 0.848 |
+| WCSPH RMS error on the wall over 0.2–3 s | 0.088 | 0.075 | 0.063–0.066 |
+| The same before both changes below | 0.182 | 0.142 | 0.119 |
+| WCSPH RMS error of the pressure drag over 0.8–7 s | 0.107 | 0.094–0.101 | 0.136–0.143 |
+| The same before both changes below | 0.184 | 0.176 | 0.161 |
+
+The WCSPH runs use the default settings with `dx = 0.025 m`; the values for
+Re = 100 and 150 cover three runs each. Two changes reduced the error:
+
+- **Compact kernel.** The friction error of a flat wall depends only on the
+  thickness of the slow layer divided by `h`, and stays within 5 % when the layer
+  is at least about `2h` thick. `h = 1.5 dx` therefore resolves a thinner layer
+  than `2√2 dx` with the same particles. It also removes the voids around the
+  square and costs less than half the time per step. The steps are shorter; a full
+  run took 94–139 s on an RTX A1000 Laptop GPU, compared with 138–160 s before.
+- **Friction along the wall seen by the fluid.** SalihBC used the averaged normal
+  of each wall particle, which points between two faces at a corner. Each fluid
+  particle now supplies its own wall direction (`fluid_wall_normals` in
+  [SalihBC.jl](../../src/SalihBC.jl)).
+
+Neither change has a constant fitted to this case. Both were fixed at Re = 100
+before the first comparison at Re = 50 and 150.
+
+After about 1 s WCSPH still has more friction than the wall-resolved solution,
+mostly at the leading corners (at Re = 100 and 5 s: 0.12 instead of 0.05). This
+excess shrinks with the particle spacing.
+
+Checks of the wall-resolved solution:
+
+- With 10, 5 and 2.5 mm wall cells, the peak at Re = 100 is 1.067, 1.047 and 1.037.
+- The work done by the drag must exceed the kinetic energy of ideal flow at the same
+  speed, the smallest possible for an incompressible fluid. The wall-resolved
+  solution stays at least 13 % above this limit. The official tables for Re = 100
+  and 150 are 3–6 % below it during the first 0.25 s.
+
+To compute a reference again, run this from this directory (10 to 30 minutes for one
+Reynolds number):
+
+```powershell
+julia -t 4 wall_resolved_reference.jl 100 0.005 7.0
+```
 
 ## Speed and accuracy
 
@@ -42,7 +107,8 @@ reuse (**1,468** cell-list rebuilds over **4,611** steps, down from **35.86 s**
 and **4,612** rebuilds without skin, **1.093×** faster), versus **174.79 s**
 with `SPH_ISPH=false`. The default ISPH drag history had **1.172%** total NRMSE
 (`1.295%` pressure, `1.160%` viscous) against the official reference at the
-0.02 s output times.
+0.02 s output times. These timings and errors predate the compact WCSPH kernel
+and the wall-resolved reference.
 
 ## Force post-processing
 
@@ -50,8 +116,8 @@ with `SPH_ISPH=false`. The default ISPH drag history had **1.172%** total NRMSE
 grid covering the square and any mirrored ghost queries. It preserves the order
 of neighbors within each cell and evaluates the force terms in Float64.
 
-For SalihBC with the consistent operators enabled, the reconstruction uses the same
-deviatoric stress and fluid-wall tangent projection as the force kernel. The
+For SalihBC, the reconstruction uses the same fluid-wall tangent projection as the
+force kernel, and the same deviatoric stress when the consistent operators are enabled. The
 driver passes `salih_consistent_operators` to the reconstruction. When replaying
 saved results, set this keyword to the formulation used by the simulation
 (the default `false` reproduces the previous stress reconstruction). The
