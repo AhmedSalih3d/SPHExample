@@ -81,8 +81,7 @@ friction comes from the force balance of each half of the channel: shear stress 
 middle, change of momentum and body force. It needs no assumption about the velocity
 next to the wall.
 
-The figures need runs with `SPH_RE=1,10,100` and `SPH_DX=0.04,0.02,0.01` (about 45
-minutes on an RTX A1000 Laptop GPU):
+The figures need runs with `SPH_RE=1,10,100` and `SPH_DX=0.04,0.02,0.01`:
 
 ```powershell
 python plot_results.py runs

@@ -1,0 +1,9 @@
+order,code,solver,seconds
+1,DualSPHysics 6.0,DBC,197.1
+2,SPHExampleGPU,dbc,19.34
+3,DualSPHysics 6.0,mDBC no-slip,164.4
+4,SPHExampleGPU,wcsph,68.72
+5,DualSPHysics 6.0,DBC,202.4
+6,SPHExampleGPU,dbc,19.33
+7,DualSPHysics 6.0,mDBC no-slip,164.1
+8,SPHExampleGPU,wcsph,69.22
