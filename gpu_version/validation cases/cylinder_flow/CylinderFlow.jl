@@ -6,7 +6,7 @@
 #
 # Settings (environment variables; comma-separated lists run every combination):
 #     SPH_SOLVER=wcsph,isph   SPH_RE=20   SPH_N=20 (particles per diameter)   SPH_DURATION (in D/U)
-#     SPH_BOUNDARY_MODE, SPH_H_OVER_DX=1.5, SPH_TANK=1, SPH_OUTPUT_DIR, SPH_KEEP_FIELDS=false
+#     SPH_BOUNDARY_MODE, SPH_CONSERVATIVE_PRESSURE (WCSPH), SPH_H_OVER_DX=1.5, SPH_TANK=1, SPH_OUTPUT_DIR, SPH_KEEP_FIELDS=false
 using SPHExampleGPU
 using SPHExampleGPU: SVector, StructArray
 
@@ -40,7 +40,8 @@ function relax!(water, solid, dx)
 end
 
 function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::AbstractString, h_over_dx::Real = 1.5, tank::Real = 1,
-        duration::Real = reynolds < 47 ? 30 : 120, boundary_mode = solver === :isph ? UpdatedMDBC : SalihBC, keep_fields::Bool = false)
+        duration::Real = reynolds < 47 ? 30 : 120, boundary_mode = solver === :isph ? UpdatedMDBC : SalihBC, keep_fields::Bool = false,
+        conservative_pressure::Bool = boundary_mode === SalihBC)
     solver in (:wcsph, :isph) || throw(ArgumentError("SPH_SOLVER must be wcsph or isph"))
     iseven(n) || throw(ArgumentError("SPH_N must be even"))
     T = Float32
@@ -80,7 +81,8 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
             Velocity = [SVector{2, T}(ideal(p) + SVector(0.0, push(p))) for p in water])), GroupMarker = 3, Type = Fluid),
     ]
 
-    name = "$(solver)_$(nameof(boundary_mode))_Re$(reynolds)_n$(n)" * (h_over_dx == 1.5 ? "" : "_h$(h_over_dx)") * (tank == 1 ? "" : "_tank$(tank)")
+    name = "$(solver)_$(nameof(boundary_mode))_Re$(reynolds)_n$(n)" * (h_over_dx == 1.5 ? "" : "_h$(h_over_dx)") * (tank == 1 ? "" : "_tank$(tank)") *
+        (use_isph || conservative_pressure == (boundary_mode === SalihBC) ? "" : conservative_pressure ? "_cp" : "_nocp")
     folder = joinpath(output_dir, name)
     SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, boundary_mode, StoreLog}(
         SimulationName = "CylinderFlow", SaveLocation = folder, SimulationTime = duration * D, OutputTimes = 0.5D,
@@ -93,12 +95,12 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
         boundary_pressure_bc = :neumann, preconditioner = :multigrid, shifting_strength = 0.5,
         max_shift_fraction = 0.05, pressure_incremental = true) : SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
-    SimConservativePressure = use_isph || boundary_mode !== SalihBC ? nothing : ConservativePressure(;
+    SimConservativePressure = use_isph || !conservative_pressure ? nothing : ConservativePressure(;
         iterations = 2, solve_every = 2, free_surface_threshold = 0.0, max_correction_ratio = 0.5, apply_to_density = false,
         bulk_viscosity = 0.15, shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0, shifting_mode = :conservative_ale,
         regularization = 0.0, regularization_radius = 0.85, regularization_damping = 0.0, pressure_projection = 2.0,
         pressure_projection_every = 4, pressure_projection_iterations = 4, pressure_projection_coarse = true,
-        pressure_projection_screen = round((x1 - x0) / pi / Float64(SimKernel.h); digits = 1), conservative_viscosity = 0.0, salih_consistent_operators = true,
+        pressure_projection_screen = round((x1 - x0) / pi / Float64(SimKernel.h); digits = 1), conservative_viscosity = 0.0, salih_consistent_operators = boundary_mode === SalihBC,
         velocity_filter = 0.10, volume_conservation = 1.0)
     # The last four diameters restore the uniform stream before the water re-enters upstream.
     SimDamping = UniformFlowZone((x1 - 4D, 2y0), (x1, 2y1); direction = (1.0, 0.0), times = (0.0, 1.0), speeds = (1.0, 1.0))
@@ -123,7 +125,7 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
     CSV.write(joinpath(folder, "history.csv"), history)
     CSV.write(joinpath(folder, "centreline.csv"), profile)
     CSV.write(joinpath(folder, "field.csv"), field)
-    summary = (; solver, boundary = nameof(boundary_mode), reynolds, n, h_over_dx, tank, particles = length(water) + length(solid) + length(sides),
+    summary = (; solver, boundary = nameof(boundary_mode), conservative_pressure = !use_isph && conservative_pressure, reynolds, n, h_over_dx, tank, particles = length(water) + length(solid) + length(sides),
         steps = Int(result.final_state.iteration), seconds, flow_measures(history, profile, duration, reynolds)...)
     println(summary)
     csv = joinpath(output_dir, "summary.csv")
@@ -196,6 +198,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
         :keep_fields => get(ENV, "SPH_KEEP_FIELDS", "false") == "true",
         :output_dir => abspath(get(ENV, "SPH_OUTPUT_DIR", joinpath(@__DIR__, "runs"))))
     haskey(ENV, "SPH_BOUNDARY_MODE") && (options[:boundary_mode] = getproperty(SPHExampleGPU, Symbol(ENV["SPH_BOUNDARY_MODE"])))
+    haskey(ENV, "SPH_CONSERVATIVE_PRESSURE") && (options[:conservative_pressure] = ENV["SPH_CONSERVATIVE_PRESSURE"] in ("1", "true"))
     haskey(ENV, "SPH_DURATION") && (options[:duration] = parse(Float64, ENV["SPH_DURATION"]))
     for solver in list("SPH_SOLVER", "wcsph,isph"), re in list("SPH_RE", "20"), n in list("SPH_N", "20")
         run_cylinder(; solver = Symbol(solver), reynolds = parse(Int, re), n = parse(Int, n), options...)

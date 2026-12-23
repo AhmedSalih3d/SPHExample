@@ -1,4 +1,4 @@
-"""Plot the cylinder results. Usage: python plot_results.py [runs folder] [DualSPHysics folder]. Writes field.png, forces.png and drag.png."""
+"""Plot the cylinder results. Usage: python plot_results.py [runs folder] [DualSPHysics folder]. Writes field.png, forces.png, drag.png and wall_test.png."""
 import csv
 import sys
 from pathlib import Path
@@ -72,7 +72,7 @@ def forces():
 
 def drag():
     """Pressure and friction drag at Re = 20 for every resolution and for the larger tank."""
-    data = [r for r in rows(RUNS / "summary.csv") if r["reynolds"] == "20"]
+    data = [r for r in rows(HERE / "results/summary.csv") if r["reynolds"] == "20" and r["h_over_dx"] == "1.5" and (r["solver"], r["boundary"]) != ("wcsph", "UpdatedMDBC")]
     reference = [r for r in rows(HERE / "results/body_fitted.csv") if float(r["reynolds"]) == 20][-1]
     fig, ax = plt.subplots(figsize=(11, 4.8), layout="constrained")
     names = {"wcsph": "WCSPH", "isph": "ISPH"}
@@ -90,6 +90,35 @@ def drag():
     fig.savefig(HERE / "drag.png", dpi=130)
 
 
-field()
-forces()
+def wall_test():
+    """Effect of the tank on the drag, and drag against wake length for each wall and formulation, at Re = 20."""
+    data = [r for r in rows(HERE / "results/summary.csv") if r["reynolds"] == "20" and r["n"] == "20"]
+    dual = [r for r in rows(HERE / "results/dualsphysics_forces.csv") if r["reynolds"] == "20"]
+    pick = lambda **want: [r for r in data if all(r[key] == value for key, value in want.items())]
+    corrected = pick(solver="wcsph", boundary="SalihBC", conservative_pressure="true")
+    mirrored = pick(solver="isph", boundary="UpdatedMDBC")
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.4), layout="constrained")
+    for label, part, color, marker in (("WCSPH, SalihBC", corrected, "tab:red", "o"), ("ISPH, UpdatedMDBC", mirrored, "tab:orange", "s"),
+                                       ("DualSPHysics, mDBC no-slip", dual, "tab:blue", "x")):
+        axes[0].plot([float(r["tank"]) for r in part], [float(r["cd"]) for r in part], "-", marker=marker, ms=9, color=color, label=label)
+        axes[1].plot([float(r["wake_length"]) for r in part if float(r["tank"]) == 1], [float(r["cd"]) for r in part if float(r["tank"]) == 1], marker, ms=10, color=color, label=label)
+    for label, part, color, marker in (("WCSPH, UpdatedMDBC", pick(solver="wcsph", boundary="UpdatedMDBC", conservative_pressure="true"), "tab:green", "D"),
+                                       ("WCSPH, UpdatedMDBC, no pressure correction", pick(boundary="UpdatedMDBC", solver="wcsph", conservative_pressure="false"), "tab:green", "x"),
+                                       ("WCSPH, SalihBC, no pressure correction", pick(boundary="SalihBC", conservative_pressure="false"), "tab:red", "x"),
+                                       ("ISPH, plain wall", pick(boundary="NoMDBC"), "tab:purple", "s")):
+        axes[1].plot([float(r["wake_length"]) for r in part], [float(r["cd"]) for r in part], marker, ms=10, color=color, label=label)
+    axes[0].axhspan(2.00, 2.05, color="k", alpha=0.3, lw=0, label="Published, no side walls")
+    axes[0].set(title="Moving the side walls away must lower the drag towards the published value", xlabel="tank size", ylabel="drag coefficient", xticks=[1, 2], xticklabels=["20 D wide", "40 D wide"], xlim=(0.8, 2.2), ylim=(1.9, 2.35))
+    axes[1].axvspan(0.92, 0.94, color="k", alpha=0.3, lw=0, label="Published wake length")
+    axes[1].set(title="A drag that looks right with the wrong wake (tank 20 D wide)", xlabel="wake length / D", ylabel="drag coefficient", xlim=(0.6, 1.9), ylim=(1.9, 2.35))
+    for ax in axes:
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+    fig.savefig(HERE / "wall_test.png", dpi=130)
+
+
+if RUNS.exists():
+    field()
+    forces()
 drag()
+wall_test()

@@ -1,6 +1,6 @@
 # Measure the DualSPHysics cylinder runs with the pair forces used for our own runs.
 #
-#     julia --project=gpu_version ".../dualsphysics_forces.jl" C:/DualSPHysics_v6.0 WORK_FOLDER 20:20 100:20
+#     julia --project=gpu_version ".../dualsphysics_forces.jl" C:/DualSPHysics_v6.0 WORK_FOLDER 20:20 100:20    (reynolds:particles_per_diameter[:tank])
 #
 # ComputeForces evaluates the friction with the resting wall velocity, but the no-slip mDBC solver mirrors the velocity at the
 # wall. Here the wall velocity is mirrored. Reads the last two thirds of each run and writes results/dualsphysics_forces.csv.
@@ -21,7 +21,7 @@ function dualsphysics_frame(path)
     return parse(Float64, first(split(lines[2], ';'))), data
 end
 
-function dualsphysics_forces(tools, folder, reynolds, n)
+function dualsphysics_forces(tools, folder, reynolds, n, tank)
     dx = D / n
     duration = reynolds < 47 ? 30 : 120
     c64 = SimulationConstants{Float64}(2; dx, ρ₀ = 1000.0, g = 0.0, c₀ = 15.0, CFL = 0.2)
@@ -53,12 +53,12 @@ function dualsphysics_forces(tools, folder, reynolds, n)
     filled = findall(>(0), count)
     profile = [(; x = (bins[b] + dx / 2) / D, u = total[b] / count[b]) for b in filled]
     CSV.write(joinpath(folder, "mirrored.csv"), history)
-    return (; boundary = "mDBC no-slip", reynolds, n, flow_measures(history, profile, duration, reynolds)...)
+    return (; boundary = "mDBC no-slip", reynolds, n, tank, flow_measures(history, profile, duration, reynolds)...)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    rows = [dualsphysics_forces(joinpath(ARGS[1], "bin", "windows"), joinpath(ARGS[2], "Re$(re)_n$(n)"), re, n)
-        for (re, n) in (parse.(Int, split(a, ':')) for a in ARGS[3:end])]
+    rows = [dualsphysics_forces(joinpath(ARGS[1], "bin", "windows"), joinpath(ARGS[2], "Re$(re)_n$(n)" * (tank == 1 ? "" : "_tank$(tank)")), re, n, tank)
+        for (re, n, tank) in (parse.(Int, split(a * ":1", ':')) for a in ARGS[3:end])]
     foreach(println, rows)
     path = joinpath(@__DIR__, "results", "dualsphysics_forces.csv")
     CSV.write(path, rows; append = isfile(path))

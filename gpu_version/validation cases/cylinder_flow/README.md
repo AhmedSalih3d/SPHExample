@@ -37,6 +37,35 @@ the last four diameters restore the uniform stream (`UniformFlowZone`).
 - The plain wall of ISPH gives a drag closer to the published value, but a wake that is
   20 % too short. The lower drag is an error that offsets the effect of the tank.
 
+### Is the wall treatment responsible?
+
+![Effect of the tank and the wall](wall_test.png)
+
+Re = 20, 20 particles per diameter:
+
+| | Drag | Friction part | Wake length / D | Time |
+|---|---|---|---|---|
+| WCSPH, `SalihBC` | 2.26 | 0.88 | 0.95 | 252 s |
+| WCSPH, `UpdatedMDBC` (no-slip) | 2.28 | 0.93 | 0.93 | 246 s |
+| WCSPH, `SalihBC`, no pressure correction, `h = 2 dx` | 2.13 | 0.82 | 1.68 | 142 s |
+| WCSPH, `UpdatedMDBC`, no pressure correction, `h = 2 dx` | 2.08 | 0.85 | 1.76 | 120 s |
+| DualSPHysics, mDBC no-slip, `h = 2 dx` | 2.06 | 0.73 | 1.09 | 174 s |
+| DualSPHysics, tank twice as long and wide | 1.95 | 0.69 | 1.06 | 494 s |
+
+- **`SalihBC` is not the cause.** `UpdatedMDBC` gives 1 % more drag and 5 % more friction
+  with everything else unchanged.
+- **The drag of DualSPHysics agrees by compensation.** The side walls raise the drag, so
+  a correct result in this tank lies above the published range. In the larger tank
+  DualSPHysics falls below the range, and its friction is 14 % below the body-fitted value.
+- **Without the pressure correction** (`ConservativePressure`, including its particle
+  shifting) the drag also looks better, but the wake is almost twice as long as it should
+  be. Drag alone does not show whether the flow is right.
+- **Time.** Without the correction WCSPH is 1.2 to 1.5 times faster than DualSPHysics.
+  The correction and the 31 % more steps at `h = 1.5 dx` account for the longer time.
+- WCSPH keeps 3 % more drag than ISPH in the same tank. Switching off the velocity filter
+  does not change this (2.27). Doubling the sound speed closes about a third of the
+  difference (2.24). The rest is unexplained.
+
 ### Re = 100
 
 | 20 particles per diameter | Mean drag | Friction part | Lift, RMS | Strouhal number |
@@ -110,6 +139,7 @@ julia --project=gpu_version "gpu_version/validation cases/cylinder_flow/Cylinder
 - `SPH_SOLVER`: `wcsph`, `isph` (default both). `SPH_RE`: default `20`.
 - `SPH_N`: particles per diameter, default `20`. `SPH_TANK`: tank size factor, default `1`.
 - `SPH_DURATION` in D/U (default 30, or 120 with shedding), `SPH_BOUNDARY_MODE`,
+  `SPH_CONSERVATIVE_PRESSURE` (WCSPH, default `1` with `SalihBC`, otherwise `0`),
   `SPH_H_OVER_DX` (default `1.5`), `SPH_OUTPUT_DIR`.
 - `SPH_KEEP_FIELDS=true` keeps the particle file, which is deleted after evaluation by default.
 
