@@ -1520,6 +1520,10 @@ function isph_viscous_kernel!(
                             q = sqrt(d2) * SimKernel.h⁻¹
                             gW = ∇Wᵢⱼ(SimKernel, q, xij)
                             vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
+                            if boundary_data !== nothing && hasproperty(boundary_data, :fluid_wall_normals) && visc isa Union{Laminar, LaminarSPS}
+                                n̂ = @inbounds boundary_data.fluid_wall_normals[i]
+                                vij = vij - dot(vij, n̂) * n̂
+                            end
                             av_visc += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
                                 SimKernel.h, c0, nu_i, zero(T), true)
                         end
@@ -1553,6 +1557,10 @@ function isph_viscous_kernel!(
                                 q = sqrt(d2) * SimKernel.h⁻¹
                                 gW = ∇Wᵢⱼ(SimKernel, q, xij)
                                 vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
+                                if boundary_data !== nothing && hasproperty(boundary_data, :fluid_wall_normals) && visc isa Union{Laminar, LaminarSPS}
+                                    n̂ = @inbounds boundary_data.fluid_wall_normals[i]
+                                    vij = vij - dot(vij, n̂) * n̂
+                                end
                                 av_visc += _visc_pair_accel(visc, xij, vij, d2, gW, vol0, SimKernel.η²,
                                     SimKernel.h, c0, nu_i, zero(T), true)
                             end

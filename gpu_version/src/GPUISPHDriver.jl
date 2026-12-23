@@ -466,6 +466,11 @@ end
                 isph_state.visc_rhs = CUDA.zeros(SVector{D, T}, length(gpu))
             end
             enqueue_predictor = () -> begin
+                if use_visc_mirror && sup.boundary_data !== nothing && hasproperty(sup.boundary_data, :fluid_wall_normals)
+                    GPUKernels.launch_fluid_wall_normals!(sup.boundary_data, gpu.Position, gpu.Type, gpu.CellID,
+                        wcs_pre !== nothing ? wcs_pre : cl.CellStart, cl.grid_dev, step, kernel;
+                        wall_row_mask = wrm_pre, periodicity = per, periodic_bounds = periodic_bounds(sup))
+                end
                 visc_bdata = GPUPPE.launch_isph_viscous!(
                     gpu.Acceleration, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
                     cl.CellStart, cl.grid_dev, kernel, constants, viscosity;

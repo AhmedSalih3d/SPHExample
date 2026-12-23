@@ -1508,7 +1508,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
         free_slip_contact = B === FreeSlipMDBCNoPenetration, salih_bc = B === SalihBC,
         omit_salih_velocity = omit_salih_velocity && B === SalihBC,
-        fluid_wall_normals = fluid_wall_normals && B === SalihBC,
+        fluid_wall_normals = fluid_wall_normals && (B === SalihBC || (isph && B <: ClonedPressureBoundary)),
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -5408,7 +5408,7 @@ end
             periodic_pmass = _cp_uses_var_mass(SimConservativePressure),
             partitioned_salih,
             omit_salih_velocity = SimMetaData.GPUCompactBuffers && BMode === SalihBC,
-            fluid_wall_normals = SimViscosity isa Union{Laminar, LaminarSPS} && !(SimTimeStepping isa ISPHTimeStepping),
+            fluid_wall_normals = SimViscosity isa Union{Laminar, LaminarSPS} && (!(SimTimeStepping isa ISPHTimeStepping) || BMode <: ClonedPressureBoundary),
             n_fluid = n_fluid_initial)
         conservative_pressure = if SimConservativePressure === nothing
             nothing

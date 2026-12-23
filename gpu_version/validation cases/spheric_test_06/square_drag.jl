@@ -71,7 +71,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         ymin, ymax = min(ymin, iy, gy), max(ymax, iy, gy)
     end
     alpha_v = Float64(conservative_viscosity)
-    list_walls = salih_bc || alpha_v > 0.0
+    list_walls = salih_bc || (use_isph && mirror_tangent) || alpha_v > 0.0
     pad = list_walls ? 2 : 1
     xmin -= pad
     ymin -= pad
@@ -276,7 +276,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 p_pair = use_isph ? (2.0 * pj) : (pi + pj)
                 pf += -c64.m₀^2 * p_pair / (Float64(rho[i]) * Float64(rho[j])) * grad
                 dv_visc = v_visc_i - point(vel, j)
-                if salih_bc && (viscosity isa Laminar || viscosity isa LaminarSPS)
+                if (salih_bc || (use_isph && mirror_tangent)) && (viscosity isa Laminar || viscosity isa LaminarSPS)
                     dv_visc = along_wall(dv_visc, j)
                 end
                 visc, _ = compute_viscosity(viscosity, k64, c64, nothing, sep,
