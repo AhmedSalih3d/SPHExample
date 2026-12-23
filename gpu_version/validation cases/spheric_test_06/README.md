@@ -1,4 +1,4 @@
-﻿# SPHERIC Test 06 — 2D moving square in a closed tank
+# SPHERIC Test 06 — 2D moving square in a closed tank
 
 [SPHERIC Test 06 specification](https://www.spheric-sph.org/tests/test-06)
 accelerates a `1 m × 1 m` square horizontally inside a `10 m × 5 m` closed tank
@@ -105,11 +105,11 @@ The official solver is described in
 It uses a fixed Cartesian grid and blends the fluid and body velocities across a thin
 layer around the surface, which the paper calls a "relaxed no-slip condition".
 [`smeared_wall_solver.jl`](smeared_wall_solver.jl) follows that description on the
-official grid spacing (60 cells per side, blending over ?0.75 cells):
+official grid spacing (60 cells per side, blending over ±0.75 cells):
 
 ![Official table, wall-resolved solution and smeared-wall solver](smeared_wall.png)
 
-| RMS difference from the official viscous drag, 0.2?2 s | Re = 50 | Re = 100 | Re = 150 |
+| RMS difference from the official viscous drag, 0.2–2 s | Re = 50 | Re = 100 | Re = 150 |
 |---|---|---|---|
 | Wall-resolved, on the wall | 0.192 | 0.175 | 0.164 |
 | Smeared wall, read on the wall | 0.129 | 0.117 | 0.108 |
