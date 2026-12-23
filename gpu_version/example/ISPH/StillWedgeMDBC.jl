@@ -86,6 +86,7 @@ function run_isph_still_wedge(;
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
         pressure_incremental = true,
+        kernel_gradient_renormalization = true,
     )
 
     mkpath(SimMetaData.SaveLocation)
