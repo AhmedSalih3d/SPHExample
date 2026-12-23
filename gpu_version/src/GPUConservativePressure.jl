@@ -90,9 +90,13 @@ Configuration for strictly-central 1st-order conservative force and continuity p
 - `bulk_viscosity`: Optional dimensionless coefficient `α_bulk >= 0` (default `0.0`)
   adding zero-shear 1st-order acoustic divergence damping via
   `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)` (homogeneous Neumann at solid
-  walls, `0` on free surfaces) projected through the strictly-central force solver.
+  walls, `0` on free surfaces). The pair force `-V_i V_j (p_bulk,i + p_bulk,j) ∇W_ij`
+  is applied directly, as in the acoustic damper of Sun et al. (2023), and the solver
+  only supplies the remaining 1st-order correction. Sound of wavenumber `k` therefore
+  decays at the continuum rate `α_bulk c_0 h k² / 2` even with few sweeps.
+  Dual-GPU runs apply the whole force through the solver, which damps long waves less.
 - `tolerance`: Relative `D^{-1}`-norm residual tolerance for device-side CUDA-graph-safe
-  adaptive early-exit (`< 0` auto-selects `1e-2` in `Float32` solver calls and `0.0` in
+  adaptive early-exit (`< 0` auto-selects `1e-3` in `Float32` solver calls and `0.0` in
   `Float64` / standalone solves; pass `0.0` explicitly to always run fixed sweeps).
   Measured against the un-warm-started target norm `||r_target||_{D^{-1}}`.
 - `predictor_iterations`: Number of PCG sweeps on symplectic predictor half-steps
@@ -1996,6 +2000,9 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
     return nothing
 end
 
+@inline _cp_kernel_gradient(SimKernel, q, xij, d) = has_radial_gradient(SimKernel) ?
+    radial_gradient_factor(SimKernel, q, d) * xij : ∇Wᵢⱼ(SimKernel, q, xij, d)
+
 # Pass 2: Assemble compact symmetric block diagonal D_i, warm-started momentum residual r_0,
 # optional zero-shear bulk force F_bulk, optional K=1 continuity setup, and (when CoarseGrid=true)
 # fused 2-level Galerkin coarse operator A_c = P^T A P + r_c = P^T r_0 in the same traversal!
@@ -2008,7 +2015,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{NeumannFS},
                                ::Val{ApplyDensity}, ::Val{UseBulk}, ::Val{WarmStart},
                                ::Val{SphClip}, ::Val{FastMath}, ::Val{TrackRef}, ::Val{CoarseGrid},
-                               ::Val{EdgeWeight}, pmass = nothing) where {T, Partitioned, CheckTypes, NeumannFS, ApplyDensity, UseBulk, WarmStart, SphClip, FastMath, TrackRef, CoarseGrid, EdgeWeight}
+                               ::Val{EdgeWeight}, pmass = nothing, ::Val{DirectBulk} = Val(false)) where {T, Partitioned, CheckTypes, NeumannFS, ApplyDensity, UseBulk, WarmStart, SphClip, FastMath, TrackRef, CoarseGrid, EdgeWeight, DirectBulk}
     _cp_step_active(step) || return nothing
     i = thread_index()
     D = length(eltype(Position))
@@ -2058,6 +2065,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                 off_mu = zero(T)
                 p_bi = UseBulk ? p_bulk[i] : zero(T)
                 gb = zero(SVector{D, T})
+                gs = zero(SVector{D, T})
                 c0 = CoarseGrid ? _cp_stencil_cell(CellID, i, Int32(1), grid, xi, inv_s) : Int32(0)
                 cci = CoarseGrid ? _cp_coarse_coords(grid, c0, shifts, cdims) : nothing
                 Ci = CoarseGrid ? _cp_coarse_lin(cci, cdims) : Int32(0)
@@ -2116,6 +2124,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                             if has_radial_gradient(SimKernel)
                                                 rf = radial_gradient_factor(SimKernel, q, d)
                                                 gb += (Vj * (p_bulk[j] - p_bi)) * (rf * xij)
+                                                DirectBulk && (gs += (Vj * rf) * xij)
                                                 if include_j
                                                     if EdgeWeight === :kernel
                                                         cij = ViVj * abs(rf) * inv_d
@@ -2127,6 +2136,7 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                             else
                                                 g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                 gb += (Vj * (p_bulk[j] - p_bi)) * g
+                                                DirectBulk && (gs += Vj * g)
                                                 if include_j
                                                     if EdgeWeight === :kernel
                                                         wij = ViVj * abs(dot(g, xij * inv_d))
@@ -2138,6 +2148,9 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                             end
                                         elseif include_j
                                             cij, wij = _cp_gl_c_and_w(SimKernel, q, xij, d, inv_d, ViVj, Val(EdgeWeight))
+                                            if UseBulk && DirectBulk
+                                                gs += Vj * _cp_kernel_gradient(SimKernel, q, xij, d)
+                                            end
                                         end
                                         if include_j
                                             Di += cij * (xij * xij')
@@ -2182,6 +2195,9 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                     q = d * h⁻¹
                                     cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, Vi_m0 * _cp_inv_rho(InvDensity, Density, widx, T), Val(EdgeWeight))
                                     Di += cij * (xij * xij')
+                                    if UseBulk && DirectBulk
+                                        gs += (m₀ * _cp_inv_rho(InvDensity, Density, widx, T)) * _cp_kernel_gradient(SimKernel, q, xij, d)
+                                    end
                                     if CoarseGrid
                                         Dc_loc += _cp_sym_outer(cij, xij)
                                     end
@@ -2197,6 +2213,8 @@ function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                     r_target = r_io[i]
                     if UseBulk
                         F_bulk = -Vi * (binv[i] * gb)
+                        # The pair force -Vi Vj (q_i + q_j) ∇W is applied directly.
+                        DirectBulk && (F_bulk += Vi * (gb + (T(2) * p_bi) * gs))
                         r_target = r_target + F_bulk
                     end
                     ri = if WarmStart
@@ -2884,6 +2902,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     u_rel_num = zero(T)
                     u_rel_den = zero(T)
                     gb = zero(SVector{D, T})
+                    gs = UseBulk ? zero(SVector{D, T}) : nothing
                     Di = zero(SVector{S, T})
                     off_lam = zero(SVector{D, T})
                     Bi = zero(SVector{S, T})
@@ -2981,8 +3000,9 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                     B_bulk_deficit += _cp_sym_b_accum(zero(SVector{S, T}), xij, g, Vj) - _cp_neumann_wall_moment_sym(boundary_data, j, xij, g, Vj)
                                                 end
                                             end
-                                            if UseBulk && is_fluid_j
-                                                gb += (Vj * (p_bulk_in[j] - p_bi)) * g
+                                            if UseBulk
+                                                gs += Vj * g
+                                                is_fluid_j && (gb += (Vj * (p_bulk_in[j] - p_bi)) * g)
                                             end
                                             if need_vel
                                                 vj = vj_s
@@ -3136,6 +3156,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             end
                                             if need_vel
                                                 if UseBulk
+                                                    gs += Vw * g
                                                     J_raw += Vw * ((vw_s - vi) * g')
                                                 end
                                                 if use_sdamp
@@ -3260,6 +3281,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 end
                                                 if need_vel
                                                     if UseBulk
+                                                        gs += Vw * g
                                                         J_raw += Vw * ((vw_s - vi) * g')
                                                     end
                                                     if use_sdamp
@@ -3406,7 +3428,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                 else
                                     Binv
                                 end
-                                r_target = r_target - Vi * ((si * Binv_b) * gb)
+                                # The pair force -Vi Vj (q_i + q_j) ∇W is applied directly.
+                                r_target = r_target - Vi * ((si * Binv_b) * gb - gb - (T(2) * p_bi) * gs)
                             end
                             if UseVelFilter
                                 okBc, Binv_c = _safe_B_inv_scaled(_cp_sym_to_mat(Bi_c))
@@ -3493,8 +3516,15 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                           ::Val{SphClip}, ::Val{FastMath}, ::Val{UseTol}, ::Val{EdgeWeight},
                           pmass = nothing) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight}
     _cp_step_active(step) || return nothing
-    _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol)) && return nothing
     i = thread_index()
+    if _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol))
+        # The next sweep reads the other bank, which still holds an older residual.
+        if i == Int32(1)
+            @inbounds scalars[Int32(1) + nxt] = scalars[Int32(1) + cur]
+            SolveMu && (@inbounds scalars[Int32(7) + nxt] = scalars[Int32(7) + cur])
+        end
+        return nothing
+    end
     if i == Int32(1)
         @inbounds scalars[Int32(1) + nxt] = 0.0
         if SolveMu
@@ -4323,7 +4353,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                         n_active::Int32, step, periodicity, ::Val{Partitioned}, ::Val{ApplyDensity},
                                         ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
                                         ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall},
-                                        ::Val{UseVelFilter} = Val(false), pmass = nothing) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall, UseVelFilter}
+                                        ::Val{UseVelFilter} = Val(false), pmass = nothing, p_bulk = nothing) where {T, Partitioned, ApplyDensity, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall, UseVelFilter}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -4331,7 +4361,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
         return nothing
     end
     @inbounds act_i = active[i] != UInt8(0)
-    if !UseReg && !act_i
+    if !UseReg && !act_i && p_bulk === nothing
         return nothing
     end
     grid = load_grid(gridarg)
@@ -4361,6 +4391,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
         mui = (ApplyDensity && act_i) ? mu[i] : zero(T)
         tau_i = (UseVisc && act_i) ? tau[i] : zero(eltype(tau))
         G_i = (UseVelFilter && act_i) ? vel_grad[i] : zero(eltype(vel_grad))
+        qb_i = p_bulk === nothing ? zero(T) : p_bulk[i]
         df_acc = zero(SVector{D, T})
         dQ_acc = zero(T)
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
@@ -4399,10 +4430,10 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                             is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
                             act_j = is_fluid_j && active[j] != UInt8(0)
                             do_cp = act_i && (!is_fluid_j || act_j)
-                            if do_cp || UseReg
+                            if do_cp || UseReg || p_bulk !== nothing
                                 xij = SVector{D, T}(xq - Position[j])
                             r2 = dot(xij, xij)
-                            if r2 > zero(T) && ((do_cp && r2 <= H²) || (UseReg && r2 < r0_sq))
+                            if r2 > zero(T) && (((do_cp || p_bulk !== nothing) && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                 d = r2 * inv_d
                                 df_over_d = zero(T)
@@ -4448,6 +4479,11 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                         end
                                     end
                                 end
+                                if p_bulk !== nothing && r2 <= H²
+                                    Vj_b = (is_fluid_j ? _cp_mass(pmass, j, m₀) : m₀) * _cp_inv_rho(InvDensity, Density, j, T)
+                                    qb_j = is_fluid_j ? p_bulk[j] : qb_i
+                                    df_acc -= (Vi * Vj_b * (qb_i + qb_j)) * _cp_kernel_gradient(SimKernel, d * h⁻¹, xij, d)
+                                end
                                 if UseReg && r2 < r0_sq
                                     vj = Velocity !== nothing ? Velocity[j] : nothing
                                     df_over_d += _cp_reg_force_over_d(xij, d, inv_d, vi, vj, r0_inv, k_el, k_damp)
@@ -4464,7 +4500,7 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                     while widx <= whi
                         xij = SVector{D, T}(xq - Position[widx])
                         r2 = dot(xij, xij)
-                        if r2 > zero(T) && ((act_i && r2 <= H²) || (UseReg && r2 < r0_sq))
+                        if r2 > zero(T) && (((act_i || p_bulk !== nothing) && r2 <= H²) || (UseReg && r2 < r0_sq))
                             inv_d = _cp_inv_d(r2, Val(FastMath))
                             d = r2 * inv_d
                             df_over_d = zero(T)
@@ -4494,6 +4530,10 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                     mor_fac = (T(4) * mi * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[widx]))
                                     df_acc += alpha_v * (f_stress - mor_fac * dv_mor)
                                 end
+                            end
+                            if p_bulk !== nothing && r2 <= H²
+                                Vw_b = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
+                                df_acc -= (Vi * Vw_b * (T(2) * qb_i)) * _cp_kernel_gradient(SimKernel, d * h⁻¹, xij, d)
                             end
                             if UseReg && r2 < r0_sq
                                 vw = Velocity !== nothing ? Velocity[widx] : nothing
@@ -4526,7 +4566,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                               n_floating::Int32, step, periodicity, ::Val{Partitioned},
                                               ::Val{SphClip}, ::Val{FastMath}, ::Val{UseReg}, ::Val{EdgeWeight},
                                               ::Val{UsePot}, ::Val{UseVisc}, ::Val{ConsistentWall},
-                                              pmass = nothing) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall}
+                                              pmass = nothing, p_bulk = nothing) where {T, Partitioned, SphClip, FastMath, UseReg, EdgeWeight, UsePot, UseVisc, ConsistentWall}
     _cp_step_active(step) || return nothing
     k = thread_index()
     k > n_floating && return nothing
@@ -4604,6 +4644,9 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                     VwVj = (m₀ * _cp_inv_rho(InvDensity, Density, w, T)) * (mj * _cp_inv_rho(InvDensity, Density, j, T))
                                     cij = _cp_gl_c(SimKernel, q, xjw, d, inv_d, VwVj, Val(EdgeWeight))
                                     df_over_d = cij * dot(lam[j], xjw)
+                                    if p_bulk !== nothing
+                                        df_w += (T(2) * p_bulk[j] * VwVj) * _cp_kernel_gradient(SimKernel, q, xjw, d)
+                                    end
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
@@ -4721,7 +4764,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass)
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass, Val(true))
     else
         @cuda threads=_CP_THREADS blocks=blocks _cp_rhs_mask_kernel!(
             ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
@@ -4736,7 +4779,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.p_bulk, ws.binv, ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass)
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass, Val(true))
     end
 
     # Optional 2-level cell-aggregate Galerkin coarse-grid warm-start (A_c = P^T A P, fused into diag_init!)
@@ -5420,7 +5463,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
     shift_vel_fused = false
     if use_fused
-        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
@@ -5459,7 +5502,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         end
         lam = ws.lambda
     elseif eff_iters > 0
-        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         eff_mu = cfg.mu_iterations < 0 ? (T === Float32 ? min(2, eff_iters) : eff_iters) : cfg.mu_iterations
         if use_self_fs
@@ -5507,13 +5550,14 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     k_damp = use_reg ? (m₀ * cfg.regularization_damping * c₀ * r0_inv) : zero(T)
     alpha_v = use_visc ? cfg.conservative_viscosity : zero(T)
     nu_hp = use_vfilt ? (cfg.velocity_filter * c₀ * SimKernel.h) : zero(T)
+    p_bulk = use_bulk ? ws.p_bulk : nothing
     @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_solver_apply_delta_kernel!(
         Acceleration, dρdtI, lam, ws.mu, ws.tau, ws.vel_grad, ws.active,
         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
         CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
-        n_active, step, periodicity, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt), eff_pmass)
+        n_active, step, periodicity, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt), eff_pmass, p_bulk)
     if use_advect_shift
         if !shift_vel_fused && !(is_predictor && cfg.predictor_iterations == 0 && ws.fused_ready && cfg.iterations > 0)
             @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
@@ -5547,7 +5591,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 CellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
                 p_shift_lim, p_shift_pot,
                 r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
-                n_fl, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, eff_pmass)
+                n_fl, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, eff_pmass, p_bulk)
         end
     end
     if use_fused
@@ -5557,6 +5601,11 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     end
     return nothing
 end
+
+# The residual norm is dominated by particle-scale modes. A looser tolerance skips sweeps while
+# the slowly converging long-wave part of λ still lags the flow, which changes the kinetic energy.
+_cp_solver_tolerance(cfg::ConservativePressure{T}) where {T} =
+    cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-3 : 0.0) : Float64(cfg.tolerance)
 
 # Split pre-/post-interaction entry points for fusing CP pair acceleration directly into
 # GPUKernels.partitioned_fluid_interaction_kernel! (eliminating both predictor and corrector
@@ -5640,7 +5689,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
     shift_vel_fused = false
     if use_fused
-        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
@@ -5679,7 +5728,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             end
         end
     elseif eff_iters > 0
-        eff_tol = cfg.tolerance < zero(cfg.tolerance) ? (T === Float32 ? 1e-2 : 0.0) : Float64(cfg.tolerance)
+        eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         if use_self_fs
             @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
@@ -5743,6 +5792,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     cp_apply = (;
         lam = ws.lambda,
         active = ws.active,
+        p_bulk = use_bulk ? ws.p_bulk : nothing,
         vel_grad = use_vfilt ? ws.vel_grad : nothing,
         beta = cfg.max_correction_ratio,
         beta_finite = Val(isfinite(cfg.max_correction_ratio)),
@@ -5798,7 +5848,8 @@ function launch_conservative_pressure_post_interaction!(state::ConservativePress
                 commit_info.p_shift_lim, commit_info.p_shift_pot,
                 commit_info.r0_sq, commit_info.r0_inv, commit_info.k_el, commit_info.k_damp, zero(T), zero(T),
                 n_fl, step, periodicity, Val(true), spherical_row_clip, Val(true), Val(commit_info.use_reg),
-                commit_info.ew_val, Val(commit_info.use_pot), Val(false), commit_info.consistent_wall, commit_info.eff_pmass)
+                commit_info.ew_val, Val(commit_info.use_pot), Val(false), commit_info.consistent_wall, commit_info.eff_pmass,
+                commit_info.use_bulk ? ws.p_bulk : nothing)
         end
     end
     if commit_info.use_fused
@@ -7365,6 +7416,7 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
         Vi = m₀ / densities[i]
         if use_bulk
             gb = zero(SVector{D, T})
+            gs = zero(SVector{D, T})
             for j in 1:n
                 i == j && continue
                 xij = positions[i] - positions[j]
@@ -7372,10 +7424,12 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                 if r2 <= H² && r2 > zero(T)
                     d = sqrt(r2)
                     Vj = m₀ / densities[j]
-                    gb += (Vj * (p_bulk[j] - p_bulk[i])) * ∇Wᵢⱼ(kernel, d * h⁻¹, xij, d)
+                    g = ∇Wᵢⱼ(kernel, d * h⁻¹, xij, d)
+                    gb += (Vj * (p_bulk[j] - p_bulk[i])) * g
+                    gs += Vj * g
                 end
             end
-            r[i] = r[i] - Vi * (binv_arr[i] * gb)
+            r[i] = r[i] - Vi * (binv_arr[i] * gb - gb - (T(2) * p_bulk[i]) * gs)
         end
         zi = _sym_mul(dinv[i], r[i])
         z[i] = zi
@@ -7500,6 +7554,9 @@ function conservative_pressure_reference(positions::AbstractVector{SVector{D, T}
                     df_mag = clamp(df_mag, -lim, lim)
                 end
                 df += df_mag * e
+                if use_bulk
+                    df -= (Vi * Vj * (p_bulk[i] + p_bulk[j])) * ∇Wᵢⱼ(kernel, q, xij, d)
+                end
                 if apply_rho && active[i] && active[j]
                     dQ += wij * (mui - mu[j])
                 end

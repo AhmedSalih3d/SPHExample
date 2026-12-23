@@ -286,6 +286,34 @@ if CUDA.functional()
         @test maximum(abs.(images.Density .- torus.Density)) < 2e-3
         @test_throws "SymplecticTimeStepping" run_box(false; scheme = RK4TimeStepping())
     end
+    @testset "bulk viscosity damps box-scale sound at its continuum rate (periodic images = $images)" for images in (true, false)
+        side = 128; rows = 16; dx = 1 / side; α = 0.5; c₀ = 10.0; amplitude = 0.01; duration = 0.5
+        c = SimulationConstants{Float32}(2; dx, ρ₀ = 1000.0, g = 0.0, c₀, δᵩ = 0.1, CFL = 0.4)
+        k = SPHKernelInstance{2,Float32}(WendlandC2(); h = Float32(2dx))
+        points = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for i in 0:(side - 1) for j in 0:(rows - 1)]
+        velocity = [SVector{2,Float32}(amplitude * sinpi(2x[1]), 0) for x in points]
+        geometry = [SPHGeometry{2,Float32}(Particles = particle_struct_array(points, 1000.0f0; Velocity = velocity), GroupMarker = 1, Type = Fluid)]
+        host = mktempdir() do save
+            meta = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,NoMDBC,NoLog}(SimulationName = "Sound", SaveLocation = save,
+                SimulationTime = duration, OutputTimes = duration, OutputVariables = ["Velocity", "Density"], Periodicity = PeriodicBox{2}((0.0, 0.0), (1.0, rows * dx)),
+                GPUPeriodicImages = images, GPUDoublePosition = false, GPUBoundaryForces = false, ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false)
+            particles = AllocateDataStructures(geometry, meta); logger = SimulationLogger(save)
+            try
+                redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = geometry, SimMetaData = meta, SimConstants = c, SimKernel = k, SimLogger = logger, SimParticles = particles,
+                        SimViscosity = ZeroViscosity(), SimDensityDiffusion = AntuonoDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping(),
+                        SimConservativePressure = ConservativePressure(; iterations = 2, apply_to_density = false, bulk_viscosity = α))
+                end
+                particles
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+        end
+        # Velocity and pressure are a quarter period apart, so their combined amplitude has no phase.
+        x = first.(host.Position); mode(f) = 2sum(f) / length(f)
+        wave = hypot(mode(first.(host.Velocity) .* sinpi.(2 .* x)), mode(c₀ .* (host.Density ./ 1000 .- 1) .* cospi.(2 .* x)))
+        @test log(amplitude / wave) ≈ 0.5 * α * c₀ * k.h * (2π)^2 * duration rtol = 0.03
+    end
     @testset "periodic image fused predictor and corrector parity (PeriodicBox + ConsistentShifting + TIC)" begin
         n_side = 16; L = 1.0; dx = L / n_side
         c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 20.0, δᵩ = 0.1, CFL = 0.25)

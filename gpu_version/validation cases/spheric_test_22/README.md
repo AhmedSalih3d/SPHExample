@@ -43,28 +43,29 @@ particle RMS error, and the pressure field excludes its spatial mean.
 | Re | N | Kinetic energy | Center pressure | Mean pressure | Pressure field | Velocity field |
 |---:|---:|---:|---:|---:|---:|---:|
 | 100 | 50 | 1.2e-3 | 7.2e-3 | 5.0e-4 | 1.3e-2 | 2.4e-3 |
-| 100 | 100 | 3.5e-4 | 1.8e-3 | 1.3e-4 | 3.4e-3 | 7.4e-4 |
-| 100 | 200 | 1.1e-4 | 8.6e-4 | 5e-5 | 1.3e-3 | 3.8e-4 |
-| 100 | 400 | 5.0e-5 | 7.8e-4 | 6e-5 | 6.6e-4 | 2.5e-4 |
-| 1000 | 50 | 4.5e-4 | 8.0e-3 | 6.2e-4 | 2.7e-2 | 2.9e-3 |
-| 1000 | 100 | 2.1e-5 | 2.3e-3 | 1.9e-4 | 6.7e-3 | 6.6e-4 |
-| 1000 | 200 | 3.7e-5 | 1.2e-3 | 1.0e-4 | 2.0e-3 | 4.9e-4 |
-| 1000 | 400 | 5.8e-5 | 1.6e-3 | 6e-5 | 1.2e-3 | 2.4e-4 |
-| Inf | 50 | 1.2e-3 | 8.9e-3 | 6.5e-4 | 2.9e-2 | 4.2e-3 |
-| Inf | 100 | 1.7e-4 | 2.4e-3 | 2.1e-4 | 7.4e-3 | 1.1e-3 |
-| Inf | 200 | 6.2e-5 | 1.2e-3 | 1.5e-4 | 2.2e-3 | 5.9e-4 |
-| Inf | 400 | 6.4e-5 | 1.6e-3 | 1.1e-4 | 1.2e-3 | 2.2e-4 |
+| 100 | 100 | 3.6e-4 | 1.7e-3 | 1.3e-4 | 3.4e-3 | 7.5e-4 |
+| 100 | 200 | 1.2e-4 | 7.6e-4 | 5e-5 | 1.2e-3 | 4.0e-4 |
+| 100 | 400 | 5.6e-5 | 5.7e-4 | 6e-5 | 6.2e-4 | 2.6e-4 |
+| 1000 | 50 | 4.8e-4 | 8.1e-3 | 6.2e-4 | 2.7e-2 | 2.9e-3 |
+| 1000 | 100 | 2.5e-5 | 2.1e-3 | 1.9e-4 | 6.7e-3 | 6.7e-4 |
+| 1000 | 200 | 3.7e-5 | 8.5e-4 | 1.0e-4 | 2.0e-3 | 4.9e-4 |
+| 1000 | 400 | 5.3e-5 | 8.3e-4 | 6e-5 | 9.7e-4 | 2.3e-4 |
+| Inf | 50 | 1.3e-3 | 9.0e-3 | 6.4e-4 | 2.9e-2 | 4.2e-3 |
+| Inf | 100 | 1.7e-4 | 2.2e-3 | 2.1e-4 | 7.4e-3 | 1.1e-3 |
+| Inf | 200 | 6.6e-5 | 9.0e-4 | 1.5e-4 | 2.1e-3 | 5.9e-4 |
+| Inf | 400 | 6.9e-5 | 8.9e-4 | 1.1e-4 | 9.8e-4 | 2.0e-4 |
 
 The leading pressure-field error is the `O(h²)` smoothing of the kernel gradient, about 2 % of the
-pressure amplitude at `N = 100`. The center pressure stops converging near `1.5e-3` at high
-Reynolds number: the center is a hyperbolic stagnation point, and box-scale acoustic waves of that
-size remain. They decay faster with more solver iterations (`SPH_CP_ITERS`), because the bulk
-damping force travels through the iterative correction.
+pressure amplitude at `N = 100`. The center pressure is a Shepard average over the kernel support,
+whose smoothing largely cancels that error; a quadratic moving-least-squares probe gives `8.7e-3`,
+`2.1e-3` and `9.6e-4` at `Re = 1000` for `N = 100`, `200` and `400`. At high Reynolds number the
+center pressure error levels off near `8e-4`. The initial packing rearranges near `t U₀/L = 0.15`
+and emits box-scale sound of about that size, which decays more slowly at higher resolution.
 
 Relative to the previous default (equal masses, a nearly Cartesian packing, short-range
-regularization, `CFL = 0.2`), the errors at `Re = 1000`, `N = 100` fell from `3.0e-3` to `2.1e-5`
-(kinetic energy), `8.1e-3` to `2.3e-3` (center pressure) and `8.4e-3` to `6.6e-4` (velocity). On an
-RTX A1000 Laptop GPU the solver time fell from 8.1 s to 1.9 s at `N = 100` and from 48.9 s to 8.9 s
+regularization, `CFL = 0.2`), the errors at `Re = 1000`, `N = 100` fell from `3.0e-3` to `2.5e-5`
+(kinetic energy), `8.1e-3` to `2.1e-3` (center pressure) and `8.4e-3` to `6.7e-4` (velocity). On an
+RTX A1000 Laptop GPU the solver time fell from 8.1 s to 2.1 s at `N = 100` and from 48.9 s to 9.7 s
 at `N = 200`.
 
 What matters for this accuracy:
@@ -77,6 +78,9 @@ What matters for this accuracy:
 - **Disordered packing (`SPH_LATTICE_JITTER`, `SPH_RELAX_ITERATIONS`).** A nearly Cartesian lattice
   collapses everywhere at once near `t U₀/L = 0.15`, at `N = 100` and `200` alike, and the
   pressure pulse rings through the box.
+- **Acoustic damping (`SPH_CP_BULK`).** Bulk viscosity acts as a direct pair force, so sound of
+  wavenumber `k` decays at the continuum rate `α c₀ h k² / 2`. Without it the center-pressure error
+  at `Re = 1000`, `N = 100` is `6.5e-3`.
 - **Equation of state.** The analytical solution assumes a linear equation of state. The Tait
   equation of the solver lowers the exact mean pressure by `3/16 Ma² (1 - F⁴)`, with
   `F = exp(-8π²t/Re)`; the reference includes this term.
@@ -107,6 +111,7 @@ To compare density-diffusion or shifting models, set `SPH_DENSITY_DIFFUSION`
 
 ## References
 
+- Sun, P. N., Pilloton, C., Antuono, M., & Colagrossi, A. (2023). *Inclusion of an acoustic damper term in weakly-compressible SPH models*. Journal of Computational Physics, 483, 112056. https://doi.org/10.1016/j.jcp.2023.112056
 - Colagrossi, A., Bouscasse, B., Antuono, M., & Marrone, S. (2012). *Particle packing algorithm for SPH schemes*. Computer Physics Communications, 183(8), 1641–1653. https://doi.org/10.1016/j.cpc.2012.02.032
 - Antuono, M., & Marrone, S. (2024). *Weakly Compressible Approximation of the Taylor–Green Vortex Solution*. Studies in Applied Mathematics, 153(4), e12792. https://doi.org/10.1111/sapm.12792
 - Antuono, M., Colagrossi, A., Marrone, S., & Molteni, D. (2010). *Free-surface flows solved by means of SPH schemes with numerical diffusive terms*. Computer Physics Communications, 181(3), 532–549. https://doi.org/10.1016/j.cpc.2009.11.002

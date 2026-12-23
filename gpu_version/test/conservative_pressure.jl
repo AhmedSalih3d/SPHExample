@@ -55,6 +55,14 @@ using Test, CUDA, LinearAlgebra, StaticArrays, SPHExampleGPU
             launch_conservative_pressure_acceleration!(
                 d_acc, ws, gpu.Position, gpu.Density, d_pres, cl.CellStart, cl.grid_dev, kern, m0, cfg)
             @test Array(d_acc) ≈ a40_l[Array(cl.Perm)] rtol = 1e-9 atol = 1e-9
+
+            # Sweeps launched after an early exit must leave the converged multipliers alone.
+            errors = map((2, 3, 4, 6, 10, 40)) do sweeps
+                launch_conservative_pressure_acceleration!(d_acc, ws, gpu.Position, gpu.Density, d_pres, cl.CellStart, cl.grid_dev, kern, m0,
+                    ConservativePressure(iterations = sweeps, free_surface_threshold = 0.85, max_correction_ratio = Inf, tolerance = 0.1))
+                norm(Array(d_acc) .- a40_l[Array(cl.Perm)])
+            end
+            @test all(errors[2:end] .<= errors[1:(end - 1)] .* (1 + 1e-6))
         end
     end
 end

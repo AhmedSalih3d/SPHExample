@@ -191,13 +191,18 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   `apply_to_density = false` to revert to 0th-order symmetric SPH continuity.
 - **Zero-shear 1st-order bulk divergence damping (`bulk_viscosity`):** Optional
   dimensionless `α_bulk >= 0` (default `0.0`; recommended `0.10–0.15` for
-  acoustic-spike damping). Evaluates `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)`
-  with homogeneous Neumann at solid walls and `0` on free surfaces, then projects
-  `-V_i B_i⁻¹ ∇p_bulk` through the same strictly-central solver. Produces
-  machine-zero extra force on linear incompressible shear (`< 1e-9`) and exact
-  linear + angular momentum conservation at `< 1%` marginal GPU cost. Note that
-  `bulk_viscosity` damps acoustic divergence (`∇·v ≠ 0`) rather than shifting
-  particles.
+  acoustic-spike damping, `0.5` in the periodic Test 22). Evaluates
+  `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)` with homogeneous Neumann at solid walls
+  and `0` on free surfaces. The pair force `-V_i V_j (p_bulk,i + p_bulk,j) ∇W_ij` is
+  applied directly, as in the acoustic damper of
+  [Sun et al. (2023)](https://doi.org/10.1016/j.jcp.2023.112056), and the solver only
+  supplies the remaining 1st-order correction. Sound of wavenumber `k` then decays at the
+  continuum rate `α_bulk c_0 h k² / 2`. Sending the whole force through two solver sweeps
+  damped a box-length wave at only 22 % of that rate. Produces machine-zero extra force on
+  linear incompressible shear (`< 1e-9`) and exact linear + angular momentum conservation,
+  and costs about 8 % per step in Test 22 at `N = 200`. Note that `bulk_viscosity` damps
+  acoustic divergence (`∇·v ≠ 0`) rather than shifting particles.
+  Dual-GPU runs still send the whole force through the solver.
 - **Strictly-central short-range pair regularizer (`regularization`, `regularization_radius`,
   `regularization_damping`):** Optional dimensionless Hamiltonian elastic bumper
   (`regularization >= 0`, default `0.0`) active only for `r_ij < r_0 = regularization_radius * dx`
@@ -250,19 +255,19 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   - **SPHERIC Test 22 (`TaylorGreenVortex`, `Ma = 0.1`, `N = 100`, `WendlandC2`, `1.5 s`):**
     `:conservative_ale` (`Cs = 0.001, flow = 16, reg = 0, volume_conservation = 1`,
     `uniform_initial_volume = true`) achieves center-pressure and kinetic-energy RMSE of
-    `0.0018 / 3.5e-4` at `Re = 100` and `0.0023 / 2.1e-5` at `Re = 1000`. The convergence study is in the
+    `0.0017 / 3.6e-4` at `Re = 100` and `0.0021 / 2.5e-5` at `Re = 1000`. The convergence study is in the
     [case README](<validation cases/spheric_test_22/README.md#accuracy>).
   - **SPHERIC Test 03 (`LidDrivenCavity`, `Re = 1000`, `N = 100`, `35 s`, `out = 0`):**
     fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
-    `u_RMSE = 0.0078`, `v_RMSE = 0.0086`, `ρ_mean = 999.99` (`0.0066 / 0.0080` and `1000.82`, a
-    `+82 Pa` mean-pressure offset, without the volume constraint; the velocity errors scatter by
-    about `0.0007` between runs). `:wall_tangential` gave `0.0198 / 0.0220` and `ρ_mean = 1005.61`,
+    `u_RMSE = 0.0071–0.0078`, `v_RMSE = 0.0086–0.0094` over repeated runs and `ρ_mean = 999.99`
+    (`0.0066 / 0.0080` and `1000.82`, a `+82 Pa` mean-pressure offset, in one run without the volume
+    constraint). `:wall_tangential` gave `0.0198 / 0.0220` and `ρ_mean = 1005.61`,
     and `SimpleMDBC + RK4 + ConsistentShifting` gave `0.0364 / 0.0442`. With `reg = 0.005, reg_damp = 0`
     it ran in `58.5 s` (fused `:wall_tangential`: `71.1 s`) at `u_RMSE = 0.0093`, `v_RMSE = 0.0093`.
   - **SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `c_0 = 40`, `8.0 s`):**
     fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
-    `Cd_p = 0.1710`, `Cd_v = 0.0572`, `Cd_tot = 0.2058` and removes a `+290 Pa` mean-pressure offset that
-    exceeds the pressure variation in the tank (beating `:wall_tangential`'s `Cd_p = 0.1819`,
+    `Cd_p = 0.171–0.176`, `Cd_v = 0.057`, `Cd_tot = 0.206–0.210` over repeated runs and removes a
+    `+290 Pa` mean-pressure offset that exceeds the pressure variation in the tank (beating `:wall_tangential`'s `Cd_p = 0.1819`,
     `Cd_v = 0.0640` while cutting runtime from `197.8 s` unfused down to `~129 s`).
 - **Closed-domain volume constraint (`volume_conservation`):** Optional gain `κ_V ∈ [0, 2]`
   (default `0.0`; `1.0` recommended for sealed tanks and periodic boxes). SPH continuity does not
@@ -440,12 +445,14 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   - *Default `Float32`-optimized scheduling & opt-in modes (all preserve exact
     pairwise linear & angular momentum conservation):*
     - **`iterations = 4` (default), `predictor_iterations = 0` (default),
-      `tolerance = -1.0` (auto: `1e-2` in `Float32` solver calls, `0.0` in
+      `tolerance = -1.0` (auto: `1e-3` in `Float32` solver calls, `0.0` in
       `Float64` / standalone solves), and `mu_iterations = -1` (auto: `min(2, iterations)`
       in `Float32` solver calls, `iterations` in `Float64`):** delivers **~2.5×
       whole-solver `Float32` speedup** vs. fixed 8-sweep baseline (`< 0.04% dx`
       RMS trajectory difference, `~0.014%` KE difference, `+1.4–2.6 Pa`
-      hydrostatic RMSE out of `122 Pa` CP gain over Sym SPH). Pass
+      hydrostatic RMSE out of `122 Pa` CP gain over Sym SPH; measured with `1e-2`).
+      Particle-scale modes dominate the residual, so a tolerance of `1e-2` skips sweeps
+      while long waves still lag. That tripled the kinetic-energy error of Test 22. Pass
       `predictor_iterations = -1, tolerance = 0.0` to force fixed-sweep solves on
       both half-steps.
     - `solve_every = M` (default `1`): CUDA-graph-safe device-side multi-rate
@@ -3612,7 +3619,8 @@ the standard *gather* formulation:
   `AntuonoDensityDiffusion(; frozen = true)` evaluates the gradient once per symplectic step. In
   closed domains with a fused `ConservativePressure` correction it follows from the pressure
   gradient of the correction's setup pass, which removes the pre-pass altogether. On SPHERIC
-  Test 22 all errors agree to three digits; on Test 06 the pressure-drag error grew by 3 %.
+  Test 22 all errors agree to three digits. On Test 06 one run gave a pressure-drag error of `0.1755`,
+  within the run-to-run scatter of the default.
 * **Fluid gating of density diffusion by select, not early exit.** The
   `LinearDensityDiffusion` and `ComplexDensityDiffusion` terms act only between
   two fluid particles. The CPU code returns early when either particle is not
