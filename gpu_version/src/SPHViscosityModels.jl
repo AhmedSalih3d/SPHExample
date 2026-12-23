@@ -3,7 +3,7 @@ module SPHViscosityModels
 using StaticArrays, LinearAlgebra
 using ..AuxiliaryFunctions: llvm_assume
 
-export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS, compute_viscosity
+export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS, compute_viscosity, viscous_time_step_limit
 
 """
     abstract type SPHViscosity end
@@ -119,6 +119,16 @@ function LaminarSPS(; ν₀ = nothing, ν = nothing, nu = nothing,
     val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
     return LaminarSPS(val, SmagorinskyConstant, BlinConstant)
 end
+
+"""
+    viscous_time_step_limit(viscosity, kernel)
+
+Explicit time-step limit for laminar viscosity, `h^2 / (8 nu)`. It is smaller than the acoustic limit
+`CFL h / c0` only when `c0 h / nu < 1 / (8 CFL)`, i.e. for very viscous or very finely resolved flows.
+"""
+viscous_time_step_limit(::SPHViscosity, kernel) = Inf
+viscous_time_step_limit(viscosity::Union{Laminar, LaminarSPS}, kernel) =
+    viscosity.ν₀ > 0 ? Float64(kernel.h)^2 / (8 * Float64(viscosity.ν₀)) : Inf
 
 # Working-precision device representations constructed on the host at launch so
 # Float32 CUDA kernels receive pure Float32 scalars with zero FP64 instructions.

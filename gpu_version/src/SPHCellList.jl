@@ -2929,7 +2929,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     net_disp_rebuild = get(ctx, :net_disp_rebuild, false)
     boundary_mode = get(ctx, :boundary_mode, SimpleMDBC())
     sampler = MotionStageSampler(rotation, get(ctx, :external_forces, ()), Val(false))
-    dt_limit = floats ? floating.spring_dt : Inf
+    dt_limit = min(floats ? floating.spring_dt : Inf, viscous_time_step_limit(ctx.SimViscosity, SimKernel))
     rigid_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing
 
     fuse_predictor = get(ctx, :fuse_predictor, false) && rk4.stage_b !== nothing
@@ -3137,7 +3137,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_proj && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
-            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
+            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit,
             cleaning, pair_signal, commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild))
 
     if !fuse_corrector
@@ -3230,10 +3230,11 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     # whether the step may run at all (cell list rebuild, output time).
     rotation = get(ctx, :rotation, nothing)
     sampler = MotionStageSampler(rotation, get(ctx, :external_forces, ()), Val(SingleNeighbor))
+    dt_limit = min(floats ? floating.spring_dt : Inf, viscous_time_step_limit(ctx.SimViscosity, SimKernel))
     if finish_current
         @phase HourGlass "01 Update TimeStep" timed launch_finish!(state, red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
-            dt_limit=floats ? floating.spring_dt : Inf,
+            dt_limit,
             cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
             timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
             rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild,
@@ -3386,7 +3387,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !cp_post && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
-            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
+            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit,
             cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)), pair_signal, commit_previous = true,
             rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild))
 
@@ -3433,7 +3434,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
-                dt_limit = floats ? floating.spring_dt : Inf,
+                dt_limit,
                 cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
                 timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
                 commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild,

@@ -77,4 +77,26 @@ if CUDA.functional()
         @test Array(f)[1] ≈ constants.CFL*sqrt(kernel.h/1e12)
         @test Array(state.i)[1] == 0
     end
+    @testset "very viscous flow stays stable with $(nameof(typeof(scheme)))" for scheme in (SymplecticTimeStepping(), SingleNeighborTimeStepping(), RK4TimeStepping())
+        # A decaying shear wave with c0 h / nu = 0.45: the acoustic limit alone is 3.6 times h^2 / (8 nu).
+        dx, nu = 0.02, 1.0
+        k = 2pi
+        constants = SimulationConstants{Float32}(2; dx,ρ₀=1000,c₀=15,g=0,CFL=0.2)
+        kernel = SPHKernelInstance{2,Float32}(WendlandC2(); h=1.5f0*Float32(dx))
+        points = [SVector((i+0.5)*dx,(j+0.5)*dx) for j in 0:49 for i in 0:49]
+        geometry = [SPHGeometry{2,Float32}(Particles=particle_struct_array(points,1000f0;
+            Velocity=[SVector(Float32(0.01sin(k*p[2])),0f0) for p in points]),GroupMarker=1,Type=Fluid)]
+        mktempdir() do directory
+            metadata = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,NoMDBC,NoLog}(
+                SimulationName="ShearWave",SaveLocation=directory,SimulationTime=0.05,OutputTimes=0.05,
+                VisualizeInParaview=false,OpenLogFile=false,Periodicity=PeriodicBox{2}(SVector(0.,0.),SVector(1.,1.)))
+            result = RunSimulation(SimGeometry=geometry,SimMetaData=metadata,SimConstants=constants,SimKernel=kernel,
+                SimParticles=AllocateDataStructures(geometry,metadata),SimLogger=SimulationLogger(directory),
+                SimViscosity=Laminar(ν₀=nu),SimDensityDiffusion=ZeroDensityDiffusion(),SimTimeStepping=scheme)
+            state = result.final_state
+            @test state.time / state.iteration <= 1.01SPHExampleGPU.SPHViscosityModels.viscous_time_step_limit(Laminar(ν₀=nu),kernel)
+            expected = [0.01sin(k*p[2])*exp(-nu*k^2*state.time) for p in state.particles.Position]
+            @test norm(first.(state.particles.Velocity) - expected) < 0.05norm(expected)
+        end
+    end
 end
