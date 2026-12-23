@@ -1,0 +1,123 @@
+# Flow past a circular cylinder
+
+A uniform stream past a cylinder at Re = 20 (steady wake) and Re = 100 (vortex
+shedding). Unlike the moving square of [SPHERIC Test 06](../spheric_test_06/README.md) it
+has no corners, and independent published values agree within a few percent.
+
+The tank is 25 diameters long and 20 wide, with the cylinder 8 diameters from the
+upstream end. The side walls move with the stream. The tank is periodic in the flow direction, and
+the last four diameters restore the uniform stream (`UniformFlowZone`).
+
+## Results
+
+![Speed around the cylinder](field.png)
+
+![Drag and lift](forces.png)
+
+### Re = 20
+
+| 20 particles per diameter | Drag | Pressure part | Friction part | Wake length / D |
+|---|---|---|---|---|
+| Published, unlimited stream | 2.00–2.05 | not found | not found | 0.92–0.94 |
+| Body-fitted solver, unlimited stream | 2.01 | 1.21 | 0.80 | 0.91 |
+| WCSPH | 2.26 | 1.38 | 0.88 | 0.95 |
+| WCSPH, tank twice as long and wide | 2.15 | 1.31 | 0.84 | 0.94 |
+| ISPH, mirrored wall | 2.20 | 1.35 | 0.85 | 0.94 |
+| ISPH, mirrored wall, tank twice as long and wide | 2.08 | 1.27 | 0.81 | 0.94 |
+| ISPH, plain wall | 2.10 | 1.32 | 0.78 | 0.75 |
+| DualSPHysics, mDBC no-slip | 2.06 | 1.33 | 0.73 | 1.09 |
+
+![Pressure and friction drag](drag.png)
+
+- With 10, 20 and 40 particles per diameter the drag is 2.25, 2.26 and 2.28 for WCSPH
+  and 2.19, 2.20 and 2.20 for ISPH. The rest of the excess is therefore not due to the
+  particle spacing.
+- Doubling the tank removes 44 % of the excess over 2.01 for WCSPH and 66 % for
+  ISPH. Compare total drag with the published values only with this in mind.
+- The plain wall of ISPH gives a drag closer to the published value, but a wake that is
+  20 % too short. The lower drag is an error that offsets the effect of the tank.
+
+### Re = 100
+
+| 20 particles per diameter | Mean drag | Friction part | Lift, RMS | Strouhal number |
+|---|---|---|---|---|
+| Published, unlimited stream | 1.33–1.35 | not found | 0.235–0.240 | 0.164–0.165 |
+| WCSPH | 1.50 | 0.36 | 0.33 | 0.174 |
+| ISPH, mirrored wall | 1.39 | 0.33 | 0.28 | 0.174 |
+| DualSPHysics, mDBC no-slip | 1.50 | 0.33 | 0.37 | 0.171 |
+
+The published lift is a peak of 0.332–0.339, divided by √2 here. Values are averages over
+80–120 D/U. The side walls raise all of them; published calculations with slip walls also
+give higher Strouhal numbers (0.175 for a width of 12 D). The larger tank and other
+spacings were not run at Re = 100.
+
+### Solving time
+
+RTX A1000 Laptop GPU, 20 particles per diameter, one run each, including setup and output:
+
+| | Particles | Re = 20 (30 D/U) | Re = 100 (120 D/U) |
+|---|---|---|---|
+| ISPH | 203,885 | 121 s | 512 s |
+| WCSPH | 203,885 | 252 s | 1090 s |
+| DualSPHysics, mDBC no-slip | 207,415 | 174 s | 721 s |
+
+WCSPH is about 1.5 times slower than DualSPHysics here, ISPH about 1.4 times faster. The
+times for Julia include compilation in some runs, and a second program used the CPU
+during the ISPH and DualSPHysics runs at Re = 20. DualSPHysics uses `h = 2 dx`, this package `1.5 dx`.
+
+## Setup notes
+
+- **Start.** The run starts from ideal flow around the cylinder with the matching
+  pressure. Starting with a uniform stream drives water into the cylinder and tears WCSPH apart.
+- **WCSPH** uses the settings of the moving square. With those of the lid-driven cavity
+  a gap opened behind the cylinder at Re = 100 and the run failed.
+- **ISPH** uses the settings of the [channel flow](../analytical_channel_flow/README.md).
+- No setting depends on the Reynolds number. At Re = 100 a short transverse push at the
+  start triggers the shedding.
+- **Forces** are the pair forces between water and cylinder, computed like the
+  [drag of the moving square](../spheric_test_06/square_drag.jl).
+- **DualSPHysics** runs `examples/mdbc/05_FlowCylinder` with its no-slip wall. Only the tank,
+  spacing, viscosity, duration and output interval change; it keeps its own inlet and
+  outlet. Its tool ComputeForces gives a drag of 1.71 at Re = 20 and 1.34 at Re = 100. It
+  appears to use the resting wall velocity, while the solver mirrors it.
+  [`dualsphysics_forces.jl`](dualsphysics_forces.jl) mirrors the velocity and measures the
+  saved particles like our own; the tables use those values.
+- **Body-fitted solver.** [`body_fitted_reference.py`](body_fitted_reference.py) computes the split into
+  pressure and friction, which was not found in the sources below. It is used at Re = 20
+  only: at Re = 100 its drag settles 4 % below the published values.
+
+## Published values
+
+Quoted from secondary sources; the original papers were not checked.
+
+- Re = 20: drag 2.05 and wake 0.94 (Dennis and Chang 1970), drag 2.00 (Fornberg 1980), both in the
+  [MFC validation](https://mflowcode.github.io/documentation/validation_cyl_drag_nu.html); drag 2.03 and
+  wake 0.92 (Ye et al. 1999) in the [Wolf Dynamics tutorial](https://www.wolfdynamics.com/wiki/tut_2D_cylinder.pdf).
+- Re = 100: drag 1.33, lift 0.332, Strouhal number 0.165 (Park et al. 1998), drag 1.35 (Henderson 1995) and
+  Strouhal number 0.1643 (Williamson 1989) in the MFC validation; drag 1.35 and lift ±0.339 (Liu et al.) in the
+  Wolf Dynamics tutorial.
+- Re = 100 between slip walls 12 D apart: Strouhal number 0.175 ([GALES](https://gales.pi.ingv.it/fixed-cylinder-re-100/)).
+
+## Run
+
+From the repository root with an NVIDIA GPU:
+
+```powershell
+$env:SPH_RE = "20,100"
+julia --project=gpu_version "gpu_version/validation cases/cylinder_flow/CylinderFlow.jl"
+```
+
+- `SPH_SOLVER`: `wcsph`, `isph` (default both). `SPH_RE`: default `20`.
+- `SPH_N`: particles per diameter, default `20`. `SPH_TANK`: tank size factor, default `1`.
+- `SPH_DURATION` in D/U (default 30, or 120 with shedding), `SPH_BOUNDARY_MODE`,
+  `SPH_H_OVER_DX` (default `1.5`), `SPH_OUTPUT_DIR`.
+- `SPH_KEEP_FIELDS=true` keeps the particle file, which is deleted after evaluation by default.
+
+```powershell
+python body_fitted_reference.py
+python dualsphysics_benchmark.py C:/DualSPHysics_v6.0 WORK_FOLDER 20:20 100:20
+julia --project=../.. dualsphysics_forces.jl C:/DualSPHysics_v6.0 WORK_FOLDER 20:20 100:20
+python plot_results.py runs WORK_FOLDER
+```
+
+All values are in [`results/`](results/).

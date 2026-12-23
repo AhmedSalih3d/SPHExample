@@ -43,7 +43,8 @@ end
 
 function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         c64, k64, viscosity, marker, body_size, dx, use_isph, mirror_tangent;
-        square_offsets = nothing, salih_bc = false, conservative_viscosity = 0.0, salih_consistent_operators = false)
+        square_offsets = nothing, salih_bc = false, conservative_viscosity = 0.0, salih_consistent_operators = false,
+        surface_offset = nothing, lift = false)
     consistent_stress = salih_bc && salih_consistent_operators
     point(a, i) = SVector{2, Float64}(a[1, i], a[2, i])
     cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
@@ -57,7 +58,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         center /= length(body)
     end
     bc_cur = center
-    ghost_offset(x) = square_ghost_offset(x, bc_cur, body_size, dx, square_offsets)
+    ghost_offset(x) = surface_offset === nothing ? square_ghost_offset(x, bc_cur, body_size, dx, square_offsets) : surface_offset(x)
 
     # Cover every 3x3 stencil, including the mirrored velocity queries.
     xmin, ymin = cell(point(pos, first(body)))
@@ -297,6 +298,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         end
     end
     scale = -2.0 / (c64.ρ₀ * body_size[1])
+    lift && return (; time, cd_pressure = scale * pf[1], cd_viscous = scale * vf[1], cl_pressure = scale * pf[2], cl_viscous = scale * vf[2])
     return (; time, cd_pressure = scale * pf[1], cd_viscous = scale * vf[1])
 end
 

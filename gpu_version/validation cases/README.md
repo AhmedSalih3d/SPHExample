@@ -31,3 +31,4 @@ Dedicated solver-specific folders with interactive & CLI list-group launchers
 | [SPHERIC Test 22](spheric_test_22/README.md) | [TaylorGreenVortex.jl](spheric_test_22/TaylorGreenVortex.jl) | 2D weakly-compressible Taylor-Green vortex on a bi-periodic torus vs Antuono & Marrone (2024) |
 | [Channel flow](analytical_channel_flow/README.md) | [ChannelFlow.jl](analytical_channel_flow/ChannelFlow.jl) | 2D start-up of plane Poiseuille and Couette flow vs the exact solution and DualSPHysics |
 | [Still water](still_water/README.md) | [StillWater.jl](still_water/StillWater.jl) | 2D still water over a wedge vs the hydrostatic solution and DualSPHysics, with solving times |
+| [Cylinder flow](cylinder_flow/README.md) | [CylinderFlow.jl](cylinder_flow/CylinderFlow.jl) | 2D uniform flow past a circular cylinder at Re = 20 and 100 vs published values and DualSPHysics, with solving times |
