@@ -174,8 +174,9 @@ Configuration for strictly-central 1st-order conservative force and continuity p
   or `:conservative_ale` (skew-symmetric variable-mass conservative ALE-SPH: evolves
   `dm_i/dt = ∑ q_ij` and `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, simultaneously
   preserving exact global mass, linear momentum, kinetic-energy neutrality, and
-  Galilean invariance to machine precision, paired with the same Sun et al. 2019
-  Eq. 14 ratchet-free ALE continuity).
+  Galilean invariance to machine precision. The density receives the same `q_ij`,
+  `dρ_i/dt += ρ_i ∑ V_j (δv_i - δv_j)·∇W_ij + (ρ_i / m_i) ∑ q_ij`, so the particle
+  volume `m_i / ρ_i` changes only through the divergence of the transport velocity).
 - `shifting_damping`: Optional dimensionless critical-damping ratio `ζ >= 0`
   (default `0.0`) adding zero-shear XSPH jitter relaxation
   `F_i^damp = 2 ζ √(2 p_s / (ρ_0 h²)) m_0 (v̄_i - v_i)` into the strictly-central
@@ -5260,8 +5261,8 @@ function _cp_apply_tv_ale_kernel!(Acceleration, dρdtI, dm_dt, shift_vel, pmass,
                                     # Skew-symmetric variable-mass conservative ALE-SPH with
                                     # symmetric pairwise mass-bound limiter: exact global mass,
                                     # linear momentum, kinetic-energy neutrality, and Galilean
-                                    # invariance to machine precision, paired with variable-mass
-                                    # Sun et al. (2019) Eq. 14 ratchet-free ALE continuity.
+                                    # invariance to machine precision. The density gains the same
+                                    # flux, so m/ρ changes only through the divergence of δv.
                                     v_flux = ViVj * dot(dvi + dvj, g)
                                     q_raw = T(0.5) * (ρi + ρj) * v_flux
                                     q_ij = _cp_limit_mass_flux(q_raw, mi, mj, m₀)
