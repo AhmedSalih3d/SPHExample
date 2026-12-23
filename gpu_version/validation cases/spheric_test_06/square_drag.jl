@@ -4,7 +4,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 function square_drag_history(path, c64, k64, viscosity, marker, body_size, dx, use_isph, boundary_mode;
         square_offsets = nothing, conservative_viscosity = 0.0, salih_consistent_operators = false)
     salih = !use_isph && boundary_mode === SPHExampleGPU.SalihBC
-    mirror = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
+    mirror = SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
     return h5open(path, "r") do file
         root = haskey(file, "VTKHDF/Particles") ? file["VTKHDF/Particles"] : file["VTKHDF"]
         times = read(root["Steps/Values"])

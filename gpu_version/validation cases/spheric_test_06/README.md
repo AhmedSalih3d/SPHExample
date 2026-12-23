@@ -122,6 +122,24 @@ over 0.2–7 s rises from 0.012–0.017 to 0.044–0.052. Set `SPH_H_OVER_DX=2.8
 for the previous setting. At this spacing WCSPH is still closer to the wall-resolved
 solution.
 
+### Mirrored wall for ISPH
+
+`SPH_BOUNDARY_MODE=UpdatedMDBC` mirrors the fluid velocity at the wall. In the
+[channel-flow case](../analytical_channel_flow/README.md) this removes most of the ISPH
+error. Here the result is mixed (`h = 1.5 dx`, `dx = 0.025 m`, one run each):
+
+![ISPH with the plain and the mirrored wall](isph_mirrored_wall.png)
+
+| Against the wall-resolved solution, plain wall → mirrored wall | Re = 50 | Re = 100 | Re = 150 |
+|---|---|---|---|
+| Viscous peak (wall-resolved: 1.507, 1.047, 0.846) | 1.355 → 1.637 | 0.851 → 1.096 | 0.633 → 0.863 |
+| RMS error of the viscous drag, 0.2–3 s | 0.108 → 0.137 | 0.106 → 0.105 | 0.105 → 0.092 |
+| RMS error of the viscous drag, 3–7 s | 0.100 → 0.137 | 0.093 → 0.108 | 0.085 → 0.094 |
+| RMS error of the pressure drag, 0.8–7 s | 0.166 → 0.114 | 0.176 → 0.114 | 0.179 → 0.118 |
+
+The start-up peak and the pressure drag improve, but the friction after about 1 s, which
+was already too high, rises further. The default therefore stays `NoMDBC`.
+
 ### Why the official table differs
 
 The official solver is described in
