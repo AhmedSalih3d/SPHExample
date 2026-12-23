@@ -11,6 +11,10 @@
 #        y_f = max(0.5 dx, |r_bf| - d_w),   beta_b = min(1.0, d_w / y_f)
 #        v_b^visc = v_surf - beta_b * ((v_f_avg - v_surf) - ((v_f_avg - v_surf) . n_hat) n_hat)
 #   4. Physical kinematic wall velocity v_wall is preserved for continuity & ConservativePressure.
+#   5. Laminar friction acts along the wall as each fluid particle sees it (`fluid_wall_normals`):
+#        n_f = unit(sum_{b in B} (x_f - x_b) W_fb),   dv_fb <- dv_fb - (dv_fb . n_f) n_f
+#      The averaged n_hat of a wall particle points between two faces at an edge, and nowhere in a thin plate
+#      with fluid on both sides, which would weaken the friction. On flat walls both directions coincide.
 
 @inline function _salih_pair_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                    xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T, pj::T,
@@ -79,8 +83,7 @@ end
     j = jlo + lane
     @inbounds while j <= jhi
         if FluidOnly || ParticleType[j] == Fluid
-            xj = Position[j] + shift
-            xij = SVector{D, T}(xi - xj)
+            xij = SVector{D, T}((xi - Position[j]) + shift)
             d2 = dot(xij, xij)
             if d2 > zero(T) && d2 < H²
                 if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
@@ -200,6 +203,53 @@ end
         end
     end
     return wsum, pnum, mnum, vnum, rnum, dmin
+end
+
+function fluid_wall_normals_kernel!(normals::AbstractVector{SVector{D, T}}, Position, ParticleType, CellID,
+                                    WallStarts, WallRowMask, gridarg, step, SimKernel, n::Int32,
+                                    periodicity, periodic_bounds) where {D, T}
+    step_active(step) || return nothing
+    i = thread_index()
+    i > step_particle_count(step, n) && return nothing
+    @inbounds ParticleType[i] == Fluid || return nothing
+    c = @inbounds CellID[i]
+    WallRowMask === nothing || !iszero(@inbounds WallRowMask[c]) || return nothing
+    grid = load_grid(gridarg)
+    starts = resolve_wall_cell_start(WallStarts, grid)
+    xi = @inbounds Position[i]
+    offset = zero(SVector{D, T})
+    for row in neighbor_rows(periodicity, grid, c, cell_size(grid, SimKernel.H), xi, periodic_bounds)
+        jlo, jhi = row_range(grid, starts, c, row)
+        for j in jlo:jhi
+            @inbounds is_pressure_boundary(ParticleType[j]) || continue
+            xij = xi - @inbounds Position[j]
+            row isa PeriodicRow && (xij += row.shift)
+            x = SVector{D, T}(xij)
+            d2 = dot(x, x)
+            d2 < SimKernel.H² && (offset += Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹) * x)
+        end
+    end
+    length_squared = dot(offset, offset)
+    @inbounds normals[i] = length_squared > zero(T) ? offset * inv(sqrt(length_squared)) : zero(offset)
+    return nothing
+end
+
+"""
+    launch_fluid_wall_normals!(boundary_data, Position, ParticleType, CellID, wall_starts, grid, step, SimKernel; ...)
+
+Refresh the wall direction seen by each fluid particle for laminar SalihBC friction. Run it for every evaluated
+state before the interactions; it does nothing when `boundary_data` has no `fluid_wall_normals`. `wall_starts`
+lists the walls: `wall_cell_start(cells)` for a partitioned cell list, else its `CellStart`.
+"""
+function launch_fluid_wall_normals!(data, Position, ParticleType, CellID, wall_starts, grid, step, SimKernel;
+                                    wall_row_mask = nothing, periodicity = nothing, periodic_bounds = nothing)
+    (data === nothing || !hasproperty(data, :fluid_wall_normals)) && return nothing
+    n = length(data.fluid_wall_normals)
+    n == 0 && return nothing
+    @cuda threads=256 blocks=cld(n, 256) fastmath=(eltype(eltype(data.fluid_wall_normals)) === Float32) fluid_wall_normals_kernel!(
+        data.fluid_wall_normals, Position, ParticleType, CellID, wall_starts, periodicity === nothing ? wall_row_mask : nothing,
+        grid, step, SimKernel, Int32(n), periodicity, periodic_bounds)
+    return nothing
 end
 
 function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVector{D, TP}},

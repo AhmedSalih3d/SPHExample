@@ -1310,7 +1310,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
                             if boundary_data !== nothing && (SimViscosity isa Union{LaminarLike, LaminarSPSLike})
                                 viscous_velocity = project_wall_viscous_velocity(boundary_data, viscous_velocity,
-                                    is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(ParticleType[j]), slotⱼ)
+                                    is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(ParticleType[j]), slotⱼ, source_i, j)
                             end
                             if viscous_dt !== nothing && SimViscosity isa ArtificialViscosityLike
                                 dot_velocity = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
@@ -2122,7 +2122,7 @@ end
             viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
         if boundary_data !== nothing && (SimViscosity isa Union{LaminarLike, LaminarSPSLike})
             viscous_velocity = project_wall_viscous_velocity(boundary_data, viscous_velocity,
-                is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(typeⱼ), slotⱼ)
+                is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(typeⱼ), slotⱼ, i, j)
         end
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
             visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)

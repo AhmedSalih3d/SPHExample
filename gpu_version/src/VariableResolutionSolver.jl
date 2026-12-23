@@ -506,11 +506,13 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             coarse = make_resolution_domain(coarse_geometry,SimConstants,SimKernel,limits,false,reserves[1];
                 resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
                 prescribed_system,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
-                position_type=vr_pos_type,origin=coarse_origin,compact)
+                position_type=vr_pos_type,origin=coarse_origin,compact,
+                fluid_wall_normals=boundary_mode isa SalihBC && SimViscosity isa Union{Laminar,LaminarSPS})
             fine = make_resolution_domain(config.fine_geometry,fine_constants,fine_kernel,limits,true,reserves[2];
                 resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
                 attachment_config,prescribed_system,time=initial_time,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
-                position_type=vr_pos_type,origin=fine_origin,compact)
+                position_type=vr_pos_type,origin=fine_origin,compact,
+                fluid_wall_normals=boundary_mode isa SalihBC && SimViscosity isa Union{Laminar,LaminarSPS})
             if config.follow !== nothing
                 limits = AttachedResolutionLimits(limits,CuArray(fill(identity_resolution_pose(),2)))
             end

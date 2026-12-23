@@ -65,7 +65,7 @@ using ..GPUCellGrid: cell_coords, bin_scale, axis_reach, global_coords, is_spars
 using ..GPUL2Policy: L2AccessPolicy, activate_l2_set_aside!, restore_l2_set_aside!
 using ..GPUKernels
 using ..GPUPPE
-using ..GPUKernels: launch_updated_mdbc!, launch_salih_bc!, launch_rk4_stage!, launch_rk4_final!,
+using ..GPUKernels: launch_updated_mdbc!, launch_salih_bc!, launch_fluid_wall_normals!, launch_rk4_stage!, launch_rk4_final!,
     launch_refresh_floating_ghosts!, launch_step_reduction!, ContiguousTargets,
     store_vel_rho_state!, store_pos_cell_overflow!, store_inverse_density!, store_pressure!,
     launch_renormalized_density_gradient!, step_reduce, choose_lanes,
@@ -1147,9 +1147,10 @@ function dual_ghost_reach_kernel!(max_bits::CuDeviceVector{UInt32},
 end
 
 # Deterministically flag & pack owned particles within `reach_dist` of `cut` for export to peer GPU.
+# Walls go `wall_extra` further: halo fluid needs its own walls for `fluid_wall_normals`.
 function dual_flag_halo_kernel!(flags::CuDeviceVector{Int32},
                                 owned_records::CuDeviceVector{DualParticleRecord{D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}},
-                                cut::TP, reach_dist::TP, axis::Int32, is_left::Bool,
+                                cut::TP, reach_dist::TP, wall_extra::TP, axis::Int32, is_left::Bool,
                                 n_owned::Int32) where {D, T, TP, I, G, GP, GN, SV, RP, PSI, CPL}
     idx = thread_index()
     idx > n_owned && return nothing
@@ -1160,7 +1161,8 @@ function dual_flag_halo_kernel!(flags::CuDeviceVector{Int32},
             return nothing
         end
         x_a = rec.pos[axis]
-        in_halo = is_left ? (x_a >= cut - reach_dist) : (x_a <= cut + reach_dist)
+        reach = is_pressure_boundary(rec.ptype) ? reach_dist + wall_extra : reach_dist
+        in_halo = is_left ? (x_a >= cut - reach) : (x_a <= cut + reach)
         flags[idx] = in_halo ? Int32(1) : Int32(0)
     end
     return nothing
@@ -1787,6 +1789,7 @@ mutable struct DualRankBacking{D, T, TP, I <: Integer, G <: Unsigned}
     bd_tvel::Union{Nothing, CuVector{SVector{D, T}}}
     bd_contact::Union{Nothing, CuVector{SVector{D, T}}}
     bd_normals::Union{Nothing, CuVector{SVector{D, T}}}
+    fluid_normals::Union{Nothing, CuVector{SVector{D, T}}}
     # Optional physics backing (nothing when unused -> 0 B)
     fs_mask_1::Union{Nothing, CuVector{UInt8}}
     fs_mask_2::Union{Nothing, CuVector{UInt8}}
@@ -1835,7 +1838,7 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
                                 cap::Int, gcap::Int;
                                 pack_pos4::Bool, pack_vr::Bool, pack_vrp::Bool,
                                 use_pos_cells::Bool, use_mdbc::Bool, cloned_boundary::Bool,
-                                salih_bc::Bool = false,
+                                salih_bc::Bool = false, fluid_wall_normals::Bool = false,
                                 no_penetration::Bool, free_slip_contact::Bool, store_kernel::Bool,
                                 need_grad_c::Bool, need_div_r::Bool,
                                 cache_fields::Bool, consistent_shift::Bool,
@@ -1896,6 +1899,7 @@ function _allocate_rank_backing(::Val{D}, ::Type{T}, ::Type{TP}, ::Type{I}, ::Ty
         cloned_boundary ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         (cloned_boundary && (no_penetration || free_slip_contact)) ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
         salih_bc ? CUDA.zeros(SVector{D, T}, gcap) : nothing,
+        fluid_wall_normals ? CUDA.zeros(SVector{D, T}, cap) : nothing,
         has_cp ? CUDA.zeros(UInt8, cap) : nothing,
         has_cp ? CUDA.zeros(UInt8, cap) : nothing,
         has_rotation ? CuVector{DualMotionRef{D}}(undef, cap) : nothing,
@@ -2217,6 +2221,7 @@ function _wrap_rank_views!(r::DualRankState{D, T, TP, I, G}, n_total::Int, n_gho
         end
         if salih_bc && b.bd_normals !== nothing
             base = merge(base, (; wall_normals = _subcu(b.bd_normals, n_ghosts)))
+            b.fluid_normals === nothing || (base = merge(base, (; fluid_wall_normals = _subcu(b.fluid_normals, n_total))))
         end
         base
     else
@@ -2798,6 +2803,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
     eps_pad = 1e-4 * H
     reach_sent_by = (TP(H + halo_skin + ghost_ext[2] + eps_pad),
                      TP(H + halo_skin + ghost_ext[1] + eps_pad))
+    wall_extra = TP(alloc_opts.fluid_wall_normals ? H : 0.0)
     n_halo_send_vec = Vector{Int}(undef, 2)
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -2819,7 +2825,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                         s_seam = _subcu_offset(r.wall_scan, n_own, n_own)
                         @cuda threads=256 blocks=cld(n_own, 256) dual_flag_periodic_halo_kernel!(
                             f_cut, f_seam, r.owned_stage, cut_tp, TP(per_plan.split_lo), TP(per_plan.split_hi),
-                            reach_sent_by[r_idx], Int32(axis), r_idx == 1, Int32(n_own))
+                            reach_sent_by[r_idx], wall_extra, Int32(axis), r_idx == 1, Int32(n_own))
                         n_cut = _gpu_inclusive_scan!(r.cl, s_cut, f_cut, n_own)
                         n_seam = _gpu_inclusive_scan!(r.cl, s_seam, f_seam, n_own)
                         seam_shift = r_idx == 1 ? SVector{D, TP}(-per_plan.split_translation) :
@@ -2837,7 +2843,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                         hf = _subcu(r.wall_flags, n_own)
                         hs = _subcu(r.wall_scan, n_own)
                         @cuda threads=256 blocks=cld(n_own, 256) dual_flag_halo_kernel!(
-                            hf, r.owned_stage, cut_tp, reach_sent_by[r_idx], Int32(axis), r_idx == 1,
+                            hf, r.owned_stage, cut_tp, reach_sent_by[r_idx], wall_extra, Int32(axis), r_idx == 1,
                             Int32(n_own))
                         n_hs = _gpu_inclusive_scan!(r.cl, hs, hf, n_own)
                         @cuda threads=256 blocks=cld(n_own, 256) dual_scatter_halo_kernel!(
@@ -3548,7 +3554,7 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
     # Run mDBC / SalihBC strictly on owned ghost/wall owners (`1:n_owned_ghosts`) on each GPU.
     for r_idx in 1:2
         r = ranks[r_idx]
-        r.n_owned_ghosts == 0 && continue
+        r.n_owned_ghosts == 0 && !(is_salih && r.n_halo_walls > 0) && continue
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 pos, vel, rho, vr, pc, inv_d, p_c = if half
@@ -3569,6 +3575,9 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                 fl_only = Val(r.cl.partitioned && r.open_boundary === nothing)
                 sc_eff = per === nothing ? sph_clip : Val(false)
                 if is_salih
+                    launch_fluid_wall_normals!(r.sup.boundary_data, pos, r.gpu.Type, r.gpu.CellID,
+                        r.cl.partitioned ? _rank_wall_cell_start(r) : r.cl.CellStart, _rank_kernel_grid(r), step_pair[r_idx], SimKernel;
+                        wall_row_mask = wall_row_mask(r.cl), periodicity = per, periodic_bounds = pbounds)
                     launch_salih_bc!(rho, pos, vel, owned_gidx, r.gpu.Type,
                         r.cl.CellStart, _rank_kernel_grid(r), step_pair[r_idx], SimKernel, SimConstants,
                         r.sup.boundary_data;
@@ -4550,7 +4559,7 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                 end
 
                 function _cap_mdbc_send(half::Bool, old_exec)
-                    (r.n_owned_ghosts == 0 && r.n_send_walls == 0) && return nothing
+                    (r.n_owned_ghosts == 0 && r.n_send_walls == 0 && !(boundary_mode isa SalihBC && r.n_halo_walls > 0)) && return nothing
                     pos, vel, rho, vr, pc, inv_d, p_c = if half
                         ph, vh = predictor_arrays(r.sup, r.gpu)
                         (ph, vh, predictor_density(r.sup, r.gpu), predictor_vel_rho(r.sup, r.gpu),
@@ -4561,6 +4570,9 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                     end
                     owned_gidx = _subcu(r.gpu.GhostIndex, r.n_owned_ghosts)
                     return _capture_or_update_single_stream(s_comp, old_exec, () -> begin
+                        boundary_mode isa SalihBC && launch_fluid_wall_normals!(r.sup.boundary_data, pos, r.gpu.Type, r.gpu.CellID,
+                            r.cl.partitioned ? _rank_wall_cell_start(r) : r.cl.CellStart, kgrid, r.step_state, SimKernel;
+                            wall_row_mask = wall_row_mask(r.cl))
                         if r.n_owned_ghosts > 0
                             if boundary_mode isa SalihBC
                                 launch_salih_bc!(rho, pos, vel, owned_gidx, r.gpu.Type,
@@ -5787,6 +5799,7 @@ function SPHCellList.run_dual_gpu(;
 
     alloc_opts = (; pack_pos4, pack_vr, pack_vrp, use_pos_cells, use_mdbc = UseMDBC,
                     cloned_boundary, salih_bc = is_salih, no_penetration, free_slip_contact,
+                    fluid_wall_normals = is_salih && !is_isph && SimViscosity isa Union{Laminar, LaminarSPS},
                     store_kernel = KMode === StoreKernelOutput,
                     need_grad_c, need_div_r, cache_fields, consistent_shift, antuono, deterministic,
                     has_rotation, has_cleaning, has_cp, has_rk4 = is_rk4,

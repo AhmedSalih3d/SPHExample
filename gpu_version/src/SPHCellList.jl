@@ -1264,6 +1264,10 @@ Periodic metadata also allocates a small reduction buffer for conservative
 cell-offset bounds, refreshed for each evaluated interaction state.
 The reference scheme's `cache_periodic_queries` option additionally allocates
 three pairs of integer cell limits per particle; ordinary support omits it.
+`fluid_wall_normals = true` adds one direction per fluid particle for laminar SalihBC
+friction; refresh it with `GPUKernels.launch_fluid_wall_normals!` for each evaluated
+state. `RunSimulation` selects it for `Laminar` and `LaminarSPS` viscosity. Without it,
+friction uses the averaged normal of each wall particle.
 Metadata constructors enable dense periodic sources by default for DBC and
 either time integrator. `GPUPeriodicImages = false` selects translated queries.
 The low-level constructor keeps `periodic_images = false`. Pass `kernel` to a
@@ -1271,7 +1275,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; salih_bc::Bool; omit_salih_velocity::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
+    updated_mdbc::Bool; no_penetration::Bool; free_slip_contact::Bool; salih_bc::Bool; omit_salih_velocity::Bool; fluid_wall_normals::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; non_ale_shifting::Bool; antuono_diffusion::Bool
     rk4::Bool; isph::Bool
     reuse_predictors::Bool; share_pos_cells::Bool; pos_cells::Any
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
@@ -1291,6 +1295,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               free_slip_contact::Bool = false,
                               salih_bc::Bool = false,
                               omit_salih_velocity::Bool = false,
+                              fluid_wall_normals::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               non_ale_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
@@ -1320,6 +1325,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration; cfg.free_slip_contact = free_slip_contact; cfg.salih_bc = salih_bc; cfg.omit_salih_velocity = omit_salih_velocity
+    cfg.fluid_wall_normals = fluid_wall_normals
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting; cfg.non_ale_shifting = non_ale_shifting
     cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4; cfg.isph = isph
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells; cfg.pos_cells = pos_cells
@@ -1340,7 +1346,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, salih_bc, omit_salih_velocity, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
+    (; D, T, TP, n, updated_mdbc, no_penetration, free_slip_contact, salih_bc, omit_salih_velocity, fluid_wall_normals, shifting, shifting_metric, consistent_shifting, non_ale_shifting, antuono_diffusion, rk4, isph,
        reuse_predictors, share_pos_cells, pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1404,6 +1410,10 @@ end
     if salih_bc
         updated_mdbc || throw(ArgumentError("SalihBC wall normals require cloned-pressure boundary state"))
         boundary_data = merge(boundary_data, (; wall_normals = CUDA.zeros(SVector{D, T}, boundary_count)))
+        if fluid_wall_normals
+            n_fluid = boundary_slots isa GPUKernels.PartitionedWallSlots ? Int(boundary_slots.n_fluid) : n
+            boundary_data = merge(boundary_data, (; fluid_wall_normals = CUDA.zeros(SVector{D, T}, n_fluid)))
+        end
     end
     inverse_density = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
     pressure = cache_interaction_fields ? CUDA.zeros(T, n) : nothing
@@ -1472,6 +1482,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
                               periodic_pmass::Bool = false,
                               partitioned_salih::Bool = false,
                               omit_salih_velocity::Bool = false,
+                              fluid_wall_normals::Bool = false,
                               n_fluid::Integer = 0) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
     !fuse_predictor || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused predictors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
@@ -1497,6 +1508,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
         free_slip_contact = B === FreeSlipMDBCNoPenetration, salih_bc = B === SalihBC,
         omit_salih_velocity = omit_salih_velocity && B === SalihBC,
+        fluid_wall_normals = fluid_wall_normals && B === SalihBC,
         shifting = !isph && (!meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting),
         shifting_metric = !isph && !meta.GPUCompactBuffers,
         consistent_shifting = !isph && S <: ConsistentShifting,
@@ -2720,6 +2732,9 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             GPUKernels.PartitionedWallOwners(sup.boundary_data.slots.n_fluid,
                 Int32(length(gpu) - Int(sup.boundary_data.slots.n_fluid))) :
             gpu.GhostIndex
+        GPUKernels.launch_fluid_wall_normals!(sup.boundary_data, position, gpu.Type, gpu.CellID,
+            cl.partitioned ? wall_cell_start(cl) : cl.CellStart, kernel_grid(cl), step, SimKernel;
+            wall_row_mask = wall_row_mask(cl), periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup))
         GPUKernels.launch_salih_bc!(density, position, velocity,
             salih_owners, gpu.Type, cl.CellStart, kernel_grid(cl),
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes,
@@ -5392,6 +5407,7 @@ end
             periodic_pmass = _cp_uses_var_mass(SimConservativePressure),
             partitioned_salih,
             omit_salih_velocity = SimMetaData.GPUCompactBuffers && BMode === SalihBC,
+            fluid_wall_normals = SimViscosity isa Union{Laminar, LaminarSPS} && !(SimTimeStepping isa ISPHTimeStepping),
             n_fluid = n_fluid_initial)
         conservative_pressure = if SimConservativePressure === nothing
             nothing

@@ -68,15 +68,20 @@ end
 # (since ∂v_n/∂n ≡ 0 at an impermeable no-slip wall in incompressible flow).
 # Preserves exact pair antisymmetry (F_ij = -F_ji) and energy dissipation (-||dv_t||^2 <= 0);
 # compiles to a no-op for boundary modes without `wall_normals`.
-@inline project_wall_viscous_velocity(::Any, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j) = dv
-@inline function project_wall_viscous_velocity(data::NamedTuple, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j)
+# With `fluid_wall_normals`, the wall direction is the one seen by the fluid particle. The averaged direction of a wall
+# particle points between two faces at an edge, and nowhere in a thin plate with fluid on both sides, which would
+# weaken the friction. `i` and `j` are the particle indices.
+@inline project_wall_viscous_velocity(::Any, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j, i, j) = dv
+@inline function project_wall_viscous_velocity(data::NamedTuple, dv, wall_i::Bool, slot_i, wall_j::Bool, slot_j, i, j)
     hasproperty(data, :wall_normals) || return dv
     wall_i == wall_j && return dv
     w_slot = wall_i ? slot_i : slot_j
     w_slot == 0 && return dv
-    n̂ = @inbounds data.wall_normals[w_slot]
+    n̂ = wall_friction_normal(data, w_slot, wall_i ? j : i)
     return dv - dot(dv, n̂) * n̂
 end
+@inline wall_friction_normal(data, w_slot, fluid) =
+    @inbounds hasproperty(data, :fluid_wall_normals) ? data.fluid_wall_normals[fluid] : data.wall_normals[w_slot]
 
 # Non-clamping, acoustically stable SalihBC free-surface wall-adhesion cancellation:
 # - Away from walls (g_wall = 0): identically zero (exact fluid-fluid momentum conservation).

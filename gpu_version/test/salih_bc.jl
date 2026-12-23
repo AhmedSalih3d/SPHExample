@@ -597,3 +597,143 @@ end
         end
     end
 end
+
+@testset "SalihBC laminar friction along the wall seen by the fluid" begin
+    cell_list = SPHExampleGPU.SPHCellList
+    kernels = SPHExampleGPU.GPUKernels
+    dx = 0.05
+    rho0 = 1000.0
+    for (D, T, tol) in ((2, Float64, 1e-12), (3, Float32, 2e-5))
+        # Fluid in uniform motion past a floating cube: wall friction is the only force.
+        consts = SimulationConstants{T}(D; dx, ρ₀ = rho0, c₀ = 40.0, g = 0.0)
+        kern = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.5 * dx))
+        body = SVector{D, T}[]
+        fluid = SVector{D, T}[]
+        for index in Iterators.product(ntuple(_ -> -7:6, D)...)
+            push!(all(-3 .<= index .<= 2) ? body : fluid, SVector{D, T}((index .+ 0.5) .* dx))
+        end
+        stream = SVector{D, T}(ntuple(d -> 0.3 / d, D))
+        geom = [
+            SPHGeometry{D, T}(body; Density = T(rho0), GroupMarker = 1, Type = Floating),
+            SPHGeometry{D, T}(Particles = particle_struct_array(fluid, T(rho0);
+                Velocity = fill(stream, length(fluid))), GroupMarker = 2, Type = Fluid),
+        ]
+        meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_Edges_$D", SaveLocation = mktempdir(),
+            VisualizeInParaview = false, OpenLogFile = false)
+        particles = AllocateDataStructures(geom, meta)
+        step = SPHExampleGPU.GPUStepState.StepState{T}()
+        normals = map((false, true)) do partitioned
+            gpu = cell_list.upload_particles(particles, meta)
+            cl = cell_list.CellListWorkspace{D, T}(length(particles); partitioned)
+            sup = cell_list.GPUSupportArrays{D, T}(gpu, meta; kernel = kern, fluid_wall_normals = true)
+            cell_list.rebuild_cell_list!(gpu, cl, kern.H⁻¹; boundary_mode = SalihBC(), support = sup, kernel = kern)
+            grid = cell_list.kernel_grid(cl)
+            kernels.launch_fluid_wall_normals!(sup.boundary_data, gpu.Position, gpu.Type, gpu.CellID,
+                partitioned ? cell_list.wall_cell_start(cl) : cl.CellStart, grid, step, kern;
+                wall_row_mask = cell_list.wall_row_mask(cl))
+            n_fluid = Array(sup.boundary_data.fluid_wall_normals)
+            if !partitioned
+                kernels.launch_salih_bc!(gpu.Density, gpu.Position, gpu.Velocity, gpu.GhostIndex, gpu.Type,
+                    cl.CellStart, grid, step, kern, consts, sup.boundary_data)
+                fill!(gpu.Acceleration, zero(SVector{D, T}))
+                kernels.launch_interactions!(
+                    sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+                    gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, grid, step,
+                    ZeroDensityDiffusion(), Laminar(ν₀ = 0.01), kern, consts, Val(false), Val(false);
+                    boundary_data = sup.boundary_data, boundary_forces = Val(true))
+                acceleration = Array(gpu.Acceleration)
+                types = Array(gpu.Type)
+                rubbed = [i for i in eachindex(types) if types[i] == Fluid && !iszero(acceleration[i])]
+                positions = Array(gpu.Position)
+                at_edge = [i for i in rubbed if count(>(0.15), abs.(positions[i])) > 1]
+                @test !isempty(at_edge)
+                scale = maximum(norm, acceleration)
+                @test maximum(abs(dot(acceleration[i], n_fluid[i])) for i in rubbed) < tol * scale
+                @test dot(sum(acceleration[rubbed]), stream) < 0
+                @test norm(sum(acceleration)) < tol * sum(norm, acceleration)
+            end
+            ids = Array(gpu.ID)
+            Dict(ids[i] => n_fluid[i] for i in eachindex(ids) if checkbounds(Bool, n_fluid, i) && !iszero(n_fluid[i]))
+        end
+        @test keys(normals[1]) == keys(normals[2])
+        @test all(isapprox(normals[1][id], normals[2][id]; atol = tol) for id in keys(normals[1]))
+    end
+end
+
+@testset "SalihBC laminar friction in a resolution domain" begin
+    resolution = SPHExampleGPU.VariableResolution
+    dx = 0.05
+    consts = SimulationConstants{Float32}(2; dx, ρ₀ = 1000.0, c₀ = 40.0, g = 0.0)
+    kern = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+    inside(index) = all(-3 .<= index .<= 2)
+    points = [index => SVector{2, Float64}((index .+ 0.5) .* dx) for index in Iterators.product(-7:6, -7:6)]
+    fluid = [x for (index, x) in points if !inside(index)]
+    geom = [
+        SPHGeometry{2, Float32}([x for (index, x) in points if inside(index)]; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+        SPHGeometry{2, Float32}(Particles = particle_struct_array(fluid, consts.ρ₀;
+            Velocity = fill(SVector(0.3f0, 0.15f0), length(fluid))), GroupMarker = 2, Type = Fluid),
+    ]
+    limits = resolution.resolution_limits(VariableResolutionBox((10, 10), (12, 12)), Float64(kern.h), Float64(kern.h) / 2)
+    for compact in (false, true), partitioned in (false, true)
+        domain = resolution.make_resolution_domain(geom, consts, kern, limits, false, 16; resident = true, standard = true,
+            boundary_mode = SalihBC(), compact, partitioned, fluid_wall_normals = true)
+        state = resolution.initialize_resident_domains!((domain,))
+        resolution.resident_force_stage!(domain, resolution.ResolutionStep(state, domain, 0);
+            density_diffusion = ZeroDensityDiffusion(), viscosity = Laminar(ν₀ = 0.01), scheme = SymplecticTimeStepping())
+        acceleration = Array(domain.particles.Acceleration)
+        types = Array(domain.particles.Type)
+        normals = Array(domain.support.boundary_data.fluid_wall_normals)
+        rubbed = [i for i in eachindex(types) if types[i] == Fluid && !iszero(acceleration[i])]
+        @test count(i -> all(!iszero, normals[i]), rubbed) > 0
+        @test maximum(abs(dot(acceleration[i], normals[i])) for i in rubbed) < 2e-5 * maximum(norm, acceleration[rubbed])
+    end
+end
+
+@testset "SalihBC walls are uniform across a periodic seam" begin
+    cell_list = SPHExampleGPU.SPHCellList
+    kernels = SPHExampleGPU.GPUKernels
+    dx = 0.05
+    for D in (2, 3), use_bounds in (false, true)
+        consts = SimulationConstants{Float64}(D; dx, ρ₀ = 1000.0, c₀ = 40.0, g = 0.0)
+        kern = SPHKernelInstance{D, Float64}(WendlandC2(); h = 1.5 * dx)
+        wall = SVector{D, Float64}[]
+        fluid = SVector{D, Float64}[]
+        for index in Iterators.product(ntuple(d -> d == D ? (-3:5) : (0:11), D)...)
+            push!(index[D] < 0 ? wall : fluid, SVector{D, Float64}((index .+ 0.5) .* dx))
+        end
+        shear = [SVector{D, Float64}(ntuple(d -> d == 1 ? x[D] : 0.0, D)) for x in fluid]
+        geom = [
+            SPHGeometry{D, Float64}(wall; Density = 1000.0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{D, Float64}(Particles = particle_struct_array(fluid, 1000.0; Velocity = shear), GroupMarker = 2, Type = Fluid),
+        ]
+        periodicity = PeriodicBoundary{D, Float64}(1; min = 0.0, max = 12 * dx)
+        meta = SimulationMetaData{D, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+            SimulationName = "SalihBC_Seam_$D", SaveLocation = mktempdir(),
+            VisualizeInParaview = false, OpenLogFile = false, Periodicity = periodicity)
+        particles = AllocateDataStructures(geom, meta)
+        gpu = cell_list.upload_particles(particles, meta)
+        cl = cell_list.CellListWorkspace{D, Float64}(length(particles); periodicity)
+        sup = cell_list.GPUSupportArrays{D, Float64}(gpu, meta; kernel = kern, fluid_wall_normals = true)
+        cell_list.rebuild_cell_list!(gpu, cl, kern.H⁻¹; boundary_mode = SalihBC(), support = sup, kernel = kern)
+        grid = cell_list.kernel_grid(cl)
+        step = SPHExampleGPU.GPUStepState.StepState{Float64}()
+        periodic_bounds = use_bounds ? sup.PeriodicBounds : nothing
+        use_bounds && kernels.launch_periodic_halo!(periodic_bounds, gpu.Position, gpu.CellID, grid, kern.H, step)
+        kernels.launch_fluid_wall_normals!(sup.boundary_data, gpu.Position, gpu.Type, gpu.CellID, cl.CellStart, grid, step, kern;
+            periodicity, periodic_bounds)
+        kernels.launch_salih_bc!(gpu.Density, gpu.Position, gpu.Velocity, gpu.GhostIndex, gpu.Type, cl.CellStart, grid, step,
+            kern, consts, sup.boundary_data; periodicity, periodic_bounds)
+        positions = Array(gpu.Position)
+        owners = Array(gpu.GhostIndex)
+        inside(x) = D == 2 || 0.2 < x[2] < 12 * dx - 0.2
+        up = SVector{D, Float64}(ntuple(d -> d == D ? 1.0 : 0.0, D))
+        row = [s for s in eachindex(owners) if positions[owners[s]][D] > -dx && inside(positions[owners[s]])]
+        velocity = Array(sup.boundary_data.tangent_velocity)[row]
+        @test all(v -> isapprox(v, first(velocity); atol = 1e-12), velocity)
+        @test all(n -> isapprox(n, up; atol = 1e-12), Array(sup.boundary_data.wall_normals)[row])
+        types = Array(gpu.Type)
+        first_row = [i for i in eachindex(types) if types[i] == Fluid && positions[i][D] < dx && inside(positions[i])]
+        @test all(n -> isapprox(n, up; atol = 1e-12), Array(sup.boundary_data.fluid_wall_normals)[first_row])
+    end
+end

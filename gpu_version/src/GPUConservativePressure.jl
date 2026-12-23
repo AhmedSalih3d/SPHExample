@@ -32,7 +32,7 @@ using ..SimulationGeometry: Fluid, Frozen, Floating
 using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 using ..GPUStepState: step_active, step_dt, HostStep, I_ITER, F_DT
 using ..GPUReductions: block_reduce
-using ..GPUKernels: _ale_limit_mass_flux, _sym_solve_renorm, TorusSearch, torus_image, torus_image_count, torus_row_range
+using ..GPUKernels: _ale_limit_mass_flux, _sym_solve_renorm, wall_friction_normal, TorusSearch, torus_image, torus_image_count, torus_row_range
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
                      local_coords, global_coords, cell_size, cell_anchor,
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
@@ -1322,7 +1322,7 @@ end
         return slot == Int32(0) ? Velocity[j] : boundary_data.tangent_velocity[slot]
     end
 end
-@inline _cp_wall_tang_dv(::Nothing, dv, w::Int32) = dv
+@inline _cp_wall_tang_dv(::Nothing, dv, w::Int32, fluid::Int32) = dv
 @inline _cp_wall_pressure_sum(::Any, pf::T, pw::T) where {T} = pf + pw
 
 # Pairwise-symmetric force limiter preserving exact Newton's 3rd law (F_ij = -F_ji)
@@ -1332,13 +1332,13 @@ end
     return clamp(df_over_d, -lim, lim)
 end
 
-@inline function _cp_wall_tang_dv(boundary_data, dv, w::Int32)
+@inline function _cp_wall_tang_dv(boundary_data, dv, w::Int32, fluid::Int32)
     hasproperty(boundary_data, :wall_normals) || return dv
     @inbounds begin
         slots = boundary_data.slots
         slot = slots === nothing ? w : slots[w]
         slot == Int32(0) && return dv
-        n̂ = boundary_data.wall_normals[slot]
+        n̂ = wall_friction_normal(boundary_data, slot, fluid)
         return dv - dot(dv, n̂) * n̂
     end
 end
@@ -4253,7 +4253,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                             if UseVisc
                                 Bi += -Vj * (xij * g')
                                 dv = (ConsistentWall && is_fluid_i != is_fluid_j) ?
-                                    _cp_wall_tang_dv(boundary_data, dv_full, is_fluid_i ? j : i) : dv_full
+                                    _cp_wall_tang_dv(boundary_data, dv_full, is_fluid_i ? j : i, is_fluid_i ? i : j) : dv_full
                                 Jv += Vj * (dv * g')
                             end
                         end
@@ -4298,7 +4298,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
                                 if UseVisc
                                     Bi += -Vw * (xij * g')
                                     dv = (ConsistentWall && is_fluid_i) ?
-                                        _cp_wall_tang_dv(boundary_data, dv_full, widx) : dv_full
+                                        _cp_wall_tang_dv(boundary_data, dv_full, widx, i) : dv_full
                                     Jv += Vw * (dv * g')
                                 end
                             end
@@ -4467,10 +4467,10 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                             # Apply the same tangent projector as in the
                                             # strain assembly to keep the discrete adjoint.
                                             if ConsistentWall && !is_fluid_j
-                                                f_stress = _cp_wall_tang_dv(boundary_data, f_stress, j)
+                                                f_stress = _cp_wall_tang_dv(boundary_data, f_stress, j, i)
                                             end
                                             vj_v = is_fluid_j ? Velocity[j] : _cp_wall_visc_vel(boundary_data, Velocity, j)
-                                            dv_mor = is_fluid_j ? (vi - vj_v) : _cp_wall_tang_dv(boundary_data, vi - vj_v, j)
+                                            dv_mor = is_fluid_j ? (vi - vj_v) : _cp_wall_tang_dv(boundary_data, vi - vj_v, j, i)
                                             df_acc += alpha_v * (f_stress - (m_base * nu0) * dv_mor)
                                         end
                                         if UseVelFilter && is_fluid_j && u_hp < one(T)
@@ -4524,10 +4524,10 @@ function _cp_solver_apply_delta_kernel!(Acceleration, dρdtI, lam, mu, tau, vel_
                                     g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xij) : ∇Wᵢⱼ(SimKernel, q, xij, d)
                                     f_stress = ViVw * ((tau_i + tau[widx]) * g)
                                     if ConsistentWall
-                                        f_stress = _cp_wall_tang_dv(boundary_data, f_stress, widx)
+                                        f_stress = _cp_wall_tang_dv(boundary_data, f_stress, widx, i)
                                     end
                                     vw_v = _cp_wall_visc_vel(boundary_data, Velocity, widx)
-                                    dv_mor = _cp_wall_tang_dv(boundary_data, vi - vw_v, widx)
+                                    dv_mor = _cp_wall_tang_dv(boundary_data, vi - vw_v, widx, i)
                                     mor_fac = (T(4) * mi * m₀ * nu0 * dot(xij, g)) / ((r2 + η²) * (ρi + Density[widx]))
                                     df_acc += alpha_v * (f_stress - mor_fac * dv_mor)
                                 end
@@ -4662,9 +4662,9 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                         g = has_radial_gradient(SimKernel) ? (radial_gradient_factor(SimKernel, q, d) * xjw) : ∇Wᵢⱼ(SimKernel, q, xjw, d)
                                         f_stress = VwVj * ((tau[j] + tau_w) * g)
                                         if ConsistentWall
-                                            f_stress = _cp_wall_tang_dv(boundary_data, f_stress, w)
+                                            f_stress = _cp_wall_tang_dv(boundary_data, f_stress, w, j)
                                         end
-                                        dv_mor = _cp_wall_tang_dv(boundary_data, Velocity[j] - vw_v, w)
+                                        dv_mor = _cp_wall_tang_dv(boundary_data, Velocity[j] - vw_v, w, j)
                                         mor_fac = (T(4) * mj * m₀ * nu0 * dot(xjw, g)) / ((r2 + η²) * (Density[j] + ρw))
                                         df_w -= alpha_v * (f_stress - mor_fac * dv_mor)
                                     end

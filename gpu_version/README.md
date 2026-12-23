@@ -259,14 +259,20 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
     [case README](<validation cases/spheric_test_22/README.md#accuracy>).
   - **SPHERIC Test 03 (`LidDrivenCavity`, `Re = 1000`, `N = 100`, `35 s`, `out = 0`):**
     fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
-    `u_RMSE = 0.0071–0.0078`, `v_RMSE = 0.0086–0.0094` over repeated runs and `ρ_mean = 999.99`
+    `u_RMSE = 0.0070–0.0073`, `v_RMSE = 0.0080` over two runs (`0.0078–0.0079` and `0.0085` with friction
+    along the averaged wall-particle normals) and `ρ_mean = 999.99`
     (`0.0066 / 0.0080` and `1000.82`, a `+82 Pa` mean-pressure offset, in one run without the volume
     constraint). `:wall_tangential` gave `0.0198 / 0.0220` and `ρ_mean = 1005.61`,
     and `SimpleMDBC + RK4 + ConsistentShifting` gave `0.0364 / 0.0442`. With `reg = 0.005, reg_damp = 0`
     it ran in `58.5 s` (fused `:wall_tangential`: `71.1 s`) at `u_RMSE = 0.0093`, `v_RMSE = 0.0093`.
-  - **SPHERIC Test 06 (`MovingSquare`, `Re = 100`, `L/dp = 40`, `c_0 = 40`, `8.0 s`):**
-    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) achieves
-    `Cd_p = 0.171–0.176`, `Cd_v = 0.057`, `Cd_tot = 0.206–0.210` over repeated runs and removes a
+  - **SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `c_0 = 40`, `8.0 s`):**
+    fused `:conservative_ale` (`Cs = 0.001, flow = 12, reg = 0, volume_conservation = 1`) with `h = 1.5 dx` has
+    a viscous-drag RMS error of `0.088 / 0.075 / 0.065` at `Re = 50 / 100 / 150` over `0.2–3 s`, down from
+    `0.182 / 0.142 / 0.119` with `h = 2√2 dx` and friction along the averaged wall-particle normals. It leaves no
+    voids around the square. These errors are against a
+    [wall-resolved reference](<validation cases/spheric_test_06/README.md#viscous-drag>), because the official
+    viscous table is the shear about one grid cell away from the wall. Against the official tables at `Re = 100`,
+    the `h = 2√2 dx` version had `Cd_p = 0.171–0.176`, `Cd_v = 0.057`, `Cd_tot = 0.206–0.210` over repeated runs. It removed a
     `+290 Pa` mean-pressure offset that exceeds the pressure variation in the tank (beating `:wall_tangential`'s `Cd_p = 0.1819`,
     `Cd_v = 0.0640` while cutting runtime from `197.8 s` unfused down to `~129 s`).
 - **Closed-domain volume constraint (`volume_conservation`):** Optional gain `κ_V ∈ [0, 2]`
@@ -315,10 +321,16 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   corner jumps), applies bounded per-layer linear no-slip extrapolation
   `v_b^visc = v_surf - min(1, d_w / y_f) (v_f - v_surf)_t` with
   `d_w = max(0.5 dx, min |x_j - x_b| - 0.5 dx)` and `y_f = max(0.5 dx, |r_bf| - d_w)`,
-  and stores `wall_normals` to project fluid–wall `Laminar`/`LaminarSPS` velocity
-  differences onto the wall tangent plane (`Δv_t = Δv - (Δv · n_hat) n_hat`, enforcing
-  the exact incompressible no-slip identity `∂v_n/∂n ≡ 0` while preserving exact pair
-  antisymmetry `F_iw = -F_wi` and energy dissipation `-||Δv_t||² <= 0`).
+  and projects fluid–wall `Laminar`/`LaminarSPS` velocity differences onto the wall
+  tangent plane (`Δv_t = Δv - (Δv · n_f) n_f`, enforcing the exact incompressible no-slip
+  identity `∂v_n/∂n ≡ 0` while preserving exact pair antisymmetry `F_iw = -F_wi` and
+  energy dissipation `-||Δv_t||² <= 0`). The direction `n_f` is the one seen by the fluid
+  particle, `n_f = unit(∑_w (x_f - x_w) W_fw)`. The averaged `n_hat` of a wall particle
+  points between two faces at an edge, and has no meaning in a thin plate with fluid on
+  both sides: a one-layer plate would lose half of its friction. `RunSimulation` stores
+  `n_f` in `fluid_wall_normals` for laminar WCSPH runs (`Float32`: 8 B per fluid particle
+  in 2D, 12 B in 3D), refreshes it before each interaction stage, and shares it with
+  `conservative_viscosity`. The extra pass costs about 1–2 % per step in 2D.
   On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `c_0 = 40`, `NoShifting`,
   `:zero_work`, critically damped Helmholtz PPE `w = 2.0, M = 2`), `SalihBC` beats Standard
   WCSPH across every accuracy & quality metric: full `Cd_p` RMSE = **`0.1976`** (`-15.0%` vs
@@ -326,10 +338,13 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   `Cd_p` RMSE = **`0.126`** (`bias = -0.039`, `std = 0.120`), full `Cd_v` RMSE = **`0.0564`**
   (`-24.6%` vs Standard WCSPH's `0.0748`), full `Cd_tot` RMSE = **`0.2281`**, `pLR_std = 64.1 Pa`
   (`3.9×` quieter than Standard WCSPH), `pG_std = 24.0 Pa`, `in_body = 0`, `voids = 0` in
-  **`330 s`** (`-11.8%` faster than `UpdatedMDBC`, zero ghost-buffer VRAM). See
+  **`330 s`** (`-11.8%` faster than `UpdatedMDBC`, zero ghost-buffer VRAM). The Test 06 drag
+  errors in this and the following sections are against the official tables, whose viscous
+  part is not the friction on the wall
+  ([details](<validation cases/spheric_test_06/README.md#viscous-drag>)). See
   [SalihBC.jl](src/SalihBC.jl) and [test/salih_bc.jl](test/salih_bc.jl).
 - **Variational 1st-order `B_k⁻¹` conservative viscous stress tensor (`conservative_viscosity`):**
-  Optional blend weight `α_v ∈ [0, 1]` (default `0.0`, `0.5` for the fine-resolution consistent SalihBC in `MovingSquare.jl`)
+  Optional blend weight `α_v ∈ [0, 1]` (default `0.0`, also in `MovingSquare.jl`)
   replacing `α_v` of Morris laminar viscosity with the exact variational adjoint 1st-order
   stress tensor computed on **both fluid and active wall particles**:
   `G_k = (∑_j V_j (v_j - v_k) ∇_k W_kjᵀ) B_k⁻¹`, `τ̃_k = μ_k (G_k + G_kᵀ) B_k⁻ᵀ`, exchanging
@@ -367,16 +382,16 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
 
   SalihBC also uses the trace-free symmetric strain
   `G + Gᵀ - (2/D) tr(G) I` in the conservative viscous stress. Both the strain assembly
-  and its pair force apply the same tangential projector `P_t = I - n_w n_wᵀ` on
-  fluid-wall edges. This removes spurious normal viscous traction at the wall and
+  and its pair force apply the same tangential projector `P_t = I - n_f n_fᵀ` on
+  fluid-wall edges, with the wall direction `n_f` seen by the fluid particle. This removes spurious normal viscous traction at the wall and
   leaves equal-and-opposite pair forces, including floating-body reactions.
 
   For the screened Helmholtz PPE, the SalihBC velocity gain is
   `ω_u = min(1, 2 ω_p √(1 + ω_p/2) M Δt / τ)`. The density feedback increases the
   squared acoustic frequency at `kℓ = 1` by `1 + ω_p/2`. Accounting for that feedback
   yields `ζ = ω_p/2` at this screening-scale mode in the unclipped linearized equations.
-  The tensor moments, deviatoric shear stress and corrected gain use the existing
-  compact wall normals and require no additional particle buffers.
+  The tensor moments and corrected gain use the existing compact wall normals, and the
+  deviatoric shear stress uses `fluid_wall_normals`, so no further particle buffers are needed.
 - **Compact 4th-order conservative high-pass velocity filter (`velocity_filter`):**
   Optional dimensionless hyperviscosity gain `α_hp >= 0` (default `0.0`, `"0.10"` in
   `MovingSquare.jl`, diffusivity `ν_hp = α_hp c_0 h`) that eliminates particle-scale
@@ -5200,6 +5215,9 @@ the simulation equations, particle order or implicit cell-range neighbor search:
     omit the redundant `boundary_data.velocity` copy (`SalihBC` always uses
     `Velocity[i]`), and share `InvDensity`/`Pressure` across half-steps when
     `!fuse_predictor && updated_mdbc`.
+  - Laminar runs (`Laminar`, `LaminarSPS`) add `boundary_data.fluid_wall_normals`, one
+    `SVector{D, T}` per fluid particle (`Float32`: 8 B in 2D, 12 B in 3D). The
+    measurements below predate this buffer.
   - `RunSimulation` includes `conservative_pressure` in `gpu_buffers.auxiliary`,
     and `device_buffer_bytes` deduplicates views/reinterprets by underlying
     `DeviceMemory` so live GPU memory reports match `CUDA.used_memory()`.

@@ -17,7 +17,7 @@ using ..SimulationMetaDataConfiguration: DualSPHysicsSymplectic, SymplecticTimeS
 using ..VariableResolutionConfiguration: VariableResolutionBox, VariableResolutionConfig
 using ..SPHKernels
 using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AbstractFourtakasDiffusion
-using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity, LaminarSPS
+using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity, Laminar, LaminarSPS
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step,
     origin_shift_enabled, compute_position_origin, group_marker_storage_type,
@@ -167,7 +167,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
         resident = false, standard = false, pairwise_timestep = standard, shifting = false, boundary_mode = SimpleMDBC(), attachment_config=nothing, prescribed_system=nothing, time=0.0,
         id_stride=2, id_offset=fine ? 2 : 1, x_reach = 1, partitioned = false, pack_vel_rho = false, use_ghost_cache = false,
         position_type::Type{TP} = Float64, origin = nothing,
-        compact::Bool = false, allocate_predictor::Bool = true, isph::Bool = false) where {T,K,D,TP}
+        compact::Bool = false, allocate_predictor::Bool = true, isph::Bool = false, fluid_wall_normals::Bool = false) where {T,K,D,TP}
     pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
     geometry isa AbstractVector && !isempty(geometry) && all(g -> g isa SPHGeometry{D,T},geometry) ||
         throw(ArgumentError("each domain needs a nonempty vector of $D-dimensional geometries matching its constants' precision"))
@@ -234,7 +234,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
             slots = gpu.BoundarySlot)) : nothing
     else
         GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
-            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih, fluid_wall_normals,
             pack_vel_rho = use_vr, acc_rate = gpu.AccRate,
             reuse_predictors = compact && resident, share_pos_cells = compact,
             boundary_slots = gpu.BoundarySlot, boundary_count)
@@ -245,7 +245,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
     ghost_cache = (!isph && use_ghost_cache) ? _make_resolution_ghost_cache(host, gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
     pool = if !resident
         nothing
-    elseif compact && gpu.BoundarySlot !== nothing
+    elseif gpu.BoundarySlot !== nothing
         ResolutionPool(host, initial_count; standard, owners = gpu.BoundarySlot, owner_scratch = gpu.scratch.BoundarySlot)
     elseif compact && !ghost_data
         ResolutionPool(host, initial_count; standard, owners = nothing, owner_scratch = nothing)
@@ -263,7 +263,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
             pack_vel_rho = use_vr, origin = pos_origin)
         pred_boundary_count = pred_gpu.BoundarySlot === nothing ? n : length(pred_gpu.GhostIndex)
         pred_support = GPUSupportArrays{D,T}(n; position_type = TP, shifting, dual_time_stepping = !standard, pairwise_timestep,
-            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih,
+            updated_mdbc = boundary_mode isa ClonedPressureBoundary, salih_bc = is_salih, fluid_wall_normals,
             pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate,
             reuse_predictors = true, share_pos_cells = true,
             boundary_slots = pred_gpu.BoundarySlot, boundary_count = pred_boundary_count)
@@ -271,7 +271,7 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
             _make_resolution_ghost_cache(host, pred_gpu, boundary_mode, Val(D), T, pred_support.PosCells !== nothing) : nothing
         pred_pool = if !resident
             nothing
-        elseif compact && pred_gpu.BoundarySlot !== nothing
+        elseif pred_gpu.BoundarySlot !== nothing
             ResolutionPool(host, initial_count; owners = pred_gpu.BoundarySlot, owner_scratch = pred_gpu.scratch.BoundarySlot)
         elseif compact && !ghost_data
             ResolutionPool(host, initial_count; owners = nothing, owner_scratch = nothing)

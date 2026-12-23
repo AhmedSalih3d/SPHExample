@@ -70,13 +70,14 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         ymin, ymax = min(ymin, iy, gy), max(ymax, iy, gy)
     end
     alpha_v = Float64(conservative_viscosity)
-    pad = alpha_v > 0.0 ? 2 : 1
+    list_walls = salih_bc || alpha_v > 0.0
+    pad = list_walls ? 2 : 1
     xmin -= pad
     ymin -= pad
     xmax += pad
     ymax += pad
     cells = [Int[] for _ in xmin:xmax, _ in ymin:ymax]
-    all_cells = alpha_v > 0.0 ? [Int[] for _ in xmin:xmax, _ in ymin:ymax] : nothing
+    all_cells = list_walls ? [Int[] for _ in xmin:xmax, _ in ymin:ymax] : nothing
     # Keep file order within each cell to preserve the Float64 reduction order.
     for j in eachindex(types)
         cx, cy = cell(point(pos, j))
@@ -87,12 +88,27 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         types[j] == Int(Fluid) || continue
         push!(cells[cx - xmin + 1, cy - ymin + 1], j)
     end
+    # Laminar SalihBC friction acts along the wall as each fluid particle sees it (`fluid_wall_normals`).
+    fluid_normals = Dict{Int, SVector{2, Float64}}()
+    fluid_normal(j) = get!(fluid_normals, j) do
+        xj = point(pos, j)
+        jx, jy = cell(xj)
+        offset = zero(xj)
+        for cy in jy-1:jy+1, cx in jx-1:jx+1, q in all_cells[cx - xmin + 1, cy - ymin + 1]
+            types[q] == Int(Fluid) && continue
+            x = xj - point(pos, q)
+            d2 = sum(abs2, x)
+            d2 < k64.H² && (offset += Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹) * x)
+        end
+        size = sqrt(sum(abs2, offset))
+        size > 0.0 ? offset / size : offset
+    end
+    along_wall(dv, j) = (n = fluid_normal(j); dv - sum(dv .* n) * n)
     tau_all = nothing
     if alpha_v > 0.0
         nu0 = hasproperty(viscosity, :ν₀) ? Float64(viscosity.ν₀) : 0.0
-        # Reconstruct SalihBC wall velocities and normals for the stress assembly.
+        # Reconstruct SalihBC wall velocities for the stress assembly.
         wall_vvisc = Dict{Int, SVector{2, Float64}}()
-        wall_normals = consistent_stress ? Dict{Int, SVector{2, Float64}}() : nothing
         for bi in body
             xi_b = point(pos, bi); vi_b = point(vel, bi)
             vv_b = vi_b
@@ -111,9 +127,6 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                     vf_b = vn_b / ws_b; rb_b = rn_b / ws_b; rbn_b = sqrt(sum(abs2, rb_b))
                     if rbn_b > 1e-12
                         nh_b = rb_b / rbn_b
-                        if consistent_stress
-                            wall_normals[bi] = nh_b
-                        end
                         dw_b = max(0.5 * dx, dm_b - 0.5 * dx); yf_b = max(0.5 * dx, rbn_b - dw_b)
                         dv_b = vf_b - vi_b; dvt_b = dv_b - (dv_b[1]*nh_b[1] + dv_b[2]*nh_b[2]) * nh_b
                         vv_b = vi_b - min(1.0, dw_b / yf_b) * dvt_b
@@ -141,9 +154,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                         vq = types[q_idx] == Int(Fluid) ? point(vel, q_idx) : get(wall_vvisc, q_idx, point(vel, q_idx))
                         dv = vq - vj
                         if consistent_stress && ((types[j] == Int(Fluid)) != (types[q_idx] == Int(Fluid)))
-                            wall = types[j] == Int(Fluid) ? q_idx : j
-                            n = get(wall_normals, wall, zero(dv))
-                            dv -= sum(dv .* n) * n
+                            dv = along_wall(dv, types[j] == Int(Fluid) ? j : q_idx)
                         end
                         B11 -= Vq * xjq[1] * g[1]; B12 -= Vq * xjq[1] * g[2]
                         B21 -= Vq * xjq[2] * g[1]; B22 -= Vq * xjq[2] * g[2]
@@ -184,7 +195,6 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
         ix, iy = cell(point(pos, i))
         pi = prs !== nothing ? Float64(prs[i]) : EquationOfStateGamma7(Float64(rho[i]), c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
         v_visc_i = point(vel, i)
-        n_hat_salih = zero(SVector{2, Float64})
         if salih_bc
             xi = point(pos, i)
             wsum = 0.0
@@ -210,7 +220,6 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 rbf_n = sqrt(sum(abs2, rbf))
                 if rbf_n > 1e-12
                     n_hat = rbf / rbf_n
-                    n_hat_salih = n_hat
                     dw = max(0.5 * dx, dmin - 0.5 * dx)
                     yf_bar = max(0.5 * dx, rbf_n - dw)
                     beta = min(1.0, dw / yf_bar)
@@ -267,7 +276,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                 pf += -c64.m₀^2 * p_pair / (Float64(rho[i]) * Float64(rho[j])) * grad
                 dv_visc = v_visc_i - point(vel, j)
                 if salih_bc && (viscosity isa Laminar || viscosity isa LaminarSPS)
-                    dv_visc = dv_visc - (dv_visc[1] * n_hat_salih[1] + dv_visc[2] * n_hat_salih[2]) * n_hat_salih
+                    dv_visc = along_wall(dv_visc, j)
                 end
                 visc, _ = compute_viscosity(viscosity, k64, c64, nothing, sep,
                     dv_visc, grad, d2, Float64(rho[i]), Float64(rho[j]), inv(Float64(rho[i])), inv(Float64(rho[j])), 1, 2)
@@ -278,7 +287,7 @@ function square_drag_frame(time, pos, vel, rho, prs, types, markers,
                     f_stress = ViVj * SVector((ti[1] + tj[1]) * grad[1] + (ti[2] + tj[2]) * grad[2],
                                               (ti[3] + tj[3]) * grad[1] + (ti[4] + tj[4]) * grad[2])
                     if consistent_stress
-                        f_stress -= sum(f_stress .* n_hat_salih) * n_hat_salih
+                        f_stress = along_wall(f_stress, j)
                     end
                     vf += (1.0 - alpha_v) * (c64.m₀ * visc) + alpha_v * f_stress
                 else

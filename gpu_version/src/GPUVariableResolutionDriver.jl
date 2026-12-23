@@ -377,6 +377,9 @@ function resident_force_stage!(domain, step; density_diffusion=LinearDensityDiff
     if domain.boundary_mode isa SalihBC
         f = domain.attachment === nothing ? nothing : domain.attachment.floating
         floating = SPHCellList.floating_mdbc_state((;gpu=p,floating=f),half)
+        GPUKernels.launch_fluid_wall_normals!(s.boundary_data,p.Position,p.Type,p.CellID,
+            c.partitioned ? wall_cell_start(c) : c.CellStart,c.grid_dev,step,k;
+            wall_row_mask=c.partitioned ? wall_row_mask(c) : nothing)
         GPUKernels.launch_salih_bc!(p.Density,p.Position,p.Velocity,
             p.GhostIndex,p.Type,c.CellStart,c.grid_dev,step,k,domain.constants,s.boundary_data;
             floating_state=floating,fluid_only=Val(c.partitioned),vel_rho=p.VelRho,

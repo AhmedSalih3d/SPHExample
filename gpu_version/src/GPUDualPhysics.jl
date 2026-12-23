@@ -817,7 +817,7 @@ end
 #                  Rank 2 particles within `reach_dist` of `split_hi` exported to Rank 1 shifted by `+translation`!
 function dual_flag_periodic_halo_kernel!(f_cut::CuDeviceVector{Int32}, f_seam::CuDeviceVector{Int32},
                                          owned_records, cut::TP, split_lo::TP, split_hi::TP,
-                                         reach_dist::TP, axis::Int32, is_left::Bool, n_owned::Int32) where {TP}
+                                         reach_dist::TP, wall_extra::TP, axis::Int32, is_left::Bool, n_owned::Int32) where {TP}
     idx = thread_index()
     idx > n_owned && return nothing
     @inbounds begin
@@ -828,8 +828,9 @@ function dual_flag_periodic_halo_kernel!(f_cut::CuDeviceVector{Int32}, f_seam::C
             return nothing
         end
         x_a = rec.pos[axis]
-        in_cut = is_left ? (x_a >= cut - reach_dist) : (x_a <= cut + reach_dist)
-        in_seam = is_left ? (x_a <= split_lo + reach_dist) : (x_a >= split_hi - reach_dist)
+        reach = is_pressure_boundary(rec.ptype) ? reach_dist + wall_extra : reach_dist
+        in_cut = is_left ? (x_a >= cut - reach) : (x_a <= cut + reach)
+        in_seam = is_left ? (x_a <= split_lo + reach) : (x_a >= split_hi - reach)
         f_cut[idx] = in_cut ? Int32(1) : Int32(0)
         f_seam[idx] = in_seam ? Int32(1) : Int32(0)
     end

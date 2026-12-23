@@ -106,7 +106,8 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                     resident=true,standard=true,pairwise_timestep=!meta.GPULegacyTimestep,
                     shifting=typeof(meta).parameters[3] === PlanarShifting,boundary_mode,attachment_config=i == n ? attachment : nothing,
                     time=initial_time,id_stride=n,id_offset=i,x_reach,partitioned,pack_vel_rho,use_ghost_cache,
-                    position_type=vr_pos_type,origin=level_origin,compact)
+                    position_type=vr_pos_type,origin=level_origin,compact,
+                    fluid_wall_normals=boundary_mode isa SalihBC && viscosity isa Union{Laminar,LaminarSPS})
             end
             h = resolution_hierarchy(pairs,domains)
             for d in (domains...,map(d -> d.predictor,domains)...)
