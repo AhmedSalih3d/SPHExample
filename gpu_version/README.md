@@ -6531,8 +6531,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `fastmath` + scalar radial Laplacian pair weights, fluid-only
   `GPUPartitionedCellList` launches (`FluidCellStart` + `WallRowMask`-gated
   `WallCellStart`), exact `δ = 0` 3D `GPUSphericalRowClip` at `R ≥ 2` with
-  `CellID` reuse, batched `GPUUseGraph` CUDA graph replay of fixed PCG chunks
-  (2 cached graphs across ping-pong rebuild buffers), and selectable matrix-free
+  `CellID` reuse, batched `GPUUseGraph` CUDA graph replay of fixed PCG chunks,
+  and selectable matrix-free
   SPD preconditioners (`preconditioner = :jacobi`, `:chebyshev` using the exact
   Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
   Galerkin `A_c = Pᵀ A P` with `3^D` structured coarse stencil and SPD coarse
@@ -6542,6 +6542,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Float64 residual; a strict Float64 solve finishes from the current pressure if
   the target tolerance is not met. The default `false` keeps strict Float64 PCG.
   DualGPU and variable-resolution ISPH retain their native precision paths.
+  **Single-GPU PPE graph reuse limitation:** ISPH can swap the active pressure
+  and scratch buffers during cell-list rebuilds or incremental pressure steps.
+  The PPE graph signature includes the pressure device address, not its values.
+  When that address changes and no matching capture is available, the solver
+  recaptures the entire affected graph and then updates the executable (or
+  instantiates a replacement if the update fails) instead of replaying it
+  directly. Repeated buffer swaps can therefore erase the intended savings
+  from graph replay.
   Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true`
   baseline on `Float32` (`2.1×–4.5×` faster and `28–40 B/particle` lower live
   VRAM than `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity
