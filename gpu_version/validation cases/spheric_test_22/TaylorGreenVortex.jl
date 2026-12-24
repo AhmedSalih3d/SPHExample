@@ -49,7 +49,7 @@ let
         projection = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "balanced")))
         if projection == "balanced"
             ISPHTimeStepping(pressure_gradient = :difference, pressure_incremental = true,
-                incremental_pressure_weight = 0.5, trapezoidal_predictor = true)
+                incremental_pressure_weight = 0.5, trapezoidal_predictor = true, pressure_warm_start = :extrapolate)
         elseif projection == "chorin"
             ISPHTimeStepping(pressure_gradient = :difference)
         else

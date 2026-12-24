@@ -19,6 +19,12 @@ let
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
+    isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "chorin")))
+        raw == "chorin" ? (;) :
+        raw == "balanced" ? (; pressure_incremental = true, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
+            pressure_warm_start = :extrapolate) :
+        throw(ArgumentError("Unsupported SPH_ISPH_PROJECTION=$(raw); use \"chorin\" or \"balanced\""))
+    end
     # The layer of slow fluid on the square is only a few particles thick; a compact kernel resolves it (README.md).
     h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", "1.5"))
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
@@ -214,12 +220,13 @@ let
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
-    SimTimeStepping = use_isph ? ISPHTimeStepping(
+    SimTimeStepping = use_isph ? ISPHTimeStepping(;
         rtol = 1e-3,
         maxiter = 150,
         shifting_strength = 0.5,
         max_shift_fraction = 0.05,
         preconditioner = :multigrid,
+        isph_projection...,
     ) : SymplecticTimeStepping()
 
     try

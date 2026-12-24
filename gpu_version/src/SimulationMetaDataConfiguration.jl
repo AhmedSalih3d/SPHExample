@@ -380,7 +380,9 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `ν ≈ U² Δt / 8` in a Taylor-Green vortex, `θ = 1` gains energy at the same
   rate, and `θ = 0.5` cancels this leading-order error. Pressure modes that
   are invisible to the gradient decay by `θ` per step instead of being solved
-  afresh, so particle pressures are noisier than with `θ = 0`.
+  afresh, so particle pressures are noisier than with `θ = 0`. With `θ < 1`
+  the increment is about `(1 - θ) pⁿ`, so use `pressure_warm_start =
+  :extrapolate`; starting it from zero can more than double the PCG iterations.
 - `trapezoidal_predictor = false`: Advance the explicit predictor positions
   with `xⁿ + Δt (vⁿ + v*) / 2` instead of `xⁿ + Δt v*`, which removes the
   first-order position error of the predictor accelerations. Not applied by

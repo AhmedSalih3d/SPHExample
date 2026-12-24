@@ -6629,6 +6629,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `(vⁿ + v*)/2` and lets `½pⁿ` into the predictor. At no extra cost, the
   inviscid Taylor-Green energy RMSE at `N = 100` falls from `4.5e-3` to `2.5e-4`
   (see the [SPHERIC Test 22 README](validation%20cases/spheric_test_22/README.md#i-sph-accuracy)).
+  Combine it with `pressure_warm_start = :extrapolate`, since the increment no
+  longer starts near zero. On SPHERIC Test 06 the Chorin dissipation is only about
+  2 % of the physical viscosity, so the drag error does not change
+  (see the [Test 06 README](validation%20cases/spheric_test_06/README.md#isph-projection)).
   Dual-GPU and variable-resolution ISPH reject these options. Dedicated free-surface SPHERIC
   validation scripts support `SPH_ISPH=true` (with `SPH_FS_DETECTION=geometric`
   or `kernel_sum`): at `dx = 6 mm`, SPHERIC Test 05 (`WetBedDamBreak.jl`, full

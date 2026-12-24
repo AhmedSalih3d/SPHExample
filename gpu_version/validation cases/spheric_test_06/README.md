@@ -25,6 +25,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 ## Key settings in `MovingSquare.jl`
 
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
+- `SPH_ISPH_PROJECTION`: `chorin` (default) or `balanced`, the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -139,6 +140,25 @@ error. Here the result is mixed (`h = 1.5 dx`, `dx = 0.025 m`, one run each):
 
 The start-up peak and the pressure drag improve, but the friction after about 1 s, which
 was already too high, rises further. The default therefore stays `NoMDBC`.
+
+### ISPH projection
+
+The balanced projection removes the Chorin projection's numerical viscosity, about `U²Δt/8`
+(see the [Taylor-Green README](../spheric_test_22/README.md#i-sph-accuracy)). Here, with
+`Δt ≈ 1.7e-3 s`, that is about 2 % of `ν = 0.01 m²/s`, so it barely matters.
+Drag NRMSE at `Re = 100`, `dx = 0.025 m`, default ISPH settings (total / pressure / viscous):
+
+| Projection | Official reference | Wall-resolved reference | PCG iterations per step | ms per step |
+|---|---|---|---:|---:|
+| Chorin (two runs) | 1.83–1.86 / 1.97–2.00 / 5.8 % | 2.48–2.52 / 2.76–2.79 / 9.2 % | 8.7 | 10.9 |
+| balanced | 1.75 / 1.81 / 4.5 % | 2.49 / 2.85 / 10.2 % | 9.2 | 11.7 |
+
+Against the official table the total drops by about 0.1 points. Against the wall-resolved reference it
+does not change, and the viscous drag is slightly worse. The error here comes from the wall
+treatment and the smeared boundary layer (see above), not from the time integration. The balanced
+run needs `pressure_warm_start = :extrapolate`: with the default `:value` warm start, each solve
+starts the increment from zero instead of about `pⁿ/2`, which takes 22.7 PCG iterations per step
+and 17.4 ms per step.
 
 ### Why the official table differs
 
