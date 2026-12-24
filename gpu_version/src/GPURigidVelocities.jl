@@ -7,6 +7,8 @@ end
 function append_velocity_keys!(keys,series,::Type{V}) where V
     start = Int32(length(keys)+1)
     if series !== nothing
+        length(series.times) == length(series.values) && !isempty(series.times) ||
+            throw(ArgumentError("velocity keys need equally sized nonempty times and values"))
         for (time,value) in zip(series.times,series.values)
             if value !== nothing && ((V <: Real) != (value isa Real) || (!(V <: Real) && length(value) != length(zero(V))))
                 throw(ArgumentError("velocity key dimension must match $V"))
@@ -27,7 +29,7 @@ function attach_rigid_velocities(f,specification)
     body = Array(f.body)
     speed_bounds = zeros(SVector{2,T},Int(f.nbodies))
     for program in specification.velocities
-        program.group <= length(body) && body[program.group] > 0 || throw(ArgumentError("velocity marker must identify a floating body"))
+        0 < program.group <= length(body) && body[program.group] > 0 || throw(ArgumentError("velocity marker must identify a floating body"))
         b = body[program.group]
         spans_l[b] = append_velocity_keys!(linear,program.linear,V)
         spans_a[b] = append_velocity_keys!(angular,program.angular,W)

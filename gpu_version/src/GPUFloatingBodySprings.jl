@@ -16,7 +16,7 @@ function attach_body_springs(f,specification)
     rates_k,rates_c = zeros(Float64,Int(f.nbodies)),zeros(Float64,Int(f.nbodies))
     for spring in specification.springs
         length(spring.attachment) == D || throw(ArgumentError("body spring dimension must match the simulation"))
-        all(g -> g <= length(body) && body[g] > 0,(spring.a,spring.b)) || throw(ArgumentError("spring markers must identify floating bodies"))
+        all(g -> 0 < g <= length(body) && body[g] > 0,(spring.a,spring.b)) || throw(ArgumentError("spring markers must identify floating bodies"))
         a,b = body[spring.a],body[spring.b]
         origin = f.origin
         shifted(p) = iszero(origin) ? SVector{D,TP}(p) : SVector{D,TP}(SVector{D,Float64}(p) - origin)

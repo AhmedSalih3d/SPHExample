@@ -9,6 +9,8 @@ const S = SPHExampleGPU.GPUStepState
     @test_throws ArgumentError RigidVelocity(0;Angular = VelocitySeries([0.],[0.]))
     @test_throws ArgumentError BodySpring(1,1;Attachment = (0,0),Anchor = (1,0),Stiffness = 1,RestLength = 1)
     @test_throws ArgumentError F.append_velocity_keys!(F.DeviceVelocityKey{Float32}[],VelocitySeries([0.],[(1.,2.)]),Float32)
+    @test_throws ArgumentError F.append_velocity_keys!(F.DeviceVelocityKey{Float64}[],
+        VelocitySeries{Float64}([0.],Union{Nothing,Float64}[]),Float64)
     body = (;velocity = [SVector(0.,0.)],omega = [0.],acceleration = [SVector(0.,0.)],angular_acceleration = [0.])
     controller = F.NativeRigidTimeStep(body,[.5],.01,.004,0.,[SVector(10.,4.)])
     @test isapprox(S.controlled_timestep(controller,.01),.004/12;atol = 1e-15)
@@ -21,6 +23,15 @@ const S = SPHExampleGPU.GPUStepState
         @test F.velocity_sample_impl(keys,span...,.15) == (false,zero(T))
         @test F.velocity_sample_impl(keys,span...,.25) == (true,T(2.5))
         @test F.velocity_sample_impl(keys,span...,1.) == (true,T(3))
+    end
+end
+
+@testset "rigid velocity markers and empty keys" begin
+    f = (;mass = [1.],center = [SVector(0.,0.)],body = Int32[0,1],nbodies = Int32(1))
+    series = VelocitySeries([0.],[0.])
+    for program in (RigidVelocity(0,nothing,series),
+            RigidVelocity(2,nothing,VelocitySeries{Float64}(Float64[],Union{Nothing,Float64}[])))
+        @test_throws ArgumentError F.attach_rigid_velocities(f,(;velocities = (program,)))
     end
 end
 

@@ -25,6 +25,13 @@ const S = SPHExampleGPU.GPUStepState
     @test F.spring_load(collapsed,SVector(0.0,0.0),SVector(0.0,0.0),0.0,0.0) == (SVector(0.0,0.0),0.0)
 end
 
+@testset "body spring markers" begin
+    f = (;mass = [1.],center = [SVector(0.,0.)],body = Int32[0,1],
+        inertia_inv = [1.],nbodies = Int32(1))
+    spring = BodySpring{2}(0,1,SVector(0.,0.),SVector(1.,0.),1.,0.,1.)
+    @test_throws ArgumentError F.attach_body_springs(f,(;springs = (spring,)))
+end
+
 function fixture(D,T;k=10,c=2)
     center = SVector{D,Float64}(ntuple(d -> d == D ? 1.0 : 0.0,D))
     points = [center+SVector{D,Float64}(ntuple(d -> ((i >> (d-1)) & 1) == 0 ? -0.1 : 0.1,D)) for i in 0:2^D-1]

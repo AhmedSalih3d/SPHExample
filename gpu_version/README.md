@@ -7032,6 +7032,9 @@ vectors and/or angular velocity, retaining contact/joint response in the other
 degrees of freedom. `BodySpring` adds equal/opposite attachment forces and
 torques. Put these in `RigidBodyDynamics(Velocities=(...), Springs=(...))`.
 Native planar particle contacts now include Coulomb friction and restitution.
+Velocity programs, body springs and planar contact material overrides must
+refer to existing floating groups by positive marker. Supplied velocity series
+must have matching, nonempty time and value lists.
 All use CUDA and the existing floating predictor/corrector; no Chrono import.
 
 ```sh

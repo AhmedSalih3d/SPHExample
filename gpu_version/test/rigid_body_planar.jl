@@ -37,6 +37,15 @@ function pendulum_reference(time)
     return SVector(0.2cos(theta),1+0.2sin(theta)),theta,omega
 end
 
+@testset "planar contact material markers" begin
+    f = (;mass = [1.],body = Int32[0,1],nbodies = Int32(1))
+    particles = (;Type = [Floating],GroupMarker = [2])
+    material = RigidMaterial()
+    contacts = RigidContacts(.02,.5,.5,0.,0.,0.,.02,.01,nothing,nothing,(0 => material,))
+    @test_throws ArgumentError SPHExampleGPU.GPUFloating.attach_planar_contacts(
+        f,(;),(;contacts),particles,(;H = .1))
+end
+
 if CUDA.functional()
     CUDA.allowscalar(false)
     @testset "planar hinge follows independent rigid pendulum" begin

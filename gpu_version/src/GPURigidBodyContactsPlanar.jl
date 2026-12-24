@@ -29,7 +29,7 @@ function attach_planar_contacts(f,mechanics,specification,particles,kernel)
         end
         body_materials = fill((contact.friction,contact.restitution), Int(f.nbodies))
         for (group,material) in contact.materials
-            group <= length(body) && body[group] != 0 || throw(ArgumentError("material group $group must identify a floating body"))
+            0 < group <= length(body) && body[group] != 0 || throw(ArgumentError("material group $group must identify a floating body"))
             body_materials[body[group]] = (material.friction,material.restitution)
         end
         2(contact.diameter + contact.margin) <= Float64(kernel.H) * (1 + 8eps(T)) ||
