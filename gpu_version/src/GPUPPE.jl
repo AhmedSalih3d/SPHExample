@@ -15,22 +15,23 @@ using ..GPUReductions: ReductionWorkspace, reduce_svector, launch_reduce!
 using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_coords,
     cell_size, cell_anchor, row_range, clipped_row_range, load_grid, bin_scale, reach, x_reach,
     resolve_wall_cell_start, WallCellStartView, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
+    clip_overflow, ClipOverflowGrid,
     FastU32Div, fast_u32_div, fast_udiv
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
     prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!,
     contact_offsets, normal_contact_rate, free_slip_contact_enabled
 
-@inline function _ppe_sph_clip_dz_r2(rel, rel_ok::Bool, s, kernel::SPHKernelInstance{K, D, T}, dz::Int32) where {K, D, T}
-    return sph_clip_dz_r2(rel, rel_ok, s, kernel.sph_clip_H, zero(T), dz)
+@inline function _ppe_sph_clip_dz_r2(rel, rel_ok::Bool, s, kernel::SPHKernelInstance{K, D, T}, dz::Int32, δ::T) where {K, D, T}
+    return sph_clip_dz_r2(rel, rel_ok, s, kernel.sph_clip_H, δ, dz)
 end
 
 @inline function _ppe_sph_clip_row_xbounds(grid, rel, rel_ok::Bool, s,
                                            kernel::SPHKernelInstance{K, D, T},
-                                           dy::Int32, r_z²::T, ok_dz::Bool) where {K, D, T}
+                                           dy::Int32, r_z²::T, ok_dz::Bool, δ::T) where {K, D, T}
     return sph_clip_row_xbounds(
         grid, rel, rel_ok, s, kernel.sph_clip_H, kernel.sph_clip_H²,
-        kernel.H⁻¹, zero(T), dy, r_z², ok_dz,
+        kernel.H⁻¹, δ, dy, r_z², ok_dz,
     )
 end
 
@@ -503,6 +504,7 @@ end
 @inline _pcg_graph_pointer(::Nothing) = zero(UInt)
 @inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
 @inline _pcg_graph_pointer(x::AbstractArray) = UInt(pointer(x))
+@inline _pcg_graph_pointer(x::ClipOverflowGrid) = hash(_pcg_graph_pointer(x.cell_overflow), hash(_pcg_graph_pointer(x.grid)))
 @inline _pcg_graph_pointer(x) = zero(UInt)
 
 function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
@@ -1420,6 +1422,7 @@ function isph_viscous_kernel!(
     Hinv_p = TP(SimKernel.H⁻¹)
     inv_s = bin_scale(grid, Hinv_p)
     use_clip = SphClip && (D == 3) && (per === nothing)
+    clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
     s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     use_sps = visc isa LaminarSPS && length(nu_sps) == length(Position)
     nu_i = (use_sps && is_fluid) ? (@inbounds nu_sps[i]) : zero(T)
@@ -1449,12 +1452,12 @@ function isph_viscous_kernel!(
         rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -1502,8 +1505,8 @@ function isph_viscous_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz, clip_δ)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -1535,12 +1538,12 @@ function isph_viscous_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -1829,6 +1832,7 @@ function ppe_geometric_fs_step1_kernel!(
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
+        clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
         s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
         nx = grid.dims[1]
         ny = grid.dims[2]
@@ -1854,12 +1858,12 @@ function ppe_geometric_fs_step1_kernel!(
             rel_ok = use_clip ? _rel_finite(rel) : false
             dz_lo, dz_hi = D == 3 ? (Int32(-R), Int32(R)) : (Int32(0), Int32(0))
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -1887,12 +1891,12 @@ function ppe_geometric_fs_step1_kernel!(
                 if WallRowMask === nothing || per !== nothing || WallRowMask[c] != zero(WallRowMask[c])
                     wfz = WallStart[Int32(2)] + Int32(1)
                     for dz in dz_lo:dz_hi
-                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                         zoff = dz * ny
                         for dy in Int32(-R):Int32(R)
                             rowoff = (dy + zoff) * nx
                             if use_clip
-                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                 dx_lo > dx_hi && continue
                                 wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                             else
@@ -1987,6 +1991,7 @@ function ppe_geometric_fs_step2_kernel!(
             Hinv_p = TP(SimKernel.H⁻¹)
             inv_s = bin_scale(grid, Hinv_p)
             use_clip = SphClip && (D == 3) && (per === nothing)
+            clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
             s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
             nx = grid.dims[1]
             ny = grid.dims[2]
@@ -2012,13 +2017,13 @@ function ppe_geometric_fs_step2_kernel!(
                 dz_lo, dz_hi = D == 3 ? (Int32(-R), Int32(R)) : (Int32(0), Int32(0))
                 for dz in dz_lo:dz_hi
                     blocked && break
-                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         blocked && break
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                             dx_lo > dx_hi && continue
                             jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -2046,13 +2051,13 @@ function ppe_geometric_fs_step2_kernel!(
                         wfz = WallStart[Int32(2)] + Int32(1)
                         for dz in dz_lo:dz_hi
                             blocked && break
-                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                             zoff = dz * ny
                             for dy in Int32(-R):Int32(R)
                                 blocked && break
                                 rowoff = (dy + zoff) * nx
                                 if use_clip
-                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                     dx_lo > dx_hi && continue
                                     wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                 else
@@ -2198,6 +2203,7 @@ function ppe_rhs_kernel!(
                 Hinv_p = TP(SimKernel.H⁻¹)
                 inv_s = bin_scale(grid, Hinv_p)
                 use_clip = SphClip && (D == 3) && (per === nothing)
+                clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
                 s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
                 nx = grid.dims[1]
                 ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -2232,12 +2238,12 @@ function ppe_rhs_kernel!(
 
                     # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
                     for dz in dz_lo:dz_hi
-                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                         zoff = dz * ny
                         for dy in Int32(-R):Int32(R)
                             rowoff = (dy + zoff) * nx
                             if use_clip
-                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                 dx_lo > dx_hi && continue
                                 jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                             else
@@ -2331,8 +2337,8 @@ function ppe_rhs_kernel!(
                                 wmask &= wmask - one(wmask)
                                 row = wall_mask_row(grid, bit)
                                 if use_clip
-                                    r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
-                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                                    r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz, clip_δ)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz, clip_δ)
                                     dx_lo > dx_hi && continue
                                     wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                                 else
@@ -2388,12 +2394,12 @@ function ppe_rhs_kernel!(
                             end
                         else
                             for dz in dz_lo:dz_hi
-                                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                                 zoff = dz * ny
                                 for dy in Int32(-R):Int32(R)
                                     rowoff = (dy + zoff) * nx
                                     if use_clip
-                                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                         dx_lo > dx_hi && continue
                                         wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                                     else
@@ -2559,7 +2565,7 @@ end
     GroupMarker,
     CellStart::CuDeviceVector{Int32},
     CellID,
-    grid::CellGrid{D, R, Rx},
+    gridarg::GridOV,
     SimKernel::SPHKernelInstance{<:Any, D, T},
     neg2_vol0::T,
     g_reg::T,
@@ -2569,7 +2575,9 @@ end
     ::Val{Partitioned},
     ::Val{SphClip},
     ::Val{SkipDirNeighbor} = Val(false),
-) where {D, T, TP, R, Rx, Partitioned, SphClip, SkipDirNeighbor}
+) where {D, T, TP, GridOV, Partitioned, SphClip, SkipDirNeighbor}
+    grid = load_grid(gridarg)
+    R = typeof(grid).parameters[2]
     @inbounds begin
         if use_dir && free_surface[i] != UInt8(0)
             return x[i]
@@ -2593,6 +2601,7 @@ end
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
+        clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
         s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
         nx = grid.dims[1]
         ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -2614,12 +2623,12 @@ end
             end
             rel_ok = use_clip ? _rel_finite(rel) : false
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -2681,7 +2690,7 @@ function ppe_apply_kernel!(
     grid = load_grid(gridarg)
     @inbounds y[i] = _ppe_apply_at(
         i, x, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-        grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
+        gridarg, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
         Val(Partitioned), Val(SphClip),
     )
     return nothing
@@ -2773,7 +2782,7 @@ function ppe_apply_dot_kernel!(
             grid = load_grid(gridarg)
             yi = _ppe_apply_at(
                 i, bv, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
+                gridarg, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
                 Val(Partitioned), Val(SphClip), Val(true),
             )
             y[i] = yi
@@ -2932,6 +2941,7 @@ function ppe_count_sell32_kernel!(
                     Hinv_p = TP(SimKernel.H⁻¹)
                     inv_s = bin_scale(grid, Hinv_p)
                     use_clip = SphClip && (D == 3) && (per === nothing)
+                    clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
                     s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
                     nx = grid.dims[1]
                     ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -2954,12 +2964,12 @@ function ppe_count_sell32_kernel!(
                         end
                         rel_ok = use_clip ? _rel_finite(rel) : false
                         for dz in dz_lo:dz_hi
-                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                             zoff = dz * ny
                             for dy in Int32(-R):Int32(R)
                                 rowoff = (dy + zoff) * nx
                                 if use_clip
-                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                     dx_lo > dx_hi && continue
                                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                                 else
@@ -3053,6 +3063,7 @@ function ppe_fill_sell32_kernel!(
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
+        clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
         s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
         nx = grid.dims[1]
         ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -3074,12 +3085,12 @@ function ppe_fill_sell32_kernel!(
             end
             rel_ok = use_clip ? _rel_finite(rel) : false
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -3172,7 +3183,7 @@ function ppe_apply_cached_kernel!(
             g_reg = T(scalars[SC_GAUGE])
             y[i] = _ppe_apply_at(
                 i, x, free_surface, Position, ParticleType, GroupMarker,
-                CellStart, CellID, grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
+                CellStart, CellID, gridarg, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
                 Val(Partitioned), Val(SphClip),
             )
         end
@@ -3298,7 +3309,7 @@ function ppe_apply_dot_cached_kernel!(
                 grid = load_grid(gridarg)
                 yi = _ppe_apply_at(
                     i, bv, free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
-                    grid, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
+                    gridarg, SimKernel, neg2_vol0, g_reg, use_dir, open_cfg, per,
                     Val(Partitioned), Val(SphClip), Val(true),
                 )
             end
@@ -4059,6 +4070,7 @@ function ppe_coarse_assemble_kernel!(
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
+        clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
         s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
         if CellID !== nothing
             ci_fine = CellID[i]
@@ -4103,12 +4115,12 @@ function ppe_coarse_assemble_kernel!(
                 rel_q_ok = false
             end
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel_q, rel_q_ok, s, SimKernel, dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel_q, rel_q_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel_q, rel_q_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel_q, rel_q_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, ci_q + rowoff, dx_lo, dx_hi)
                     else
@@ -5085,6 +5097,7 @@ function adami_wall_pressure_kernel!(
     Hinv_p = TP(SimKernel.H⁻¹)
     inv_s = bin_scale(grid, Hinv_p)
     use_clip = SphClip && (D == 3) && (per === nothing)
+    clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
     s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -5108,12 +5121,12 @@ function adami_wall_pressure_kernel!(
         end
         rel_ok = use_clip ? _rel_finite(rel) : false
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -5223,6 +5236,7 @@ function ppe_project_kernel!(
     Hinv_p = TP(SimKernel.H⁻¹)
     inv_s = bin_scale(grid, Hinv_p)
     use_clip = SphClip && (D == 3) && (per === nothing)
+    clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
     s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -5252,12 +5266,12 @@ function ppe_project_kernel!(
 
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -5315,8 +5329,8 @@ function ppe_project_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz, clip_δ)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -5352,12 +5366,12 @@ function ppe_project_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -5641,6 +5655,7 @@ function isph_shift_kernel!(
     Hinv_p = TP(SimKernel.H⁻¹)
     inv_s = bin_scale(grid, Hinv_p)
     use_clip = SphClip && (D == 3) && (per === nothing)
+    clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
     s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -5664,12 +5679,12 @@ function isph_shift_kernel!(
         rel_ok = use_clip ? _rel_finite(rel) : false
         # Pass 1: Fluid neighbors (or all neighbors if unpartitioned)
         for dz in dz_lo:dz_hi
-            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+            r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 rowoff = (dy + zoff) * nx
                 if use_clip
-                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                     dx_lo > dx_hi && continue
                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                 else
@@ -5735,8 +5750,8 @@ function isph_shift_kernel!(
                     wmask &= wmask - one(wmask)
                     row = wall_mask_row(grid, bit)
                     if use_clip
-                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                        r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz, clip_δ)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                     else
@@ -5790,12 +5805,12 @@ function isph_shift_kernel!(
                 end
             else
                 for dz in dz_lo:dz_hi
-                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                    r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                     zoff = dz * ny
                     for dy in Int32(-R):Int32(R)
                         rowoff = (dy + zoff) * nx
                         if use_clip
-                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                         else
@@ -6672,6 +6687,7 @@ function isph_implicit_viscous_jacobi_kernel!(
         Hinv_p = TP(SimKernel.H⁻¹)
         inv_s = bin_scale(grid, Hinv_p)
         use_clip = SphClip && (D == 3) && (per === nothing)
+        clip_δ = use_clip ? clip_overflow(gridarg, T) : zero(T)
         s = use_clip ? cell_size(grid, SimKernel.H) : zero(T)
         nx = grid.dims[1]
         ny = D == 3 ? grid.dims[2] : Int32(1)
@@ -6689,12 +6705,12 @@ function isph_implicit_viscous_jacobi_kernel!(
             rel = use_clip ? SVector{D, T}(xq - cell_anchor(cg, s, TP)) : zero(SVector{D, T})
             rel_ok = use_clip ? _rel_finite(rel) : false
             for dz in dz_lo:dz_hi
-                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                 zoff = dz * ny
                 for dy in Int32(-R):Int32(R)
                     rowoff = (dy + zoff) * nx
                     if use_clip
-                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                         dx_lo > dx_hi && continue
                         jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                     else
@@ -6727,8 +6743,8 @@ function isph_implicit_viscous_jacobi_kernel!(
                         wmask &= wmask - one(wmask)
                         row = wall_mask_row(grid, bit)
                         if use_clip
-                            r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz)
-                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz)
+                            r_z², ok_dz = _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, row.dz, clip_δ)
+                            dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, row.dy, r_z², ok_dz, clip_δ)
                             dx_lo > dx_hi && continue
                             wlo, whi = clipped_row_range(WallStart, c + row.off, dx_lo, dx_hi)
                         else
@@ -6748,12 +6764,12 @@ function isph_implicit_viscous_jacobi_kernel!(
                     end
                 else
                     for dz in dz_lo:dz_hi
-                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz) : (zero(T), false)
+                        r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
                         zoff = dz * ny
                         for dy in Int32(-R):Int32(R)
                             rowoff = (dy + zoff) * nx
                             if use_clip
-                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz)
+                                dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
                                 dx_lo > dx_hi && continue
                                 wlo, whi = clipped_row_range(WallStart, c + rowoff, dx_lo, dx_hi)
                             else

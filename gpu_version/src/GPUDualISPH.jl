@@ -1297,7 +1297,8 @@ function _run_dual_gpu_isph_loop!(
                                     open_boundary = open_cfg, periodicity = per_tp,
                                     WallCellStart = wcs, WallRowMask = wrm,
                                     n_fluid_dev = nf_dev, n_fluid = nf_host,
-                                    has_active_walls, sph_clip = use_sph_clip, fastmath, always_inline,
+                                    # Positions drifted since the last x* rebuild, so the δ = 0 clip could drop pairs.
+                                    has_active_walls, sph_clip = false, fastmath, always_inline,
                                     boundary_mode,
                                     boundary_data = use_visc_mirror ? r.sup.boundary_data : nothing,
                                     GhostPoints = has_g ? r.gpu.GhostPoints : nothing,
@@ -1330,7 +1331,7 @@ function _run_dual_gpu_isph_loop!(
                                         WallCellStart = wcs, WallRowMask = wrm, CellID = r.gpu.CellID,
                                         n_fluid_dev = nf_dev, n_fluid = nf_host,
                                         free_surface_mask = (scheme.free_surface && is.ppe.total_steps > 0) ? is.ppe.free_surface : nothing,
-                                        has_active_walls = false, sph_clip = use_sph_clip,
+                                        has_active_walls = false, sph_clip = false,
                                         fastmath, always_inline, threads,
                                     )
                                 end

@@ -53,6 +53,7 @@ export AbstractCellGrid, CellGrid, YMajorCellGrid, SplitXCellGrid, BrickGridMeta
        occupied_cells_host_bitmask!, HOST_GRID_OCCUPANCY_MAX_PARTICLES, DIRECT_BITMASK_MAX_WORDS,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
+       ClipOverflowGrid, clip_overflow,
        row_stride_y, row_stride_z,
        kernel_grid, wall_cell_start, wall_row_mask, wall_mask_row, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
        row_neighborhood, max_row_piece, row_active_bricks, row_piece_range,
@@ -290,6 +291,31 @@ the grid of the latest cell list rebuild without changing launch arguments.
 """
 @inline load_grid(g::AbstractCellGrid) = g
 @inline load_grid(v::AbstractVector{<:AbstractCellGrid}) = @inbounds v[1]
+
+"""
+    ClipOverflowGrid(grid, cell_overflow)
+
+Grid argument that also carries the live `cell_overflow` buffer, so kernels
+evaluated on a stale cell list can widen spherical row clipping by the
+conservative overflow bound `δ` (see [`clip_overflow`](@ref)).
+"""
+struct ClipOverflowGrid{G, O}
+    grid::G
+    cell_overflow::O
+end
+Adapt.adapt_structure(to, g::ClipOverflowGrid) =
+    ClipOverflowGrid(Adapt.adapt(to, g.grid), Adapt.adapt(to, g.cell_overflow))
+Base.Array(g::ClipOverflowGrid) = Array(g.grid)
+@inline load_grid(g::ClipOverflowGrid) = load_grid(g.grid)
+
+"""
+    clip_overflow(gridarg, T) -> T
+
+Conservative cell-overflow bound `δ` for spherical row clipping: the live value
+for a [`ClipOverflowGrid`](@ref), zero for a freshly binned plain grid.
+"""
+@inline clip_overflow(g::ClipOverflowGrid, ::Type{T}) where {T} = load_cell_overflow(g.cell_overflow, T)
+@inline clip_overflow(g, ::Type{T}) where {T} = zero(T)
 
 #---------------------------------------------------------------
 # Sparse 2-Level Brick Grid (3D coarse directory + compact Morton-ordered bricks)

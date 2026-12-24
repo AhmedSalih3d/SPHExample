@@ -255,6 +255,19 @@ function _isph_cell_overflow_kernel!(
     return nothing
 end
 
+# Without active walls only fluid particles leave their bins.
+@inline _isph_overflow_count(cl, gpu, has_active_walls::Bool) =
+    (cl.partitioned && !has_active_walls && cl.n_fluid >= 0) ? Int32(cl.n_fluid) : Int32(length(gpu))
+
+function _isph_update_cell_overflow!(cl, gpu, H, has_active_walls::Bool)
+    n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
+    n_chk > Int32(0) || return nothing
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_chk, ELEMENTWISE_THREADS) _isph_cell_overflow_kernel!(
+        cl.cell_overflow, gpu.Position, gpu.CellID, cl.grid_dev, H, n_chk,
+    )
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     n == Int32(0) && return nothing
@@ -332,14 +345,10 @@ end
     skin_check_interval = meta.GPUSyncTimers || diagnostics !== nothing || meta.GPUTimestepDiagnosticsEvery > 0 ?
         1 : min(4, max(1, meta.GPUMaxStepsPerSync))
     use_sph_clip = D == 3 && meta.GPUSphericalRowClip && per === nothing && meta.GPUCellSubdivision >= 2
-    if use_sph_clip && use_skin
-        clip_padding = T(2.0 * max(Float64(skin_limit), Float64(meta.GPURebuildSkin) * Float64(kernel.H)))
-        kernel = SPHKernelInstance{D, T}(
-            kernel.kernel;
-            h = kernel.h, k = kernel.k, αD = kernel.αD, η² = kernel.η²,
-            sph_clip_padding = clip_padding,
-        )
-    end
+    # Clipped launches read the live overflow bound δ, since predictor, shifting and
+    # (with GPURebuildSkin) PPE kernels run on positions that drifted from the bins.
+    clip_grid = use_sph_clip ? ClipOverflowGrid(cl.grid_dev, cl.cell_overflow) : cl.grid_dev
+    track_overflow = use_skin || use_sph_clip
     has_active_walls = boundary_forces || floats || motion.active || rotation !== nothing
 
     if cl.nrebuilds == 0
@@ -413,15 +422,18 @@ end
             )
             if device_dt_step
                 if check_skin_step
-                    n_chk = (cl.partitioned && !has_active_walls && cl.n_fluid >= 0) ?
-                        Int32(cl.n_fluid) : Int32(length(gpu))
+                    n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
                     if n_chk > Int32(0)
                         _isph_readback_dt_overflow!(
                             dt_host, dt_device, ov_host, cl.cell_overflow,
                         )
                         dt_base = dt_host[1]
                         need_rebuild_pre = reinterpret(Float32, ov_host[1]) >= skin_limit
-                        need_rebuild_pre || CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))
+                        if !need_rebuild_pre
+                            # Restart δ from the current positions so the clipped predictor still sees their overflow.
+                            CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))
+                            _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
+                        end
                     else
                         dt_base = isph_state.dt
                     end
@@ -473,7 +485,7 @@ end
                 end
                 visc_bdata = GPUPPE.launch_isph_viscous!(
                     gpu.Acceleration, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
-                    cl.CellStart, cl.grid_dev, kernel, constants, viscosity;
+                    cl.CellStart, clip_grid, kernel, constants, viscosity;
                     boundary_forces, GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
                     periodicity = per,
                     WallCellStart = wcs_pre, WallRowMask = wrm_pre,
@@ -506,7 +518,7 @@ end
                     # -∇(δp) across steps is invalid once particles move or change FS status).
                     GPUPPE.launch_ppe_project!(
                         isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
-                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                        cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀);
                         AccTotal = gpu.Acceleration,
                         pressure_gradient = scheme.pressure_gradient,
                         boundary_pressure_bc = scheme.boundary_pressure_bc,
@@ -535,7 +547,7 @@ end
                     GPUPPE.launch_isph_implicit_viscous!(
                         gpu.Position, gpu.Velocity, gpu.Acceleration,
                         isph_state.acc_proj, isph_state.visc_rhs,
-                        gpu.Type, cl.CellStart, cl.grid_dev, kernel, constants,
+                        gpu.Type, cl.CellStart, clip_grid, kernel, constants,
                         viscosity.ν₀, visc_theta, dt_T, scheme.implicit_viscous_iters;
                         GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
                         periodicity = per, WallCellStart = wcs_pre, WallRowMask = wrm_pre,
@@ -602,7 +614,7 @@ end
                 predictor_arrays = (
                     gpu.Acceleration, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID,
                     gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.BoundarySlot,
-                    cl.CellStart, cl.grid_dev, gpu.CellID, wcs_pre, wrm_pre, nf_dev_pre,
+                    cl.CellStart, cl.grid_dev, cl.cell_overflow, gpu.CellID, wcs_pre, wrm_pre, nf_dev_pre,
                     isph_state.acc_proj, isph_state.visc_rhs, isph_state.pressure, isph_state.ppe.free_surface,
                     boundary_arrays...,
                     device_dt_step ? dt_device : nothing,
@@ -631,11 +643,9 @@ end
         @timeit HourGlass "02 ISPH CellList" begin
             need_rebuild = !use_skin
             if use_skin
-                n_chk = (cl.partitioned && !has_active_walls && cl.n_fluid >= 0) ? Int32(cl.n_fluid) : Int32(length(gpu))
+                n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
                 if n_chk > Int32(0)
-                    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_chk, ELEMENTWISE_THREADS) _isph_cell_overflow_kernel!(
-                        cl.cell_overflow, gpu.Position, gpu.CellID, cl.grid_dev, kernel.H, n_chk,
-                    )
+                    _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
                     if device_dt_step
                         need_rebuild = need_rebuild_pre
                     elseif check_skin_step
@@ -704,7 +714,7 @@ end
             end
             GPUPPE.solve_ppe!(
                 ppe_target, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
-                cl.CellStart, cl.grid_dev, kernel, constants, dt_T;
+                cl.CellStart, clip_grid, kernel, constants, dt_T;
                 rtol = _isph_effective_rtol(
                     scheme.rtol, isph_state.ppe.last_rel_res, isph_state.ppe.total_steps, dt, dt_base,
                 ),
@@ -833,7 +843,7 @@ end
                     # Project fluid particles with δp = pⁿ⁺¹ - pⁿ
                     GPUPPE.launch_ppe_project!(
                         isph_state.acc_proj, isph_state.pressure_scratch, gpu.Position, gpu.Type,
-                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                        cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀);
                         AccTotal = gpu.Acceleration,
                         pressure_gradient = scheme.pressure_gradient,
                         boundary_pressure_bc = scheme.boundary_pressure_bc,
@@ -860,7 +870,7 @@ end
                 if has_active_walls || boundary_forces
                         GPUPPE.launch_ppe_project!(
                             isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
-                            cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                            cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀);
                             AccTotal = gpu.Acceleration,
                             pressure_gradient = scheme.pressure_gradient,
                             boundary_pressure_bc = scheme.boundary_pressure_bc,
@@ -887,7 +897,7 @@ end
                 else
                     GPUPPE.launch_ppe_project!(
                         isph_state.acc_proj, isph_state.pressure, gpu.Position, gpu.Type,
-                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀);
+                        cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀);
                         AccTotal = gpu.Acceleration,
                         pressure_gradient = scheme.pressure_gradient,
                         boundary_pressure_bc = scheme.boundary_pressure_bc,
@@ -950,12 +960,14 @@ end
                 end
                 if do_shift
                     isempty(isph_state.shift) && (isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu)))
+                    # The corrector moved particles off their bins; refresh δ before the clipped shift pass.
+                    use_sph_clip && _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
                     # Reuse `isph_state.acc_proj` as the Taylor velocity-remap scratch buffer
                     # (its lifetime ended in `launch_isph_corrector_update!` above).
                     GPUPPE.launch_isph_shift!(
                         isph_state.shift, isph_state.acc_proj, isph_state.ppe,
                         gpu.Position, gpu.Velocity, gpu.Type,
-                        cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀),
+                        cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀),
                         shift_coeff, max_shift;
                         free_surface = scheme.free_surface,
                         GroupMarker = gpu.GroupMarker,
@@ -1021,7 +1033,7 @@ end
                 project_arrays = (
                     isph_state.pressure, isph_state.pressure_scratch, isph_state.acc_proj,
                     isph_state.ppe.free_surface, isph_state.shift, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
-                    gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, wcs, wrm, nf_dev,
+                    gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, cl.cell_overflow, wcs, wrm, nf_dev,
                 )
                 project_parameters = (
                     Int(cl.generation), dt_T, t_cur, step, constants.m₀, constants.ρ₀,
@@ -1038,13 +1050,11 @@ end
             end
         end
 
-        if use_skin
-            n_chk = (cl.partitioned && !has_active_walls && cl.n_fluid >= 0) ? Int32(cl.n_fluid) : Int32(length(gpu))
+        if track_overflow
+            n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
             if n_chk > Int32(0)
                 reset_skin_overflow && CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))
-                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_chk, ELEMENTWISE_THREADS) _isph_cell_overflow_kernel!(
-                    cl.cell_overflow, gpu.Position, gpu.CellID, cl.grid_dev, kernel.H, n_chk,
-                )
+                _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
             end
         end
 
