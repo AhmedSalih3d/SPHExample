@@ -92,6 +92,40 @@ end
     end
 end
 
+@testset "cubic tensile correction uses the normalized initial spacing" begin
+    for D in (2, 3), T in (Float32, Float64)
+        constants = SimulationConstants{T}(dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^D))
+        r = T(0.8) * constants.dx
+        points = [zero(SVector{D,Float64}), SVector{D,Float64}(ntuple(d -> d == 1 ? Float64(r) : 0.0, D))]
+        accelerations = map((zero(T), one(T))) do eps
+            kernel = SPHKernelInstance{D,T}(CubicSpline{T}(eps); dx = constants.dx)
+            host = AllocateDataStructures([SPHGeometry{D,T}(points; Density = T(1010), Type = Fluid, GroupMarker = 1)];
+                position_type = Float64)
+            gpu = upload_particles(host; position_type = Float64)
+            cells = CellListWorkspace{D,Float64}(length(gpu))
+            DRIVER.rebuild_cell_list!(gpu, cells, kernel.H⁻¹)
+            support = GPUSupportArrays{D,T}(length(gpu); position_type = Float64, cache_interaction_fields = true)
+            step = HostStep(T(1e-4), 0.0)
+            KERNELS.launch_pos_cells!(support.PosCells, gpu.Position, gpu.CellID, cells.grid_dev, step, kernel)
+            KERNELS.launch_prepare_interactions!(gpu.Position, step; inverse_density = support.InvDensity,
+                pressure = support.Pressure, Density = gpu.Density, ParticleType = gpu.Type,
+                SimConstants = constants, boundary_mode = NoMDBC())
+            f = (; gpu, cells, support, constants, kernel, step)
+            acceleration = evaluate(f, ZeroDensityDiffusion(), ZeroViscosity(); fastmath = false)[2]
+            i = findfirst(==(zero(SVector{D,Float64})), Array(gpu.Position))
+            (; acceleration = acceleration[i], pressure = Array(support.Pressure)[i], kernel)
+        end
+        kernel = accelerations[2].kernel
+        P, ρ = accelerations[2].pressure, T(1010)
+        @test P > 0
+        q = r * kernel.h⁻¹
+        x = SVector{D,T}(ntuple(d -> d == 1 ? -r : zero(T), D))
+        f_ab = 2P / ρ^2 * (Wᵢⱼ(kernel, q) / Wᵢⱼ(kernel, constants.dx * kernel.h⁻¹))^4
+        expected = -constants.m₀ * f_ab * ∇Wᵢⱼ(kernel, q, x)
+        @test isapprox(accelerations[2].acceleration - accelerations[1].acceleration, expected; rtol = T === Float32 ? 1e-3 : 1e-10)
+    end
+end
+
 @testset "effective force fusion is independent of reference diffusion" begin
     for T in (Float32, Float64), fastmath in (false, true), visc in (ArtificialViscosity(), Laminar())
         meta = SimulationMetaData{2,T}(SimulationName = "ReferenceForceFusion", SaveLocation = tempdir(),

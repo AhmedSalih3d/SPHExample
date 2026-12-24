@@ -1353,8 +1353,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 dual_pressure(ρⱼ,SimConstants,Val(FastMath),ρ₀⁻¹))
                             ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
                             Pfac = viscous_dt === nothing ? pressure_sum * (ρᵢ⁻¹ * ρⱼ⁻¹) : pressure_sum / (ρᵢ * ρⱼ)
-                            f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
-                                tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
+                            f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹) :
+                                tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
                             if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike && viscous_dt === nothing
                                 if defer_grad
                                     acc += ((-mass_j * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
@@ -1812,8 +1812,8 @@ end
 
     has_var_mass_j && (visc *= dd_mass_scale)
     neg_p_scale = -(mass_eff * ρᵢ⁻¹)
-    f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
-        tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
+    f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹) :
+        tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
     ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), true, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
     direct_sum = (cp_apply === nothing || cp_apply.p_bulk === nothing) ? pressure_sum :
         pressure_sum + (@inbounds cp_apply.p_bulk[i] + cp_apply.p_bulk[j])
@@ -2154,8 +2154,8 @@ end
         Pⱼ = (vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid || salih_anti_stick_enabled(boundary_data))) ?
             Pⱼ_packed : interaction_pressure(Pressure, j, ρⱼ, typeⱼ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)
         neg_p_scale = -(mass_j * ρᵢ⁻¹)
-        f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
-            tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
+        f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹) :
+            tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
         ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
         # Walls mirror the bulk pressure of the fluid particle.
         direct_sum = (cp_apply === nothing || cp_apply.p_bulk === nothing || typeᵢ != Fluid) ? pressure_sum :

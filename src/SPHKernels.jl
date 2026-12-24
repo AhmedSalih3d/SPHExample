@@ -248,11 +248,11 @@ end
      return zero(eltype(q))
 end
 
-@inline function tensile_correction(instance::SPHKernelInstance{<:CubicSpline}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx; n = 4)
+@inline function tensile_correction(instance::SPHKernelInstance{<:CubicSpline}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, q_dx; n = 4)
     eps_val = instance.kernel.eps
 
     Wij_q  = Wᵢⱼ(instance, q)
-    Wij_dx = Wᵢⱼ(instance, dx)
+    Wij_dx = Wᵢⱼ(instance, q_dx)
 
     return eps_val * ( ((Pᵢ/ρᵢ^2) + (Pⱼ/ρⱼ^2)) * (Wij_q / Wij_dx)^n )
 end
