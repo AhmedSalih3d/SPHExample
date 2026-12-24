@@ -51,12 +51,14 @@ end
 rounded(x, y) = sort([(round(a; digits = 6), round(b; digits = 6)) for (a, b) in zip(x, y)])
 rounded(points) = rounded(first.(points), last.(points))
 
-"Store `frames[k] = (; t, x, y, water)`, all particles at photograph `k` with `water` true for water, as frames/snapshot_k.csv."
+"Store `frames[k] = (; t, x, y, water)`, all particles at photograph `k` with `water` true for water, as frames/snapshot_k.csv.
+ A frame may also hold `speed`, which is stored for the particle pictures."
 function save_frames(folder, frames)
     mkpath(joinpath(folder, "frames"))
     for (k, frame) in enumerate(frames)
         near = findall(x -> X_RANGE[1] - MARGIN <= x <= X_RANGE[2] + MARGIN, frame.x)
-        CSV.write(joinpath(folder, "frames", "snapshot_$k.csv"), (; time = fill(frame.t, length(near)), x = frame.x[near], y = frame.y[near], water = frame.water[near]))
+        speed = haskey(frame, :speed) ? (; speed = frame.speed[near]) : (;)
+        CSV.write(joinpath(folder, "frames", "snapshot_$k.csv"), (; time = fill(frame.t, length(near)), x = frame.x[near], y = frame.y[near], water = frame.water[near], speed...))
     end
 end
 

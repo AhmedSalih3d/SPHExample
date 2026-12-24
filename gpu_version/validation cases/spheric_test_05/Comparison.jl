@@ -32,7 +32,9 @@ function read_frames(folder, depth_mm)
         function frame(k)
             range = offsets[k]+1:offsets[k]+counts[k]
             points, types = root["Points"][:, range], root["PointData/Type"][range]
-            (; t = times[k], x = Float64.(points[1, :]), y = Float64.(points[2, :]), water = types .== Int(Fluid), fixed = types .== Int(Fixed))
+            velocity = root["PointData/Velocity"][:, range]
+            (; t = times[k], x = Float64.(points[1, :]), y = Float64.(points[2, :]), water = types .== Int(Fluid), fixed = types .== Int(Fixed),
+                speed = Float64.(hypot.(velocity[1, :], velocity[2, :])))
         end
         return [frame(argmin(abs.(times .- t))) for t in snapshot_times(depth_mm)], frame(1)
     end

@@ -131,6 +131,33 @@ way, which the kernel sum cannot, and it does not smooth the front.
 surface. For WCSPH, water lifted by the gate gave 48 to 71 mm; for DBC the value changes by 0.7 to 2.4 mm
 (`rmse_max_particle_mm`).
 
+## Particles of the WCSPH run
+
+The water particles of the WCSPH run at 1 mm, at their positions and one spacing wide, coloured by speed,
+under the digitised points. No surface is fitted. The frames are exactly at the times of the photographs.
+
+![Particles, bed of 18 mm](particles_wcsph_d18.png)
+
+![Particles, bed of 38 mm](particles_wcsph_d38.png)
+
+- **Front:** ahead of the photograph by 2 to 3 cm at 0.219 and 0.281 s for the 18 mm bed, and level with it
+  from 0.343 s on. For the 38 mm bed the front face stays within about 2 cm of the points.
+- **Crest:** about 10 mm lower than the photographs for both beds.
+- **Air pockets:** the pocket under the first jet (18 mm bed) forms where it was photographed, at 0.67–0.71 m
+  (0.343 s), 0.74–0.77 m (0.406 s) and 0.78–0.83 m (0.468 s). The second jet travels further than the
+  photographed one: to 0.98 m against 0.92 m at 0.468 s.
+- **Spray:** there is almost none. Apart from the water on the gate, only two small drops fall near 0.41 and
+  0.45 m (18 mm bed).
+- **Voids:** a small void opens behind the secondary wave (0.64 m at 0.406 s for 18 mm, 0.53 m for 38 mm).
+
+```powershell
+$env:SPH_RERUN = "false"; $env:SPH_SOLVER = "wcsph"; $env:SPH_DX = "0.001"
+julia --project=gpu_version "gpu_version/validation cases/spheric_test_05/Comparison.jl"
+python "gpu_version/validation cases/spheric_test_05/plot_results.py" --particles
+```
+
+The first command reads the saved output again and stores the particle speeds; nothing is solved.
+
 ## Solving time
 
 - **This solver:** `RunSimulation` of the second run in a process, after a run of 0.02 s has compiled the
@@ -181,8 +208,9 @@ Not confirmed, or different from the source:
   particle by particle.
 - With DBC both codes open small voids inside the wave at 1 mm. The surface drops into them, which is part of
   the larger error at 1 mm.
-- With WCSPH the rising gate lifts a thread of water to more than 0.15 m. It is not connected to the bed
-  once it tears, so it no longer enters the error, but it is not in the photographs.
+- With WCSPH the rising gate lifts a thread of water. It tears off the surface between 0.22 and 0.28 s and
+  50 to 170 particles stay on the gate, up to 0.58 m high. They are not connected to the bed and do not enter
+  the error, but they are not in the photographs.
 - Air is not modelled. The photographs show air pockets under the jets from 0.4 s on.
 
 ## Run
