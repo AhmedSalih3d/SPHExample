@@ -6620,7 +6620,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `Hydrostatic 24³` 24.9k `R=1`/`R=2`: `287 → 81.4 ms` **3.52×** /
   `263 → 77.8 ms` **3.38×**; 3D `Cavity 32³` 54.9k `R=1`/`R=2`:
   `397 → 97.2 ms` **4.08×** / `364 → 79.0 ms` **4.61×**, matching baseline
-  `p_rms` and `v_rms` to 4–5 significant digits). Dedicated free-surface SPHERIC
+  `p_rms` and `v_rms` to 4–5 significant digits). The first-order Chorin
+  projection removes `Δt²|∇p/ρ|²` of kinetic energy per step, a numerical
+  viscosity of about `U²Δt/8` in the Taylor-Green vortex. The single-GPU driver
+  can cancel it with a balanced incremental projection
+  (`pressure_incremental = true, incremental_pressure_weight = 0.5,
+  trapezoidal_predictor = true`), which moves particles with
+  `(vⁿ + v*)/2` and lets `½pⁿ` into the predictor. At no extra cost, the
+  inviscid Taylor-Green energy RMSE at `N = 100` falls from `4.5e-3` to `2.5e-4`
+  (see the [SPHERIC Test 22 README](validation%20cases/spheric_test_22/README.md#i-sph-accuracy)).
+  Dual-GPU and variable-resolution ISPH reject these options. Dedicated free-surface SPHERIC
   validation scripts support `SPH_ISPH=true` (with `SPH_FS_DETECTION=geometric`
   or `kernel_sum`): at `dx = 6 mm`, SPHERIC Test 05 (`WetBedDamBreak.jl`, full
   `0.56 s`, 1,536 steps) achieves `10.91 mm` overall free-surface MAE across all

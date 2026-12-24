@@ -3484,6 +3484,65 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "Balanced incremental projection cancels Chorin energy loss" begin
+        N = 32
+        L = 1.0
+        dx = L / N
+        pts = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 0:(N - 1) for i in 0:(N - 1)]
+        vels0 = [SVector{2, Float64}(sin(2π * p[1]) * cos(2π * p[2]), -cos(2π * p[1]) * sin(2π * p[2])) for p in pts]
+        p0 = [250.0 * (cos(4π * p[1]) + cos(4π * p[2])) for p in pts]
+        consts = SimulationConstants{Float64}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+        kernel = SPHKernelInstance{2, Float64}(WendlandC2(); h = 2.0 * sqrt(2.0) * dx)
+        pbox = PeriodicBox{2}((0.0, 0.0), (L, L))
+
+        function run_tgv(scheme)
+            dir = mktempdir()
+            sa = particle_struct_array(pts, consts.ρ₀; Velocity = copy(vels0))
+            geoms = [SPHGeometry{2, Float64}(Particles = sa, GroupMarker = 1, Type = Fluid)]
+            meta = SimulationMetaData{2, Float64}(
+                SimulationName = "isph_balanced_tgv", SaveLocation = dir,
+                SimulationTime = 0.3, OutputTimes = 0.3,
+                VisualizeInParaview = false, OpenLogFile = false,
+                Periodicity = pbox, TimeSteppingMode = scheme,
+            )
+            sp = AllocateDataStructures(geoms, meta)
+            sp.Pressure .= p0
+            logger = SimulationLogger(dir)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                        SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                        SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = scheme,
+                    )
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                rm(dir; force = true, recursive = true)
+            end
+            return res
+        end
+        ke(res) = 0.5 * mean(v -> sum(abs2, v), res.final_state.particles.Velocity)
+
+        ke0 = 0.5 * mean(v -> sum(abs2, v), vels0)
+        common = (; pressure_gradient = :difference, rtol = 1e-6, maxiter = 300, fixed_dt = 0.005)
+        r_chorin = run_tgv(ISPHTimeStepping(; common...))
+        r_bal = run_tgv(ISPHTimeStepping(; common..., pressure_incremental = true,
+            incremental_pressure_weight = 0.5, trapezoidal_predictor = true))
+        @test r_chorin.final_state.complete && r_bal.final_state.complete
+        @test all(v -> all(isfinite, v), r_bal.final_state.particles.Velocity)
+        loss_chorin = (ke0 - ke(r_chorin)) / ke0
+        loss_bal = abs(ke0 - ke(r_bal)) / ke0
+        # Chorin projection dissipates about 4.6 % here; θ = ½ removes most of that (about 1.0 % left at N = 32).
+        @test 0.03 < loss_chorin < 0.06
+        @test loss_bal < 0.3 * loss_chorin
+
+        @test_throws ArgumentError run_tgv(ISPHTimeStepping(; common..., incremental_pressure_weight = 0.5))
+        @test_throws ArgumentError run_tgv(ISPHTimeStepping(; common..., pressure_incremental = true,
+            incremental_pressure_weight = 1.5))
+    end
+
     @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin
         T = Float32
         # Small dx = 0.002 m so raw w ~ 1/h^2 > 1e5 would overflow unscaled Float16

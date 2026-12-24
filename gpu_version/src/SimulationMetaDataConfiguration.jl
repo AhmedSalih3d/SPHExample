@@ -371,6 +371,20 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `:extrapolate`), updates `pⁿ⁺¹ = pⁿ + δp`, and corrects fluid velocities with
   `-∇(δp) / ρ₀` while evaluating wall/floating pressure forces from the full
   `pⁿ⁺¹`.
+- `incremental_pressure_weight = 1.0`: Fraction `θ` of `pⁿ` kept in the
+  incremental predictor (requires `pressure_incremental = true`). The PPE then
+  solves for `δp = pⁿ⁺¹ - θ pⁿ` and sets `pⁿ⁺¹ = θ pⁿ + δp`. The orthogonal
+  projection removes `(1 - θ)² Δt² |∇p / ρ₀|²` of kinetic energy per step, while
+  the explicit `-θ ∇pⁿ / ρ₀` predictor adds `θ² Δt² |∇p / ρ₀|²`. The
+  non-incremental projection (`θ = 0`) therefore dissipates like a viscosity
+  `ν ≈ U² Δt / 8` in a Taylor-Green vortex, `θ = 1` gains energy at the same
+  rate, and `θ = 0.5` cancels this leading-order error. Pressure modes that
+  are invisible to the gradient decay by `θ` per step instead of being solved
+  afresh, so particle pressures are noisier than with `θ = 0`.
+- `trapezoidal_predictor = false`: Advance the explicit predictor positions
+  with `xⁿ + Δt (vⁿ + v*) / 2` instead of `xⁿ + Δt v*`, which removes the
+  first-order position error of the predictor accelerations. Not applied by
+  the implicit viscous predictor.
 - `implicit_viscous = false`, `implicit_viscous_theta = 0.5`,
   `implicit_viscous_iters = 4`: Opt-in θ-method implicit viscous predictor for
   `Laminar` viscosity. Scales the explicit fluid viscous acceleration by
@@ -407,6 +421,8 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     renormalization_min_eigenvalue::Float64 = 0.25
     pressure_warm_start::Symbol = :value
     pressure_incremental::Bool = false
+    incremental_pressure_weight::Float64 = 1.0
+    trapezoidal_predictor::Bool = false
     implicit_viscous::Bool = false
     implicit_viscous_theta::Float64 = 0.5
     implicit_viscous_iters::Int = 4

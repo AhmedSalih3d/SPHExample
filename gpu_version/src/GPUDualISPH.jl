@@ -860,6 +860,9 @@ function _dual_isph_solve_ppe!(
     if scheme.mixed_precision && T === Float64
         throw(ArgumentError("ISPH mixed_precision is not supported by the DualGPU PPE solver"))
     end
+    if scheme.incremental_pressure_weight != 1.0 || scheme.trapezoidal_predictor
+        throw(ArgumentError("ISPH incremental_pressure_weight and trapezoidal_predictor are not supported by the DualGPU solver"))
+    end
     m0 = T(SimConstants.m₀)
     rho0 = T(SimConstants.ρ₀)
     g_T = T(SimConstants.g)

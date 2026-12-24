@@ -575,6 +575,9 @@ function _solve_vr_isph_domain_ppe!(
     if scheme.mixed_precision && T === Float64
         throw(ArgumentError("ISPH mixed_precision is not supported by variable-resolution PPE solves"))
     end
+    if scheme.incremental_pressure_weight != 1.0 || scheme.trapezoidal_predictor
+        throw(ArgumentError("ISPH incremental_pressure_weight and trapezoidal_predictor are not supported by variable-resolution ISPH"))
+    end
     d = vd.base
     p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
     ws = vd.ppe

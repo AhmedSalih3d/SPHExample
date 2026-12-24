@@ -44,7 +44,17 @@ let
     end
     weakly_compressible_ic = !use_isph
     stepping = if use_isph
-        ISPHTimeStepping(pressure_gradient = :difference)
+        # "balanced" keeps half of pⁿ in the predictor, cancelling the U² Δt / 8 numerical
+        # viscosity of the plain Chorin projection ("chorin").
+        projection = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "balanced")))
+        if projection == "balanced"
+            ISPHTimeStepping(pressure_gradient = :difference, pressure_incremental = true,
+                incremental_pressure_weight = 0.5, trapezoidal_predictor = true)
+        elseif projection == "chorin"
+            ISPHTimeStepping(pressure_gradient = :difference)
+        else
+            throw(ArgumentError("Unsupported SPH_ISPH_PROJECTION=$(projection); use balanced or chorin"))
+        end
     else
         step_raw = lowercase(strip(get(ENV, "SPH_STEPPING", "")))
         if isempty(step_raw)

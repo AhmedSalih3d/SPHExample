@@ -1596,6 +1596,7 @@ function isph_predictor_update_kernel!(
     device_dt,
     open_cfg,
     per,
+    trapezoidal::Bool,
 ) where {D, T, TP}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
@@ -1617,9 +1618,12 @@ function isph_predictor_update_kernel!(
             v_out = Velocity[i]
             Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt_step * v_out), per)
         else
-            v_star = Velocity[i] + dt_step * Acc[i]
+            v_old = Velocity[i]
+            v_star = v_old + dt_step * Acc[i]
             Velocity[i] = v_star
-            x_new = Position[i] + SVector{D, TP}(dt_step * v_star)
+            # Trapezoidal xⁿ + Δt (vⁿ + v*) / 2 keeps the predictor displacement second order.
+            v_move = trapezoidal ? T(0.5) * (v_old + v_star) : v_star
+            x_new = Position[i] + SVector{D, TP}(dt_step * v_move)
             Position[i] = wrap_periodic_position(x_new, per)
         end
     end
@@ -6899,14 +6903,14 @@ end
 function launch_isph_predictor_update!(
     Position, Velocity, Acc, ParticleType, dt::T;
     GroupMarker = nothing, open_boundary = nothing, periodicity = nothing,
-    n_fluid_dev = nothing, n_fluid::Int = -1, device_dt = nothing, threads::Int = 128,
+    n_fluid_dev = nothing, n_fluid::Int = -1, device_dt = nothing, trapezoidal::Bool = false, threads::Int = 128,
 ) where {T}
     n = length(Position)
     launch_n = (n_fluid_dev !== nothing && 0 <= n_fluid <= n) ? n_fluid : n
     launch_n == 0 && return nothing
     open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(launch_n, threads) isph_predictor_update_kernel!(
-        Position, Velocity, Acc, ParticleType, GroupMarker, n_fluid_dev, dt, device_dt, open_cfg, periodicity,
+        Position, Velocity, Acc, ParticleType, GroupMarker, n_fluid_dev, dt, device_dt, open_cfg, periodicity, trapezoidal,
     )
     return nothing
 end

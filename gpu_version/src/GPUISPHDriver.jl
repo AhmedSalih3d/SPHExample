@@ -316,6 +316,14 @@ end
         throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value or :extrapolate"))
     end
     use_extrapolate = warm_start === :extrapolate
+    θ_inc = Float64(scheme.incremental_pressure_weight)
+    if !(isfinite(θ_inc) && 0.0 <= θ_inc <= 1.0)
+        throw(ArgumentError("ISPH incremental_pressure_weight must lie in [0, 1], got $θ_inc"))
+    end
+    if θ_inc != 1.0 && !scheme.pressure_incremental
+        throw(ArgumentError("ISPH incremental_pressure_weight requires pressure_incremental = true"))
+    end
+    pressure_weight = T(θ_inc)
     HourGlass = meta.HourGlass
     threads = Int(meta.GPUInteractionThreads)
     TP = eltype(eltype(gpu.Position))
@@ -514,6 +522,10 @@ end
                     )
                 end
                 if scheme.pressure_incremental
+                    if pressure_weight != one(T)
+                        # Keep θ pⁿ in the predictor; the PPE then solves for p^{n+1} - θ pⁿ.
+                        isph_state.pressure .*= pressure_weight
+                    end
                     # Evaluate -∇pⁿ / ρ₀ at current Lagrangian positions xⁿ (summing historical
                     # -∇(δp) across steps is invalid once particles move or change FS status).
                     GPUPPE.launch_ppe_project!(
@@ -560,7 +572,8 @@ end
                         gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Type, dt_T;
                         GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
                         periodicity = per, n_fluid_dev = nf_dev_pre, n_fluid = nf_host_pre,
-                        device_dt = device_dt_step ? dt_device : nothing, threads,
+                        device_dt = device_dt_step ? dt_device : nothing,
+                        trapezoidal = scheme.trapezoidal_predictor, threads,
                     )
                 end
                 if rotation !== nothing
@@ -599,6 +612,8 @@ end
                     launch_nf = predictor_nf,
                     partitioned = cl.partitioned,
                     pressure_incremental = scheme.pressure_incremental,
+                    pressure_weight,
+                    trapezoidal_predictor = scheme.trapezoidal_predictor,
                     use_implicit_visc,
                     has_ext, use_visc_mirror, has_ghosts, has_active_walls,
                     boundary_forces, motion_active = motion.active,

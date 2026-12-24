@@ -15,6 +15,10 @@ gradient and built-in particle shifting. The center-pressure comparison subtract
 the particle mean at each frame to match the analytical pressure gauge. The
 pressure chart uses seconds. Results go to `runs/Re100_N100_ISPH` by default.
 
+The I-SPH run uses a balanced incremental projection by default
+(`SPH_ISPH_PROJECTION = "balanced"`). Set `SPH_ISPH_PROJECTION = "chorin"` for
+the classic first-order Chorin projection.
+
 From the repository root with an NVIDIA GPU, run either mode in PowerShell:
 
 ```powershell
@@ -89,6 +93,44 @@ To compare density-diffusion or shifting models, set `SPH_DENSITY_DIFFUSION`
 (`"antuono"` by default, `"zero"`, `"linear"`, `"fourtakas"`, `"complex"`) or
 `SPH_CP_SHIFT_MODE` (`"conservative_ale"` by default, `"transport_velocity"`,
 `"wall_tangential"`, `"isotropic"`).
+
+## I-SPH accuracy
+
+The classic Chorin projection is first order in time. Because the projection is orthogonal, it
+removes `Δt²|∇p/ρ|²` of kinetic energy every step. In the Taylor-Green vortex this acts as a
+numerical viscosity of about `U₀²Δt/8`: `1.25e-4` predicted against `1.32e-4` measured at the
+default `Δt ≈ 1e-3`. That is larger than the physical viscosity at `Re = 1000`. Lowering the PCG
+tolerance, packing differently or renormalizing the kernel gradient barely changes it. Halving `Δt`
+halves it.
+
+The balanced projection puts `θ pⁿ` with `θ = ½` into the predictor and solves for the increment,
+`pⁿ⁺¹ = ½pⁿ + δp`. The explicit pressure gradient adds `θ²Δt²|∇p|²` of energy and the projection
+removes `(1 - θ)²Δt²|∇p|²`, so the leading error cancels. Particles move with
+`(vⁿ + v*)/2`, which mainly improves the center pressure. The full incremental scheme (`θ = 1`)
+gains energy instead. The cost per step is unchanged.
+
+Errors at `N = 100` with the default adaptive `Δt`, using the same scaling as above (field columns
+are at the final time):
+
+| Re | Projection | Kinetic energy | Center pressure | Velocity field | Pressure field |
+|---:|---|---:|---:|---:|---:|
+| 100 | Chorin | 3.0e-4 | – | 1.2e-4 | – |
+| 100 | balanced | 3.1e-4 | 1.2e-3 | 7.7e-4 | 6.9e-4 |
+| 1000 | Chorin | 3.4e-3 | 5.8e-3 | 6.1e-3 | – |
+| 1000 | balanced | 6.3e-5 | 9.3e-4 | 2.0e-4 | 3.6e-3 |
+| Inf | Chorin | 4.5e-3 | 7.7e-3 | 1.1e-2 | – |
+| Inf | balanced | 2.5e-4 | 1.1e-3 | 8.3e-3 | 5.6e-3 |
+
+Chorin looks accurate at `Re = 100` only because two errors cancel: the laminar viscous operator
+under-predicts the viscosity by about 0.5 % at `N = 100`, while the projection adds numerical viscosity.
+With the balanced projection the remaining `Re = 100` error is that `O(h²)` viscous operator. At
+`N = 200` the kinetic-energy error falls to `9.0e-5` and the velocity error to `2.3e-4`.
+
+In inviscid runs with fixed time steps, the final energy loss with Chorin is `1.48e-2`, `7.7e-3` and
+`4.0e-3` at `Δt = 2e-3`, `1e-3` and `5e-4`. The balanced projection gives `6.5e-4`, `3.9e-4` and
+`2.5e-4`, so the part that depends on `Δt` is about 28 times smaller. With `θ = ½` the
+particle pressure carries high-frequency noise that the gradient cannot see, and that noise decays
+by a factor `θ` per step. This is why the balanced pressure-field error is larger than its velocity error.
 
 ## Key settings in `TaylorGreenVortex.jl`
 
