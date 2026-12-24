@@ -2842,6 +2842,17 @@ the half state. Startup and cell-list rebuilds evaluate fresh derivatives at
 the accepted full state. In 3D the cached angular acceleration includes the
 half-state orientation, inertia tensor, and gyroscopic term; torque is never
 recomputed from old particle accelerations at new particle positions.
+
+To restart ordinary single-GPU, uniform-resolution floating bodies, call
+`capture_restart_checkpoint(result; ...)` and pass the checkpoint (or its
+`save_restart_checkpoint` HDF5 path) as `SimRestart`. Reuse the original
+geometry and floating group order so inertia and spring attachments are
+reconstructed in the original body frame. The checkpoint restores the
+accepted position, velocity, orientation and angular velocity of each body.
+VTKHDF frames and older checkpoints without body state cannot restart floating
+bodies. Native multibody, variable-resolution, dual-GPU and frozen-body
+restarts are not supported.
+
 Carried fluid acceleration includes gravity exactly once: startup and
 rebuild evaluations include it, and the next single-neighbor predictor reuses
 that total acceleration. Each corrector replaces it with fresh interaction

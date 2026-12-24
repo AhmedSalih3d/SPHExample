@@ -144,6 +144,8 @@ All physics modules implemented in `SPHExampleGPU` now run under `DualGPU`:
   - `GPUUseGraph` falls back to direct-batched execution when per-step host reductions or non-graphable modes (`AntuonoDensityDiffusion`, `ConsistentShifting`, `SimConservativePressure`, `SimDivergenceCleaning`, `SimOpenBoundaries`, `Periodicity`, `Floating`, `RK4TimeStepping`, `SimDensityObserver`, or `GPUSyncTimers = true`) are active.
   - `VariableResolution` splits 2-domain WCSPH across `(dev0, dev1)` (`mode = :vr_coarse_fine_split`); VRISPH, nested hierarchies (`child !== nothing`), and body-attached VR (`follow !== nothing`) run cleanly on `dev0` with `mode = :vr_single_device_fallback`.
 
+`SimRestart` is not supported with floating bodies in dual-GPU runs.
+
 ## Validation & expected scaling
 
 For an interface of area `A`, volume particle density `n`, and halo width `w = H + halo_skin + ghost_ext`, each stage transfers `A × w × n` packed `HaloStateRecord`s per direction (20 bytes/particle in 2D `Float32`, 28 bytes/particle in 3D `Float32`). Symplectic stepping performs two state exchanges per step (one accepted, one predictor), with migration and cell-list rebuilds amortized over ~15–30 steps. Small cases (e.g. 3,000-particle 2D StillWedge) are latency-bound and are intended for numerical parity validation; large 3D runs (`N >= 250k` to multi-million particles) amortize PCIe latency and showcase both VRAM doubling and overlapped compute scaling.

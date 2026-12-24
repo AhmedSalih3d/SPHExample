@@ -182,6 +182,84 @@ function _read_vtkhdf_frame_pressure(vtk_path::AbstractString, step::Int)
     end
 end
 
+function _build_floating_restart_case(dir, D, end_time)
+    T = Float32
+    dx = T(0.05)
+    constants = SimulationConstants{T}(D; dx, c₀ = T(20))
+    center = SVector{D, Float64}(ntuple(d -> 10.0 + d, D))
+    points = [center + SVector{D, Float64}(ntuple(d -> ((i >> (d - 1)) & 1) * d * dx, D))
+        for i in 0:(2^D - 1)]
+    constraints = FloatingConstraints{D, T}(PrescribedOmega = D == 2 ? (0.7,) : (0.3, 0.4, 0.5))
+    geometry = [
+        SPHGeometry{D, T}(points; Density = constants.ρ₀, Type = Floating, GroupMarker = 1,
+            Floating = FloatingDetails{T}(RelativeWeight = one(T), Constraints = constraints)),
+        SPHGeometry{D, T}([center .+ 0.5]; Density = constants.ρ₀, Type = Fluid, GroupMarker = 2),
+    ]
+    meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+        SimulationName = "FloatingRestart", SaveLocation = dir, SimulationTime = end_time,
+        OutputEach = 0.01, GPUClipTimeStepToOutput = true, GPUAsyncOutput = false, GPUUseGraph = false,
+        VisualizeInParaview = false, OpenLogFile = false,
+    )
+    return (;
+        SimGeometry = geometry, SimMetaData = meta, SimConstants = constants,
+        SimKernel = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.2) * dx),
+        SimLogger = SimulationLogger(dir), SimParticles = AllocateDataStructures(geometry, meta),
+        SimViscosity = Laminar(), SimDensityDiffusion = ZeroDensityDiffusion(),
+        SimTimeStepping = SymplecticTimeStepping(),
+    )
+end
+
+@testset "Floating-body restart" begin
+    if CUDA.functional()
+        @testset "Translated and rotated $D-D body" for D in (2, 3)
+            mktempdir() do dir
+                build(name, end_time) = _build_floating_restart_case(mkdir(joinpath(dir, name)), D, end_time)
+                reference = RunSimulation(; build("reference", 0.02)...)
+                first_leg = build("first_leg", 0.01)
+                split = RunSimulation(; first_leg...)
+                (; SimMetaData, SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping) = first_leg
+                checkpoint = capture_restart_checkpoint(split;
+                    SimMetaData, SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
+                @test only(checkpoint.floating.velocity)[D] < -0.05
+                pose = D == 2 ? :angle : :orientation
+                @test abs(D == 2 ? only(checkpoint.floating.angle) : norm(only(checkpoint.floating.orientation)[2:4])) > 1e-3
+                path = save_restart_checkpoint(joinpath(dir, "checkpoint.h5"), checkpoint)
+                loaded = load_restart_checkpoint(path)
+                for (field, values) in pairs(checkpoint.floating)
+                    @test getproperty(loaded.floating, field) == values
+                end
+
+                for (name, source) in (("memory", checkpoint), ("disk", path))
+                    resumed = RunSimulation(; build(name, 0.02)..., SimRestart = source)
+                    @test resumed.termination_reason == :completed
+                    @test resumed.final_state.time ≈ reference.final_state.time
+                    for field in (:center, :velocity, :omega, pose)
+                        @test only(getproperty(resumed.final_state.floating, field)) ≈
+                            only(getproperty(reference.final_state.floating, field)) atol = 2e-6
+                    end
+                    diffs = _compare_particles_by_id(resumed.final_state.particles, reference.final_state.particles)
+                    @test diffs.max_pos_diff < 2e-6
+                    @test diffs.max_vel_diff < 2e-6
+                end
+
+                if D == 2
+                    particles_only = capture_restart_checkpoint(;
+                        SimParticles = split.final_state.particles,
+                        SimMetaData, SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
+                    invalid_case = build("missing_state", 0.02)
+                    try
+                        @test_throws ArgumentError RunSimulation(; invalid_case..., SimRestart = particles_only)
+                    finally
+                        close(invalid_case.SimLogger.LoggerIo)
+                    end
+                end
+            end
+        end
+    else
+        @warn "Skipping floating-body restart tests because CUDA is not functional."
+    end
+end
+
 @testset "Simulation restart" begin
     if !CUDA.functional()
         @warn "Skipping GPU simulation restart tests because CUDA is not functional."

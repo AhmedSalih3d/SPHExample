@@ -237,6 +237,12 @@ function save_restart_checkpoint(filepath::AbstractString, checkpoint::RestartCh
                 p_grp[key] = arr
             end
         end
+        if checkpoint.floating !== nothing
+            body_grp = HDF5.create_group(root, "Floating")
+            for (name, arr) in pairs(checkpoint.floating)
+                body_grp[String(name)] = eltype(arr) <: SVector ? _svector_to_matrix(arr) : arr
+            end
+        end
     end
     return String(filepath)
 end
@@ -296,7 +302,17 @@ function _load_sph_restart_group(root::HDF5.Group)
     keys_ordered = Tuple(sort!(collect(keys(fields))))
     vals_ordered = Tuple(fields[k] for k in keys_ordered)
     particles = NamedTuple{keys_ordered}(vals_ordered)
-    return RestartCheckpoint(time, iteration, timestep, base_params, particles, nothing)
+    floating = if haskey(root, "Floating")
+        body_grp = root["Floating"]
+        names = Tuple(Symbol.(keys(body_grp)))
+        NamedTuple{names}(map(names) do name
+            raw = HDF5.read(body_grp[String(name)])
+            raw isa AbstractMatrix ? _matrix_to_svector(raw, Val(size(raw, 1))) : raw
+        end)
+    else
+        nothing
+    end
+    return RestartCheckpoint(time, iteration, timestep, base_params, particles, floating)
 end
 
 function _load_vtkhdf_restart(file::HDF5.File; step::Union{Nothing, Int} = nothing, time::Union{Nothing, Real} = nothing)

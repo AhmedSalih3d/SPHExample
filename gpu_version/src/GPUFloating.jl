@@ -31,7 +31,7 @@ device, so the step stays capturable as a CUDA graph.
 module GPUFloating
 
 export FloatingArrays, initialize_floating_velocities!, launch_floating_forces!, launch_floating_update!,
-       prepare_floating_rk4, launch_floating_rk4_stage!, launch_floating_rk4_final!,
+       restore_floating_state!, prepare_floating_rk4, launch_floating_rk4_stage!, launch_floating_rk4_final!,
        launch_floating_particles!, launch_floating_derivative!, floating_state, update_floating_indices!, freeze_body_state!,
        launch_floating_springs!, floating_spring_state, attach_rigid_dynamics, prepare_rigid_stage!, solve_rigid_stage!, zero_rigid_interactions!, rigid_configuration,
        initialize_rigid_velocities!, rigid_joint_errors, rigid_dynamics_state, rigid_timestep_controller
@@ -94,6 +94,7 @@ end
     springs::Vector{DeviceSpring{D, T, TP}},
     spring_starts::Vector{Int32},
     interaction_mass,
+    restarting::Bool,
 ) where {D, T, TP}
     InertiaType = floating_inertia_type(Val(D), T)
     spring_dt = Inf
@@ -110,9 +111,13 @@ end
             interaction_mass[g] = value
         end
         members = findall(k -> gm[k] == g && pt[k] == Floating, eachindex(gm))
+        if restarting && length(geom.Particles) != length(members)
+            throw(ArgumentError("Cannot restart floating body $g with missing or frozen members."))
+        end
         isempty(members) && error("The floating body with group marker $g has no particles.")
         mₖ = T(geom.Floating.RelativeWeight) * SimConstants.m₀
-        positions  = pos[members]
+        # Inertia and spring offsets belong to the initial body frame, not the checkpoint pose.
+        positions  = restarting ? eltype(pos).(geom.Particles.Position) : pos[members]
         c_world    = geom.Floating.Center === nothing ? sum(SVector{D, Float64}.(positions)) / length(members) : initial_body_center(geom)
         c          = iszero(origin) ? SVector{D, TP}(c_world) : SVector{D, TP}(c_world - origin)
         all(isfinite,c) || throw(ArgumentError("floating Center is not representable in $TP"))
@@ -205,7 +210,7 @@ end
 
 function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, @nospecialize(SimParticles), @nospecialize(SimConstants);
                         position_type::Type{TP} = T, time = zero(T),
-                        origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP}
+                        origin::SVector{D, Float64} = zero(SVector{D, Float64}), restarting::Bool = false) where {D, T, TP}
     D in (2, 3) || throw(ArgumentError("floating bodies require 2D or 3D particles"))
     floating = filter(geom -> geom.Type == Floating || geom.Floating !== nothing, SimGeometry)
     for geom in floating
@@ -236,7 +241,7 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, @nospecialize(Si
         spring_dt = _populate_floating_bodies!(
             floating, SimParticles, SimConstants, TP, time, origin,
             body, mass, inertia, inertia_inv, pause, center, constraints,
-            velocity, omega, count, springs, spring_starts, interaction_mass)
+            velocity, omega, count, springs, spring_starts, interaction_mass, restarting)
     end
 
     zv(E) = CUDA.zeros(E, nstate)
@@ -379,6 +384,29 @@ floating_state(f, ::Val{2}) = (center = _world_centers(f), velocity = Array(f.ve
 floating_state(f, ::Val{3}) = (center = _world_centers(f), velocity = Array(f.velocity),
                                orientation = Array(f.orientation), omega = Array(f.omega),
                                load_force = Array(f.load_force), load_torque = Array(f.load_torque))
+
+function restore_floating_state!(f, state)
+    pose = hasproperty(f, :angle) ? :angle : :orientation
+    for name in (:center, :velocity, :omega, pose, :load_force, :load_torque)
+        if !hasproperty(state, name)
+            name in (:load_force, :load_torque) && continue
+            throw(ArgumentError("Floating-body restart is missing $name."))
+        end
+        src = getproperty(state, name)
+        dst = getproperty(f, name)
+        src isa AbstractVector && length(src) == length(dst) ||
+            throw(ArgumentError("Floating-body restart has an invalid body count for $name."))
+        values = name === :center ? [eltype(dst)(SVector{length(f.origin), Float64}(c) - f.origin) for c in src] :
+            Vector{eltype(dst)}(src)
+        copyto!(dst, values)
+    end
+    copyto!(f.center_n, f.center)
+    copyto!(f.center_half, f.center)
+    copyto!(f.velocity_half, f.velocity)
+    copyto!(f.omega_half, f.omega)
+    pose === :orientation && copyto!(f.orientation_half, f.orientation)
+    return nothing
+end
 
 #---------------------------------------------------------------
 # Force and torque on every body

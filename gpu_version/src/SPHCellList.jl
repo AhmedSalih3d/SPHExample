@@ -5022,8 +5022,23 @@ end
     if SimTimeStepping isa ISPHTimeStepping && !hasproperty(SimParticles, :Pressure)
         SimParticles = StructArray(merge(StructArrays.components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
     end
+    has_floating_geom = any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry)
+    restart_floating = nothing
     if SimRestart !== nothing
         checkpoint = SimRestart isa AbstractString ? load_restart_checkpoint(SimRestart) : SimRestart
+        restart_floating = checkpoint.floating
+        if has_floating_geom || restart_floating !== nothing
+            SimRigidBodyDynamics === nothing && SimMetaData.VariableResolution === nothing &&
+                !hasproperty(restart_floating, :constraint_force) ||
+                throw(ArgumentError("Floating-body restart does not support native multibody dynamics or variable resolution."))
+            has_floating_geom && restart_floating !== nothing ||
+                throw(ArgumentError("Floating-body restart requires the original floating geometry and a checkpoint with body state."))
+            if hasproperty(restart_floating, :group_markers)
+                markers = [g.GroupMarker for g in SimGeometry if g.Type == Floating]
+                restart_floating.group_markers == markers ||
+                    throw(ArgumentError("Floating-body restart requires the original order of floating group markers."))
+            end
+        end
         prepare_restart!(SimParticles, SimMetaData, checkpoint;
             SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
     end
@@ -5210,7 +5225,10 @@ end
     download_fields = Tuple(device_fields_for(vcat(Symbol.(output_vars), measurement_raw)))
 
     if BMode !== NoMDBC && BMode !== SalihBC
-        if ParticleNormalsPath === nothing
+        if restart_floating !== nothing
+            all(name -> hasproperty(checkpoint.particles, name), (:GhostPoints, :GhostNormals)) ||
+                throw(ArgumentError("Floating-body restart with $BMode requires saved ghost points and normals."))
+        elseif ParticleNormalsPath === nothing
             all(geom -> !is_pressure_boundary(geom.Type) ||
                 (hasproperty(geom.Particles, :GhostPoints) &&
                  hasproperty(geom.Particles, :GhostNormals)), SimGeometry) ||
@@ -5368,17 +5386,18 @@ end
             _download_unshifted!(SimParticles.Position, gpu.Position, gpu.origin)
             copyto!(SimParticles.Velocity, gpu.Velocity)
         end
-        has_floating_geom = any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry)
         floating = (has_floating_geom || SimRigidBodyDynamics !== nothing) ?
             FloatingArrays(SimGeometry, SimParticles, SimConstants; position_type = PositionType,
-                           time = SimMetaData.TotalTime, origin = gpu.origin) : nothing
+                           time = SimMetaData.TotalTime, origin = gpu.origin, restarting = restart_floating !== nothing) : nothing
         open_boundary = prepare_open_boundary(SimOpenBoundaries,SimParticles,SimConstants,SimKernel,SimMetaData; origin = gpu.origin)
         if SimRigidBodyDynamics !== nothing
             floating = attach_rigid_dynamics(floating, SimRigidBodyDynamics, SimParticles, SimKernel; gravity = SimConstants.g)
             initialize_rigid_velocities!(floating, SimMetaData.TotalTime)
         end
         has_floating = floating !== nothing && floating.active
-        if floating !== nothing && (floating.constrained || floating.initial_velocity)
+        if restart_floating !== nothing
+            restore_floating_state!(floating, restart_floating)
+        elseif floating !== nothing && (floating.constrained || floating.initial_velocity)
             initialize_floating_velocities!(floating, gpu)
             copyto!(SimParticles.Velocity, gpu.Velocity)
         end
@@ -5923,7 +5942,7 @@ end
                     if isph_state !== nothing && hasproperty(SimParticles, :Pressure)
                         _download!(SimParticles.Pressure, isph_state.pressure)
                     end
-                    final_floating = has_floating ? floating_state(floating) : nothing
+                    final_floating = has_floating ? merge(floating_state(floating), (; group_markers = floating_markers)) : nothing
                 end
             end
         catch

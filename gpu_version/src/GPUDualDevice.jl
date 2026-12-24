@@ -5490,6 +5490,10 @@ function SPHCellList.run_dual_gpu(;
         ParaviewPressureRange = nothing, SimL2Policy = nothing,
         SimLiveViewer = nothing, SimRestart = nothing)
 
+    if SimRestart !== nothing && (SimRigidBodyDynamics !== nothing || any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry))
+        throw(ArgumentError("Floating-body restart is not supported on dual GPU; use the single-GPU solver."))
+    end
+
     # Delegate VariableResolution runs to the dedicated two-GPU coarse/fine VariableResolution backend!
     if SimMetaData.VariableResolution !== nothing
         return run_dual_variable_resolution(; SimDualGPU, SimGeometry, SimMetaData, SimConstants,
