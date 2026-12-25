@@ -2416,12 +2416,17 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 kernel, consts, dt; common..., preconditioner = :chebyshev, check_every = 4)
             @test it_cheb < it_ref
             @test res_cheb <= rtol
+            @test iszero(ws.pcg_scalars_host[P._bank_rz(Val(it_cheb % 3))])
             @test sqrt(mean(abs2, Array(p_cheb)[1:nf] .- hp_ref[1:nf])) / p_scale < (T === Float32 ? 2e-3 : 1e-6)
 
             p_mg = CUDA.zeros(T, n)
             it_mg, res_mg = solve_ppe!(p_mg, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
                 kernel, consts, dt; common..., preconditioner = :multigrid, check_every = 8)
             @test res_mg <= rtol
+            # The final bank has the reduced residual but no unused preconditioner dot product.
+            final_bank = Val(it_mg % 3)
+            @test iszero(ws.pcg_scalars_host[P._bank_rz(final_bank)])
+            @test ws.pcg_scalars_host[P.SC_LAST_R2] == ws.pcg_scalars_host[P._bank_r2(final_bank)]
             # 2-level cell-grid multigrid must cut PCG iterations significantly vs Jacobi
             @test it_mg <= (D == 2 ? (it_ref ÷ 2) : floor(Int, 0.75 * it_ref))
             @test sqrt(mean(abs2, Array(p_mg)[1:nf] .- hp_ref[1:nf])) / p_scale < (T === Float32 ? 2e-3 : 1e-6)

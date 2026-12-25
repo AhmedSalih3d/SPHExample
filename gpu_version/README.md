@@ -6555,6 +6555,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   The adaptive first PCG batch replays six iterations at a time, the cycle
   length of the three scalar banks and two direction buffers. Changing the
   predicted iteration count no longer requires capturing a full new solve.
+  For uniform single-GPU multigrid and Chebyshev solves, PCG checks the
+  newly reduced residual before preconditioning it. A converged iteration
+  skips the unused final preconditioner without an extra host readback.
   Convergence checks remain on-device each iteration; only the last segment
   of the batch handles pressure finalization and host readback.
   With cell-list reuse and a fixed timestep, advancing the simulation clock

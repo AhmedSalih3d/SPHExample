@@ -3774,6 +3774,20 @@ function pcg_update_pr_only_kernel!(
     return nothing
 end
 
+# The residual reduction is complete only after the pressure update kernel.
+# A converged step needs neither a new preconditioned residual nor a direction.
+function pcg_check_residual_kernel!(scalars, flags, bank)
+    @inbounds begin
+        flags[FL_STATUS] == Int32(0) || return nothing
+        r2 = scalars[_bank_r2(bank)]
+        if !_pcg_finite(r2) || r2 <= scalars[SC_RTOL2] * scalars[SC_B2]
+            scalars[SC_LAST_R2] = r2
+            flags[FL_STATUS] = _pcg_finite(r2) ? Int32(1) : Int32(2)
+        end
+    end
+    return nothing
+end
+
 # SPD Chebyshev polynomial preconditioner inner step (reusing Ad as A*z scratch)
 function cheb_step_kernel!(
     z::CuDeviceVector{T},
@@ -7572,6 +7586,7 @@ function _enqueue_pcg_iter!(
             Pressure, ws.r, ws.z, ws.cheb_aux, d_cur, ws.Ad, ws.inv_diag,
             nothing, nothing, inv_theta, nf_dev, scalars, flags, Val(CurBank), Val(1),
         )
+        @cuda threads=1 blocks=1 pcg_check_residual_kernel!(scalars, flags, nxt)
         _enqueue_chebyshev_apply!(
             ws, Position, ParticleType, GroupMarker, CellStart, CellID,
             nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
@@ -7587,6 +7602,7 @@ function _enqueue_pcg_iter!(
             Pressure, ws.r, ws.z, nothing, d_cur, ws.Ad, ws.inv_diag,
             mg.coarse_id, mg.r_c, one(T), nf_dev, scalars, flags, Val(CurBank), Val(2),
         )
+        @cuda threads=1 blocks=1 pcg_check_residual_kernel!(scalars, flags, nxt)
         _enqueue_mg_coarse_solve!(mg, flags, mg_single_block, mg_blocks, mg_coarse_iters, mg_alpha, mg_beta, fastmath)
         @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
             ws.z, d_cur, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
@@ -7602,6 +7618,7 @@ function _enqueue_pcg_iter!(
             Pressure, ws.r, ws.z, nothing, d_cur, ws.Ad, ws.inv_diag,
             nothing, nothing, omega, nf_dev, scalars, flags, Val(CurBank), Val(3),
         )
+        @cuda threads=1 blocks=1 pcg_check_residual_kernel!(scalars, flags, nxt)
         if cache_mode == Int32(1)
             @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
                 ws.Ad, ws.z, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
