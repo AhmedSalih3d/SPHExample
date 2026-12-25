@@ -6566,6 +6566,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   alone does not invalidate the predictor or projection graph. External
   forces in the predictor and damping in the corrector use direct launches
   to preserve their time dependence.
+  With skin reuse and no spherical clipping, the final shift also measures
+  cell overflow, including active walls. A below-threshold maximum can stay
+  until the next rebuild. Clipped kernels still refresh their geometric bound.
   [PressureSolve.jl](./benchmark/ISPH/PressureSolve.jl) compares warmed
   fixed and alternating pressure buffers on the same closed-box PPE problem.
   When automatic selection leaves SELL-32 off, partitioned Float32 solves

@@ -241,16 +241,7 @@ function _isph_cell_overflow_kernel!(
     n::Int32,
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    ov = zero(T)
-    if i <= n
-        grid = load_grid(gridarg)
-        c = @inbounds CellID[i]
-        if c > Int32(1)
-            s = cell_size(grid, H)
-            pc = pos_cell(@inbounds(Position[i]), c, grid, s)
-            ov = cell_overflow_distance(pc.rel, s)
-        end
-    end
+    ov = i <= n ? GPUPPE._isph_overflow_at(i, Position, CellID, gridarg, H) : zero(T)
     block_update_cell_overflow!(cell_overflow, ov, Int32(1))
     return nothing
 end
@@ -474,7 +465,9 @@ end
                         )
                         dt_base = dt_host[1]
                         need_rebuild_pre = reinterpret(Float32, ov_host[1]) >= skin_limit
-                        if !need_rebuild_pre
+                        # Without clipping only the threshold crossing matters:
+                        # keeping a smaller maximum cannot trigger a rebuild.
+                        if !need_rebuild_pre && use_sph_clip
                             # Restart δ from the current positions so the clipped predictor still sees their overflow.
                             CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))
                             _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
@@ -698,13 +691,15 @@ end
             if use_skin
                 n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
                 if n_chk > Int32(0)
-                    _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
+                    if !need_rebuild_pre
+                        _isph_update_cell_overflow!(cl, gpu, kernel.H, has_active_walls)
+                    end
                     if device_dt_step
                         need_rebuild = need_rebuild_pre
                     elseif check_skin_step
                         CUDA.copyto!(ov_host, 1, cl.cell_overflow, 1, 1)
                         need_rebuild = reinterpret(Float32, ov_host[1]) >= skin_limit
-                        reset_skin_overflow = !need_rebuild
+                        reset_skin_overflow = !need_rebuild && use_sph_clip
                     end
                 else
                     need_rebuild = false
@@ -887,6 +882,9 @@ end
         end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
+        shift_overflow = do_shift && use_skin && !use_sph_clip && nf_host != 0 ?
+            (; out = cl.cell_overflow, ids = gpu.CellID, grid = cl.grid_dev, H = kernel.H,
+                n = _isph_overflow_count(cl, gpu, has_active_walls)) : nothing
         @timeit HourGlass "04 ISPH Project & Shift" begin
             project_masks = isph_state.ppe.row_masks_active ? isph_state.ppe.row_masks : nothing
             # Motion needs the host clock in the predictor, but the corrector can
@@ -1033,6 +1031,7 @@ end
                         gpu.Position, gpu.Velocity, gpu.Type,
                         cl.CellStart, clip_grid, kernel, T(constants.m₀), T(constants.ρ₀),
                         shift_coeff, max_shift;
+                        _overflow = shift_overflow,
                         free_surface = scheme.free_surface,
                         GroupMarker = gpu.GroupMarker,
                         open_boundary = open_cfg,
@@ -1106,6 +1105,7 @@ end
                     scheme.pressure_gradient, scheme.boundary_pressure_bc,
                     scheme.kernel_gradient_renormalization, scheme.renormalization_min_eigenvalue,
                     scheme.free_surface, shift_coeff, max_shift, damping, fastmath, always_inline,
+                    shift_overflow === nothing ? nothing : (shift_overflow.n, kernel.H),
                 )
                 _launch_isph_phase_graph!(
                     isph_state.ppe, project_key, project_arrays, project_parameters,
@@ -1116,7 +1116,7 @@ end
             end
         end
 
-        if track_overflow
+        if track_overflow && shift_overflow === nothing
             n_chk = _isph_overflow_count(cl, gpu, has_active_walls)
             if n_chk > Int32(0)
                 reset_skin_overflow && CUDA.fill!(view(cl.cell_overflow, 1:1), UInt32(0))

@@ -15,7 +15,7 @@ using ..GPUReductions: ReductionWorkspace, reduce_svector, launch_reduce!
 using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_coords,
     cell_size, cell_anchor, row_range, clipped_row_range, load_grid, bin_scale, reach, x_reach,
     resolve_wall_cell_start, WallCellStartView, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
-    clip_overflow, ClipOverflowGrid,
+    clip_overflow, ClipOverflowGrid, pos_cell, cell_overflow_distance, block_update_cell_overflow!,
     FastU32Div, fast_u32_div, fast_udiv
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
@@ -6147,6 +6147,15 @@ function isph_shift_kernel!(
     return nothing
 end
 
+@inline function _isph_overflow_at(i, Position, CellID, gridarg, H)
+    c = @inbounds CellID[i]
+    c > Int32(1) || return zero(H)
+    grid = load_grid(gridarg)
+    s = cell_size(grid, H)
+    pc = pos_cell(@inbounds(Position[i]), c, grid, s)
+    return cell_overflow_distance(pc.rel, s)
+end
+
 function isph_apply_shift_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity,
@@ -6157,11 +6166,11 @@ function isph_apply_shift_kernel!(
     n_fluid_dev,
     open_cfg,
     per,
+    overflow = nothing,
 ) where {D, T, TP}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
-    i <= n_lim || return nothing
-    @inbounds begin
+    @inbounds if i <= n_lim
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
         if _is_interior_fluid(open_cfg, pti, _group_at(GroupMarker, i))
             Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(Shift[i]), per)
@@ -6169,6 +6178,11 @@ function isph_apply_shift_kernel!(
                 Velocity[i] = Velocity[i] + VelShift[i]
             end
         end
+    end
+    if overflow !== nothing
+        # Moving walls participate in the bound, but never in the shift.
+        ov = i <= overflow.n ? _isph_overflow_at(i, Position, overflow.ids, overflow.grid, overflow.H) : zero(T)
+        block_update_cell_overflow!(overflow.out, ov, Int32(1))
     end
     return nothing
 end
@@ -7510,6 +7524,7 @@ function launch_isph_shift!(
     free_surface::Bool = false,
     velocity_correction::Bool = true,
     wall_normal_projection::Bool = true,
+    _overflow = nothing,
     GroupMarker = nothing,
     open_boundary = nothing,
     periodicity = nothing,
@@ -7541,9 +7556,10 @@ function launch_isph_shift!(
         SimKernel, m0, rho0, dx_nom, shift_coeff, max_shift, free_surface, wall_normal_projection,
         open_cfg, periodicity, clip_val,
     )
-    @cuda threads=threads blocks=blocks isph_apply_shift_kernel!(
+    apply_blocks = _overflow === nothing ? blocks : cld(max(launch_n, _overflow.n), threads)
+    @cuda threads=threads blocks=apply_blocks isph_apply_shift_kernel!(
         Position, vel_arg, Shift, vshift_arg, ParticleType, GroupMarker,
-        partitioned ? n_fluid_dev : nothing, open_cfg, periodicity,
+        partitioned ? n_fluid_dev : nothing, open_cfg, periodicity, _overflow,
     )
     return nothing
 end

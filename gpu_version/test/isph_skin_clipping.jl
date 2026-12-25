@@ -6,6 +6,23 @@ using StaticArrays
 using SPHExampleGPU
 using SPHExampleGPU.GPUCellGrid: CellListWorkspace, update_cell_list!
 
+@testset "ISPH shift checks post-shift overflow including moving walls" begin
+    P = SPHExampleGPU.GPUPPE
+    grid = CuArray([P.CellGrid{2, 1, 1}((Int32(0), Int32(0)), (Int32(3), Int32(3)), Int32(9))])
+    ids = CUDA.fill(Int32(5), 65)
+    types = CuArray([fill(Fluid, 64); Moving])
+    nf = CuArray(Int32[64])
+    shift = CUDA.fill(SVector(0.75f0, 0f0), 64)
+    for n in (64, 65)
+        x = CuArray([fill(SVector(1f0, 1f0), 64); [SVector(2.5f0, 1f0)]])
+        ov = (; out = CUDA.zeros(UInt32, 1), ids, grid, H = 1f0, n = Int32(n))
+        @cuda threads=64 blocks=2 P.isph_apply_shift_kernel!(x, nothing, shift, nothing, types,
+            nothing, nf, nothing, nothing, ov)
+        @test Array(x)[end] == SVector(2.5f0, 1f0)
+        @test reinterpret(Float32, only(Array(ov.out))) == (n == 64 ? 0.25f0 : 1f0)
+    end
+end
+
 @testset "3D ISPH skin reuse keeps spherical clipping active" begin
     T = Float32
     dx = T(0.1)
