@@ -358,6 +358,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     cfl_red::ReductionWorkspace{SVector{2, T}}
     mg::Union{Nothing, CoarseGridWorkspace{2, T}, CoarseGridWorkspace{3, T}}
     row_masks::Union{CuMatrix{Tuple{Int32, UInt32}}, CuMatrix{UInt64}}
+    row_masks_active::Bool
     nbr_count::CuVector{Int32}
     nbr_slice_width::CuVector{Int32}
     nbr_slice_ptr::CuVector{Int32}
@@ -465,6 +466,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) 
         ReductionWorkspace{SVector{2, T}}(max(1, n_int)),
         nothing,
         CuMatrix{Tuple{Int32, UInt32}}(undef, 0, 3),
+        false,
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
@@ -2654,22 +2656,26 @@ function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, 
     return nothing
 end
 
+@inline function _ppe_decode_mask(grid::CellGrid{2}, starts, c, r, entry)
+    lo, bits = entry
+    overflow = lo < Int32(0)
+    hi = overflow ? Int32(bits) : Int32(0)
+    return abs(lo), hi, bits, overflow
+end
+
+@inline function _ppe_decode_mask(grid::CellGrid{3}, starts, c, r, bits)
+    lo, hi = _ppe_mask_range(grid, starts, c, r)
+    return lo, hi, bits, hi - lo >= Int32(64)
+end
+
 @inline function _ppe_apply_masked(i, x, free_surface, Position, rows, kernel::SPHKernelInstance{<:Any, D}, neg2_vol0, g_reg, mask_dir, grid, CellStart) where {D}
     @inbounds begin
         xi = Position[i]
         pi = x[i]
         acc = g_reg * pi
         for r in Int32(1):Int32(D == 2 ? 3 : 9)
-            if D == 2
-                lo, bits = rows.masks[i, r]
-                overflow = lo < Int32(0)
-                hi = overflow ? Int32(bits) : Int32(0)
-                lo = abs(lo)
-            else
-                lo, hi = _ppe_mask_range(grid, CellStart, rows.ids[i], r)
-                bits = rows.masks[i, r]
-                overflow = hi - lo >= Int32(64)
-            end
+            c = D == 2 ? Int32(0) : rows.ids[i]
+            lo, hi, bits, overflow = _ppe_decode_mask(grid, CellStart, c, r, rows.masks[i, r])
             if overflow
                 for j in lo:hi
                     xij = xi - Position[j]
@@ -5398,6 +5404,7 @@ function ppe_project_kernel!(
     ::Val{Renorm} = Val(false),
     renorm_min_eig::T = T(0.25),
     free_surface_mask = nothing,
+    row_masks = nothing,
 ) where {D, T, TP, TargetMode, SphClip, Renorm}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -5469,16 +5476,30 @@ function ppe_project_kernel!(
             r_z², ok_dz = use_clip ? _ppe_sph_clip_dz_r2(rel, rel_ok, s, SimKernel, dz, clip_δ) : (zero(T), false)
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
-                rowoff = (dy + zoff) * nx
-                if use_clip
-                    dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
-                    dx_lo > dx_hi && continue
-                    jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                if row_masks !== nothing
+                    r = D == 2 ? dy + Int32(2) : Int32(3) * (dz + Int32(1)) + dy + Int32(2)
+                    jlo, jhi, bits, scan = _ppe_decode_mask(grid, CellStart, c, r, row_masks[i, r])
                 else
-                    jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    rowoff = (dy + zoff) * nx
+                    if use_clip
+                        dx_lo, dx_hi = _ppe_sph_clip_row_xbounds(grid, rel, rel_ok, s, SimKernel, dy, r_z², ok_dz, clip_δ)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, CellStart, c, rowoff)
+                    end
+                    Partitioned || (jlo = max(jlo, fz_start))
+                    bits = D == 2 ? UInt32(0) : UInt64(0)
+                    scan = true
                 end
-                Partitioned || (jlo = max(jlo, fz_start))
-                for j in jlo:jhi
+                j = jlo - Int32(1)
+                while scan ? j < jhi : !iszero(bits)
+                    if scan
+                        j += Int32(1)
+                    else
+                        j = jlo + Int32(trailing_zeros(bits))
+                        bits &= bits - one(bits)
+                    end
                     (img == Int32(1) && j == i) && continue
                     ptj = Partitioned ? Int32(Fluid) : Int32(ParticleType[j])
                     if !Partitioned
@@ -5487,7 +5508,7 @@ function ppe_project_kernel!(
                     end
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
-                    (zero(T) < d2 < SimKernel.H²) || continue
+                    scan && !(zero(T) < d2 < SimKernel.H²) && continue
                     dij = sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     if do_fs_shepard
@@ -7399,6 +7420,7 @@ function launch_ppe_project!(
     fluid_only::Bool = false,
     wall_only::Bool = false,
     free_surface_mask = nothing,
+    _row_masks = nothing,
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     threads::Int = 128,
 ) where {D, T}
@@ -7420,7 +7442,7 @@ function launch_ppe_project!(
                     WallCellStart, WallRowMask, CellID, n_fluid_dev, grid,
                     SimKernel, m0, rho0, pressure_gradient === :difference,
                     boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
-                    Val(1), clip_val, renorm_val, min_eig_T, free_surface_mask,
+                    Val(1), clip_val, renorm_val, min_eig_T, free_surface_mask, _row_masks,
                 )
             end
         end
@@ -8401,6 +8423,7 @@ function solve_ppe!(
     reassemble_coarse::Bool = true,
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
+    ws.row_masks_active = false
     precond_id = if preconditioner === :jacobi
         1
     elseif preconditioner === :chebyshev
@@ -8579,6 +8602,7 @@ function solve_ppe!(
         end
         cache_mode = Int32(3)
     end
+    ws.row_masks_active = cache_mode == Int32(3)
 
     # 4. Initial residual r_0 = b - A p_0 (or b directly for a zero incremental guess)
     #    and initial preconditioned direction d_0 = M^{-1} r_0

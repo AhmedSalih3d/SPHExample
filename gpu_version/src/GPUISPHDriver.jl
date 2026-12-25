@@ -888,6 +888,7 @@ end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
+            project_masks = isph_state.ppe.row_masks_active ? isph_state.ppe.row_masks : nothing
             # Damping consumes absolute time; projection and shifting only use dt.
             capture_project_shift = use_graph && use_skin && !floats && !has_damp && !need_rebuild &&
                 scheme.fixed_dt !== nothing
@@ -917,6 +918,7 @@ end
                     has_active_walls = false,
                     fluid_only = true,
                     free_surface_mask = scheme.free_surface ? isph_state.ppe.free_surface : nothing,
+                    _row_masks = project_masks,
                     sph_clip = use_sph_clip,
                     fastmath,
                     always_inline,
@@ -971,6 +973,7 @@ end
                         n_fluid = nf_host,
                         has_active_walls,
                         free_surface_mask = scheme.free_surface ? isph_state.ppe.free_surface : nothing,
+                        _row_masks = project_masks,
                         sph_clip = use_sph_clip,
                         fastmath,
                         always_inline,
@@ -1077,6 +1080,7 @@ end
                     launch_nf = project_nf,
                     partitioned = cl.partitioned,
                     incremental = scheme.pressure_incremental,
+                    masked = project_masks !== nothing,
                     project_walls = has_active_walls || boundary_forces,
                     has_active_walls, boundary_forces, has_damp, do_shift,
                     pressure_gradient = scheme.pressure_gradient,
@@ -1089,7 +1093,7 @@ end
                 project_arrays = (
                     isph_state.pressure, isph_state.pressure_scratch, isph_state.acc_proj,
                     isph_state.ppe.free_surface, isph_state.shift, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
-                    gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, cl.cell_overflow, wcs, wrm, nf_dev,
+                    gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, cl.cell_overflow, wcs, wrm, nf_dev, project_masks,
                 )
                 project_parameters = (
                     Int(cl.generation), dt_T, constants.m₀, constants.ρ₀,

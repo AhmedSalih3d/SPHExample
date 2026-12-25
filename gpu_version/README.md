@@ -6581,6 +6581,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   construction. Pressure applications visit set bits in
   increasing index order and recompute weights at full precision. Rows with
   more than 32 (2D) or 64 (3D) candidates retain their full range and distance checks.
+  Single-GPU projection reuses the current solve's fluid masks at the same predicted
+  positions. Wall interactions still use the cell list, and shifting searches again
+  after the corrector moves the particles.
   Low-level `cache_weights = false` forces the original matrix-free traversal.
   **Experimental `:multigrid_persistent`:** On cooperative-launch GPUs,
   partitioned single-GPU Float32 solves without open boundaries, periodicity,

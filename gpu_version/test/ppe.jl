@@ -2258,6 +2258,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         motion = CL.MotionArrays(geoms, particles)
         state = SPHExampleGPU.GPUStepState.StepState{T}(; time = 0.0, iteration = 0, dx = 1f0 + kernel.h)
         st = CL.allocate_isph_state(gpu, ZeroViscosity())
+        st.ppe.l2_bytes = 0
         for frame in 1:2
             meta.OutputIterationCounter = frame
             CL.isph_simulation_loop!(ZeroViscosity(), kernel, meta, constants, gpu, cl, sup,
@@ -2265,6 +2266,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             for kind in (:isph_predictor, :isph_project_shift)
                 key = only(k for k in keys(st.ppe.graphs) if k.kind === kind)
                 @test haskey(st.ppe.graph_alternates, key) == (frame == 2)
+                kind === :isph_project_shift && @test key.masked
             end
         end
         @test meta.Iteration == 7
@@ -3717,6 +3719,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 n_fluid_dev = cl.n_fluid_dev, n_fluid = n, host_grid = cl.grid, cache_weights = cache,
                 rtol = 1e-5, maxiter = 200, preconditioner = :multigrid, use_graph = true)
             @test res <= 1e-5
+            @test ws.row_masks_active == (cache === nothing)
             return Array(p)
         end
         @test pressure(nothing) ≈ pressure(false) rtol = 2e-4
@@ -3759,6 +3762,19 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             ids = CUDA.fill(Int32(5), width)
             @cuda threads=64 P.ppe_build_row_masks_kernel!(rows, dense, starts, ids, nothing, CuArray([grid]), kernel)
             @test Array(rows)[1, 2] == (width == 32 ? (Int32(1), 0xfffffffe) : (Int32(-1), UInt32(33)))
+            x = CUDA.zeros(T, width)
+            fill!(view(x, width:width), one(T))
+            projected = similar(dense)
+            types = CUDA.fill(Fluid, width)
+            grid_dev = CuArray([grid])
+            args = (; WallCellStart = CUDA.fill(Int32(width), length(starts)),
+                CellID = ids, n_fluid_dev = CuArray(Int32[width]), n_fluid = width,
+                pressure_gradient = :difference, has_active_walls = false)
+            P.launch_ppe_project!(projected, x, dense, types, starts, grid_dev, kernel, 1f0, 1f0; args...)
+            reference = Array(projected)
+            @test !iszero(reference[1])
+            P.launch_ppe_project!(projected, x, dense, types, starts, grid_dev, kernel, 1f0, 1f0; args..., _row_masks = rows)
+            @test Array(projected) ≈ reference
         end
     end
 
@@ -3786,6 +3802,16 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             ref = apply_rows(ids)
             @test !iszero(ref[1])
             @test apply_rows((; ids, masks)) ≈ ref
+
+            force = similar(pos)
+            grid_dev = CuArray([grid])
+            args = (; WallCellStart = CUDA.fill(Int32(n), length(starts)),
+                CellID = ids, n_fluid_dev = CuArray(Int32[n]), n_fluid = n, has_active_walls = false)
+            P.launch_ppe_project!(force, x, pos, pt, starts, grid_dev, kernel, 1f0, 1f0; args...)
+            reference = Array(force)
+            @test !iszero(reference[1])
+            P.launch_ppe_project!(force, x, pos, pt, starts, grid_dev, kernel, 1f0, 1f0; args..., _row_masks = masks)
+            @test Array(force) ≈ reference
         end
     end
 
@@ -3852,6 +3878,16 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test size(ws.row_masks) == (nf, 9)
                 @test res_mask <= 1e-6
                 @test Array(p_mask) ≈ Array(p_ref) rtol = 1e-4
+                force = similar(d_pos)
+                args = (; WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                    CellID = cid, n_fluid_dev = cl.n_fluid_dev, n_fluid = nf,
+                    boundary_forces = true, kernel_gradient_renormalization = true)
+                GPUPPE.launch_ppe_project!(force, p_mask, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, m0, rho0; args...)
+                reference = Array(force)
+                @test any(v -> !iszero(v), @view(reference[nf+1:end]))
+                GPUPPE.launch_ppe_project!(force, p_mask, d_pos, d_pt, cl.CellStart, cl.grid_dev, kernel, m0, rho0;
+                    args..., _row_masks = ws.row_masks)
+                @test Array(force) ≈ reference
             end
 
             p_f32 = CUDA.zeros(T, n)
