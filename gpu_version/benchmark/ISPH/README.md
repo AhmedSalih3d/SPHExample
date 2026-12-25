@@ -22,6 +22,24 @@ positions, velocities and pressures sorted by ID for revision comparisons.
 [PressureSolve.jl](./PressureSolve.jl) isolates pressure solves with fixed
 versus alternating buffers, not whole simulation steps.
 
+### Experimental pressure operators
+
+Run `julia --project=gpu_version gpu_version\benchmark\ISPH\PressureAlternatives.jl`.
+[PressureAlternatives.jl](./PressureAlternatives.jl) takes closed fluid-only
+2D and 3D snapshots from the solver's SELL rows. It compares two and three
+additive Galerkin levels with piecewise constant or damped-Jacobi-smoothed
+transfers, using transpose restriction and ten coarse sweeps. The local
+update check changes an edge and aggregate membership, compares the GPU
+correction with a full rebuild and reverses the change. It differences
+host sparse matrices to find affected rows and rebuilds above 25% change
+or a dimension change. This checks the update algebra, not efficient change
+detection in a moving simulation.
+
+Printed times are one warmed GPU solve including host PCG control and
+Float32 matrix-free residual verification, **excluding** snapshot extraction,
+CPU sparse hierarchy construction and upload. These are research alternatives,
+not timestep modes or timings comparable to the production CUDA graphs.
+
 On an RTX A1000 Laptop GPU (Julia 1.12.7), four warmed, alternating rounds
 comparing `c6fbedac` with `74a1db6f` gave the following median milliseconds
 per step. Speedup is the median of paired ratios. Both revisions used the
