@@ -215,6 +215,11 @@ linearly to actual frame times.
 | Persistent, split dot product (first 3 s of eight-second run) | 1434 | 3.400 | 13.91 | 0.23148 |
 | Persistent, thread-local coarse sweeps | 1434 | 3.242 | 14.05 | 0.23499 |
 | Persistent, paired 2D masked gathers | 1434 | 3.112 | 14.23 | 0.23098 |
+| Persistent, paired coarse restriction (CUDA events) | 1434 | 3.020 | 14.15 | 0.23316 |
+
+CUDA events around the pressure phase measured 2.159 ms/step (71.5% of
+elapsed time) in the last row, down from 2.524 ms (74.2%) in a separate
+profile at `a7e0627d`, before all three of the latest changes.
 
 Smoothing reduced iterations by 21% but took 22% more time per step than
 `auto` on this GPU. Each iteration adds two fine-grid neighbour passes.

@@ -197,7 +197,14 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                     end
                     ci = mg.id[i]
                 end
-                Smooth || _warp_add_coarse!(mg.r, ci, ri)
+                if !Smooth
+                    # XOR pairs adjacent lanes; only the first (one-based odd) lane emits a shared sum.
+                    same = CUDA.shfl_xor_sync(0xffffffff, ci, Int32(1)) == ci
+                    other = CUDA.shfl_xor_sync(0xffffffff, ri, Int32(1))
+                    if ci > 0 && (!same || isodd(tid))
+                        _mg_atomic_add!(mg.r, ci, same ? ri + other : ri)
+                    end
+                end
             end
             r2 = _resident_sum!(group, scalars, SC_B0_R2, rr)
             if !_pcg_finite(r2) || r2 <= threshold || it == limit
