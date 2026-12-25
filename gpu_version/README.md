@@ -6569,7 +6569,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   When automatic selection leaves SELL-32 off, partitioned Float32 solves
   with Float32 positions, cell IDs, reach one, no periodic or open boundaries
   and `maxiter >= 4` can cache fluid row masks. In 2D, three row starts and
-  32-bit masks cost 24 bytes per allocated fluid slot. In 3D, nine 64-bit
+  32-bit masks cost 24 bytes per allocated fluid slot. The 2D operator gathers
+  two neighbours at a time in bit order, then handles any odd tail. In 3D, nine 64-bit
   masks cost 72 bytes per slot; starts come from the cell list. The 3D path
   stays off when the estimated uniform row population `(2 + 1/Rx) H³ / V₀`
   exceeds 64 (`V₀ = m₀ / ρ₀`). Each solve rebuilds masks from current positions,

@@ -2656,6 +2656,21 @@ end
                     acc += _ppe_pair_weight(kernel, xij, d2, neg2_vol0) * (pi - pj)
                 end
             else
+                if D == 2
+                    # Issue two independent gathers before evaluating either weight.
+                    while !iszero(bits & (bits - one(bits)))
+                        j = lo + Int32(trailing_zeros(bits))
+                        bits &= bits - one(bits)
+                        k = lo + Int32(trailing_zeros(bits))
+                        bits &= bits - one(bits)
+                        xij = xi - Position[j]
+                        xik = xi - Position[k]
+                        pj = mask_dir && free_surface[j] != UInt8(0) ? zero(pi) : x[j]
+                        pk = mask_dir && free_surface[k] != UInt8(0) ? zero(pi) : x[k]
+                        acc += _ppe_pair_weight(kernel, xij, sum(abs2, xij), neg2_vol0) * (pi - pj)
+                        acc += _ppe_pair_weight(kernel, xik, sum(abs2, xik), neg2_vol0) * (pi - pk)
+                    end
+                end
                 while !iszero(bits)
                     j = lo + Int32(trailing_zeros(bits))
                     bits &= bits - one(bits)

@@ -214,6 +214,7 @@ linearly to actual frame times.
 | `SPH_ISPH_PRECONDITIONER=multigrid_smoothed` | 1433 | 4.301 | 11.05 | 0.23431 |
 | Persistent, split dot product (first 3 s of eight-second run) | 1434 | 3.400 | 13.91 | 0.23148 |
 | Persistent, thread-local coarse sweeps | 1434 | 3.242 | 14.05 | 0.23499 |
+| Persistent, paired 2D masked gathers | 1434 | 3.112 | 14.23 | 0.23098 |
 
 Smoothing reduced iterations by 21% but took 22% more time per step than
 `auto` on this GPU. Each iteration adds two fine-grid neighbour passes.
