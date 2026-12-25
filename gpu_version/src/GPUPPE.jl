@@ -4095,14 +4095,16 @@ function mg_zero_matrix_kernel!(
     r_c::CuDeviceVector{T},
     meta_dev::CuDeviceVector{CoarseGridMeta{D}},
     off_stride::Int32,
+    dirty = nothing,
 ) where {D, T}
     c = _thread_id()
     nc = @inbounds meta_dev[1].ncoarse
     c <= nc || return nothing
     nst = D == 2 ? Int32(8) : Int32(26)
     @inbounds begin
-        diag[c] = zero(T)
         r_c[c] = zero(T)
+        dirty !== nothing && !dirty[c] && return nothing
+        diag[c] = zero(T)
         for s in Int32(1):nst
             off[(s - Int32(1)) * off_stride + c] = zero(T)
         end
@@ -4187,6 +4189,7 @@ function ppe_coarse_assemble_kernel!(
     flags::CuDeviceVector{Int32},
     ::Val{Partitioned},
     ::Val{SphClip},
+    dirty = nothing,
 ) where {D, T, TP, Partitioned, SphClip}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
@@ -4194,6 +4197,7 @@ function ppe_coarse_assemble_kernel!(
     @inbounds begin
         Ci = coarse_id[i]
         Ci > Int32(0) || return nothing
+        dirty !== nothing && !dirty[Ci] && return nothing
         use_dir = flags[FL_N_DIR] > Int32(0)
         grid = load_grid(gridarg)
         meta = meta_dev[1]

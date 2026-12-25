@@ -52,6 +52,44 @@ A deliberately biased operator exercises this restart. `bytes` counts only
 device row pointers, indices and weights, not total GPU memory. `us/apply`
 averages 100 applications, including clearing the scatter destination.
 
+### Selective GPU coarse assembly
+
+Run [LocalCoarse.jl](./LocalCoarse.jl) with the full eight-second Test 06
+`Re=100`, `dx=0.025`, `h/dx=1.5` single-file output:
+
+```powershell
+julia --project=gpu_version gpu_version\benchmark\ISPH\LocalCoarse.jl "path\to\MovingSquare.vtkhdf"
+```
+
+This experiment targets closed, nonperiodic 2D fluid with fixed grid,
+population, gauge, kernel and boundary classification. It compares sorted
+fluid positions and counts per fine cell on the GPU, marks the surrounding
+3×3 coarse rows, and reassembles only those rows. Emptying a cell marks
+its old neighbors too. Reordering within a cell can cause extra work but
+cannot hide a changed position. A changed grid or population requires a
+full rebuild. The default solver continues to rebuild the whole matrix.
+
+On an RTX A1000 Laptop GPU, ten alternating warmed CUDA graph samples
+(20 transitions each) gave these median assembly times. Both paths start
+after sorting and coarse ID assignment. Local times include detection,
+mask expansion and saving the next snapshot. Diagonal, inverse diagonal
+and all off-diagonal slots were checked against fresh assembly in both
+directions (`rtol=1e-5`).
+
+| Input | Rows rebuilt | Full (µs) | Local (µs) |
+|---|---:|---:|---:|
+| Stationary control | 0% | 117.66 | 33.84 |
+| Local displacement control | 1.16% | 101.75 | 54.14 |
+| Frames 25–26 | 98.01% | 102.13 | 124.52 |
+| Frames 150–151 | 99.63% | 117.84 | 139.64 |
+| Frames 275–276 | 99.50% | 123.08 | 143.60 |
+| Frames 399–400 | 99.63% | 124.43 | 145.06 |
+
+Output frames span multiple solver steps. A separate instrumented run
+captured adjacent rebuilds near 0.5, 3, 5.5 and 7.95 s: even there
+97.71–99.52% of rows were dirty. The localized control is an assembly
+speedup, not a whole-simulation gain.
+
 On an RTX A1000 Laptop GPU (Julia 1.12.7), four warmed, alternating rounds
 comparing `c6fbedac` with `74a1db6f` gave the following median milliseconds
 per step. Speedup is the median of paired ratios. Both revisions used the
