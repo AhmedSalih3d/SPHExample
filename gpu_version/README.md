@@ -6577,6 +6577,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   increasing index order and recompute weights at full precision. Rows with
   more than 32 (2D) or 64 (3D) candidates retain their full range and distance checks.
   Low-level `cache_weights = false` forces the original matrix-free traversal.
+  **Experimental `:multigrid_persistent`:** On cooperative-launch GPUs,
+  partitioned single-GPU Float32 solves without open boundaries, periodicity,
+  spherical clipping or SELL can run additive PCG in one resident grid.
+  This mode materializes the search direction once per iteration, synchronizes
+  coarse Chebyshev sweeps on-device, and reads back once at termination.
+  It ignores the intermediate `pcg_check_every` cadence. Grid barriers can
+  outweigh the savings for isolated pressure solves. Compare full intervals
+  before selecting it, especially on GPUs with a display watchdog.
   When the optional SELL-32 pressure cache is active, workspaces with at most
   65,535 particles (including walls) store exact neighbour indices as `UInt16`;
   larger workspaces keep `Int32`. With Float32 weights this reduces index

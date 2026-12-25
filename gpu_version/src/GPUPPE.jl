@@ -7762,6 +7762,8 @@ function _enqueue_pcg_iter!(
     return nothing
 end
 
+include("GPUPersistentPPE.jl")
+
 function _enqueue_pcg_chunk!(
     Pressure::CuVector{T}, ws::PPEWorkspace{T}, Position, ParticleType, GroupMarker,
     CellStart, CellID, nf_dev, grid, SimKernel, neg2_vol0::T, open_cfg, periodicity,
@@ -7772,6 +7774,11 @@ function _enqueue_pcg_chunk!(
     mg, mg_single_block::Bool, mg_blocks::Int, mg_coarse_iters::Int,
     mg_alpha::T, mg_beta::T, cache_mode::Int32, w_scale::T,
 ) where {T, Partitioned, SphClip}
+    if precond_id == 5
+        rows = cache_mode == Int32(3) ? (; ids = CellID, masks = ws.row_masks) : CellID
+        return _launch_persistent_pcg!(Pressure, ws, Position, ParticleType, CellStart, rows, nf_dev,
+            grid, SimKernel, neg2_vol0, flags, mg, mg_coarse_iters, mg_alpha, mg_beta, fastmath)
+    end
     for s in 0:(chunk_size - 1)
         ph = mod(start_phase + s, 6)
         if ph == 0
@@ -8007,7 +8014,7 @@ end
             ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true), part_val, clip_val,
             fastmath, always_inline, thr, fblocks, cheb_degree, cheb_alpha, cheb_beta,
         )
-    elseif precond_id == 4
+    elseif precond_id in (4, 5)
         @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
             mg.coarse_id, mg.r_c, one(typeof(m0)), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2), zero_ad_val,
@@ -8244,7 +8251,8 @@ matrix-free Preconditioned Conjugate Gradient (PCG) with fused zero-allocation
 device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
-preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`).
+preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`,
+experimental `:multigrid_persistent`).
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
@@ -8325,8 +8333,15 @@ function solve_ppe!(
         3
     elseif preconditioner === :multigrid_additive
         4
+    elseif preconditioner === :multigrid_persistent
+        T === Float32 && n_fluid_dev !== nothing && WallCellStart !== nothing &&
+            open_boundary === nothing && periodicity === nothing && !sph_clip &&
+            cache_weights !== true || throw(ArgumentError("Persistent PCG requires partitioned Float32, nonperiodic closed boundaries, no spherical clipping and no SELL cache"))
+        CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1 ||
+            throw(ArgumentError("Persistent PCG requires CUDA cooperative launch support"))
+        5
     else
-        throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, :multigrid, or :multigrid_additive"))
+        throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, :multigrid, :multigrid_additive, or :multigrid_persistent"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))
     (device_dt === nothing) == (dt_readback_host === nothing) ||
@@ -8419,7 +8434,7 @@ function solve_ppe!(
     mg_beta = T(2.0)
     if precond_id == 2
         _ensure_cheb_aux!(ws, n)
-    elseif precond_id == 3 || precond_id == 4
+    elseif precond_id in (3, 4, 5)
         g_host = host_grid === nothing ? only(Array(grid)) : host_grid
         cmeta = _compute_coarse_meta(g_host, T, mg_stride, periodicity, SimKernel.H)
         ncoarse = Int(cmeta.ncoarse)
@@ -8452,7 +8467,9 @@ function solve_ppe!(
     w_sizeof = cache_weights_fp16 ? sizeof(Float16) : sizeof(T)
     est_avg_width = D == 2 ? 28 : 56
     cache_bytes = launch_nf * (est_avg_width * (sizeof(Int32) + w_sizeof) + sizeof(Int32))
-    use_cache = if cache_weights !== nothing
+    use_cache = if precond_id == 5
+        false
+    elseif cache_weights !== nothing
         cache_weights && maxiter >= 1
     else
         maxiter >= 4 && ws.l2_bytes >= 8 * 1024 * 1024 && cache_bytes <= (ws.l2_bytes ÷ 2)
@@ -8502,10 +8519,10 @@ function solve_ppe!(
     # Three scalar banks and two direction buffers return to their initial
     # phase after six iterations. Share that graph across adaptive batch sizes
     # without moving the convergence readback or finalizing pressure twice.
-    first_span = use_graph ? min(first_chunk, 6) : first_chunk
-    first_finalizes = first_span == first_chunk
+    first_span = precond_id == 5 ? maxiter : (use_graph ? min(first_chunk, 6) : first_chunk)
+    first_finalizes = precond_id == 5 || first_span == first_chunk
     mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
-    precond_param = precond_id == 2 ? cheb_degree : ((precond_id == 3 || precond_id == 4) ? eff_mg_iters : 0)
+    precond_param = precond_id == 2 ? cheb_degree : (mg === nothing ? 0 : eff_mg_iters)
     pipeline_finalized = false
     pcg_done = false
     enqueued = 0

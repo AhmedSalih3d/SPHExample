@@ -26,7 +26,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `SPH_ISPH_PROJECTION`: `chorin` (default) or `balanced`, the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
-- `SPH_ISPH_PRECONDITIONER`: `multigrid` (default symmetric V-cycle) or `multigrid_additive` (Jacobi plus a coarse correction). The additive variant trades more PCG iterations for fewer fine-grid neighbour passes per iteration. Compare elapsed time and achieved residuals, not iteration counts alone.
+- `SPH_ISPH_PRECONDITIONER`: `multigrid` (default symmetric V-cycle), `multigrid_additive` (Jacobi plus a coarse correction) or `multigrid_persistent` (experimental cooperative additive PCG). The additive variant trades more PCG iterations for fewer fine-grid neighbour passes per iteration. Compare elapsed time and achieved residuals, not iteration counts alone.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -206,12 +206,15 @@ linearly to actual frame times.
 | `e9744b2b` / row masks | 1434 | 4.911 | 8.98 | 0.23132 |
 | Row masks + `SPH_ISPH_PRECONDITIONER=multigrid_additive` | 1434 | 3.901 | 13.97 | 0.23281 |
 | Additive, after sharing the mask code with 3D | 1434 | 4.411 | 14.00 | 0.23157 |
+| `SPH_ISPH_PRECONDITIONER=multigrid_persistent` | 1434 | 3.482 | 14.13 | 0.23273 |
 
 The additive option changes the algorithm, not the default. It reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.
 These single measurements are not a repeatability study or full-duration
-validation. The last 2D run was slower than the first additive run; it does
+validation. The second additive run was slower than the first; it does
 not exercise the [3D mask path](../../benchmark/ISPH/README.md#3d-neighbour-mask-comparison).
+Persistent PCG reduced pressure-state readbacks from 2,202 to 1,634 over the
+full 1,634 steps, with 369 cell-list rebuilds in both runs.
 The older timings below use a different setup and timing scope.
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration

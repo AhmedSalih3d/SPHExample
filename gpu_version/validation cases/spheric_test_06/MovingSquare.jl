@@ -22,7 +22,8 @@ let
     isph_preconditioner = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PRECONDITIONER", "multigrid")))
         raw == "multigrid" ? :multigrid :
         raw == "multigrid_additive" ? :multigrid_additive :
-        throw(ArgumentError("Unsupported SPH_ISPH_PRECONDITIONER=$(raw); use \"multigrid\" or \"multigrid_additive\""))
+        raw == "multigrid_persistent" ? :multigrid_persistent :
+        throw(ArgumentError("Unsupported SPH_ISPH_PRECONDITIONER=$(raw); use multigrid, multigrid_additive or multigrid_persistent"))
     end
     isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "chorin")))
         raw == "chorin" ? (;) :

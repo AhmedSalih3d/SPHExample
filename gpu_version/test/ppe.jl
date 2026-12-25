@@ -3938,6 +3938,28 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
         @test ws.coarse_assemblies == 3 && ws.coarse_reuses == 3
         @test ws.graph_capture_failures == 0
+
+        if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+            opts = (; WallCellStart = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
+                n_fluid = nf, host_grid = cl.grid, preconditioner = :multigrid_persistent,
+                gauge = 1e-5, rtol = 1e-5, check_every = 1)
+            for use_graph in (false, true, true)
+                fill!(p_add, zero(T))
+                before = ws.readbacks
+                it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; opts..., use_graph, maxiter = 200)
+                @test it > 1 && res <= opts.rtol
+                @test ws.readbacks == before + 1
+                @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
+            end
+            fill!(p_add, zero(T))
+            it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                kernel, consts, dt; opts..., use_graph = true, maxiter = 1)
+            @test it == 1 && res > opts.rtol
+            @test ws.graph_capture_failures == 0
+            @test_throws ArgumentError solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart,
+                cl.grid_dev, kernel, consts, dt; opts..., cache_weights = true)
+        end
     end
 
     @testset "Implicit viscous ISPH predictor (θ-method)" begin
