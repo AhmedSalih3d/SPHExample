@@ -9,6 +9,7 @@ benchmark cases** under [`gpu_version/benchmark/`](..), writing isolated outputs
 ```powershell
 julia --project=gpu_version gpu_version\benchmark\ISPH\SolverIntervals.jl
 julia --project=gpu_version gpu_version\benchmark\ISPH\PressureSolve.jl
+julia --project=gpu_version gpu_version\benchmark\ISPH\NeighborReads.jl
 ```
 
 [SolverIntervals.jl](./SolverIntervals.jl) runs the single-GPU Float32 solver
@@ -21,6 +22,15 @@ speed (m/s) after starting a free-surface tank at rest with zero pressure,
 positions, velocities and pressures sorted by ID for revision comparisons.
 [PressureSolve.jl](./PressureSolve.jl) isolates pressure solves with fixed
 versus alternating buffers, not whole simulation steps.
+
+[NeighborReads.jl](./NeighborReads.jl) compares direct gathers with staging
+128 adjacent particles' positions and search directions in shared memory.
+Both variants use the same masked fine-grid operator and pair order; neighbors
+outside the block still use direct reads. `relative_max` is the maximum absolute
+output difference divided by the maximum absolute reference value. The script
+times eight alternating pairs of 100 applications to fixed Float32 inputs after
+warmup. `paired_speedup` below one means staging was slower. These are operator
+timings, not whole-solver speedups.
 
 ### Resident coarse-grid sweep overlap
 
