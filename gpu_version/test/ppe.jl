@@ -3725,6 +3725,33 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "3D PPE row masks preserve high bits and overflow neighbours" begin
+        P = SPHExampleGPU.GPUPPE
+        grid = P.CellGrid{3, 1, 1}(ntuple(_ -> Int32(0), 3), ntuple(_ -> Int32(3), 3), Int32(27))
+        kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = 0.05f0)
+        for n in (64, 65)
+            starts = CuArray(Int32[i <= 14 ? 0 : n for i in 1:28])
+            pos = CuArray([SVector(i * 0.001f0, 0f0, 0f0) for i in 1:n])
+            ids = CUDA.fill(Int32(14), n)
+            masks = CuMatrix{UInt64}(undef, n, 9)
+            @cuda threads=128 P.ppe_build_row_masks_kernel!(masks, pos, starts, ids, nothing, CuArray([grid]), kernel)
+            @test Array(masks)[1, 5] == (n == 64 ? typemax(UInt64) - 1 : typemax(UInt64))
+            x = CUDA.zeros(Float32, n)
+            fill!(view(x, n:n), 1f0)
+            fs = CUDA.zeros(UInt8, n)
+            pt = CUDA.fill(Fluid, n)
+            function apply_rows(cells)
+                y = similar(x)
+                @cuda threads=128 P.ppe_apply_kernel!(y, x, fs, pos, pt, nothing, starts, cells, nothing,
+                    CuArray([grid]), kernel, -1f-4, 0f0, false, nothing, nothing, nothing, nothing, Val(true), Val(false))
+                return Array(y)
+            end
+            ref = apply_rows(ids)
+            @test !iszero(ref[1])
+            @test apply_rows((; ids, masks)) ≈ ref
+        end
+    end
+
     @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin
         T = Float32
         for n in (65535, 65536)
@@ -3765,7 +3792,8 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             d_pos0 = CuArray(pos_h); d_vel0 = CuArray(vel_h); d_pt0 = CuArray(pt_h)
             d_pos = similar(d_pos0); d_vel = similar(d_vel0); d_pt = similar(d_pt0)
             cl = CellListWorkspace{D, T}(n; partitioned = true)
-            update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
+            cid = CUDA.zeros(Int32, n)
+            update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0, cl.CellIDScratch), (d_pos, d_vel, d_pt, cid); particle_types = d_pt0)
             ws = PPEWorkspace{T}(n)
             dt = T(1e-4)
 
@@ -3776,6 +3804,18 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
                 preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true,
                 cache_weights = false)
+
+            if D == 3
+                ws.l2_bytes = 0
+                p_mask = CUDA.zeros(T, n)
+                _, res_mask = solve_ppe!(p_mask, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; CellID = cid, WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                    preconditioner = :multigrid, rtol = 1e-6, maxiter = 200, use_graph = true)
+                @test size(ws.row_masks) == (nf, 9)
+                @test res_mask <= 1e-6
+                @test Array(p_mask) ≈ Array(p_ref) rtol = 1e-4
+            end
 
             p_f32 = CUDA.zeros(T, n)
             CUDA.allowscalar(false)

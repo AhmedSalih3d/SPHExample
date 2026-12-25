@@ -205,11 +205,14 @@ linearly to actual frame times.
 | `23b92c7a` / skip unused final correction | 1434 | 5.046 | 9.11 | 0.23456 |
 | `e9744b2b` / row masks | 1434 | 4.911 | 8.98 | 0.23132 |
 | Row masks + `SPH_ISPH_PRECONDITIONER=multigrid_additive` | 1434 | 3.901 | 13.97 | 0.23281 |
+| Additive, after sharing the mask code with 3D | 1434 | 4.411 | 14.00 | 0.23157 |
 
-The additive row changes the algorithm, not the default. It reduces fine-grid
+The additive option changes the algorithm, not the default. It reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.
 These single measurements are not a repeatability study or full-duration
-validation. The older timings below use a different setup and timing scope.
+validation. The last 2D run was slower than the first additive run; it does
+not exercise the [3D mask path](../../benchmark/ISPH/README.md#3d-neighbour-mask-comparison).
+The older timings below use a different setup and timing scope.
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration
 `Re = 100`, `dx = 0.025 m` run took **32.82 s** end-to-end with the default

@@ -40,6 +40,18 @@ or stability. In the last pair of runs, the largest relative L2 differences
 between revisions were 1.9e-7 in position, 1.4e-6 in velocity and 1.1e-5 in
 pressure (rounded up). The optional pair cache was inactive on this GPU.
 
+### 3D neighbour-mask comparison
+
+On the same GPU, four warmed alternating pairs of the 40³ free-surface tank
+with `x_reach = 4` compared direct traversal with 64-bit row masks in the same
+solver, toggling only the automatic mask eligibility check. Median time for
+steps 17–48 fell from 13.50 to 9.62 ms/step (1.40×). Both paths took 558 PCG
+iterations, one rebuild and 49 readbacks across all 48 steps. Maximum relative
+L2 differences were below 9.2e-7 for velocity and 6.5e-6 for pressure. Final
+fluid RMS speed was 0.13725 m/s in both cases. The masks added 4,608,000
+live device bytes for 64,000 fluid particles, not counting allocator reserves.
+This measures a short 3D startup interval, not long-run equilibrium.
+
 ## Interactive & CLI list-group selector (up to 5 cases at a time)
 
 ```powershell

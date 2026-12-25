@@ -346,7 +346,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     pcg_flags_host::Vector{Int32}
     cfl_red::ReductionWorkspace{SVector{2, T}}
     mg::Union{Nothing, CoarseGridWorkspace{2, T}, CoarseGridWorkspace{3, T}}
-    row_masks::CuMatrix{Tuple{Int32, UInt32}}
+    row_masks::Union{CuMatrix{Tuple{Int32, UInt32}}, CuMatrix{UInt64}}
     nbr_count::CuVector{Int32}
     nbr_slice_width::CuVector{Int32}
     nbr_slice_ptr::CuVector{Int32}
@@ -2578,44 +2578,64 @@ end
 # 4. Matrix-Free SPD PPE Operator (-L + gauge * I) + Fused PCG & Preconditioners
 # -----------------------------------------------------------------------------
 
-# One bit per candidate in a fluid row. Negative starts encode an uncompressed
-# inclusive range so a crowded cell never drops neighbours.
-function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, gridarg, kernel)
+# A reach-one row covers (2 + 1/Rx) support lengths along x. Avoid paying
+# for nine masks if even a uniform 3D packing would overflow them on average.
+@inline _ppe_mask_fits(::Type{<:CellGrid{2, 1}}, H, volume) = true
+@inline _ppe_mask_fits(::Type{<:CellGrid{3, 1, Rx}}, H, volume) where {Rx} =
+    (2 * Rx + 1) * H^3 <= 64 * Rx * volume
+
+@inline function _ppe_mask_range(grid::CellGrid{D}, starts, c, r) where {D}
+    dy = D == 2 ? r - Int32(2) : (r - Int32(1)) % Int32(3) - Int32(1)
+    dz = D == 2 ? Int32(0) : (r - Int32(1)) ÷ Int32(3) - Int32(1)
+    return row_range(grid, starts, c, (dy + dz * grid.dims[2]) * grid.dims[1])
+end
+
+# Each row uses eight bytes. In 2D store its start (negative for overflow)
+# and 32 bits. In 3D recover the range from the unchanged bins to fit 64 bits.
+function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, gridarg, kernel::SPHKernelInstance{<:Any, D}) where {D}
     i = _thread_id()
     i <= _target_fluid_count(nf_dev, Int32(length(Position))) || return nothing
     grid = load_grid(gridarg)
     @inbounds begin
         xi = Position[i]
         c = CellID[i]
-        for dy in Int32(-1):Int32(1)
-            lo, hi = row_range(grid, CellStart, c, dy * grid.dims[1])
-            r = dy + Int32(2)
-            if hi - lo >= Int32(32)
-                rows[i, r] = (-lo, UInt32(hi))
+        for r in Int32(1):Int32(D == 2 ? 3 : 9)
+            lo, hi = _ppe_mask_range(grid, CellStart, c, r)
+            if hi - lo >= Int32(D == 2 ? 32 : 64)
+                rows[i, r] = D == 2 ? (-lo, UInt32(hi)) : typemax(UInt64)
                 continue
             end
-            bits = UInt32(0)
+            bits = D == 2 ? UInt32(0) : UInt64(0)
             for j in lo:hi
                 d2 = sum(abs2, xi - Position[j])
                 if zero(d2) < d2 < kernel.H²
-                    bits |= UInt32(1) << (j - lo)
+                    bits |= one(bits) << (j - lo)
                 end
             end
-            rows[i, r] = (lo, bits)
+            rows[i, r] = D == 2 ? (lo, bits) : bits
         end
     end
     return nothing
 end
 
-@inline function _ppe_apply_masked(i, x, free_surface, Position, rows, kernel, neg2_vol0, g_reg, mask_dir)
+@inline function _ppe_apply_masked(i, x, free_surface, Position, rows, kernel::SPHKernelInstance{<:Any, D}, neg2_vol0, g_reg, mask_dir, grid, CellStart) where {D}
     @inbounds begin
         xi = Position[i]
         pi = x[i]
         acc = g_reg * pi
-        for r in Int32(1):Int32(3)
-            lo, bits = rows[i, r]
-            if lo < Int32(0)
-                for j in (-lo):Int32(bits)
+        for r in Int32(1):Int32(D == 2 ? 3 : 9)
+            if D == 2
+                lo, bits = rows.masks[i, r]
+                overflow = lo < Int32(0)
+                hi = overflow ? Int32(bits) : Int32(0)
+                lo = abs(lo)
+            else
+                lo, hi = _ppe_mask_range(grid, CellStart, rows.ids[i], r)
+                bits = rows.masks[i, r]
+                overflow = hi - lo >= Int32(64)
+            end
+            if overflow
+                for j in lo:hi
                     xij = xi - Position[j]
                     d2 = sum(abs2, xij)
                     zero(d2) < d2 < kernel.H² || continue
@@ -2623,9 +2643,9 @@ end
                     acc += _ppe_pair_weight(kernel, xij, d2, neg2_vol0) * (pi - pj)
                 end
             else
-                while bits != UInt32(0)
+                while !iszero(bits)
                     j = lo + Int32(trailing_zeros(bits))
-                    bits &= bits - UInt32(1)
+                    bits &= bits - one(bits)
                     xij = xi - Position[j]
                     pj = mask_dir && free_surface[j] != UInt8(0) ? zero(pi) : x[j]
                     acc += _ppe_pair_weight(kernel, xij, sum(abs2, xij), neg2_vol0) * (pi - pj)
@@ -2662,8 +2682,8 @@ end
         if use_dir && free_surface[i] != UInt8(0)
             return x[i]
         end
-        if CellID isa CuDeviceMatrix{Tuple{Int32, UInt32}}
-            return _ppe_apply_masked(i, x, free_surface, Position, CellID, SimKernel, neg2_vol0, g_reg, use_dir && !SkipDirNeighbor)
+        if CellID isa NamedTuple{(:ids, :masks)}
+            return _ppe_apply_masked(i, x, free_surface, Position, CellID, SimKernel, neg2_vol0, g_reg, use_dir && !SkipDirNeighbor, grid, CellStart)
         end
         if !Partitioned
             pti = Int32(ParticleType[i])
@@ -7616,7 +7636,7 @@ function _enqueue_pcg_iter!(
     d_cur  = DParity == 0 ? ws.d     : ws.d_alt
     d_prev = DParity == 0 ? ws.d_alt : ws.d
     if cache_mode == Int32(3)
-        CellID = ws.row_masks
+        CellID = (; ids = CellID, masks = ws.row_masks)
     end
     # 1. Fused convergence check + d = z + β d_prev + SpMV + ⟨d, Ad⟩ + bank[nxt] zeroing
     if cache_mode == Int32(1)
@@ -7918,7 +7938,7 @@ end
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_build_row_masks_kernel!(
             ws.row_masks, Position, CellStart, CellID, nf_dev, grid, SimKernel,
         )
-        CellID = ws.row_masks
+        CellID = (; ids = CellID, masks = ws.row_masks)
     elseif cache_mode != Int32(0) && launch_nf > 0
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
             ws.nbr_count, ws.nbr_slice_width, Int32(n_slices), Int32(kmax),
@@ -8228,7 +8248,7 @@ preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`).
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
-Automatic caching can store 2D neighbour masks instead of pair weights;
+Automatic caching can store neighbour masks instead of pair weights;
 `cache_weights = false` disables both caches for direct comparisons.
 For incremental solves, `incremental_guess_is_zero = false` applies the PPE
 operator to a supplied nonzero initial increment; the default preserves the
@@ -8450,11 +8470,12 @@ function solve_ppe!(
         _ensure_ppe_cache_entries!(ws, max_entries, cache_weights_fp16)
         cache_mode = cache_weights_fp16 ? Int32(2) : Int32(1)
     elseif cache_weights === nothing && maxiter >= 4 && launch_nf > 0 && partitioned &&
-           D == 2 && T === Float32 && eltype(Position) === SVector{2, Float32} &&
-           grid isa CuVector{<:CellGrid{2, 1}} && CellID !== nothing &&
-           open_cfg === nothing && periodicity === nothing
-        if size(ws.row_masks, 1) < launch_nf
-            ws.row_masks = CuMatrix{Tuple{Int32, UInt32}}(undef, launch_nf, 3)
+           T === Float32 && eltype(Position) === SVector{D, Float32} &&
+           grid isa CuVector{<:CellGrid{D, 1}} && CellID !== nothing &&
+           open_cfg === nothing && periodicity === nothing && _ppe_mask_fits(eltype(grid), SimKernel.H, m0 / rho0)
+        nrows = D == 2 ? 3 : 9
+        if size(ws.row_masks, 1) < launch_nf || size(ws.row_masks, 2) != nrows
+            ws.row_masks = CuMatrix{D == 2 ? Tuple{Int32, UInt32} : UInt64}(undef, launch_nf, nrows)
         end
         cache_mode = Int32(3)
     end

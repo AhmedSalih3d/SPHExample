@@ -6566,13 +6566,16 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   to preserve their time dependence.
   [PressureSolve.jl](./benchmark/ISPH/PressureSolve.jl) compares warmed
   fixed and alternating pressure buffers on the same closed-box PPE problem.
-  When automatic selection leaves SELL-32 off, partitioned 2D Float32 solves
+  When automatic selection leaves SELL-32 off, partitioned Float32 solves
   with Float32 positions, cell IDs, reach one, no periodic or open boundaries
-  and `maxiter >= 4` cache three fluid row masks per particle (24 bytes per
-  allocated fluid slot). Each solve rebuilds the masks from current positions,
+  and `maxiter >= 4` can cache fluid row masks. In 2D, three row starts and
+  32-bit masks cost 24 bytes per allocated fluid slot. In 3D, nine 64-bit
+  masks cost 72 bytes per slot; starts come from the cell list. The 3D path
+  stays off when the estimated uniform row population `(2 + 1/Rx) H³ / V₀`
+  exceeds 64 (`V₀ = m₀ / ρ₀`). Each solve rebuilds masks from current positions,
   even between cell-list rebuilds. Pressure applications visit set bits in
   increasing index order and recompute weights at full precision. Rows with
-  more than 32 candidates retain their full range and distance checks.
+  more than 32 (2D) or 64 (3D) candidates retain their full range and distance checks.
   Low-level `cache_weights = false` forces the original matrix-free traversal.
   When the optional SELL-32 pressure cache is active, workspaces with at most
   65,535 particles (including walls) store exact neighbour indices as `UInt16`;
