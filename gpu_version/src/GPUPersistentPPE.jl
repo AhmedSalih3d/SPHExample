@@ -121,13 +121,29 @@ end
 end
 
 function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, starts, rows,
-    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}) where {Smooth}
+    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}, ::Val{Stage}) where {Smooth, Stage}
     @inbounds flags[FL_STATUS] == Int32(0) || return nothing
     group = CUDA.CG.this_grid()
     tid = _thread_id()
     stride = gridDim().x * blockDim().x
     @inbounds begin
         n = nf_dev[1]
+        # Only the owning thread accesses these entries. Directions still
+        # need to be visible to neighbours in other blocks.
+        if Stage
+            width = cld(Int32(length(pressure)), stride) * blockDim().x
+            local_Ad = CUDA.CuDynamicSharedArray(Float32, width)
+            local_r = CUDA.CuDynamicSharedArray(Float32, width, Int32(4) * width)
+            local_p = CUDA.CuDynamicSharedArray(Float32, width, Int32(8) * width)
+            lane = threadIdx().x
+            for i in tid:stride:n
+                local_r[lane] = r[i]
+                local_p[lane] = pressure[i]
+                lane += blockDim().x
+            end
+        else
+            local_Ad, local_r, local_p = Ad, r, pressure
+        end
         nc = mg.meta[1].ncoarse
         limit = flags[FL_MAXITER]
         dir = flags[FL_N_DIR] > Int32(0)
@@ -167,10 +183,12 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 end
             end
             dad = 0f0
+            lane = threadIdx().x
             for i in tid:stride:n
                 ai = _ppe_apply_at(i, d, fs, pos, pt, nothing, starts, rows, grid, kernel,
                     neg2_vol0, gauge, dir, nothing, nothing, Val(true), Val(false), Val(true))
-                Ad[i] = ai
+                local_Ad[Stage ? lane : i] = ai
+                lane += blockDim().x
                 dad += d[i] * ai
             end
             dad = _resident_sum!(group, scalars, SC_B0_DAD, dad)
@@ -184,13 +202,16 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             dot_rz = 0f0
             # All lanes enter the warp reduction, including the final partial warp.
             padded = (n + Int32(31)) & ~Int32(31)
+            lane = threadIdx().x
             for i in tid:stride:padded
                 ci = Int32(0)
                 ri = 0f0
                 if i <= n
-                    pressure[i] += step * d[i]
-                    ri = r[i] - step * Ad[i]
-                    r[i] = ri
+                    idx = Stage ? lane : i
+                    local_p[idx] += step * d[i]
+                    ri = local_r[idx] - step * local_Ad[idx]
+                    local_r[idx] = ri
+                    lane += blockDim().x
                     rr += ri * ri
                     if !Smooth
                         dot_rz += ri * (inv_diag[i] * ri)
@@ -227,12 +248,22 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             end
             factor = rz_new / rz
             rz = rz_new
+            lane = threadIdx().x
             for i in tid:stride:n
                 ci = mg.id[i]
-                zi = inv_diag[i] * r[i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
+                zi = inv_diag[i] * local_r[Stage ? lane : i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
                 d[i] = zi + factor * d[i]
+                lane += blockDim().x
             end
             CUDA.CG.sync(group)
+        end
+        if Stage
+            lane = threadIdx().x
+            for i in tid:stride:n
+                r[i] = local_r[lane]
+                pressure[i] = local_p[lane]
+                lane += blockDim().x
+            end
         end
         if tid == Int32(1)
             flags[FL_ITERS] = it
@@ -249,11 +280,29 @@ function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, gr
         off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c)
     args = (pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, ws.free_surface, pos, pt, starts, rows,
         nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, smooth)
-    launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args...)
     threads = 128
     sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    # Use the allocation length, not the current device fluid count: the same
+    # cooperative launch can replay with a different fluid count.
+    working_bytes = sizeof(pos) + 6 * sizeof(pressure) + (rows isa NamedTuple ? sizeof(rows.masks) : 0)
+    stage_bytes = 3 * sizeof(Float32)
+    if smooth isa Val{false} && working_bytes > ws.l2_bytes &&
+       stage_bytes * length(pressure) <= sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
+        # Leave room for five 128-thread blocks in a 64K register file.
+        staged = @cuda launch=false maxregs=96 fastmath=fastmath _persistent_pcg_kernel!(args..., Val(true))
+        blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(staged.fun, threads))
+        if blocks > 0
+            bytes = stage_bytes * threads * cld(length(pressure), blocks * threads)
+            limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+            if bytes + CUDA.memory(staged).shared <= limit && blocks <= sms * CUDA.active_blocks(staged.fun, threads; shmem = bytes)
+                staged(args..., Val(true); threads, blocks, cooperative = true, shmem = bytes)
+                return nothing
+            end
+        end
+    end
+    launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args..., Val(false))
     blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(launch.fun, threads))
     blocks > 0 || error("Persistent PCG cannot schedule a resident grid")
-    launch(args...; threads, blocks, cooperative = true)
+    launch(args..., Val(false); threads, blocks, cooperative = true)
     return nothing
 end

@@ -6602,6 +6602,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `rᵀ D⁻¹ r + (Pᵀ r)ᵀ u` using the restricted residual and coarse solution.
   The direction update reconstructs the preconditioned residual in registers,
   avoiding an intermediate vector write and read without another grid barrier.
+  If the estimated fine-grid working set exceeds L2, the unsmoothed solver
+  can keep pressure, residual and operator output in shared memory across
+  iterations. The launch checks the padded capacity against hardware limits
+  and cooperative occupancy. Small or oversized problems keep the global
+  path. Staging reduces traffic, not the size of the allocated workspace.
   When the cooperative grid can assign a thread to each coarse row, the
   Chebyshev recurrence stays thread-local across sweeps, including the eight
   2D off-diagonal weights. Larger coarse grids use strided global scratch.

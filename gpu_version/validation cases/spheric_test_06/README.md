@@ -217,13 +217,16 @@ linearly to actual frame times.
 | Persistent, paired 2D masked gathers | 1434 | 3.112 | 14.23 | 0.23098 |
 | Persistent, paired coarse restriction (CUDA events) | 1434 | 3.020 | 14.15 | 0.23316 |
 | Persistent, masks and initial product built with RHS | 1435 | 2.954 | 14.11 | 0.23400 |
+| Persistent, shared pressure and residual (first 3 s of eight-second run, CUDA events) | 1434 | 2.773 | 14.11 | 0.23451 |
 
 CUDA events around the pressure phase measured 2.159 ms/step (71.5% of
 elapsed time) in the paired coarse restriction run, down from 2.524 ms
 (74.2%) in a separate profile at `a7e0627d`. Replaying 48 saved pressure
 systems (three 16-step intervals) before and after RHS fusion gave a
 median paired 1.048x solve speedup at 15.54 iterations in both versions.
-This replay is not a measurement of the new whole-step pressure share.
+The same inputs gave a further 1.121x paired speedup with shared staging,
+again at 15.54 iterations. The maximum independently recomputed relative
+residual of the staged replay was 0.000999.
 
 Smoothing reduced iterations by 21% but took 22% more time per step than
 `auto` on this GPU. Each iteration adds two fine-grid neighbour passes.
@@ -242,16 +245,31 @@ full 1,634 steps, with 369 cell-list rebuilds in both runs.
 ### Eight-second resident PCG check
 
 Same hardware and balanced setup as above, `SPH_DURATION=8`. The archived
-`Re100_dx0.025_isph` run (revision unknown) and the resident default with
-the split PCG dot product each produced 401 frames. Times include output.
+`Re100_dx0.025_isph` run (revision unknown), the split-dot resident solver,
+and the later resident solver with shared staging each produced 401 frames.
+Times include output. The last column compares staged with archived.
 
-| Simulated seconds (approx.) | Frames | Archived ms/step | Resident ms/step | Speedup |
-| --- | --- | ---: | ---: | ---: |
-| 0.5–3 | 25–150 | 6.119 | 3.400 | 1.80× |
-| 3–5.5 | 150–275 | 5.639 | 3.223 | 1.75× |
-| 5.5–8 | 275–400 | 6.696 | 3.762 | 1.78× |
-| 0.5–8 | 25–400 | 6.146 | 3.460 | 1.78× |
+| Simulated seconds (approx.) | Frames | Archived ms/step | Split dot ms/step | Staged ms/step | Staged PPE ms/step | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.5–3 | 25–150 | 6.119 | 3.400 | 2.773 | 1.890 | 2.21× |
+| 3–5.5 | 150–275 | 5.639 | 3.223 | 2.680 | 1.789 | 2.10× |
+| 5.5–8 | 275–400 | 6.696 | 3.762 | 3.073 | 2.126 | 2.18× |
+| 0.5–8 | 25–400 | 6.146 | 3.460 | 2.842 | 1.934 | 2.16× |
 
+The staged run took 12.838 s for 4,518 warmed steps, with 68.1% in the
+pressure phase (CUDA events). Maximum logged warm residual was 0.001.
+Total drag RMSE over the 324 comparable frames through 7 s was 0.165386
+vs 0.164395 archived. Including startup, frames 0–400 took 47.059 s.
+These are single runs; the gains apply to warmed stepping, not cold startup.
+
+On this GPU the staged launch used 80 blocks of 128 threads and 13,824
+dynamic shared bytes per block. The live ISPH arrays sampled after 221
+steps occupied 7,964,520 bytes, including PPE, multigrid, masks, pressure
+history tags, reductions, projection and shifting. Omitting three redundant
+Float32 vectors saved 1,033,200 bytes (11.5% of these buffers). This excludes
+particle storage, cell lists, output, graph executables and allocator reserves.
+
+For the earlier split-dot comparison:
 Frames 25–400 took 27.779 s (4,520 steps) versus 15.627 s (4,517 steps).
 The resident run reported at most 0.0009999 relative PCG residual in that
 window. Across the complete run, pressure readbacks fell from 5,963 to

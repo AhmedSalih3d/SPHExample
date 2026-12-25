@@ -3981,6 +3981,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 n_fluid = nf, host_grid = cl.grid, preconditioner = :multigrid_persistent,
                 gauge = 1e-5, rtol = 1e-5, check_every = 1)
             ws = PPEWorkspace{T}(n; lazy_pcg = true)
+            ws.l2_bytes = 0  # also exercise on-chip staging on large-L2 GPUs
             for preconditioner in (:multigrid_persistent, :multigrid_smoothed), use_graph in (false, true, true)
                 fill!(p_add, zero(T))
                 before = ws.readbacks
@@ -4008,6 +4009,14 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
                 kernel, consts, dt; opts..., use_graph = true, maxiter = 1)
             @test it == 1 && res > opts.rtol
+            @test norm(Array(ws.r)[1:nf]) / norm(Array(ws.b)[1:nf]) ≈ res rtol = 1e-5
+            global_ws = PPEWorkspace{T}(n; lazy_pcg = true)
+            global_ws.l2_bytes = typemax(Int)
+            p_global = CUDA.zeros(T, n)
+            solve_ppe!(p_global, global_ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                kernel, consts, dt; opts..., use_graph = false, maxiter = 1)
+            @test Array(p_global)[1:nf] ≈ Array(p_add)[1:nf] rtol = 1e-4
+            @test Array(global_ws.r)[1:nf] ≈ Array(ws.r)[1:nf] rtol = 1e-4
             @test ws.graph_capture_failures == 0
             @test_throws ArgumentError solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart,
                 cl.grid_dev, kernel, consts, dt; opts..., cache_weights = true)
