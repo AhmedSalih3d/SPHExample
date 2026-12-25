@@ -4348,9 +4348,29 @@ end
     return Int32(1) + nx_c + (ny_c + nz_c * ny) * nx
 end
 
+# Assembly leaves every out-of-domain slot zero on a nonperiodic grid.
+# Use linear stencil offsets even on edge cells; clamp only to keep reads in bounds.
+@inline function _coarse_apply_linear(u, c, meta::CoarseGridMeta{D}, diag_c, off_c, off_stride) where {D}
+    nx, ny = meta.dims[1], meta.dims[2]
+    @inbounds begin
+        acc = diag_c[c] * u[c]
+        radius_z = D == 2 ? Int32(0) : Int32(1)
+        for dz in -radius_z:radius_z
+            for dy in Int32(-1):Int32(1), dx in Int32(-1):Int32(1)
+                (dx == 0 && dy == 0 && dz == 0) && continue
+                nb = clamp(c + dx + nx * (dy + ny * dz), Int32(1), meta.ncoarse)
+                slot = D == 2 ? _coarse_slot(dx, dy) : _coarse_slot(dx, dy, dz)
+                acc -= off_c[(slot - Int32(1)) * off_stride + c] * u[nb]
+            end
+        end
+        return acc
+    end
+end
+
 @inline function _coarse_apply_at(
     u, c::Int32, meta::CoarseGridMeta{2}, diag_c, off_c, off_stride::Int32, ::Val{2},
 )
+    !any(meta.periodic) && return _coarse_apply_linear(u, c, meta, diag_c, off_c, off_stride)
     @inbounds begin
         nx, ny = meta.dims[1], meta.dims[2]
         cx, cy = _coarse_coords_from_id(meta, c)
@@ -4382,6 +4402,7 @@ end
 @inline function _coarse_apply_at(
     u, c::Int32, meta::CoarseGridMeta{3}, diag_c, off_c, off_stride::Int32, ::Val{3},
 )
+    !any(meta.periodic) && return _coarse_apply_linear(u, c, meta, diag_c, off_c, off_stride)
     @inbounds begin
         cx, cy, cz = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
@@ -8274,10 +8295,8 @@ function solve_ppe!(
             mg.meta = cmeta
             store_mg_meta = true
         end
-        # In 3D with >512 coarse cells, multi-block spreads the 26-neighbor stencil
-        # across all SMs; for <=512 (3D) or <=sb_cap (2D), single-block shared-mem wins.
-        sb_limit = D == 3 ? min(Int(_mg_sb_cap(T)), 512) : Int(_mg_sb_cap(T))
-        mg_single_block = ncoarse <= sb_limit
+        # Spread sweeps across SMs once a block cannot hold one thread per cell.
+        mg_single_block = ncoarse <= 512
         mg_blocks = mg_single_block ? 1 : cld(mg.capacity, 128)
         # Use mg.capacity (not live ncoarse) so splashing grids don't re-capture graphs on every +1 cell growth.
         c_init_blocks = cld(mg.capacity, 128)

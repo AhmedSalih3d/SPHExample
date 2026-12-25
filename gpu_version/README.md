@@ -6536,7 +6536,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   SPD preconditioners (`preconditioner = :jacobi`, `:chebyshev` using the exact
   Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
   Galerkin `A_c = Pᵀ A P` with `3^D` structured coarse stencil and SPD coarse
-  Chebyshev solver). Float32 PCG reductions use Float32 block and global
+  Chebyshev solver). Uniform-resolution multigrid spreads coarse sweeps over
+  multiple CUDA blocks above 512 coarse cells. Nonperiodic sweeps use linear
+  offsets with zero exterior weights; periodic grids retain seam-aware indexing.
+  Float32 PCG reductions use Float32 block and global
   accumulators. For the single-GPU Float64 PPE solver, `mixed_precision = true`
   enables up to two Float32 PCG/MG defect-correction solves, each checked with a
   Float64 residual; a strict Float64 solve finishes from the current pressure if

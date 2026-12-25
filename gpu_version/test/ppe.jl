@@ -2150,6 +2150,32 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "Nonperiodic multigrid stencil at edges and in thin grids" begin
+        P = SPHExampleGPU.GPUPPE
+        for dims in ((4, 3), (1, 5), (4, 3, 3), (1, 2, 3))
+            D = length(dims)
+            meta = P._make_coarse_meta(Int32.(one.(dims)), Int32.(zero.(dims)), Int32.(dims))
+            n = meta.ncoarse
+            u = Float64.(1:n)
+            diag = fill(100.0, n)
+            off = zeros(n, 3^D - 1)
+            cells = CartesianIndices(dims)
+            for (i, cell) in enumerate(cells)
+                expected = diag[i] * u[i]
+                slot = 0
+                for delta in CartesianIndices(ntuple(_ -> -1:1, D))
+                    iszero(delta) && continue
+                    slot += 1
+                    neighbor = cell + delta
+                    checkbounds(Bool, cells, neighbor) || continue
+                    off[i, slot] = slot
+                    expected -= slot * u[LinearIndices(cells)[neighbor]]
+                end
+                @test P._coarse_apply_at(u, Int32(i), meta, diag, off, n, Val(D)) == expected
+            end
+        end
+    end
+
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
         CL = SPHExampleGPU.SPHCellList
         P = SPHExampleGPU.GPUPPE
