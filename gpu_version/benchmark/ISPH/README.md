@@ -40,6 +40,18 @@ Float32 matrix-free residual verification, **excluding** snapshot extraction,
 CPU sparse hierarchy construction and upload. These are research alternatives,
 not timestep modes or timings comparable to the production CUDA graphs.
 
+The pair comparison uses the same two-level smoothed preconditioner for
+three GPU operators: full directed rows, signed Int16 relative indices
+and normalized Float16 weights with Float32 accumulation, or one Float32
+flux per undirected edge scattered to both endpoints. Compact storage falls
+back to full rows for the entire snapshot on offset or weight overflow or
+weight underflow. A deliberate 70,000-slot offset test emits one warning.
+The solver checks `norm(b-Ap)/norm(b)` with the original Float32 operator,
+restarts in Float32 above `1e-3`, and rejects an inaccurate correction.
+A deliberately biased operator exercises this restart. `bytes` counts only
+device row pointers, indices and weights, not total GPU memory. `us/apply`
+averages 100 applications, including clearing the scatter destination.
+
 On an RTX A1000 Laptop GPU (Julia 1.12.7), four warmed, alternating rounds
 comparing `c6fbedac` with `74a1db6f` gave the following median milliseconds
 per step. Speedup is the median of paired ratios. Both revisions used the

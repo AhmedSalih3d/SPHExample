@@ -153,9 +153,103 @@ function solve(s, op, precondition)
     return (; it, extra, initial, final)
 end
 
+function pair_kernel!(y, x, ptr, index, weights, scale, gauge, ::Val{Scatter}) where {Scatter}
+    i = SPHExampleGPU.GPUPPE._thread_id()
+    i <= length(x) || return nothing
+    @inbounds begin
+        xi = x[i]
+        acc = 0f0
+        for k in ptr[i]:(ptr[i+Int32(1)]-Int32(1))
+            j = Int32(index[k])
+            if eltype(index) === Int16
+                j += i
+            end
+            flux = Float32(weights[k]) * (xi - x[j])
+            acc += flux
+            if Scatter
+                SPHExampleGPU.GPUPPE._red_add_pcg!(y, j, -flux)
+            end
+        end
+        value = scale * acc + gauge * xi
+        if Scatter
+            SPHExampleGPU.GPUPPE._red_add_pcg!(y, i, value)
+        else
+            y[i] = value
+        end
+    end
+    return nothing
+end
+
+function pair_operator(W, h, gauge, mode)
+    scatter = mode === :symmetric
+    M = scatter ? triu(W, 1) : W
+    @assert nnz(M) < typemax(Int32)
+    ptr = CuArray(Int32.(M.colptr))
+    if mode === :compact
+        offsets = [j - i for i in axes(M, 2) for j in @view rowvals(M)[nzrange(M, i)]]
+        weights = Float16.(nonzeros(M) .* h^2)
+        if !all(x -> typemin(Int16) <= x <= typemax(Int16), offsets) ||
+                !all(w -> isfinite(w) && w > 0, weights)
+            @warn "Unrepresentable compact pair; using full precision for this snapshot"
+            return pair_operator(W, h, gauge, :full)
+        end
+        index, values, scale = CuArray(Int16.(offsets)), CuArray(weights), inv(h^2)
+    elseif mode in (:full, :symmetric)
+        index, values, scale = CuArray(Int32.(rowvals(M))), CuArray(Float32.(nonzeros(M))), 1f0
+    else
+        throw(ArgumentError("Unknown pair mode $mode"))
+    end
+    function apply!(y, x)
+        scatter && fill!(y, 0f0)
+        @cuda threads=128 blocks=cld(length(x), 128) pair_kernel!(
+            y, x, ptr, index, values, scale, gauge, Val(scatter))
+        return y
+    end
+    return apply!, sizeof(index) + sizeof(values) + sizeof(ptr)
+end
+
+function check_offsets()
+    n = 70_000
+    for gap in (32_767, 32_768)
+        W = sparse([n-gap, n], [n, n-gap], [1., 1.], n, n)
+        op, bytes = pair_operator(W, 1f0, 0f0, :compact)
+        @assert bytes == 4 * (n+1) + (gap == 32_767 ? 8 : 16)
+        x = zeros(Float32, n)
+        x[n] = 1
+        y = Array(op(CUDA.zeros(Float32, n), CuArray(x)))
+        @assert y[n] == 1 && y[n-gap] == -1 && sum(abs, y) == 2
+    end
+end
+
+function screen_pairs(s)
+    pre = hierarchy(s, 2, true)
+    function biased!(y, x)
+        s.exact!(y, x)
+        y .*= 1.01f0
+        return y
+    end
+    @assert solve(s, biased!, pre).extra > 0
+    x = sin.(CuArray(Float32.(eachindex(s.b))))
+    ref = s.exact!(similar(x), x)
+    for mode in (:full, :compact, :symmetric)
+        op, bytes = pair_operator(s.W, s.h, s.gauge, mode)
+        y = op(similar(x), x)
+        err = norm(y - ref) / norm(ref)
+        tol = mode === :compact ? 1f-3 : 2f-6
+        @assert err < tol && isapprox(dot(x, y), dot(x, ref); rtol = tol)
+        solve(s, op, pre)
+        seconds = @elapsed result = solve(s, op, pre)
+        elapsed = CUDA.@elapsed for _ in 1:100
+            op(y, x)
+        end
+        println("$mode bytes=$bytes operator_error=$err us/apply=$(1e4elapsed) ms/solve=$(1000seconds) $result")
+    end
+end
+
 function screen(side, dim)
     s = snapshot(side, Val(dim))
     println("$dim-D n=$(length(s.b))")
+    screen_pairs(s)
     for smooth in (false, true)
         check_updates(s, smooth)
         for levels in (2, 3)
@@ -169,6 +263,7 @@ function screen(side, dim)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
+    check_offsets()
     screen(72, 2)
     screen(15, 3)
 end
