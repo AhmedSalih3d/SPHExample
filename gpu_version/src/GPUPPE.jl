@@ -4393,15 +4393,20 @@ end
         nx, ny = meta.dims[1], meta.dims[2]
         cx, cy = _coarse_coords_from_id(meta, c)
         acc = diag_c[c] * u[c]
-        if cx > Int32(0) && cx < nx - Int32(1) && cy > Int32(0) && cy < ny - Int32(1)
-            acc -= off_c[Int32(0) * off_stride + c] * u[c - nx - Int32(1)]
-            acc -= off_c[Int32(1) * off_stride + c] * u[c - nx]
-            acc -= off_c[Int32(2) * off_stride + c] * u[c - nx + Int32(1)]
-            acc -= off_c[Int32(3) * off_stride + c] * u[c - Int32(1)]
-            acc -= off_c[Int32(4) * off_stride + c] * u[c + Int32(1)]
-            acc -= off_c[Int32(5) * off_stride + c] * u[c + nx - Int32(1)]
-            acc -= off_c[Int32(6) * off_stride + c] * u[c + nx]
-            acc -= off_c[Int32(7) * off_stride + c] * u[c + nx + Int32(1)]
+        if all(iszero, meta.seam_shift)
+            # Wrap each axis once, then reuse the four offsets at all corners.
+            left = cx == 0 ? (meta.periodic[1] ? nx - Int32(1) : Int32(0)) : Int32(-1)
+            right = cx == nx - Int32(1) ? (meta.periodic[1] ? Int32(1) - nx : Int32(0)) : Int32(1)
+            down = cy == 0 ? (meta.periodic[2] ? meta.ncoarse - nx : Int32(0)) : -nx
+            up = cy == ny - Int32(1) ? (meta.periodic[2] ? nx - meta.ncoarse : Int32(0)) : nx
+            acc -= off_c[Int32(0) * off_stride + c] * u[c + down + left]
+            acc -= off_c[Int32(1) * off_stride + c] * u[c + down]
+            acc -= off_c[Int32(2) * off_stride + c] * u[c + down + right]
+            acc -= off_c[Int32(3) * off_stride + c] * u[c + left]
+            acc -= off_c[Int32(4) * off_stride + c] * u[c + right]
+            acc -= off_c[Int32(5) * off_stride + c] * u[c + up + left]
+            acc -= off_c[Int32(6) * off_stride + c] * u[c + up]
+            acc -= off_c[Int32(7) * off_stride + c] * u[c + up + right]
             return acc
         end
         for dy in Int32(-1):Int32(1)

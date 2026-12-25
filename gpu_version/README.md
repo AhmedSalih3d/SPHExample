@@ -6538,7 +6538,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Galerkin `A_c = Pᵀ A P` with `3^D` structured coarse stencil and SPD coarse
   Chebyshev solver). Uniform-resolution multigrid spreads coarse sweeps over
   multiple CUDA blocks above 512 coarse cells. Nonperiodic sweeps use linear
-  offsets with zero exterior weights; periodic grids retain seam-aware indexing.
+  offsets with zero exterior weights. Unshifted 2D periodic grids compute the
+  four axis offsets once per cell and reuse them at corners. Translated seams
+  retain the full neighbour mapping.
   Float32 PCG reductions use Float32 block and global
   accumulators. For the single-GPU Float64 PPE solver, `mixed_precision = true`
   enables up to two Float32 PCG/MG defect-correction solves, each checked with a

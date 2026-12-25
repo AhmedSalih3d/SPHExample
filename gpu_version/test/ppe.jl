@@ -2171,7 +2171,33 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     off[i, slot] = slot
                     expected -= slot * u[LinearIndices(cells)[neighbor]]
                 end
+
                 @test P._coarse_apply_at(u, Int32(i), meta, diag, off, n, Val(D)) == expected
+            end
+        end
+    end
+
+    @testset "Periodic multigrid edges and corners" begin
+        P = SPHExampleGPU.GPUPPE
+        for periodic in ((true, false), (false, true), (true, true))
+            dims = (Int32(5), Int32(3))
+            meta = P._make_coarse_meta(one.(dims), zero.(dims), dims, periodic)
+            n = meta.ncoarse
+            u = Float64.(1:n) .^ 2
+            diag = fill(100.0, n)
+            off = zeros(n, 8)
+            for i in Int32(1):n
+                x, y = P._coarse_coords_from_id(meta, i)
+                expected = diag[i] * u[i]
+                for dy in Int32(-1):Int32(1), dx in Int32(-1):Int32(1)
+                    dx == dy == 0 && continue
+                    j = P._coarse_neighbor_id(meta, x, y, dx, dy)
+                    j == 0 && continue
+                    slot = P._coarse_slot(dx, dy)
+                    off[i, slot] = slot
+                    expected -= slot * u[j]
+                end
+                @test P._coarse_apply_at(u, i, meta, diag, off, n, Val(2)) == expected
             end
         end
     end
