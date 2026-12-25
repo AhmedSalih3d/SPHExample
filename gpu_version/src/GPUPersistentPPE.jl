@@ -1,5 +1,6 @@
 # A single resident grid owns the entire PCG recurrence. The regular pipeline
-# supplies r, d = M^-1 r and r'd, and still owns pressure finalization.
+# supplies r and owns pressure finalization. Only the unsmoothed variant
+# also receives the initial direction and its dot product from setup.
 @inline function _resident_sum!(group, scalars, slot, value)
     s = _block_sum_T(value)
     if threadIdx().x == Int32(1)
@@ -37,8 +38,50 @@ end
     return nothing
 end
 
+# With S = (I - omega D^-1 A)P, apply D^-1 + S B S' without storing
+# a wider stencil. B remains the original aggregate Chebyshev correction.
+@inline function _resident_smoothed!(group, tid, stride, n, mg, r, z, tmp, inv_diag,
+    fs, pos, pt, starts, rows, grid, kernel, neg2_vol0, gauge, dir, sweeps, alpha, beta)
+    omega = 2f0 / 3f0
+    @inbounds for c in tid:stride:mg.meta[1].ncoarse
+        mg.r[c] = 0f0
+    end
+    @inbounds for i in tid:stride:n
+        tmp[i] = inv_diag[i] * r[i]
+    end
+    CUDA.CG.sync(group)
+    padded = (n + Int32(31)) & ~Int32(31)
+    @inbounds for i in tid:stride:padded
+        ci = Int32(0)
+        value = 0f0
+        if i <= n
+            ci = mg.id[i]
+            ai = _ppe_apply_at(i, tmp, fs, pos, pt, nothing, starts, rows, grid, kernel,
+                neg2_vol0, gauge, dir, nothing, nothing, Val(true), Val(false), Val(true))
+            value = r[i] - omega * ai
+        end
+        _warp_add_coarse!(mg.r, ci, value)
+    end
+    CUDA.CG.sync(group)
+    _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+    @inbounds for i in tid:stride:n
+        ci = mg.id[i]
+        tmp[i] = ci > Int32(0) ? mg.u[ci] : 0f0
+    end
+    CUDA.CG.sync(group)
+    dot_rz = 0f0
+    @inbounds for i in tid:stride:n
+        ai = _ppe_apply_at(i, tmp, fs, pos, pt, nothing, starts, rows, grid, kernel,
+            neg2_vol0, gauge, dir, nothing, nothing, Val(true), Val(false), Val(true))
+        zi = tmp[i] + inv_diag[i] * (r[i] - omega * ai)
+        z[i] = zi
+        dot_rz += r[i] * zi
+    end
+    return dot_rz
+end
+
 function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, starts, rows,
-    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta)
+    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}) where {Smooth}
     @inbounds flags[FL_STATUS] == Int32(0) || return nothing
     group = CUDA.CG.this_grid()
     tid = _thread_id()
@@ -61,12 +104,27 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 break
             end
             it >= limit && break
+            if Smooth
+                dot_rz = _resident_smoothed!(group, tid, stride, n, mg, r, z, Ad, inv_diag,
+                    fs, pos, pt, starts, rows, grid, kernel, neg2_vol0, gauge, dir, sweeps, alpha, beta)
+                rz_new = _resident_sum!(group, scalars, SC_B1_RZ, dot_rz)
+                for i in tid:stride:n
+                    d[i] = it == Int32(0) ? z[i] : z[i] + (rz_new / rz) * d[i]
+                end
+                rz = rz_new
+                if tid == Int32(1)
+                    scalars[SC_B0_R2] = 0f0
+                end
+                CUDA.CG.sync(group)
+            end
             if !(rz > 0f0 && _pcg_finite(rz))
                 status = Int32(2)
                 break
             end
-            for c in tid:stride:nc
-                mg.r[c] = 0f0
+            if !Smooth
+                for c in tid:stride:nc
+                    mg.r[c] = 0f0
+                end
             end
             dad = 0f0
             for i in tid:stride:n
@@ -95,7 +153,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                     rr += ri * ri
                     ci = mg.id[i]
                 end
-                _warp_add_coarse!(mg.r, ci, ri)
+                Smooth || _warp_add_coarse!(mg.r, ci, ri)
             end
             r2 = _resident_sum!(group, scalars, SC_B0_R2, rr)
             if !_pcg_finite(r2) || r2 <= threshold || it == limit
@@ -105,6 +163,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 scalars[SC_B0_DAD] = 0f0
                 scalars[SC_B1_RZ] = 0f0
             end
+            Smooth && continue
             _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
             dot_rz = 0f0
             for i in tid:stride:n
@@ -134,11 +193,11 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
 end
 
 function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, grid, kernel, neg2_vol0,
-    flags, mg, sweeps, alpha, beta, fastmath)
+    flags, mg, sweeps, alpha, beta, fastmath, smooth)
     coarse = (; id = mg.coarse_id, meta = mg.meta_dev, diag = mg.diag, inv_diag = mg.inv_diag,
         off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c)
     args = (pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, ws.free_surface, pos, pt, starts, rows,
-        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta)
+        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, smooth)
     launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args...)
     threads = 128
     sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)

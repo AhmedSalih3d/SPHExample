@@ -3943,11 +3943,11 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             opts = (; WallCellStart = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
                 n_fluid = nf, host_grid = cl.grid, preconditioner = :multigrid_persistent,
                 gauge = 1e-5, rtol = 1e-5, check_every = 1)
-            for use_graph in (false, true, true)
+            for preconditioner in (:multigrid_persistent, :multigrid_smoothed), use_graph in (false, true, true)
                 fill!(p_add, zero(T))
                 before = ws.readbacks
                 it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
-                    kernel, consts, dt; opts..., use_graph, maxiter = 200)
+                    kernel, consts, dt; opts..., preconditioner, use_graph, maxiter = 200)
                 @test it > 1 && res <= opts.rtol
                 @test ws.readbacks == before + 1
                 @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4

@@ -342,6 +342,8 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   instead of applying fine-grid pre- and post-smoothing. Experimental
   `:multigrid_persistent` runs additive PCG within a CUDA cooperative grid
   (partitioned Float32, no periodicity, open boundaries or spherical clipping).
+  `:multigrid_smoothed` uses the same grid with damped-Jacobi smoothing of
+  both transfers, retaining the original coarse operator.
 - `mixed_precision = false`: For Float64 single-GPU uniform-grid PPE solves,
   use Float32 PCG defect corrections with Float64 residual checks and a strict
   Float64 fallback if the requested tolerance is not reached. Not supported by

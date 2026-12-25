@@ -6582,6 +6582,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   spherical clipping or SELL can run additive PCG in one resident grid.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
+  `:multigrid_smoothed` has the same requirements and uses
+  `S = (I - (2/3) D⁻¹ A) P` for prolongation and its transpose for restriction.
+  It retains the original coarse solver built on `Pᵀ A P`, unlike the
+  [explicit sparse experiment](benchmark/ISPH/PressureAlternatives.jl).
+  Two extra fine-grid passes per iteration avoid storing a wider coarse stencil.
   It ignores the intermediate `pcg_check_every` cadence. Grid barriers can
   outweigh the savings for isolated pressure solves. Compare full intervals
   before selecting it, especially on GPUs with a display watchdog.
