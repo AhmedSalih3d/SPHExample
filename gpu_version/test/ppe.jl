@@ -2176,6 +2176,26 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "ISPH graph replay across alternating buffers and eviction" begin
+        ws = PPEWorkspace{Float32}(4)
+        arrays = ntuple(_ -> CUDA.zeros(Float32, 4), 3)
+        captures = Ref(0)
+        key = (; kind = :test_swap)
+        fill!(arrays[1], 1f0)
+        for i in (1, 2, 1, 2, 3, 2, 3)
+            a = arrays[i]
+            fill!(a, 0f0)
+            enqueue = () -> begin
+                captures[] += 1
+                fill!(a, Float32(i))
+            end
+            @test GPUPPE._launch_or_update_pcg_graph!(ws, key, (UInt(pointer(a)),), enqueue)
+            @test all(==(Float32(i)), Array(a))
+        end
+        @test captures[] == 3
+        @test length(ws.graph_alternates) == 1
+    end
+
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
         CL = SPHExampleGPU.SPHCellList
         P = SPHExampleGPU.GPUPPE
@@ -2286,6 +2306,15 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test res_b <= rtol
                 @test length(ws.graphs) == graph_count
                 @test ws.graph_signatures[pipeline_key][1][1] == UInt(pointer(p_b))
+                @test ws.graph_alternates[pipeline_key][2][1][1] == UInt(pointer(p_a))
+                fill!(p_a, zero(T))
+                ws.last_pcg_iters = 11
+                _, res_swap = solve_ppe!(
+                    p_a, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; common..., preconditioner = :jacobi, check_every = 8,
+                )
+                @test res_swap <= rtol
+                @test Array(p_a) ≈ Array(p_b) rtol = 2e-3
             end
 
             # Warm-start iter-0 early exit & maxiter=0 / maxiter=1 / zero-RHS edge cases

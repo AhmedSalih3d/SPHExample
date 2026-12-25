@@ -356,6 +356,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     nbr_total_entries::Int
     graphs::Dict{PCGGraphKey, CUDA.CuGraphExec}
     graph_signatures::Dict{PCGGraphKey, Tuple}
+    graph_alternates::Dict{PCGGraphKey, Tuple{CUDA.CuGraphExec, Tuple}}
     fast_graphs::Vector{PPEFastGraphEntry}
     fast_graph_next::Int
     l2_bytes::Int
@@ -460,6 +461,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         Dict{PCGGraphKey, CUDA.CuGraphExec}(),
         Dict{PCGGraphKey, Tuple}(),
+        Dict{PCGGraphKey, Tuple{CUDA.CuGraphExec, Tuple}}(),
         PPEFastGraphEntry[],
         1,
         Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)),
@@ -537,6 +539,18 @@ end
         return true
     end
 
+    # Incremental projection and sorting ping-pong device buffers. Keep one
+    # alternate per topology, not an unbounded graph for every address seen.
+    alternate = get(ws.graph_alternates, key, nothing)
+    if alternate !== nothing && alternate[2] == signature
+        ws.graph_alternates[key] = (exec, old_signature)
+        ws.graphs[key] = alternate[1]
+        ws.graph_signatures[key] = signature
+        CUDA.launch(alternate[1])
+        ws.graph_batches += 1
+        return true
+    end
+
     capture_error = Ref{Union{Nothing, String}}(nothing)
     graph = CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = false) do
         try
@@ -547,7 +561,6 @@ end
         end
     end
     if graph === nothing
-        delete!(ws.graph_signatures, key)
         if ws.graph_capture_error === nothing
             ws.graph_capture_error = something(
                 capture_error[],
@@ -558,17 +571,19 @@ end
         return false
     end
 
-    if exec !== nothing && CUDA.update(exec, graph; throw_error = false)
-        filter!(e -> e.exec !== exec, ws.fast_graphs)
-        ws.graph_signatures[key] = signature
-        CUDA.launch(exec)
-    else
-        exec !== nothing && filter!(e -> e.exec !== exec, ws.fast_graphs)
-        exec = CUDA.instantiate(graph)
-        ws.graphs[key] = exec
-        ws.graph_signatures[key] = signature
-        CUDA.launch(exec)
+    replacement = alternate === nothing ? nothing : alternate[1]
+    if replacement !== nothing
+        filter!(e -> e.exec !== replacement, ws.fast_graphs)
     end
+    if replacement === nothing || !CUDA.update(replacement, graph; throw_error = false)
+        replacement = CUDA.instantiate(graph)
+    end
+    if exec !== nothing
+        ws.graph_alternates[key] = (exec, old_signature)
+    end
+    ws.graphs[key] = replacement
+    ws.graph_signatures[key] = signature
+    CUDA.launch(replacement)
     ws.graph_batches += 1
     return true
 end

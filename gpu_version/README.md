@@ -6545,14 +6545,13 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Float64 residual; a strict Float64 solve finishes from the current pressure if
   the target tolerance is not met. The default `false` keeps strict Float64 PCG.
   DualGPU and variable-resolution ISPH retain their native precision paths.
-  **Single-GPU PPE graph reuse limitation:** ISPH can swap the active pressure
-  and scratch buffers during cell-list rebuilds or incremental pressure steps.
-  The PPE graph signature includes the pressure device address, not its values.
-  When that address changes and no matching capture is available, the solver
-  recaptures the entire affected graph and then updates the executable (or
-  instantiates a replacement if the update fails) instead of replaying it
-  directly. Repeated buffer swaps can therefore erase the intended savings
-  from graph replay.
+  **Single-GPU graph reuse:** Each graph topology keeps up to two executables
+  so incremental pressure and cell-list buffer swaps can alternate without
+  recapturing every step. Replay requires a matching signature, including
+  device addresses and captured parameters. A third distinct signature
+  replaces one executable, so more complex swaps can still trigger captures.
+  [PressureSolve.jl](./benchmark/ISPH/PressureSolve.jl) compares warmed
+  fixed and alternating pressure buffers on the same closed-box PPE problem.
   Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true`
   baseline on `Float32` (`2.1×–4.5×` faster and `28–40 B/particle` lower live
   VRAM than `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity
