@@ -6601,6 +6601,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   place instead of storing another pressure vector. Reordering temporarily
   uses the idle operator output `Ad` and still permutes the identity tags;
   full-pressure extrapolation retains a separate history vector.
+  The experimental `:residual_history` and `:recycle` starts evaluate all
+  three or four basis products in one current-neighbour traversal. They reuse
+  PCG and reorder scratch, then recompute the residual before starting PCG.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
   For unsmoothed additive iterations, the dot product is accumulated as

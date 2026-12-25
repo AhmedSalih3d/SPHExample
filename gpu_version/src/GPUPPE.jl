@@ -544,7 +544,7 @@ function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
         map(_pcg_graph_pointer, input_arrays)...,
         map(_pcg_graph_pointer, workspace_arrays)...,
         map(_pcg_graph_pointer, mg_arrays)...,
-        ws.subspace === nothing ? () : (map(_pcg_graph_pointer, ws.subspace.basis), _pcg_graph_pointer(ws.subspace.dots), ws.subspace.recycle),
+        ws.subspace === nothing ? () : (map(_pcg_graph_pointer, ws.subspace.basis), _pcg_graph_pointer(ws.subspace.dots), _pcg_graph_pointer(ws.subspace.scratch), ws.subspace.recycle),
     )
 end
 
@@ -2818,7 +2818,7 @@ end
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
                         w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
-                        pj = (!SkipDirNeighbor && use_dir && free_surface[j] != UInt8(0)) ? zero(T) : x[j]
+                        pj = (!SkipDirNeighbor && use_dir && free_surface[j] != UInt8(0)) ? zero(pi) : x[j]
                         acc += w * (pi - pj)
                     end
                 end

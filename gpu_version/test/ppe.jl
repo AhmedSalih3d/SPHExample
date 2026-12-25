@@ -3849,6 +3849,33 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "Pressure history batches match independent current-operator products" begin
+        P = SPHExampleGPU.GPUPPE
+        n = 33
+        kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = 0.05f0)
+        grid = CuArray([P.CellGrid{2, 1, 1}((Int32(0), Int32(0)), (Int32(3), Int32(3)), Int32(9))])
+        pos = CuArray([SVector(0.1f0 + i * 0.002f0, 0.12f0) for i in 1:n])
+        starts = CuArray(Int32[i <= 5 ? 0 : n for i in 1:10])
+        ids = CUDA.fill(Int32(5), n)
+        pt = CUDA.fill(Fluid, n)
+        ws = PPEWorkspace{Float32}(n)
+        fill!(ws.pcg_flags, Int32(0))
+        fill!(ws.pcg_scalars, 0)
+        fill!(ws.free_surface, UInt8(0))
+        for k in (3, 4)
+            xs = ntuple(j -> CuArray([sin(Float32(j * i)) for i in 1:n]), k)
+            ys = map(similar, xs)
+            @cuda threads=64 P.ppe_apply_batch_kernel!(ys, xs, ws.free_surface, pos, pt, starts, ids,
+                nothing, grid, kernel, -1f-4, ws.pcg_scalars, ws.pcg_flags, Val(false))
+            for (x, y) in zip(xs, ys)
+                @cuda threads=64 P.ppe_apply_kernel!(ws.Ad, x, ws.free_surface, pos, pt, nothing, starts, ids, nothing,
+                    grid, kernel, -1f-4, 0f0, false, nothing, nothing, ws.pcg_scalars, ws.pcg_flags, Val(true), Val(false))
+                @test !iszero(Array(ws.Ad))
+                @test Array(y) ≈ Array(ws.Ad)
+            end
+        end
+    end
+
     @testset "3D PPE row masks preserve high bits and overflow neighbours" begin
         P = SPHExampleGPU.GPUPPE
         grid = P.CellGrid{3, 1, 1}(ntuple(_ -> Int32(0), 3), ntuple(_ -> Int32(3), 3), Int32(27))
