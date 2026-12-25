@@ -25,9 +25,9 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 ## Key settings in `MovingSquare.jl`
 
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
-- `SPH_ISPH_PROJECTION`: `chorin` (default) or `balanced`, the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
+- `SPH_ISPH_PROJECTION`: `chorin` or `balanced` (default), the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
 - `SPH_ISPH_WARM_START`: `value` (Chorin default), `extrapolate` (balanced default), `residual_history` or `recycle`. The experimental last two use three pressure-history vectors; `recycle` also projects along the last PCG direction. Extra operator evaluations can outweigh iteration savings.
-- `SPH_ISPH_PRECONDITIONER`: `multigrid` (default symmetric V-cycle), `multigrid_additive` (Jacobi plus a coarse correction) or `multigrid_persistent` (experimental cooperative additive PCG). The additive variant trades more PCG iterations for fewer fine-grid neighbour passes per iteration. Compare elapsed time and achieved residuals, not iteration counts alone.
+- `SPH_ISPH_PRECONDITIONER`: `auto` (default) selects `multigrid_persistent` on cooperative-launch GPUs and `multigrid_additive` otherwise. Both use Jacobi plus a coarse correction. Explicit selections override `auto`. For the former defaults, use `multigrid` (symmetric V-cycle) with `SPH_ISPH_PROJECTION=chorin` and leave the warm start unset.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -148,7 +148,7 @@ was already too high, rises further. The default therefore stays `NoMDBC`.
 The balanced projection removes the Chorin projection's numerical viscosity, about `U²Δt/8`
 (see the [Taylor-Green README](../spheric_test_22/README.md#i-sph-accuracy)). Here, with
 `Δt ≈ 1.7e-3 s`, that is about 2 % of `ν = 0.01 m²/s`, so it barely matters.
-Drag NRMSE at `Re = 100`, `dx = 0.025 m`, default ISPH settings (total / pressure / viscous):
+Drag NRMSE at `Re = 100`, `dx = 0.025 m`, original symmetric V-cycle (total / pressure / viscous):
 
 | Projection | Official reference | Wall-resolved reference | PCG iterations per step | ms per step |
 |---|---|---|---:|---:|
@@ -209,11 +209,12 @@ linearly to actual frame times.
 | Additive, after sharing the mask code with 3D | 1434 | 4.411 | 14.00 | 0.23157 |
 | `SPH_ISPH_PRECONDITIONER=multigrid_persistent` | 1434 | 3.482 | 14.13 | 0.23273 |
 | Persistent + `SPH_ISPH_WARM_START=recycle` | 1433 | 4.800 | 19.43 | 0.23588 |
+| New case defaults (`auto`, balanced, extrapolate) | 1434 | 3.538 | 14.06 | 0.23242 |
 
 Keep extrapolation for this case. Minimizing the initial Euclidean residual
 along history vectors did not reduce the subsequent preconditioned iterations.
 
-The additive option changes the algorithm, not the default. It reduces fine-grid
+The additive algorithm reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.
 These single measurements are not a repeatability study or full-duration
 validation. The second additive run was slower than the first; it does

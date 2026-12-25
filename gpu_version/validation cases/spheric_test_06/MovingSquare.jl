@@ -4,6 +4,7 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/MovingSquare.jl"
 using SPHExampleGPU
+import CUDA
 
 let
     # Load inside the block so it can also run independently in the Julia editor.
@@ -19,13 +20,15 @@ let
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
-    isph_preconditioner = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PRECONDITIONER", "multigrid")))
+    isph_preconditioner = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PRECONDITIONER", "auto")))
+        raw == "auto" ? (use_isph && CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1 ?
+            :multigrid_persistent : :multigrid_additive) :
         raw == "multigrid" ? :multigrid :
         raw == "multigrid_additive" ? :multigrid_additive :
         raw == "multigrid_persistent" ? :multigrid_persistent :
-        throw(ArgumentError("Unsupported SPH_ISPH_PRECONDITIONER=$(raw); use multigrid, multigrid_additive or multigrid_persistent"))
+        throw(ArgumentError("Unsupported SPH_ISPH_PRECONDITIONER=$(raw); use auto, multigrid, multigrid_additive or multigrid_persistent"))
     end
-    isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "chorin")))
+    isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "balanced")))
         raw == "chorin" ? (;) :
         raw == "balanced" ? (; pressure_incremental = true, incremental_pressure_weight = 0.5, trapezoidal_predictor = true) :
         throw(ArgumentError("Unsupported SPH_ISPH_PROJECTION=$(raw); use \"chorin\" or \"balanced\""))
