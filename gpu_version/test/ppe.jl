@@ -3951,6 +3951,11 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test it > 1 && res <= opts.rtol
                 @test ws.readbacks == before + 1
                 @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
+                SPHExampleGPU.GPUPPE.launch_ppe_apply!(ws.Ad, p_add, ws, d_pos, d_pt, cl.CellStart,
+                    cl.grid_dev, kernel, consts.m₀, consts.ρ₀; gauge = T(opts.gauge),
+                    n_fluid_dev = cl.n_fluid_dev, n_fluid = nf)
+                rhs = Array(ws.b)[1:nf]
+                @test norm(rhs - Array(ws.Ad)[1:nf]) / norm(rhs) <= 2 * opts.rtol
             end
             fill!(p_add, zero(T))
             it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,

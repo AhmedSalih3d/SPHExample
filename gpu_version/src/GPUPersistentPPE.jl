@@ -141,6 +141,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             step = rz / dad
             it += Int32(1)
             rr = 0f0
+            dot_rz = 0f0
             # All lanes enter the warp reduction, including the final partial warp.
             padded = (n + Int32(31)) & ~Int32(31)
             for i in tid:stride:padded
@@ -151,6 +152,9 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                     ri = r[i] - step * Ad[i]
                     r[i] = ri
                     rr += ri * ri
+                    if !Smooth
+                        dot_rz += ri * (inv_diag[i] * ri)
+                    end
                     ci = mg.id[i]
                 end
                 Smooth || _warp_add_coarse!(mg.r, ci, ri)
@@ -165,12 +169,10 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             end
             Smooth && continue
             _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
-            dot_rz = 0f0
-            for i in tid:stride:n
-                ci = mg.id[i]
-                zi = inv_diag[i] * r[i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
-                z[i] = zi
-                dot_rz += r[i] * zi
+            # r'z = r'D^-1 r + (P'r)'u. Reduce both terms together, without
+            # materializing z or adding a second grid-wide reduction.
+            for c in tid:stride:nc
+                dot_rz += mg.r[c] * mg.u[c]
             end
             rz_new = _resident_sum!(group, scalars, SC_B1_RZ, dot_rz)
             if tid == Int32(1)
@@ -179,7 +181,9 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             factor = rz_new / rz
             rz = rz_new
             for i in tid:stride:n
-                d[i] = z[i] + factor * d[i]
+                ci = mg.id[i]
+                zi = inv_diag[i] * r[i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
+                d[i] = zi + factor * d[i]
             end
             CUDA.CG.sync(group)
         end

@@ -226,10 +226,43 @@ validation. The second additive run was slower than the first; it does
 not exercise the [3D mask path](../../benchmark/ISPH/README.md#3d-neighbour-mask-comparison).
 Persistent PCG reduced pressure-state readbacks from 2,202 to 1,634 over the
 full 1,634 steps, with 369 cell-list rebuilds in both runs.
+
+### Eight-second resident PCG check
+
+Same hardware and balanced setup as above, `SPH_DURATION=8`. The archived
+`Re100_dx0.025_isph` run (revision unknown) and the resident default with
+the split PCG dot product each produced 401 frames. Times include output.
+
+| Simulated seconds (approx.) | Frames | Archived ms/step | Resident ms/step | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 0.5–3 | 25–150 | 6.119 | 3.400 | 1.80× |
+| 3–5.5 | 150–275 | 5.639 | 3.223 | 1.75× |
+| 5.5–8 | 275–400 | 6.696 | 3.762 | 1.78× |
+| 0.5–8 | 25–400 | 6.146 | 3.460 | 1.78× |
+
+Frames 25–400 took 27.779 s (4,520 steps) versus 15.627 s (4,517 steps).
+The resident run reported at most 0.0009999 relative PCG residual in that
+window. Across the complete run, pressure readbacks fell from 5,963 to
+4,717, while iterations per step rose from 9.24 to 14.47. The speedup
+covers the entire optimization series, not just the dot product.
+
+Including startup, frames 0–400 took **45.684 s archived vs 48.207 s resident**.
+The first output interval alone took 14.828 vs 30.181 s. The resident run
+used `--compiled-modules=existing`; compilation and cache state were not
+matched. These are single runs, not a controlled cold-start comparison.
+
+Total drag RMSE over the 324 frames after frame 25 within the wall-resolved
+reference (through 7 s) was 0.164395 archived vs 0.164661 resident. For
+7–8 s there is no wall reference: the RMS difference from the archived
+total drag interpolated to 50 resident frame times was 0.157695, not a
+measure of error against independent data.
+
+### Historical timings
+
 The older timings below use a different setup and timing scope.
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration
-`Re = 100`, `dx = 0.025 m` run took **32.82 s** end-to-end with the default
+`Re = 100`, `dx = 0.025 m` run took **32.82 s** end-to-end with the then-default
 ISPH + multigrid path with `GPURebuildSkin = 0.04` and coarse Galerkin `A_c`
 reuse (**1,468** cell-list rebuilds over **4,611** steps, down from **35.86 s**
 and **4,612** rebuilds without skin, **1.093×** faster), versus **174.79 s**

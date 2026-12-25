@@ -6582,6 +6582,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   spherical clipping or SELL can run additive PCG in one resident grid.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
+  For unsmoothed additive iterations, the dot product is accumulated as
+  `rᵀ D⁻¹ r + (Pᵀ r)ᵀ u` using the restricted residual and coarse solution.
+  The direction update reconstructs the preconditioned residual in registers,
+  avoiding an intermediate vector write and read without another grid barrier.
   `:multigrid_smoothed` has the same requirements and uses
   `S = (I - (2/3) D⁻¹ A) P` for prolongation and its transpose for restriction.
   It retains the original coarse solver built on `Pᵀ A P`, unlike the
