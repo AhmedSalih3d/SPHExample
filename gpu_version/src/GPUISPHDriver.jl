@@ -207,16 +207,16 @@ function _isph_add_pressure_increment_kernel!(
     free_surface_mask::CuDeviceVector{UInt8},
     clamp_fs::Bool,
     n::Int32,
+    store_difference::Bool,
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
-        if clamp_fs && free_surface_mask[i] == UInt8(1)
-            p_new[i] = zero(T)
-        else
-            val = p_old[i] + p_new[i]
-            p_new[i] = (clamp_fs && val < zero(T)) ? zero(T) : val
-        end
+        old = p_old[i]
+        val = old + p_new[i]
+        updated = clamp_fs && (free_surface_mask[i] == UInt8(1) || val < zero(T)) ? zero(T) : val
+        p_new[i] = updated
+        store_difference && (p_old[i] = updated - old)
     end
     return nothing
 end
@@ -430,6 +430,8 @@ end
     max_shift = T(scheme.max_shift_fraction * Float64(constants.dx))
     do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
     use_adami = scheme.boundary_pressure_bc === :adami
+    # Wall and inlet extrapolation can change pressure before differencing.
+    fuse_difference = !use_adami && !has_open
     last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
     has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
     implicit_visc_enabled = GPUPPE._use_implicit_viscous(scheme, viscosity)
@@ -818,7 +820,7 @@ end
             if scheme.pressure_incremental
                 # Accumulate pⁿ⁺¹ = pⁿ + δp into ppe_target (pressure_scratch) with optional FS clamping
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_add_pressure_increment_kernel!(
-                    ppe_target, isph_state.pressure, isph_state.ppe.free_surface, scheme.free_surface, n_p,
+                    ppe_target, isph_state.pressure, isph_state.ppe.free_surface, scheme.free_surface, n_p, fuse_difference,
                 )
             elseif scheme.free_surface
                 # Clamp unphysical tensile/cavitation fluid pressure in free-surface flows
@@ -867,11 +869,11 @@ end
                 )
             end
             if scheme.pressure_incremental
-                # Compute exact increment δp = pⁿ⁺¹ - pⁿ (including wall/FS BCs) into pressure, then swap
-                # so isph_state.pressure holds pⁿ⁺¹ and isph_state.pressure_scratch holds δp.
-                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_pressure_diff_kernel!(
-                    isph_state.pressure, ppe_target, n_p,
-                )
+                if !fuse_difference
+                    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_pressure_diff_kernel!(
+                        isph_state.pressure, ppe_target, n_p,
+                    )
+                end
                 isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
                 isph_state.pressure_history_valid = use_extrapolate
             elseif use_extrapolate

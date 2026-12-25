@@ -115,6 +115,14 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
     @testset "ISPH temporal pressure guesses and adaptive tolerances" begin
         driver = SPHExampleGPU.SPHCellList
         @test ISPHTimeStepping().pressure_warm_start === :value
+        for fused in (true, false)
+            old = CuArray(Float32[2, 3, 4, 1f8])
+            new = CuArray(Float32[1, -5, 7, 1])
+            mask = CuArray(UInt8[0, 0, 1, 0])
+            @cuda threads=32 driver._isph_add_pressure_increment_kernel!(new, old, mask, true, Int32(4), fused)
+            @test Array(new) == Float32[3, 0, 0, 1f8]
+            @test Array(old) == (fused ? Float32[1, -3, -4, 0] : Float32[2, 3, 4, 1f8])
+        end
         tag_type = driver.ISPHParticleHistoryTag{Int32, UInt32}
         n = 3
         d_pressure = CuArray(Float32[10, -5, 2])
