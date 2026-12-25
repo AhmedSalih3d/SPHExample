@@ -6574,7 +6574,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   masks cost 72 bytes per slot; starts come from the cell list. The 3D path
   stays off when the estimated uniform row population `(2 + 1/Rx) H³ / V₀`
   exceeds 64 (`V₀ = m₀ / ρ₀`). Each solve rebuilds masks from current positions,
-  even between cell-list rebuilds. Pressure applications visit set bits in
+  even between cell-list rebuilds. The unclipped RHS pass also builds the
+  masks and, for closed problems without a free surface, evaluates the
+  initial pressure product using the same pair weights as the diagonal.
+  Geometric surface detection and RHS overrides retain separate mask
+  construction. Pressure applications visit set bits in
   increasing index order and recompute weights at full precision. Rows with
   more than 32 (2D) or 64 (3D) candidates retain their full range and distance checks.
   Low-level `cache_weights = false` forces the original matrix-free traversal.

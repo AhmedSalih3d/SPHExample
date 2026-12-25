@@ -2197,6 +2197,8 @@ function ppe_rhs_kernel!(
     step_f64 = nothing,
     step_i32 = nothing,
     mirror_wall_velocity::Bool = false,
+    row_masks = nothing,
+    initial_apply = nothing,
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
@@ -2247,6 +2249,8 @@ function ppe_rhs_kernel!(
                 dz_hi = D == 3 ? Int32(R) : Int32(0)
                 vol0 = m0 / rho0
                 neg2_vol0 = -T(2) * vol0
+                p_i = initial_apply === nothing ? zero(T) : initial_apply.p[i]
+                ap = initial_apply === nothing ? zero(T) : initial_apply.gauge * p_i
                 div_v = zero(T)
                 B_renorm = _zero_sym_b(Val(D), T)
                 G_renorm = _zero_sym_b(Val(D), T)
@@ -2286,6 +2290,7 @@ function ppe_rhs_kernel!(
                                 jlo, jhi = row_range(grid, CellStart, c, rowoff)
                             end
                             Partitioned || (jlo = max(jlo, fz_start))
+                            bits = D == 2 ? UInt32(0) : UInt64(0)
                             for j in jlo:jhi
                                 (img == Int32(1) && j == i) && continue
                                 ptj = Partitioned ? Int32(Fluid) : Int32(ParticleType[j])
@@ -2294,6 +2299,9 @@ function ppe_rhs_kernel!(
                                 xij = SVector{D, T}(xq - xj)
                                 d2 = sum(abs2, xij)
                                 (zero(T) < d2 < SimKernel.H²) || continue
+                                if row_masks !== nothing
+                                    bits |= one(bits) << (j - jlo)
+                                end
                                 dij = sqrt(d2)
                                 q = dij * SimKernel.h⁻¹
                                 if need_w
@@ -2330,6 +2338,9 @@ function ppe_rhs_kernel!(
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * rf * (d2 / (d2 + SimKernel.η²))
                                         d_ii += w
+                                        if initial_apply !== nothing
+                                            ap += w * (p_i - initial_apply.p[j])
+                                        end
                                         if is_out_j && !incremental
                                             dirichlet_rhs += w * _outlet_pressure(open_cfg, xj, rho0, g_scalar)
                                         end
@@ -2353,15 +2364,25 @@ function ppe_rhs_kernel!(
                                     if ptj == Int32(Fluid) && !is_in_j
                                         w = neg2_vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
                                         d_ii += w
+                                        if initial_apply !== nothing
+                                            ap += w * (p_i - initial_apply.p[j])
+                                        end
                                         if is_out_j && !incremental
                                             dirichlet_rhs += w * _outlet_pressure(open_cfg, xj, rho0, g_scalar)
                                         end
                                     end
                                 end
                             end
+                            if row_masks !== nothing
+                                row = (dz - dz_lo) * Int32(3) + dy + Int32(2)
+                                row_masks[i, row] = _ppe_mask_entry(jlo, jhi, bits)
+                            end
                         end
                     end
 
+                    if initial_apply !== nothing
+                        initial_apply.out[i] = ap
+                    end
                     # Pass 2: Fluid-Wall neighbors when partitioned (only div_v & w_sum; walls don't contribute to d_ii)
                     if Partitioned
                         WallStart = resolve_wall_cell_start(WallCellStart, grid)
@@ -2606,6 +2627,9 @@ end
 
 # Each row uses eight bytes. In 2D store its start (negative for overflow)
 # and 32 bits. In 3D recover the range from the unchanged bins to fit 64 bits.
+@inline _ppe_mask_entry(lo, hi, bits::UInt32) = hi - lo >= Int32(32) ? (-lo, UInt32(hi)) : (lo, bits)
+@inline _ppe_mask_entry(lo, hi, bits::UInt64) = hi - lo >= Int32(64) ? typemax(UInt64) : bits
+
 function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, gridarg, kernel::SPHKernelInstance{<:Any, D}) where {D}
     i = _thread_id()
     i <= _target_fluid_count(nf_dev, Int32(length(Position))) || return nothing
@@ -2615,18 +2639,16 @@ function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, 
         c = CellID[i]
         for r in Int32(1):Int32(D == 2 ? 3 : 9)
             lo, hi = _ppe_mask_range(grid, CellStart, c, r)
-            if hi - lo >= Int32(D == 2 ? 32 : 64)
-                rows[i, r] = D == 2 ? (-lo, UInt32(hi)) : typemax(UInt64)
-                continue
-            end
             bits = D == 2 ? UInt32(0) : UInt64(0)
-            for j in lo:hi
-                d2 = sum(abs2, xi - Position[j])
-                if zero(d2) < d2 < kernel.H²
-                    bits |= one(bits) << (j - lo)
+            if hi - lo < Int32(D == 2 ? 32 : 64)
+                for j in lo:hi
+                    d2 = sum(abs2, xi - Position[j])
+                    if zero(d2) < d2 < kernel.H²
+                        bits |= one(bits) << (j - lo)
+                    end
                 end
             end
-            rows[i, r] = D == 2 ? (lo, bits) : bits
+            rows[i, r] = _ppe_mask_entry(lo, hi, bits)
         end
     end
     return nothing
@@ -7172,6 +7194,8 @@ function launch_ppe_rhs!(
     step_f64 = nothing,
     step_i32 = nothing,
     mirror_wall_velocity::Bool = false,
+    _row_masks = nothing,
+    _initial_apply = nothing,
     threads::Int = 128,
 ) where {D, T}
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0) ||
@@ -7217,6 +7241,8 @@ function launch_ppe_rhs!(
         step_f64,
         step_i32,
         mirror_wall_velocity,
+        _row_masks,
+        _initial_apply,
     )
     return nothing
 end
@@ -7898,6 +7924,11 @@ end
         @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
     end
 
+    # The unclipped RHS visits exactly the mask rows. Only closed Neumann
+    # solves also know the gauge and all fluid pressures before preparation.
+    zero_incremental_guess = incremental && plan.incremental_guess_is_zero
+    build_masks = cache_mode == Int32(3) && _rhs_override === nothing && !use_geo_fs && !use_clip
+    fuse_apply = build_masks && !free_surface && !zero_incremental_guess
     if _rhs_override !== nothing
         @cuda threads=thr blocks=all_blocks ppe_load_rhs_override_kernel!(
             ws.b, ws.diag, ws.free_surface,
@@ -7940,6 +7971,8 @@ end
             sph_clip = use_clip, fastmath, always_inline, accumulate_stats = true,
             incremental, wall_stamp = stamp_arr, stamp_val, threads = thr,
             device_dt, step_f64, step_i32, mirror_wall_velocity = true,
+            _row_masks = build_masks ? ws.row_masks : nothing,
+            _initial_apply = fuse_apply ? (; p = Pressure, out = ws.Ad, gauge = gauge_T) : nothing,
         )
     end
 
@@ -7976,9 +8009,11 @@ end
     end
 
     if cache_mode == Int32(3)
-        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_build_row_masks_kernel!(
-            ws.row_masks, Position, CellStart, CellID, nf_dev, grid, SimKernel,
-        )
+        if !build_masks
+            @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_build_row_masks_kernel!(
+                ws.row_masks, Position, CellStart, CellID, nf_dev, grid, SimKernel,
+            )
+        end
         CellID = (; ids = CellID, masks = ws.row_masks)
     elseif cache_mode != Int32(0) && launch_nf > 0
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
@@ -8007,8 +8042,7 @@ end
         end
     end
 
-    zero_incremental_guess = incremental && plan.incremental_guess_is_zero
-    if !zero_incremental_guess
+    if !zero_incremental_guess && !fuse_apply
         if cache_mode == Int32(1)
             @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_cached_kernel!(
                 ws.Ad, Pressure, ws.diag, ws.nbr_count, ws.nbr_slice_ptr, ws.nbr_j, ws.nbr_w, w_scale,
@@ -8689,7 +8723,7 @@ function solve_ppe!(
             kind = :solve_pipeline,
             n, launch_nf, chunk_size = first_span, precond_id, start_phase, finalizes = first_finalizes,
             mg_key_blocks, precond_param, cache_mode, partitioned, use_clip,
-            fastmath, always_inline, threads = thr, use_geo_fs, use_wall_stamp,
+            fastmath, always_inline, threads = thr, free_surface, use_geo_fs, use_wall_stamp,
             incremental, zero_incremental_guess, has_rhs_override,
             need_assemble, store_mg_meta,
             kernel_gradient_renormalization,
@@ -8705,7 +8739,7 @@ function solve_ppe!(
             kind = :pipeline_warmup,
             n, launch_nf, precond_id, mg_key_blocks, precond_param, cache_mode,
             partitioned, use_clip, fastmath, always_inline, threads = thr,
-            use_geo_fs, use_wall_stamp, incremental, zero_incremental_guess,
+            free_surface, use_geo_fs, use_wall_stamp, incremental, zero_incremental_guess,
             has_rhs_override, need_assemble, store_mg_meta, kernel_gradient_renormalization,
             type_signature = pipeline_key.type_signature,
         )

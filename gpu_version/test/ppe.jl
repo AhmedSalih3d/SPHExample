@@ -3728,6 +3728,28 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test before != Array(ws.row_masks)
         @test ws.graph_capture_failures == 0
 
+        # Replay a nonzero guess after the bins were reused. Surface rows must
+        # still be masked before the initial operator application.
+        for surface in (false, true)
+            guess = CuArray(T[sin(T(i)) for i in 1:n])
+            reference = similar(p)
+            for cache in (false, nothing, nothing)
+                copyto!(p, guess)
+                fill!(ws.Ad, T(NaN))
+                _, res = solve_ppe!(p, ws, pos, vel, pt, cl.CellStart, cl.grid_dev, kernel, consts, 1f-3;
+                    WallCellStart = cl.WallCellStart, CellID = cid, n_fluid_dev = cl.n_fluid_dev, n_fluid = n,
+                    host_grid = cl.grid, cache_weights = cache, free_surface = surface, gauge = 0.01,
+                    rtol = 1e-5, maxiter = 200, preconditioner = :multigrid, use_graph = true)
+                @test res <= 1e-5
+                if cache === false
+                    copyto!(reference, p)
+                else
+                    @test Array(p) ≈ Array(reference) rtol = 2e-4
+                end
+            end
+        end
+        @test ws.graph_capture_failures == 0
+
         # Synthetic cell starts put all candidates in the target cell, including bit 31.
         for width in (32, 33)
             grid = P.CellGrid{2, 1, 1}((Int32(0), Int32(0)), (Int32(3), Int32(3)), Int32(9))
