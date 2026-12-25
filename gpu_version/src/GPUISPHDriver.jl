@@ -889,9 +889,13 @@ end
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
             project_masks = isph_state.ppe.row_masks_active ? isph_state.ppe.row_masks : nothing
-            # Damping consumes absolute time; projection and shifting only use dt.
-            capture_project_shift = use_graph && use_skin && !floats && !has_damp && !need_rebuild &&
-                scheme.fixed_dt !== nothing
+            # Motion needs the host clock in the predictor, but the corrector can
+            # still read the device CFL result unless the host clipped the step.
+            graph_eligible = use_graph && use_skin && !floats && !has_damp && !need_rebuild
+            project_device_dt = graph_eligible && scheme.fixed_dt === nothing && !has_dt_diag &&
+                                (device_dt_step || dt == dt_base)
+            capture_project_shift = graph_eligible && (project_device_dt || scheme.fixed_dt !== nothing)
+            project_dt = project_device_dt ? zero(T) : dt_T
             if capture_project_shift && do_shift && isempty(isph_state.shift)
                 isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu))
             end
@@ -981,9 +985,10 @@ end
                     )
                 end
                 GPUPPE.launch_isph_corrector_update!(
-                    gpu.Position, gpu.Velocity, isph_state.acc_proj, gpu.Type, dt_T;
+                    gpu.Position, gpu.Velocity, isph_state.acc_proj, gpu.Type, project_dt;
                     GroupMarker = gpu.GroupMarker, open_boundary = open_cfg,
-                    periodicity = per, n_fluid_dev = nf_dev, n_fluid = nf_host, threads,
+                    periodicity = per, n_fluid_dev = nf_dev, n_fluid = nf_host,
+                    device_dt = project_device_dt ? dt_device : nothing, threads,
                 )
                 if has_damp
                     launch_damping!(damping, gpu.Position, gpu.Velocity, gpu.Type, step)
@@ -1087,16 +1092,17 @@ end
                     boundary_pressure_bc = scheme.boundary_pressure_bc,
                     free_surface = scheme.free_surface,
                     kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-                    sph_clip = use_sph_clip, fastmath, always_inline, threads,
+                    sph_clip = use_sph_clip, device_dt_step = project_device_dt, fastmath, always_inline, threads,
                     type_signature = (D, T, typeof(open_cfg), typeof(per), typeof(damping)),
                 )
                 project_arrays = (
                     isph_state.pressure, isph_state.pressure_scratch, isph_state.acc_proj,
                     isph_state.ppe.free_surface, isph_state.shift, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
                     gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, cl.cell_overflow, wcs, wrm, nf_dev, project_masks,
+                    project_device_dt ? dt_device : nothing,
                 )
                 project_parameters = (
-                    Int(cl.generation), dt_T, constants.m₀, constants.ρ₀,
+                    Int(cl.generation), project_dt, constants.m₀, constants.ρ₀,
                     scheme.pressure_gradient, scheme.boundary_pressure_bc,
                     scheme.kernel_gradient_renormalization, scheme.renormalization_min_eigenvalue,
                     scheme.free_surface, shift_coeff, max_shift, damping, fastmath, always_inline,

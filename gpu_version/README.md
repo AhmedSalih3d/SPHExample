@@ -6547,7 +6547,7 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Float64 residual; a strict Float64 solve finishes from the current pressure if
   the target tolerance is not met. The default `false` keeps strict Float64 PCG.
   DualGPU and variable-resolution ISPH retain their native precision paths.
-  **Single-GPU graph reuse:** Each pressure solve pipeline topology keeps up
+  **Single-GPU graph reuse:** Each pressure solve and project/shift topology keeps up
   to four executables because pressure and sorted particle buffers can swap
   independently. Other graph topologies retain up to two executables each.
   Replay requires a matching signature, including device addresses and
@@ -6560,7 +6560,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   skips the unused final preconditioner without an extra host readback.
   Convergence checks remain on-device each iteration; only the last segment
   of the batch handles pressure finalization and host readback.
-  With cell-list reuse and a fixed timestep, advancing the simulation clock
+  With cell-list reuse, adaptive project/shift graphs read the device timestep
+  even when motion needs the host clock in the predictor. Host-clipped adaptive
+  steps and diagnostic timesteps use direct launches. With a fixed timestep, advancing the simulation clock
   alone does not invalidate the predictor or projection graph. External
   forces in the predictor and damping in the corrector use direct launches
   to preserve their time dependence.

@@ -591,8 +591,8 @@ end
         return false
     end
 
-    # The solve sees independent pressure and particle-sort swaps (2 x 2).
-    max_alternates = key.kind === :solve_pipeline ? 3 : 1
+    # Both pressure phases see independent pressure and particle-sort swaps (2 x 2).
+    max_alternates = key.kind in (:solve_pipeline, :isph_project_shift) ? 3 : 1
     replacement = alternates !== nothing && length(alternates) == max_alternates ? popfirst!(alternates)[1] : nothing
     if replacement !== nothing
         filter!(e -> e.exec !== replacement, ws.fast_graphs)
@@ -1678,19 +1678,24 @@ function isph_corrector_update_kernel!(
     GroupMarker,
     n_fluid_dev,
     dt::T,
+    device_dt,
     open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
     i <= n_lim || return nothing
+    dt_step = dt
+    if device_dt !== nothing
+        @inbounds dt_step = T(device_dt[1])
+    end
     @inbounds begin
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
         grpi = _group_at(GroupMarker, i)
         if _is_interior_fluid(open_cfg, pti, grpi)
             ap = AccProj[i]
-            Velocity[i] = Velocity[i] + dt * ap
-            x_new = Position[i] + SVector{D, TP}((T(0.5) * dt * dt) * ap)
+            Velocity[i] = Velocity[i] + dt_step * ap
+            x_new = Position[i] + SVector{D, TP}((T(0.5) * dt_step * dt_step) * ap)
             Position[i] = wrap_periodic_position(x_new, per)
         end
     end
@@ -7141,14 +7146,14 @@ end
 function launch_isph_corrector_update!(
     Position, Velocity, AccProj, ParticleType, dt::T;
     GroupMarker = nothing, open_boundary = nothing, periodicity = nothing,
-    n_fluid_dev = nothing, n_fluid::Int = -1, threads::Int = 128,
+    n_fluid_dev = nothing, n_fluid::Int = -1, device_dt = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
     launch_n = (n_fluid_dev !== nothing && 0 <= n_fluid <= n) ? n_fluid : n
     launch_n == 0 && return nothing
     open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(launch_n, threads) isph_corrector_update_kernel!(
-        Position, Velocity, AccProj, ParticleType, GroupMarker, n_fluid_dev, dt, open_cfg, periodicity,
+        Position, Velocity, AccProj, ParticleType, GroupMarker, n_fluid_dev, dt, device_dt, open_cfg, periodicity,
     )
     return nothing
 end

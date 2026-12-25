@@ -2284,10 +2284,64 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 key = only(k for k in keys(st.ppe.graphs) if k.kind === kind)
                 @test haskey(st.ppe.graph_alternates, key) == (frame == 2)
                 kind === :isph_project_shift && @test key.masked
+                kind === :isph_project_shift && @test !key.device_dt_step
             end
         end
         @test meta.Iteration == 7
         @test meta.CurrentTimeStep == dt / 2
+        @test st.ppe.graph_capture_failures == 0
+    end
+
+    @testset "Adaptive ISPH project-shift graph consumes device dt" begin
+        T = Float32
+        P = SPHExampleGPU.GPUPPE
+        d_pos = CuArray(SVector{2, T}[zero(SVector{2, T})])
+        d_vel = CUDA.zeros(SVector{2, T}, 1)
+        d_acc = CuArray(SVector{2, T}[SVector{2, T}(1, 0)])
+        d_type = CuArray([Fluid])
+        d_dt = CuArray([0.5])
+        P.launch_isph_corrector_update!(d_pos, d_vel, d_acc, d_type, zero(T); device_dt = d_dt)
+        @test Array(d_vel)[1] ≈ SVector{2, T}(0.5, 0)
+        @test Array(d_pos)[1] ≈ SVector{2, T}(0.125, 0)
+        graph = CUDA.capture() do
+            P.launch_isph_corrector_update!(d_pos, d_vel, d_acc, d_type, zero(T); device_dt = d_dt)
+        end
+        exec = CUDA.instantiate(graph)
+        for step in (0.25, 0.125)
+            fill!(d_dt, step)
+            fill!(d_pos, zero(SVector{2, T}))
+            fill!(d_vel, zero(SVector{2, T}))
+            CUDA.launch(exec)
+            @test Array(d_vel)[1][1] == step
+            @test Array(d_pos)[1][1] == step^2 / 2
+        end
+
+        CL = SPHExampleGPU.SPHCellList
+        dt = 1 / 1024
+        dx = 0.05f0
+        constants = SimulationConstants{T}(2; dx, ρ₀ = 1000f0, g = 0f0, c₀ = 10f0)
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = 1.3f0 * dx)
+        points = [SVector(i * dx, j * dx) for i in 1:8 for j in 1:8]
+        geoms = [SPHGeometry{2, T}(points; Density = 1000f0, GroupMarker = 1, Type = Fluid)]
+        scheme = ISPHTimeStepping(max_dt = dt)
+        meta = SimulationMetaData{2, T}(SimulationName = "adaptive_phase_replay", SaveLocation = tempdir(),
+            SimulationTime = 6.5dt, OutputTimes = 4dt, GPUClipTimeStepToOutput = false,
+            GPURebuildSkin = 0.04, GPUUseGraph = true, TimeSteppingMode = scheme)
+        particles = AllocateDataStructures(geoms, meta)
+        gpu = upload_particles(particles, meta)
+        cl = CellListWorkspace{2, T}(length(gpu); partitioned = true)
+        sup = CL.GPUSupportArrays{2, T}(gpu, meta; kernel)
+        motion = CL.MotionArrays(geoms, particles)
+        state = SPHExampleGPU.GPUStepState.StepState{T}(; time = 0.0, iteration = 0, dx = 1f0 + kernel.h)
+        st = CL.allocate_isph_state(gpu, ZeroViscosity())
+        st.ppe.l2_bytes = 0
+        for frame in 1:2
+            meta.OutputIterationCounter = frame
+            CL.isph_simulation_loop!(ZeroViscosity(), kernel, meta, constants, gpu, cl, sup,
+                motion, nothing, nothing, nothing, nothing, state, st)
+            project_key = only(k for k in keys(st.ppe.graphs) if k.kind === :isph_project_shift)
+            @test project_key.device_dt_step
+        end
         @test st.ppe.graph_capture_failures == 0
     end
 
