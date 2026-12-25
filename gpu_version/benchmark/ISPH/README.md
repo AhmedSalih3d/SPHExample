@@ -22,6 +22,46 @@ positions, velocities and pressures sorted by ID for revision comparisons.
 [PressureSolve.jl](./PressureSolve.jl) isolates pressure solves with fixed
 versus alternating buffers, not whole simulation steps.
 
+### Resident coarse-grid sweep overlap
+
+Run `julia --project=gpu_version gpu_version\benchmark\ISPH\CoarseSweepPairs.jl`.
+[CoarseSweepPairs.jl](./CoarseSweepPairs.jl) compares the production
+resident Chebyshev recurrence with two Float32, nonperiodic 2D prototypes:
+
+- **First pair:** Recompute each neighbor's first-sweep value from the
+  restricted residual and inverse diagonal. This removes one grid barrier
+  without allocating another buffer, when each resident thread owns at most
+  one coarse row.
+- **Tiled pairs:** After the initial sweep, fuse consecutive updates in
+  16×8 tiles with a one-cell halo. Each block recomputes the halo for the
+  first update and reads it from shared memory for the second. The extra
+  work and a second momentum buffer reduce grid barriers from 16 to 9
+  for a 16-sweep solve.
+
+Both variants matched the production coarse correction (`rtol = 1e-6`)
+for 1, 2, 3, 9 and 16 sweeps, including partial tiles and more rows than
+resident threads. On an RTX A1000 Laptop GPU, 12 alternating warmed
+samples of 100 solves (16 sweeps each, 24 blocks of 128 threads) gave
+the following medians. Speedups are medians of paired ratios; the GPU
+was shared, so small timing differences are not conclusive.
+
+| Coarse rows | Baseline (µs) | First pair (µs) | Tiled pairs (µs) | Tiled speedup |
+|---:|---:|---:|---:|---:|
+| 1 | 41.83 | 54.30 | 51.09 | 0.85× |
+| 480 | 26.49 | 25.81 | 28.37 | 0.93× |
+| 1,881 | 24.85 | 25.81 | 28.41 | 0.87× |
+| 2,880 | 22.27 | 25.19 | 25.71 | 0.87× |
+| 3,185 | 31.06 | 30.25 (fallback) | 44.14 | 0.70× |
+
+Repeating the experiment gave the same slowdown direction for every
+tiled case. A separate eight-pair, warmed whole-solver A/B with only the
+first-pair prototype integrated temporarily gave 1.05×, 0.92× and 1.00×
+on 64², 144² and 288² fluid lattices in a closed 2D box, respectively.
+Each pair ran 48 steps with the same rebuild and readback counts; PCG
+iteration totals differed by at most three. Final relative L2 differences
+were below `1.1e-7` for position, `1.1e-6` for velocity and `5.2e-5` for
+pressure. Neither prototype replaces the production path.
+
 ### Equal-duration viscous vortex
 
 `julia --project=gpu_version gpu_version\benchmark\ISPH\SolverIntervals.jl --viscous`
