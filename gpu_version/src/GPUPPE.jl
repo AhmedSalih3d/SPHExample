@@ -349,7 +349,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     nbr_count::CuVector{Int32}
     nbr_slice_width::CuVector{Int32}
     nbr_slice_ptr::CuVector{Int32}
-    nbr_j::CuVector{Int32}
+    nbr_j::Union{CuVector{UInt16}, CuVector{Int32}}
     nbr_w::CuVector{T}
     nbr_w16::CuVector{Float16}
     nbr_kmax::Int
@@ -454,7 +454,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
-        CuVector{Int32}(undef, 0),
+        n_int <= typemax(UInt16) ? CuVector{UInt16}(undef, 0) : CuVector{Int32}(undef, 0),
         CuVector{T}(undef, 0),
         CuVector{Float16}(undef, 0),
         0,
@@ -2835,7 +2835,7 @@ end
     req = max(1, max_entries)
     if length(ws.nbr_j) < req
         cap = max(req, (5 * length(ws.nbr_j)) ÷ 4)
-        ws.nbr_j = CUDA.zeros(Int32, cap)
+        ws.nbr_j = CUDA.zeros(eltype(ws.nbr_j), cap)
     end
     if use_fp16
         if length(ws.nbr_w16) < req
@@ -3046,7 +3046,7 @@ end
 function ppe_fill_sell32_kernel!(
     nbr_count::CuDeviceVector{Int32},
     slice_ptr::CuDeviceVector{Int32},
-    nbr_j::CuDeviceVector{Int32},
+    nbr_j::CuDeviceVector{<:Union{UInt16, Int32}},
     nbr_w::CuDeviceVector{TW},
     inv_w_scale::T,
     free_surface::CuDeviceVector{UInt8},
@@ -3133,7 +3133,9 @@ function ppe_fill_sell32_kernel!(
                         (zero(T) < d2 < SimKernel.H²) || continue
                         w = _ppe_pair_weight(SimKernel, xij, d2, neg2_vol0)
                         idx = base + (k << Int32(5))
-                        nbr_j[idx] = j
+                        # Width is chosen for all particle indices, including
+                        # nonpartitioned rows. Only the stored index is narrowed.
+                        nbr_j[idx] = j % eltype(nbr_j)
                         nbr_w[idx] = TW === Float16 ? Float16(w * inv_w_scale) : TW(w)
                         k += Int32(1)
                     end
@@ -3150,7 +3152,7 @@ function ppe_apply_cached_kernel!(
     diag::CuDeviceVector{T},
     nbr_count::CuDeviceVector{Int32},
     slice_ptr::CuDeviceVector{Int32},
-    nbr_j::CuDeviceVector{Int32},
+    nbr_j::CuDeviceVector{<:Union{UInt16, Int32}},
     nbr_w::CuDeviceVector{TW},
     w_scale::T,
     free_surface::CuDeviceVector{UInt8},
@@ -3187,13 +3189,13 @@ function ppe_apply_cached_kernel!(
             if use_dir
                 for k in Int32(0):(cnt - Int32(1))
                     idx = base + (k << Int32(5))
-                    acc_nbr += T(nbr_w[idx]) * x[nbr_j[idx]]
+                    acc_nbr += T(nbr_w[idx]) * x[Int32(nbr_j[idx])]
                 end
                 y[i] = diag[i] * xi - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
             else
                 for k in Int32(0):(cnt - Int32(1))
                     idx = base + (k << Int32(5))
-                    acc_nbr += T(nbr_w[idx]) * (xi - x[nbr_j[idx]])
+                    acc_nbr += T(nbr_w[idx]) * (xi - x[Int32(nbr_j[idx])])
                 end
                 y[i] = (TW === Float16 ? w_scale * acc_nbr : acc_nbr) + g_reg * xi
             end
@@ -3219,7 +3221,7 @@ function ppe_apply_dot_cached_kernel!(
     diag::CuDeviceVector{T},
     nbr_count::CuDeviceVector{Int32},
     slice_ptr::CuDeviceVector{Int32},
-    nbr_j::CuDeviceVector{Int32},
+    nbr_j::CuDeviceVector{<:Union{UInt16, Int32}},
     nbr_w::CuDeviceVector{TW},
     w_scale::T,
     free_surface::CuDeviceVector{UInt8},
@@ -3306,14 +3308,14 @@ function ppe_apply_dot_cached_kernel!(
                 if use_dir
                     for k in Int32(0):(cnt - Int32(1))
                         idx = base + (k << Int32(5))
-                        jj = nbr_j[idx]
+                        jj = Int32(nbr_j[idx])
                         acc_nbr += T(nbr_w[idx]) * (z[jj] + beta * d_prev[jj])
                     end
                     yi = diag[i] * xi_val - (TW === Float16 ? w_scale * acc_nbr : acc_nbr)
                 else
                     for k in Int32(0):(cnt - Int32(1))
                         idx = base + (k << Int32(5))
-                        jj = nbr_j[idx]
+                        jj = Int32(nbr_j[idx])
                         acc_nbr += T(nbr_w[idx]) * (xi_val - (z[jj] + beta * d_prev[jj]))
                     end
                     yi = (TW === Float16 ? w_scale * acc_nbr : acc_nbr) + g_reg * xi_val
@@ -8345,6 +8347,7 @@ function solve_ppe!(
     inv_w_scale = cache_weights_fp16 ? (SimKernel.h * SimKernel.h) : one(T)
     n_slices = 0
     if use_cache && launch_nf > 0
+        n <= length(ws.b) || throw(DimensionMismatch("PPE cache workspace is smaller than the particle array"))
         n_slices = _ensure_ppe_cache_meta!(ws, launch_nf, kmax)
         # Preallocate to the guaranteed upper bound so count -> scan -> fill runs
         # completely sync-free on-device (SpMV still reads only compacted slice_ptr ranges).

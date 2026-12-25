@@ -3650,6 +3650,13 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
     @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin
         T = Float32
+        for n in (65535, 65536)
+            ws = PPEWorkspace{T}(n)
+            GPUPPE._ensure_ppe_cache_entries!(ws, 32, false)
+            fill!(ws.nbr_j, n)
+            @test all(==(n), Array(ws.nbr_j))
+            @test sizeof(ws.nbr_j) == 32 * (n == 65535 ? 2 : 4)
+        end
         # Small dx = 0.002 m so raw w ~ 1/h^2 > 1e5 would overflow unscaled Float16
         dx = T(0.002)
         h = T(1.3) * dx
@@ -3709,6 +3716,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test actual_entries > 0
             @test actual_entries < n * kmax ÷ 2
             @test ws.nbr_total_entries == cld(nf, 32) * 32 * kmax
+            @test sizeof(ws.nbr_j) == 2 * ws.nbr_total_entries
             @test length(ws.nbr_w) >= ws.nbr_total_entries
 
             h_ref = Array(p_ref)[1:nf]

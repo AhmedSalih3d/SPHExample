@@ -6561,6 +6561,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   to preserve their time dependence.
   [PressureSolve.jl](./benchmark/ISPH/PressureSolve.jl) compares warmed
   fixed and alternating pressure buffers on the same closed-box PPE problem.
+  When the optional SELL-32 pressure cache is active, workspaces with at most
+  65,535 particles (including walls) store exact neighbour indices as `UInt16`;
+  larger workspaces keep `Int32`. With Float32 weights this reduces index
+  plus weight storage from 8 to 6 bytes per allocated entry, not counting row
+  metadata. This does not enable half-precision weights or change cache selection.
   Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true`
   baseline on `Float32` (`2.1×–4.5×` faster and `28–40 B/particle` lower live
   VRAM than `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity
