@@ -28,19 +28,23 @@ function interval_geometry(::Val{3}, side, dx)
     ]
 end
 
-function solver_interval(dim::Val{D}, side, preconditioner) where {D}
+function solver_interval(dim::Val{D}, side, preconditioner; steps_per_frame = 16, nu = 0f0, implicit = false) where {D}
+    steps_per_frame > 0 || throw(ArgumentError("steps_per_frame must be positive"))
+    nu >= 0 && (D == 2 || iszero(nu)) && (!implicit || nu > 0) ||
+        throw(ArgumentError("Viscous comparisons require a 2D vortex and positive viscosity"))
     dx = 1f0 / side
-    dt = 1 / 2048
+    frame_time = 1 / 128
+    dt = frame_time / steps_per_frame
     geometry = interval_geometry(dim, side, dx)
     kernel = SPHKernelInstance{D, Float32}(WendlandC2(); h = 1.3f0 * dx)
     constants = SimulationConstants{Float32}(D; dx, ρ₀ = 1000f0, g = D == 2 ? 0f0 : 9.81f0, c₀ = 10f0)
     periodicity = D == 2 ? PeriodicBox{2}((0.0, 0.0), (1.0, 1.0)) : nothing
-    scheme = ISPHTimeStepping(; fixed_dt = dt, pressure_gradient = :difference, preconditioner,
+    scheme = ISPHTimeStepping(; fixed_dt = dt, pressure_gradient = :difference, preconditioner, implicit_viscous = implicit,
         pressure_incremental = D == 2, incremental_pressure_weight = D == 2 ? 0.5 : 1.0,
         trapezoidal_predictor = D == 2, free_surface = D == 3,
         boundary_pressure_bc = D == 3 ? :adami : :neumann, maxiter = 300, rtol = 1e-4)
     meta = SimulationMetaData{D, Float32}(SimulationName = "ISPHInterval", SaveLocation = tempdir(),
-        SimulationTime = 48dt, OutputTimes = 16dt, Periodicity = periodicity, GPUOriginShift = false,
+        SimulationTime = 3frame_time, OutputTimes = frame_time, Periodicity = periodicity, GPUOriginShift = false,
         GPURebuildSkin = 0.04, GPUUseGraph = true, GPUClipTimeStepToOutput = false, TimeSteppingMode = scheme)
     particles = AllocateDataStructures(geometry, meta)
     if D == 2
@@ -51,7 +55,7 @@ function solver_interval(dim::Val{D}, side, preconditioner) where {D}
     support = CL.GPUSupportArrays{D, Float32}(gpu, meta; kernel)
     motion = CL.MotionArrays(geometry, particles)
     state = SPHExampleGPU.GPUStepState.StepState{Float32}(; dx = 1f0 + kernel.h)
-    viscosity = ZeroViscosity()
+    viscosity = iszero(nu) ? ZeroViscosity() : Laminar(ν₀ = nu)
     st = CL.allocate_isph_state(gpu, viscosity; initial_pressure = particles.Pressure)
     function advance(frame)
         meta.OutputIterationCounter = frame
@@ -60,7 +64,7 @@ function solver_interval(dim::Val{D}, side, preconditioner) where {D}
         CUDA.synchronize()
     end
     advance(1)
-    @assert meta.Iteration == 16
+    @assert meta.Iteration == steps_per_frame
     elapsed = @elapsed begin
         advance(2)
         advance(3)
@@ -69,23 +73,50 @@ function solver_interval(dim::Val{D}, side, preconditioner) where {D}
     position = Array(gpu.Position)[order]
     velocity = Array(gpu.Velocity)[order]
     pressure = Array(st.pressure)[order]
-    @assert meta.Iteration == 48 && st.ppe.graph_capture_failures == 0
+    @assert meta.Iteration == 3steps_per_frame && st.ppe.graph_capture_failures == 0
+    @assert isapprox(meta.TotalTime, 3frame_time; rtol = 1e-6)
     @assert all(isfinite, pressure) && all(v -> all(isfinite, v), velocity) && all(x -> all(isfinite, x), position)
     error = if D == 2
         exact = vortex_velocity.(position)
+        if !iszero(nu)
+            exact .*= exp(-8pi^2 * nu * meta.TotalTime)
+        end
         norm(velocity - exact) / norm(exact)
     else
         fluid = Array(gpu.Type)[order] .== Fluid
         norm(velocity[fluid]) / sqrt(count(fluid))
     end
-    stats = (; ms = 1000 * elapsed / 32, error, steps = meta.Iteration, rebuilds = cl.nrebuilds,
+    stats = (; ms = 1000 * elapsed / (2steps_per_frame), error, steps = meta.Iteration, rebuilds = cl.nrebuilds,
         readbacks = state.readbacks, iterations = st.ppe.total_pcg_iters, max_residual = st.ppe.max_rel_res)
     return (; stats, position, velocity, pressure)
 end
 
+function viscous_intervals()
+    nu = 0.1f0
+    variants = ((false, 16), (true, 8), (true, 4))
+    function sample((implicit, steps_per_frame))
+        stats = solver_interval(Val(2), 64, :multigrid; steps_per_frame, nu, implicit).stats
+        return (; interval_ms = stats.ms * 2steps_per_frame, stats)
+    end
+    foreach(sample, variants)
+    samples = [Float64[] for _ in variants]
+    errors = [Float64[] for _ in variants]
+    for round in 1:4, i in (isodd(round) ? eachindex(variants) : reverse(eachindex(variants)))
+        result = sample(variants[i])
+        push!(samples[i], result.interval_ms)
+        push!(errors[i], result.stats.error)
+    end
+    for (i, (implicit, steps)) in enumerate(variants)
+        println((; implicit, dt = 1 / (128steps), median_ms = median(samples[i]),
+            paired_speedup = median(samples[1] ./ samples[i]), velocity_error = median(errors[i])))
+    end
+end
+
 const INTERVAL_CASES = ((2, 144, :multigrid), (2, 96, :multigrid), (2, 64, :jacobi), (3, 20, :multigrid))
 
-if abspath(PROGRAM_FILE) == @__FILE__
+if ARGS == ["--viscous"] && abspath(PROGRAM_FILE) == @__FILE__
+    viscous_intervals()
+elseif abspath(PROGRAM_FILE) == @__FILE__
     for (d, side, preconditioner) in INTERVAL_CASES
         run_case() = solver_interval(Val(d), side, preconditioner).stats
         run_case()

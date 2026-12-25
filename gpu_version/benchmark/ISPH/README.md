@@ -22,6 +22,28 @@ positions, velocities and pressures sorted by ID for revision comparisons.
 [PressureSolve.jl](./PressureSolve.jl) isolates pressure solves with fixed
 versus alternating buffers, not whole simulation steps.
 
+### Equal-duration viscous vortex
+
+`julia --project=gpu_version gpu_version\benchmark\ISPH\SolverIntervals.jl --viscous`
+compares the existing explicit and semi-implicit viscosity predictors on a
+64² Taylor–Green vortex (`ν = 0.1`, `h = 1.3/64`, symmetric multigrid).
+The explicit viscous limit `0.125 h²/ν` is about 0.000516 s. All variants
+warm up through 1/128 s and time the next 2/128 s without file output.
+The relative L2 velocity error at 3/128 s uses the analytic decay
+`exp(-8π²νt)` at the final particle positions. Four alternating warmed
+rounds on an RTX A1000 Laptop GPU gave:
+
+| Predictor | Fixed step | Timed steps | Median interval | Paired speedup | Velocity error |
+|---|---:|---:|---:|---:|---:|
+| Explicit | 1/2048 s | 32 | 61.93 ms | 1.00× | 0.941% |
+| Semi-implicit | 1/1024 s | 16 | 39.03 ms | 1.59× | 1.033% |
+| Semi-implicit | 1/512 s | 8 | 22.07 ms | 2.77× | 1.399% |
+
+These are fixed-step accuracy/cost comparisons, not a recommendation to
+override adaptive limits. In particular, MovingSquare at Re = 100 has a
+viscous limit of about 0.0176 s, well above its typical 0.0017 s step.
+Removing that limit alone would not give it these speedups.
+
 ### Experimental pressure operators
 
 Run `julia --project=gpu_version gpu_version\benchmark\ISPH\PressureAlternatives.jl`.
