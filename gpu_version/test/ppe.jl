@@ -3679,6 +3679,52 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             incremental_pressure_weight = 1.5))
     end
 
+    @testset "PPE fluid row masks refresh between solves and retain crowded rows" begin
+        P = SPHExampleGPU.GPUPPE
+        T = Float32
+        dx = 0.025f0
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = 1.5f0 * dx)
+        consts = SimulationConstants{T}(2; dx, g = 0.0, c₀ = 10.0)
+        points = [SVector{2, T}(i, j) * dx for (i, j) in Tuple.(vec(collect(CartesianIndices((24, 12)))))]
+        n = length(points)
+        src = (CuArray(points), CuArray([sin.(p) for p in points]), CUDA.fill(Fluid, n))
+        pos, vel, pt = map(similar, src)
+        cid = CUDA.zeros(Int32, n)
+        cl = CellListWorkspace{2, T}(n; partitioned = true, reach = 1, x_reach = 4)
+        update_cell_list!(cl, src[1], kernel.H⁻¹, (src..., cl.CellIDScratch), (pos, vel, pt, cid); particle_types = src[3])
+        ws = PPEWorkspace{T}(n)
+        ws.l2_bytes = 0
+        p = CUDA.zeros(T, n)
+        function pressure(cache)
+            fill!(p, zero(T))
+            _, res = solve_ppe!(p, ws, pos, vel, pt, cl.CellStart, cl.grid_dev, kernel, consts, 1f-3;
+                WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask, CellID = cid,
+                n_fluid_dev = cl.n_fluid_dev, n_fluid = n, host_grid = cl.grid, cache_weights = cache,
+                rtol = 1e-5, maxiter = 200, preconditioner = :multigrid, use_graph = true)
+            @test res <= 1e-5
+            return Array(p)
+        end
+        @test pressure(nothing) ≈ pressure(false) rtol = 2e-4
+        before = Array(ws.row_masks)
+        shifted = Array(pos)
+        shifted[1] += SVector(0.01f0, 0f0)
+        copyto!(pos, shifted)
+        @test pressure(nothing) ≈ pressure(false) rtol = 2e-4
+        @test before != Array(ws.row_masks)
+        @test ws.graph_capture_failures == 0
+
+        # Synthetic cell starts put all candidates in the target cell, including bit 31.
+        for width in (32, 33)
+            grid = P.CellGrid{2, 1, 1}((Int32(0), Int32(0)), (Int32(3), Int32(3)), Int32(9))
+            starts = CuArray(Int32[i <= 5 ? 0 : width for i in 1:10])
+            dense = CuArray([SVector(i * 0.001f0, 0f0) for i in 1:width])
+            rows = CuMatrix{Tuple{Int32, UInt32}}(undef, width, 3)
+            ids = CUDA.fill(Int32(5), width)
+            @cuda threads=64 P.ppe_build_row_masks_kernel!(rows, dense, starts, ids, nothing, CuArray([grid]), kernel)
+            @test Array(rows)[1, 2] == (width == 32 ? (Int32(1), 0xfffffffe) : (Int32(-1), UInt32(33)))
+        end
+    end
+
     @testset "Fluid-only SELL-32 PPE neighbor cache (Float32 & Float16)" begin
         T = Float32
         for n in (65535, 65536)

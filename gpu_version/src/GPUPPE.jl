@@ -310,7 +310,7 @@ struct PPEFastGraphEntry
     flags::UInt64
     ints::NTuple{10, Int64}
     floats::NTuple{18, Float64}
-    ptrs::NTuple{23, UInt}
+    ptrs::NTuple{24, UInt}
     kernel_type::DataType
     pos_type::DataType
     vel_type::DataType
@@ -346,6 +346,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     pcg_flags_host::Vector{Int32}
     cfl_red::ReductionWorkspace{SVector{2, T}}
     mg::Union{Nothing, CoarseGridWorkspace{2, T}, CoarseGridWorkspace{3, T}}
+    row_masks::CuMatrix{Tuple{Int32, UInt32}}
     nbr_count::CuVector{Int32}
     nbr_slice_width::CuVector{Int32}
     nbr_slice_ptr::CuVector{Int32}
@@ -451,6 +452,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         pcg_flags_host,
         ReductionWorkspace{SVector{2, T}}(max(1, n_int)),
         nothing,
+        CuMatrix{Tuple{Int32, UInt32}}(undef, 0, 3),
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
         CuVector{Int32}(undef, 0),
@@ -516,7 +518,7 @@ function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
         ws.cheb_aux, ws.free_surface, ws.lambda_min, ws.fs_normal, ws.strain_rate,
         ws.raw_dev, ws.step_params_raw_dev, ws.pcg_scalars, ws.pcg_flags,
         ws.nbr_count, ws.nbr_slice_width, ws.nbr_slice_ptr, ws.nbr_j,
-        ws.nbr_w, ws.nbr_w16, ws.wall_fluid_stamp,
+        ws.nbr_w, ws.nbr_w16, ws.wall_fluid_stamp, ws.row_masks,
     )
     mg_arrays = mg === nothing ? () : (
         mg.coarse_id, mg.meta_dev, mg.diag, mg.inv_diag, mg.off,
@@ -2576,6 +2578,64 @@ end
 # 4. Matrix-Free SPD PPE Operator (-L + gauge * I) + Fused PCG & Preconditioners
 # -----------------------------------------------------------------------------
 
+# One bit per candidate in a fluid row. Negative starts encode an uncompressed
+# inclusive range so a crowded cell never drops neighbours.
+function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, gridarg, kernel)
+    i = _thread_id()
+    i <= _target_fluid_count(nf_dev, Int32(length(Position))) || return nothing
+    grid = load_grid(gridarg)
+    @inbounds begin
+        xi = Position[i]
+        c = CellID[i]
+        for dy in Int32(-1):Int32(1)
+            lo, hi = row_range(grid, CellStart, c, dy * grid.dims[1])
+            r = dy + Int32(2)
+            if hi - lo >= Int32(32)
+                rows[i, r] = (-lo, UInt32(hi))
+                continue
+            end
+            bits = UInt32(0)
+            for j in lo:hi
+                d2 = sum(abs2, xi - Position[j])
+                if zero(d2) < d2 < kernel.H²
+                    bits |= UInt32(1) << (j - lo)
+                end
+            end
+            rows[i, r] = (lo, bits)
+        end
+    end
+    return nothing
+end
+
+@inline function _ppe_apply_masked(i, x, free_surface, Position, rows, kernel, neg2_vol0, g_reg, mask_dir)
+    @inbounds begin
+        xi = Position[i]
+        pi = x[i]
+        acc = g_reg * pi
+        for r in Int32(1):Int32(3)
+            lo, bits = rows[i, r]
+            if lo < Int32(0)
+                for j in (-lo):Int32(bits)
+                    xij = xi - Position[j]
+                    d2 = sum(abs2, xij)
+                    zero(d2) < d2 < kernel.H² || continue
+                    pj = mask_dir && free_surface[j] != UInt8(0) ? zero(pi) : x[j]
+                    acc += _ppe_pair_weight(kernel, xij, d2, neg2_vol0) * (pi - pj)
+                end
+            else
+                while bits != UInt32(0)
+                    j = lo + Int32(trailing_zeros(bits))
+                    bits &= bits - UInt32(1)
+                    xij = xi - Position[j]
+                    pj = mask_dir && free_surface[j] != UInt8(0) ? zero(pi) : x[j]
+                    acc += _ppe_pair_weight(kernel, xij, sum(abs2, xij), neg2_vol0) * (pi - pj)
+                end
+            end
+        end
+        return acc
+    end
+end
+
 @inline function _ppe_apply_at(
     i::Int32,
     x,
@@ -2601,6 +2661,9 @@ end
     @inbounds begin
         if use_dir && free_surface[i] != UInt8(0)
             return x[i]
+        end
+        if CellID isa CuDeviceMatrix{Tuple{Int32, UInt32}}
+            return _ppe_apply_masked(i, x, free_surface, Position, CellID, SimKernel, neg2_vol0, g_reg, use_dir && !SkipDirNeighbor)
         end
         if !Partitioned
             pti = Int32(ParticleType[i])
@@ -7552,6 +7615,9 @@ function _enqueue_pcg_iter!(
     nxt = _bank_next(Val(CurBank))
     d_cur  = DParity == 0 ? ws.d     : ws.d_alt
     d_prev = DParity == 0 ? ws.d_alt : ws.d
+    if cache_mode == Int32(3)
+        CellID = ws.row_masks
+    end
     # 1. Fused convergence check + d = z + β d_prev + SpMV + ⟨d, Ad⟩ + bank[nxt] zeroing
     if cache_mode == Int32(1)
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_apply_dot_cached_kernel!(
@@ -7848,7 +7914,12 @@ end
         )
     end
 
-    if cache_mode != Int32(0) && launch_nf > 0
+    if cache_mode == Int32(3)
+        @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_build_row_masks_kernel!(
+            ws.row_masks, Position, CellStart, CellID, nf_dev, grid, SimKernel,
+        )
+        CellID = ws.row_masks
+    elseif cache_mode != Int32(0) && launch_nf > 0
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_count_sell32_kernel!(
             ws.nbr_count, ws.nbr_slice_width, Int32(n_slices), Int32(kmax),
             ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
@@ -8072,7 +8143,7 @@ end
 
 @inline function _lookup_fast_graph(
     ws::PPEWorkspace, flags::UInt64, ints::NTuple{10, Int64},
-    floats::NTuple{18, Float64}, ptrs::NTuple{23, UInt},
+    floats::NTuple{18, Float64}, ptrs::NTuple{24, UInt},
     kt::DataType, pt::DataType, vt::DataType, tt::DataType, gt::DataType,
 )
     entries = ws.fast_graphs
@@ -8157,6 +8228,8 @@ preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`).
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
+Automatic caching can store 2D neighbour masks instead of pair weights;
+`cache_weights = false` disables both caches for direct comparisons.
 For incremental solves, `incremental_guess_is_zero = false` applies the PPE
 operator to a supplied nonzero initial increment; the default preserves the
 zero-increment fast path.
@@ -8376,6 +8449,14 @@ function solve_ppe!(
         max_entries = n_slices * 32 * kmax
         _ensure_ppe_cache_entries!(ws, max_entries, cache_weights_fp16)
         cache_mode = cache_weights_fp16 ? Int32(2) : Int32(1)
+    elseif cache_weights === nothing && maxiter >= 4 && launch_nf > 0 && partitioned &&
+           D == 2 && T === Float32 && eltype(Position) === SVector{2, Float32} &&
+           grid isa CuVector{<:CellGrid{2, 1}} && CellID !== nothing &&
+           open_cfg === nothing && periodicity === nothing
+        if size(ws.row_masks, 1) < launch_nf
+            ws.row_masks = CuMatrix{Tuple{Int32, UInt32}}(undef, launch_nf, 3)
+        end
+        cache_mode = Int32(3)
     end
 
     # 4. Initial residual r_0 = b - A p_0 (or b directly for a zero incremental guess)
@@ -8410,11 +8491,11 @@ function solve_ppe!(
 
     # Zero-allocation fast-path lookup before constructing NamedTuples, closures, or Dict keys.
     can_fast_graph = use_graph && maxiter > 0 && open_cfg === nothing &&
-                     periodicity === nothing && _rhs_override === nothing && cache_mode == Int32(0)
+                     periodicity === nothing && _rhs_override === nothing && cache_mode in (Int32(0), Int32(3))
     fg_flags = UInt64(0)
     fg_ints = ntuple(_ -> Int64(0), Val(10))
     fg_floats = ntuple(_ -> 0.0, Val(18))
-    fg_ptrs = ntuple(_ -> zero(UInt), Val(23))
+    fg_ptrs = ntuple(_ -> zero(UInt), Val(24))
     fast_hit = false
     if can_fast_graph
         fg_flags = _fast_graph_flags(
@@ -8456,6 +8537,7 @@ function solve_ppe!(
             mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.u_alt),
             mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.p_c),
             mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.r_c),
+            _pcg_graph_pointer(ws.row_masks),
         )
         fast_exec = _lookup_fast_graph(
             ws, fg_flags, fg_ints, fg_floats, fg_ptrs,
