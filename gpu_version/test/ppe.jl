@@ -2236,6 +2236,23 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test captures[] == 3
         @test length(ws.graph_alternates) == 1
         @test GPUPPE._captured_graph_count(ws) == 2
+
+        pipeline = (; kind = :solve_pipeline)
+        sources = (CUDA.ones(Float32, 4), CUDA.fill(2f0, 4))
+        captures[] = 0
+        for (i, j) in ((1, 1), (2, 1), (2, 2), (1, 2), (1, 1), (2, 1), (2, 2), (1, 2), (3, 2))
+            dst = arrays[i]
+            src = sources[j]
+            fill!(dst, 0f0)
+            enqueue = () -> begin
+                captures[] += 1
+                copyto!(dst, src)
+            end
+            @test GPUPPE._launch_or_update_pcg_graph!(ws, pipeline, (UInt(pointer(dst)), UInt(pointer(src))), enqueue)
+            @test all(==(Float32(j)), Array(dst))
+        end
+        @test captures[] == 5
+        @test GPUPPE._captured_graph_count(ws) == 6
     end
 
     @testset "Fixed-step ISPH phase graphs ignore the clock but respect clipped dt" begin
@@ -2384,7 +2401,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test res_b <= rtol
                 @test length(ws.graphs) == graph_count
                 @test ws.graph_signatures[pipeline_key][1][1] == UInt(pointer(p_b))
-                @test ws.graph_alternates[pipeline_key][2][1][1] == UInt(pointer(p_a))
+                @test last(ws.graph_alternates[pipeline_key])[2][1][1] == UInt(pointer(p_a))
                 fill!(p_a, zero(T))
                 ws.last_pcg_iters = 11
                 _, res_swap = solve_ppe!(

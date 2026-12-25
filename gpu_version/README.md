@@ -6547,11 +6547,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Float64 residual; a strict Float64 solve finishes from the current pressure if
   the target tolerance is not met. The default `false` keeps strict Float64 PCG.
   DualGPU and variable-resolution ISPH retain their native precision paths.
-  **Single-GPU graph reuse:** Each graph topology keeps up to two executables
-  so incremental pressure and cell-list buffer swaps can alternate without
-  recapturing every step. Replay requires a matching signature, including
-  device addresses and captured parameters. A third distinct signature
-  replaces one executable, so more complex swaps can still trigger captures.
+  **Single-GPU graph reuse:** Each pressure solve pipeline topology keeps up
+  to four executables because pressure and sorted particle buffers can swap
+  independently. Other graph topologies retain up to two executables each.
+  Replay requires a matching signature, including device addresses and
+  captured parameters. Further distinct signatures replace cached executables.
   The adaptive first PCG batch replays six iterations at a time, the cycle
   length of the three scalar banks and two direction buffers. Changing the
   predicted iteration count no longer requires capturing a full new solve.

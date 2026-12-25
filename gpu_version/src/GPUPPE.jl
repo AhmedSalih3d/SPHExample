@@ -293,6 +293,7 @@ end
 
 # Keys describe graph topology; pointer and launch-value fingerprints are stored separately for in-place updates.
 const PCGGraphKey = NamedTuple
+const PCGGraphAlternate = Tuple{CUDA.CuGraphExec, Tuple}
 
 """
     PPEWorkspace{T}(n; sps=false, lazy_pcg=false)
@@ -369,7 +370,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     nbr_total_entries::Int
     graphs::Dict{PCGGraphKey, CUDA.CuGraphExec}
     graph_signatures::Dict{PCGGraphKey, Tuple}
-    graph_alternates::Dict{PCGGraphKey, Tuple{CUDA.CuGraphExec, Tuple}}
+    graph_alternates::Dict{PCGGraphKey, Vector{PCGGraphAlternate}}
     fast_graphs::Vector{PPEFastGraphEntry}
     fast_graph_next::Int
     l2_bytes::Int
@@ -477,7 +478,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) 
         0,
         Dict{PCGGraphKey, CUDA.CuGraphExec}(),
         Dict{PCGGraphKey, Tuple}(),
-        Dict{PCGGraphKey, Tuple{CUDA.CuGraphExec, Tuple}}(),
+        Dict{PCGGraphKey, Vector{PCGGraphAlternate}}(),
         PPEFastGraphEntry[],
         1,
         Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)),
@@ -520,7 +521,7 @@ function _ensure_mixed_ppe_workspace!(ws::PPEWorkspace{Float64}, n::Int)
     return mixed::MixedPPEWorkspace{PPEWorkspace{Float32}}
 end
 
-@inline _captured_graph_count(ws::PPEWorkspace) = length(ws.graphs) + length(ws.graph_alternates)
+@inline _captured_graph_count(ws::PPEWorkspace) = length(ws.graphs) + sum(length, values(ws.graph_alternates); init = 0)
 @inline _pcg_graph_pointer(::Nothing) = zero(UInt)
 @inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
 @inline _pcg_graph_pointer(x::AbstractArray) = UInt(pointer(x))
@@ -558,18 +559,18 @@ end
         return true
     end
 
-    # Incremental projection and sorting ping-pong device buffers. Keep one
-    # alternate per topology, not an unbounded graph for every address seen.
-    alternate = get(ws.graph_alternates, key, nothing)
-    if alternate !== nothing && alternate[2] == signature
-        ws.graph_alternates[key] = (exec, old_signature)
-        ws.graphs[key] = alternate[1]
-        ws.graph_signatures[key] = signature
-        CUDA.launch(alternate[1])
-        ws.graph_batches += 1
-        return true
+    alternates = get(ws.graph_alternates, key, nothing)
+    if alternates !== nothing
+        for (i, (candidate, saved)) in pairs(alternates)
+            saved == signature || continue
+            alternates[i] = (exec, old_signature)
+            ws.graphs[key] = candidate
+            ws.graph_signatures[key] = signature
+            CUDA.launch(candidate)
+            ws.graph_batches += 1
+            return true
+        end
     end
-
     capture_error = Ref{Union{Nothing, String}}(nothing)
     graph = CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = false) do
         try
@@ -590,7 +591,9 @@ end
         return false
     end
 
-    replacement = alternate === nothing ? nothing : alternate[1]
+    # The solve sees independent pressure and particle-sort swaps (2 x 2).
+    max_alternates = key.kind === :solve_pipeline ? 3 : 1
+    replacement = alternates !== nothing && length(alternates) == max_alternates ? popfirst!(alternates)[1] : nothing
     if replacement !== nothing
         filter!(e -> e.exec !== replacement, ws.fast_graphs)
     end
@@ -598,7 +601,10 @@ end
         replacement = CUDA.instantiate(graph)
     end
     if exec !== nothing
-        ws.graph_alternates[key] = (exec, old_signature)
+        if alternates === nothing
+            alternates = ws.graph_alternates[key] = PCGGraphAlternate[]
+        end
+        push!(alternates, (exec, old_signature))
     end
     ws.graphs[key] = replacement
     ws.graph_signatures[key] = signature
