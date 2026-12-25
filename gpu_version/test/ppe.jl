@@ -3964,6 +3964,20 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test ws.graph_capture_failures == 0
             @test_throws ArgumentError solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart,
                 cl.grid_dev, kernel, consts, dt; opts..., cache_weights = true)
+
+            # A distant wall forces more coarse rows than resident threads.
+            pos_h[end] = SVector{2, T}(20, 20)
+            copyto!(d_pos0, pos_h)
+            update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
+            for (p, preconditioner) in ((p_refresh, :multigrid_additive), (p_add, :multigrid_persistent))
+                fill!(p, zero(T))
+                _, res = solve_ppe!(p, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+                    opts..., preconditioner, WallCellStart = cl.WallCellStart, host_grid = cl.grid,
+                    mg_coarse_iters = 9, maxiter = 200, use_graph = true)
+                @test res <= opts.rtol
+            end
+            @test ws.mg.meta.ncoarse > cld(n, 128) * 128
+            @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
         end
     end
 

@@ -17,6 +17,46 @@ end
     sigma = theta / delta
     rho = inv(sigma)
     u, out = isodd(sweeps) ? (mg.u, mg.alt) : (mg.alt, mg.u)
+    if meta.ncoarse <= stride
+        # One thread owns each row across all sweeps. Only the solution
+        # needs to be visible to neighboring rows.
+        active = tid <= meta.ncoarse
+        @inbounds rhs = active ? mg.r[tid] : 0f0
+        @inbounds dinv = active ? mg.inv_diag[tid] : 0f0
+        @inbounds diagonal = active && length(meta.dims) == 2 ? mg.diag[tid] : 0f0
+        weights = ntuple(k -> active ? (@inbounds mg.off[tid + Int32(k - 1) * mg.capacity]) : 0f0,
+            Val(length(meta.dims) == 2 ? 8 : 0))
+        p = inv(theta) * dinv * rhs
+        value = p
+        @inbounds if active
+            u[tid] = value
+        end
+        CUDA.CG.sync(group)
+        for _ in Int32(2):sweeps
+            next = inv(2f0 * sigma - rho)
+            gamma = next * rho
+            omega = 2f0 * next / delta
+            rho = next
+            @inbounds if active
+                if length(meta.dims) == 2
+                    Au = diagonal * value
+                    for dy in Int32(-1):Int32(1), dx in Int32(-1):Int32(1)
+                        (dx == 0 && dy == 0) && continue
+                        nb = clamp(tid + dx + meta.dims[1] * dy, Int32(1), meta.ncoarse)
+                        Au -= weights[_coarse_slot(dx, dy)] * u[nb]
+                    end
+                else
+                    Au = _coarse_apply_linear(u, tid, meta, mg.diag, mg.off, mg.capacity)
+                end
+                p = gamma * p + omega * dinv * (rhs - Au)
+                value += p
+                out[tid] = value
+            end
+            CUDA.CG.sync(group)
+            u, out = out, u
+        end
+        return nothing
+    end
     @inbounds for c in tid:stride:meta.ncoarse
         u[c] = mg.p[c] = inv(theta) * mg.inv_diag[c] * mg.r[c]
     end
@@ -27,7 +67,7 @@ end
         omega = 2f0 * next / delta
         rho = next
         @inbounds for c in tid:stride:meta.ncoarse
-            Au = _coarse_apply_at(u, c, meta, mg.diag, mg.off, mg.capacity, Val(length(meta.dims)))
+            Au = _coarse_apply_linear(u, c, meta, mg.diag, mg.off, mg.capacity)
             p = gamma * mg.p[c] + omega * mg.inv_diag[c] * (mg.r[c] - Au)
             mg.p[c] = p
             out[c] = u[c] + p

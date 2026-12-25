@@ -6586,6 +6586,9 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `rᵀ D⁻¹ r + (Pᵀ r)ᵀ u` using the restricted residual and coarse solution.
   The direction update reconstructs the preconditioned residual in registers,
   avoiding an intermediate vector write and read without another grid barrier.
+  When the cooperative grid can assign a thread to each coarse row, the
+  Chebyshev recurrence stays thread-local across sweeps, including the eight
+  2D off-diagonal weights. Larger coarse grids use strided global scratch.
   `:multigrid_smoothed` has the same requirements and uses
   `S = (I - (2/3) D⁻¹ A) P` for prolongation and its transpose for restriction.
   It retains the original coarse solver built on `Pᵀ A P`, unlike the
