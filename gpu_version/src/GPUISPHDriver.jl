@@ -271,6 +271,14 @@ end
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     n == Int32(0) && return nothing
+    # For incremental extrapolation the projection buffer still holds the
+    # last increment. Preserve its sorted values until the pressure swap.
+    incremental_history = isph_state.pressure_history_valid && isempty(isph_state.pressure_history)
+    if incremental_history
+        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+            perm, (isph_state.pressure_scratch,), (isph_state.ppe.Ad,), n,
+        )
+    end
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
         perm, (isph_state.pressure,), (isph_state.pressure_scratch,), n,
     )
@@ -283,12 +291,16 @@ function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{In
             copyto!(v, history.scratch)
         end
     end
-    if isph_state.pressure_history_valid && length(isph_state.pressure_history) == n
-        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
-            perm, (isph_state.pressure_history,), (isph_state.pressure_scratch,), n,
-        )
-        isph_state.pressure_history, isph_state.pressure_scratch =
-            isph_state.pressure_scratch, isph_state.pressure_history
+    if isph_state.pressure_history_valid
+        if incremental_history
+            copyto!(isph_state.pressure_scratch, isph_state.ppe.Ad)
+        else
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+                perm, (isph_state.pressure_history,), (isph_state.pressure_scratch,), n,
+            )
+            isph_state.pressure_history, isph_state.pressure_scratch =
+                isph_state.pressure_scratch, isph_state.pressure_history
+        end
         @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
             perm, (isph_state.pressure_history_tags,), (isph_state.pressure_history_tags_scratch,), n,
         )
@@ -324,6 +336,13 @@ end
         throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value, :extrapolate, :residual_history or :recycle"))
     end
     use_extrapolate = warm_start !== :value
+    history_length = scheme.pressure_incremental ? 0 : length(gpu)
+    if !use_extrapolate
+        isph_state.pressure_history_valid = false
+    elseif length(isph_state.pressure_history) != history_length
+        isph_state.pressure_history = CuVector{T}(undef, history_length)
+        isph_state.pressure_history_valid = false
+    end
     θ_inc = Float64(scheme.incremental_pressure_weight)
     if !(isfinite(θ_inc) && 0.0 <= θ_inc <= 1.0)
         throw(ArgumentError("ISPH incremental_pressure_weight must lie in [0, 1], got $θ_inc"))
@@ -712,8 +731,7 @@ end
             n_p = Int32(length(isph_state.pressure))
             inc_guess_is_zero = true
             ppe_target = if use_extrapolate
-                if length(isph_state.pressure_history) != n_p
-                    isph_state.pressure_history = CUDA.zeros(T, Int(n_p))
+                if length(isph_state.pressure_history_tags) != n_p
                     tag_T = eltype(isph_state.pressure_history_tags)
                     isph_state.pressure_history_tags = CuVector{tag_T}(undef, Int(n_p))
                     isph_state.pressure_history_tags_scratch = CuVector{tag_T}(undef, Int(n_p))
@@ -726,7 +744,7 @@ end
                 if scheme.pressure_incremental
                     inc_guess_is_zero = !has_pressure_history
                     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_incremental_pressure_guess_kernel!(
-                        isph_state.pressure_scratch, isph_state.pressure_history,
+                        isph_state.pressure_scratch, isph_state.pressure_scratch,
                         isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
                         history_dt_ratio, has_pressure_history, n_p,
                         device_dt_step ? dt_device : nothing, T(isph_state.dt),
@@ -860,10 +878,7 @@ end
                     isph_state.pressure, ppe_target, n_p,
                 )
                 isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
-                if use_extrapolate
-                    copyto!(isph_state.pressure_history, isph_state.pressure_scratch)
-                    isph_state.pressure_history_valid = true
-                end
+                isph_state.pressure_history_valid = use_extrapolate
             elseif use_extrapolate
                 isph_state.pressure, isph_state.pressure_scratch =
                     isph_state.pressure_scratch, isph_state.pressure

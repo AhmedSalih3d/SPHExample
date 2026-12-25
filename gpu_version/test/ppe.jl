@@ -177,6 +177,21 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test isempty(st_check.pressure_history)
             @test isempty(st_check.pressure_history_tags)
 
+            # Incremental extrapolation keeps the last projection in scratch across sorts.
+            m = length(gpu_check)
+            perm = Int32.(circshift(1:m, 3))
+            tags = driver.ISPHParticleHistoryTag.(Array(gpu_check.ID), Array(gpu_check.Type), Array(gpu_check.GroupMarker))
+            st_check.pressure_history_tags = CuArray(tags)
+            st_check.pressure_history_tags_scratch = similar(st_check.pressure_history_tags)
+            st_check.pressure_history_valid = true
+            copyto!(st_check.pressure, Float32.(1:m))
+            copyto!(st_check.pressure_scratch, -Float32.(1:m))
+            driver._reorder_isph_pressure!(st_check, CuArray(perm))
+            @test Array(st_check.pressure) == perm
+            @test Array(st_check.pressure_scratch) == -perm
+            @test Array(st_check.pressure_history_tags) == tags[perm]
+            @test isempty(st_check.pressure_history)
+
             for (ws_mode, inc_mode) in ((:value, false), (:value, true), (:extrapolate, false), (:extrapolate, true))
                 run_dir = joinpath(tmpdir, "$(ws_mode)_$(inc_mode)")
                 mkpath(run_dir)
@@ -189,7 +204,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     SimulationName = "ws_$(ws_mode)", SaveLocation = run_dir,
                     SimulationTime = 0.008, OutputTimes = 0.008,
                     VisualizeInParaview = false, OpenLogFile = false,
-                    GPUUseGraph = true, TimeSteppingMode = ts_ws,
+                    GPUUseGraph = true, GPUClipTimeStepToOutput = true, TimeSteppingMode = ts_ws,
                 )
                 sp_ws = AllocateDataStructures(geoms_ws, m_ws)
                 log_ws = SimulationLogger(run_dir)
