@@ -4,6 +4,42 @@ Standalone matrix-free GPU ISPH (`ISPHTimeStepping`) launchers for all **9 DualS
 benchmark cases** under [`gpu_version/benchmark/`](..), writing isolated outputs to
 `gpu_version/output/benchmark_isph/<case>/`.
 
+## Short solver and pressure benchmarks
+
+```powershell
+julia --project=gpu_version gpu_version\benchmark\ISPH\SolverIntervals.jl
+julia --project=gpu_version gpu_version\benchmark\ISPH\PressureSolve.jl
+```
+
+[SolverIntervals.jl](./SolverIntervals.jl) runs the single-GPU Float32 solver
+without file output. Each sample starts fresh, warms up for 16 steps, then
+times steps 17–48 with synchronization. Counts cover all 48 steps. In 2D,
+`error` is the relative L2 velocity error against the inviscid Taylor–Green
+solution evaluated at the final particle positions. In 3D it is the RMS fluid
+speed (m/s) after starting a free-surface tank at rest with zero pressure,
+**not** a hydrostatic equilibrium validation. `solver_interval` also returns
+positions, velocities and pressures sorted by ID for revision comparisons.
+[PressureSolve.jl](./PressureSolve.jl) isolates pressure solves with fixed
+versus alternating buffers, not whole simulation steps.
+
+On an RTX A1000 Laptop GPU (Julia 1.12.7), four warmed, alternating rounds
+comparing `c6fbedac` with `74a1db6f` gave the following median milliseconds
+per step. Speedup is the median of paired ratios. Both revisions used the
+same timestep, precision, tolerance policy and number of rebuilds/readbacks.
+
+| Case | Original ms | Updated ms | Speedup | Final error, both revisions |
+|---|---:|---:|---:|---:|
+| 144² vortex, multigrid | 7.09 | 3.40 | 2.08× | 0.8410% |
+| 96² vortex, multigrid | 4.22 | 2.48 | 1.70× | 0.8399% |
+| 64² vortex, Jacobi | 1.60 | 1.22 | 1.32× | 0.8376% |
+| 20³ fluid tank, multigrid | 4.59 | 3.97 | 1.16× | 0.13942 m/s |
+
+These short intervals include graph captures and are sensitive to how often
+buffers swap and solve lengths change. They do not predict long-run speedups
+or stability. In the last pair of runs, the largest relative L2 differences
+between revisions were 1.9e-7 in position, 1.4e-6 in velocity and 1.1e-5 in
+pressure (rounded up). The optional pair cache was inactive on this GPU.
+
 ## Interactive & CLI list-group selector (up to 5 cases at a time)
 
 ```powershell
