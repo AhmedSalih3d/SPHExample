@@ -26,6 +26,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `SPH_ISPH_PROJECTION`: `chorin` (default) or `balanced`, the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
+- `SPH_ISPH_PRECONDITIONER`: `multigrid` (default symmetric V-cycle) or `multigrid_additive` (Jacobi plus a coarse correction). The additive variant trades more PCG iterations for fewer fine-grid neighbour passes per iteration. Compare elapsed time and achieved residuals, not iteration counts alone.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -188,6 +189,27 @@ one-cell RMS difference is 0.030 with half the time step and 0.055 with a layer 
 as thick.
 
 ## Speed and accuracy
+
+Short balanced-projection comparison on an RTX A1000 Laptop GPU (Float32,
+Re = 100, dx = 0.025 m, h/dx = 1.5, 86,100 particles, `rtol = 1e-3`).
+One run per revision, `SPH_DURATION=3`, `SPH_ISPH_PROJECTION=balanced`,
+`SPH_OPEN_PARAVIEW=false`. Times are differences between logged output
+frames 25 and 150 (about 0.5 to 3 s), including output overhead but excluding
+startup. Total drag RMSE uses pressure plus viscous drag at frames 26–150,
+with the [wall-resolved reference](wall_resolved/Re100.csv) interpolated
+linearly to actual frame times.
+
+| Revision / preconditioner | Steps | ms/step | PCG iterations/step | Total drag RMSE |
+| --- | ---: | ---: | ---: | ---: |
+| `a7b6e9e9` / multigrid | 1435 | 5.843 | 8.94 | 0.23403 |
+| `23b92c7a` / skip unused final correction | 1434 | 5.046 | 9.11 | 0.23456 |
+| `e9744b2b` / row masks | 1434 | 4.911 | 8.98 | 0.23132 |
+| Row masks + `SPH_ISPH_PRECONDITIONER=multigrid_additive` | 1434 | 3.901 | 13.97 | 0.23281 |
+
+The additive row changes the algorithm, not the default. It reduces fine-grid
+work per iteration but may need more iterations than the V-cycle to converge.
+These single measurements are not a repeatability study or full-duration
+validation. The older timings below use a different setup and timing scope.
 
 On an NVIDIA RTX A1000 Laptop GPU (`sm_86`, `Float32`), a warmed full-duration
 `Re = 100`, `dx = 0.025 m` run took **32.82 s** end-to-end with the default

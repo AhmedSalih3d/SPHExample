@@ -3883,6 +3883,21 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test ws.coarse_assemblies == 3
         @test ws.coarse_reuses == 1
         @test norm(Array(p_refresh)[1:nf] .- Array(p_gauge)[1:nf]) / max(norm(Array(p_gauge)[1:nf]), eps(T)) < 1e-4
+
+        # An additive early exit leaves the restricted residual in the coarse buffer.
+        p_add = similar(p_refresh)
+        for _ in 1:2
+            fill!(p_add, zero(T))
+            _, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
+                WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid,
+                preconditioner = :multigrid_additive, gauge = 1e-5, rtol = 1e-5, maxiter = 200,
+                reassemble_coarse = false, use_graph = true)
+            @test res <= 1e-5
+            @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
+        end
+        @test ws.coarse_assemblies == 3 && ws.coarse_reuses == 3
+        @test ws.graph_capture_failures == 0
     end
 
     @testset "Implicit viscous ISPH predictor (θ-method)" begin

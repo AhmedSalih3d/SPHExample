@@ -19,6 +19,11 @@ let
     dx = parse(Float64, get(ENV, "SPH_DX", "0.025"))           # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     duration = parse(Float64, get(ENV, "SPH_DURATION", "8.0")) # Simulation duration [s]
     use_isph = get(ENV, "SPH_ISPH", "true") == "true"           # Matrix-free GPU ISPH (PPE) vs WCSPH
+    isph_preconditioner = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PRECONDITIONER", "multigrid")))
+        raw == "multigrid" ? :multigrid :
+        raw == "multigrid_additive" ? :multigrid_additive :
+        throw(ArgumentError("Unsupported SPH_ISPH_PRECONDITIONER=$(raw); use \"multigrid\" or \"multigrid_additive\""))
+    end
     isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "chorin")))
         raw == "chorin" ? (;) :
         raw == "balanced" ? (; pressure_incremental = true, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
@@ -225,7 +230,7 @@ let
         maxiter = 150,
         shifting_strength = 0.5,
         max_shift_fraction = 0.05,
-        preconditioner = :multigrid,
+        preconditioner = isph_preconditioner,
         isph_projection...,
     ) : SymplecticTimeStepping()
 

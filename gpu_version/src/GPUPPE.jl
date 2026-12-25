@@ -8224,7 +8224,7 @@ matrix-free Preconditioned Conjugate Gradient (PCG) with fused zero-allocation
 device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
-preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`).
+preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`).
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.

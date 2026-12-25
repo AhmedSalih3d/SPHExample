@@ -337,7 +337,9 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 - `preconditioner = :jacobi`: Matrix-free SPD PCG preconditioner (`:jacobi`
   diagonal scaling, `:chebyshev` polynomial preconditioner using the exact
   Gershgorin bound `λ_max ≤ 2`, or `:multigrid` 2-level cell-grid exact
-  Galerkin `A_c = Pᵀ A P` preconditioner).
+  Galerkin `A_c = Pᵀ A P` preconditioner). Uniform single-GPU ISPH also
+  accepts `:multigrid_additive`, which adds a coarse correction to Jacobi
+  instead of applying fine-grid pre- and post-smoothing.
 - `mixed_precision = false`: For Float64 single-GPU uniform-grid PPE solves,
   use Float32 PCG defect corrections with Float64 residual checks and a strict
   Float64 fallback if the requested tolerance is not reached. Not supported by
