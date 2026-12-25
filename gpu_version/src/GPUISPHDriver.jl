@@ -54,7 +54,7 @@ function allocate_isph_state(
     shifting::Bool = true,
 ) where {D, T}
     n = length(gpu)
-    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS)
+    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS, lazy_pcg = true)
     pressure = if initial_pressure === nothing
         CUDA.zeros(T, n)
     else

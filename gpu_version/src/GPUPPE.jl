@@ -295,7 +295,7 @@ end
 const PCGGraphKey = NamedTuple
 
 """
-    PPEWorkspace{T}(n)
+    PPEWorkspace{T}(n; sps=false, lazy_pcg=false)
 
 Reusable GPU scratch buffers for matrix-free Preconditioned Conjugate Gradient
 (PCG) solution of the Incompressible SPH (ISPH) Pressure Poisson Equation
@@ -303,7 +303,8 @@ Reusable GPU scratch buffers for matrix-free Preconditioned Conjugate Gradient
 device-resident double-buffered working-precision PCG scalar/flag banks,
 pinned host readback mirror, lazy Chebyshev/2-level cell-grid multigrid scratch,
 pointer-updatable CUDA graph cache, and optional Float32 defect-correction workspace for
-Float64 solves.
+Float64 solves. With `lazy_pcg=true`, allocate the preconditioned residual and
+alternate direction only when the selected solver needs them.
 """
 struct PPEFastGraphEntry
     exec::CUDA.CuGraphExec
@@ -413,7 +414,7 @@ function _upload_step_params!(ws::PPEWorkspace, rtol2::Float64, dt::Float64, sta
     return nothing
 end
 
-function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
+function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) where {T<:AbstractFloat}
     n_int = Int(n)
     raw_host = zeros(UInt8, PCG_RAW_BYTES)
     try
@@ -440,9 +441,9 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         CUDA.zeros(T, n_int),
         CUDA.zeros(T, n_int),
         CUDA.zeros(T, n_int),
+        CUDA.zeros(T, lazy_pcg ? 0 : n_int),
         CUDA.zeros(T, n_int),
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, n_int),
+        CUDA.zeros(T, lazy_pcg ? 0 : n_int),
         CUDA.zeros(T, n_int),
         CuVector{T}(undef, 0),
         CUDA.zeros(UInt8, n_int),
@@ -4926,7 +4927,7 @@ end
 # Additive 2-level prolongation + Jacobi smoother + ⟨r, z⟩ reduction:
 # z_i = inv_diag_i * r_i + u_c[coarse_id[i]]
 function pcg_mg_prolong_dot_kernel!(
-    z::CuDeviceVector{T},
+    z,
     d::CuDeviceVector{T},
     r::CuDeviceVector{T},
     inv_diag::CuDeviceVector{T},
@@ -4940,7 +4941,7 @@ function pcg_mg_prolong_dot_kernel!(
 ) where {T, TargetBank, InitD}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(r)))
     rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -4948,7 +4949,7 @@ function pcg_mg_prolong_dot_kernel!(
             ci = coarse_id[i]
             uc = ci > Int32(0) ? u_c[ci] : zero(T)
             zi = inv_diag[i] * ri + uc
-            z[i] = zi
+            z === nothing || (z[i] = zi)
             if InitD
                 d[i] = zi
             end
@@ -8062,7 +8063,7 @@ end
         )
         _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
         @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
-            ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+            precond_id == 5 ? nothing : ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
             nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
         )
     else
@@ -8462,6 +8463,13 @@ function solve_ppe!(
     end
 
     # Preconditioner metadata setup (before prepare so :multigrid coarse IDs fuse into ppe_prepare_kernel!)
+    # Resident PCG updates d in place. Only smoothing and history need a separate z.
+    if isempty(ws.z) && (precond_id != 5 || ws.subspace !== nothing)
+        ws.z = CUDA.zeros(T, n)
+    end
+    if isempty(ws.d_alt) && !(precond_id in (5, 6))
+        ws.d_alt = CUDA.zeros(T, n)
+    end
     cheb_alpha = T(0.05)
     cheb_beta = T(2.0)
     mg = nothing

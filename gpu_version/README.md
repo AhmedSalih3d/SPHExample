@@ -6583,6 +6583,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   spherical clipping or SELL can run additive PCG in one resident grid.
   During residual updates, adjacent lanes targeting the same coarse cell
   combine their contributions before issuing a single atomic addition.
+  The single-GPU driver uses `PPEWorkspace{T}(n; lazy_pcg=true)`. Plain
+  persistent PCG with no subspace history omits both `z` and `d_alt`
+  (8 bytes per allocated Float32 particle). Smoothing or subspace history
+  needs `z`; nonresident solvers need both. Buffers are retained after first
+  use. The low-level constructor still allocates both by default.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
   For unsmoothed additive iterations, the dot product is accumulated as
