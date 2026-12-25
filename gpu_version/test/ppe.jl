@@ -2196,6 +2196,40 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test length(ws.graph_alternates) == 1
     end
 
+    @testset "Fixed-step ISPH phase graphs ignore the clock but respect clipped dt" begin
+        CL = SPHExampleGPU.SPHCellList
+        T = Float32
+        dt = 1 / 1024
+        dx = 0.05f0
+        constants = SimulationConstants{T}(2; dx, ρ₀ = 1000f0, g = 0f0, c₀ = 10f0)
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = 1.3f0 * dx)
+        points = [SVector(i * dx, j * dx) for i in 1:8 for j in 1:8]
+        geoms = [SPHGeometry{2, T}(points; Density = 1000f0, GroupMarker = 1, Type = Fluid)]
+        scheme = ISPHTimeStepping(fixed_dt = dt, shifting_strength = 0.0)
+        meta = SimulationMetaData{2, T}(SimulationName = "phase_replay", SaveLocation = tempdir(),
+            SimulationTime = 6.5dt, OutputTimes = 4dt, GPUClipTimeStepToOutput = true,
+            GPURebuildSkin = 0.04, GPUUseGraph = true, TimeSteppingMode = scheme)
+        particles = AllocateDataStructures(geoms, meta)
+        gpu = upload_particles(particles, meta)
+        cl = CellListWorkspace{2, T}(length(gpu); partitioned = true)
+        sup = CL.GPUSupportArrays{2, T}(gpu, meta; kernel)
+        motion = CL.MotionArrays(geoms, particles)
+        state = SPHExampleGPU.GPUStepState.StepState{T}(; time = 0.0, iteration = 0, dx = 1f0 + kernel.h)
+        st = CL.allocate_isph_state(gpu, ZeroViscosity())
+        for frame in 1:2
+            meta.OutputIterationCounter = frame
+            CL.isph_simulation_loop!(ZeroViscosity(), kernel, meta, constants, gpu, cl, sup,
+                motion, nothing, nothing, nothing, nothing, state, st)
+            for kind in (:isph_predictor, :isph_project_shift)
+                key = only(k for k in keys(st.ppe.graphs) if k.kind === kind)
+                @test haskey(st.ppe.graph_alternates, key) == (frame == 2)
+            end
+        end
+        @test meta.Iteration == 7
+        @test meta.CurrentTimeStep == dt / 2
+        @test st.ppe.graph_capture_failures == 0
+    end
+
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
         CL = SPHExampleGPU.SPHCellList
         P = SPHExampleGPU.GPUPPE

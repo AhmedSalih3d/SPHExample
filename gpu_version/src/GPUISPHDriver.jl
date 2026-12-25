@@ -598,8 +598,9 @@ end
                 end
             end
 
-            # Only capture when step scalars (dt, t) are constant across replays; otherwise direct launch beats per-step re-capture.
-            capture_predictor = use_graph && use_skin && !floats &&
+            # Motion and time-dependent forces need the current clock. The
+            # remaining predictor kernels only consume dt (or its device slot).
+            capture_predictor = use_graph && use_skin && !floats && !has_ext &&
                 (!use_visc_mirror || sup.boundary_data !== nothing) &&
                 (!scheme.pressure_incremental || !scheme.free_surface || isph_state.ppe.total_steps > 0) &&
                 (device_dt_step || (scheme.fixed_dt !== nothing && !motion.active && rotation === nothing))
@@ -635,7 +636,7 @@ end
                     device_dt_step ? dt_device : nothing,
                 )
                 predictor_parameters = (
-                    Int(cl.generation), dt_T, device_dt_step ? 0.0 : t_cur, constants.m₀, constants.ρ₀,
+                    Int(cl.generation), dt_T, constants.m₀, constants.ρ₀,
                     constants.c₀, constants.dx, constants.g, viscosity, scheme.pressure_gradient,
                     scheme.boundary_pressure_bc, scheme.kernel_gradient_renormalization,
                     scheme.renormalization_min_eigenvalue, boundary_mode, motion.active,
@@ -848,7 +849,8 @@ end
 
         # 4. Pressure-gradient velocity/position projection + pairwise boundary/floating forces
         @timeit HourGlass "04 ISPH Project & Shift" begin
-            capture_project_shift = use_graph && use_skin && !floats && !need_rebuild &&
+            # Damping consumes absolute time; projection and shifting only use dt.
+            capture_project_shift = use_graph && use_skin && !floats && !has_damp && !need_rebuild &&
                 scheme.fixed_dt !== nothing
             if capture_project_shift && do_shift && isempty(isph_state.shift)
                 isph_state.shift = CUDA.zeros(SVector{D, T}, length(gpu))
@@ -1051,7 +1053,7 @@ end
                     gpu.Acceleration, gpu.CellID, cl.CellStart, cl.grid_dev, cl.cell_overflow, wcs, wrm, nf_dev,
                 )
                 project_parameters = (
-                    Int(cl.generation), dt_T, t_cur, step, constants.m₀, constants.ρ₀,
+                    Int(cl.generation), dt_T, constants.m₀, constants.ρ₀,
                     scheme.pressure_gradient, scheme.boundary_pressure_bc,
                     scheme.kernel_gradient_renormalization, scheme.renormalization_min_eigenvalue,
                     scheme.free_surface, shift_coeff, max_shift, damping, fastmath, always_inline,

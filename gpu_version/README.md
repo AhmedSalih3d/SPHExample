@@ -6550,6 +6550,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   recapturing every step. Replay requires a matching signature, including
   device addresses and captured parameters. A third distinct signature
   replaces one executable, so more complex swaps can still trigger captures.
+  With cell-list reuse and a fixed timestep, advancing the simulation clock
+  alone does not invalidate the predictor or projection graph. External
+  forces in the predictor and damping in the corrector use direct launches
+  to preserve their time dependence.
   [PressureSolve.jl](./benchmark/ISPH/PressureSolve.jl) compares warmed
   fixed and alternating pressure buffers on the same closed-box PPE problem.
   Supports 2D/3D, `Float32`/`Float64`, `GPUOriginShift = true`
