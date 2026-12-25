@@ -4732,7 +4732,7 @@ end
         grid_dims = cl.grid.dims,
         frozen_particles = cl.frozen_total,
         readbacks = st.readbacks,
-        captured_graphs = length(st.graphs) + (os.isph_state === nothing ? 0 : length(os.isph_state.ppe.graphs)),
+        captured_graphs = length(st.graphs) + (os.isph_state === nothing ? 0 : GPUPPE._captured_graph_count(os.isph_state.ppe)),
         execution_path = exec_path,
         floating_state = dl.floating,
         floating_markers = os.floating_markers,
@@ -4876,7 +4876,7 @@ function _run_finalize_output!(os::_RunOutputState, status::String, exit_finaliz
         cl.fixed_grid && push!(log_lines, "Fixed-grid frozen particles (total): $(cl.frozen_total)")
         push!(log_lines, "Device grid status reads: $(cl.grid_status_readbacks), capacity growths: $(cl.capacity_growths), " *
               "bounding-box host partial reads: $(cl.bbox_host_readbacks)")
-        captured_graphs_count = length(state.graphs) + (os.isph_state === nothing ? 0 : length(os.isph_state.ppe.graphs))
+        captured_graphs_count = length(state.graphs) + (os.isph_state === nothing ? 0 : GPUPPE._captured_graph_count(os.isph_state.ppe))
         push!(log_lines, "Host read backs of the step state: $(state.readbacks) for $(SimMetaData.Iteration) steps, " *
               "captured step graphs: $(captured_graphs_count)")
         os.isph_state === nothing ||
@@ -5989,7 +5989,7 @@ end
         frozen_particles = open_boundary === nothing ? cl.frozen_total : count(==(Frozen),SimParticles.Type), step_state_readbacks = state.readbacks,
         grid_status_readbacks = cl.grid_status_readbacks, capacity_growths = cl.capacity_growths,
         bbox_host_readbacks = cl.bbox_host_readbacks,
-        captured_graphs = length(state.graphs) + (isph_state === nothing ? 0 : length(isph_state.ppe.graphs)))
+        captured_graphs = length(state.graphs) + (isph_state === nothing ? 0 : GPUPPE._captured_graph_count(isph_state.ppe)))
     if sup.dual_state !== nothing && SimTimeStepping.respect_stability_limits
         clock = sup.dual_state
         run_diagnostics = merge(run_diagnostics,(; timestep_criteria = (;

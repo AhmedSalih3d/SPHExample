@@ -2194,6 +2194,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
         @test captures[] == 3
         @test length(ws.graph_alternates) == 1
+        @test GPUPPE._captured_graph_count(ws) == 2
     end
 
     @testset "Fixed-step ISPH phase graphs ignore the clock but respect clipped dt" begin
@@ -2327,7 +2328,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test res_a <= rtol
                 graph_count = length(ws.graphs)
                 pipeline_key = only(filter(
-                    key -> key.kind === :solve_pipeline && key.chunk_size == 14,
+                    key -> key.kind === :solve_pipeline && key.chunk_size == 6 && !key.finalizes,
                     collect(keys(ws.graphs)),
                 ))
                 p_b = CUDA.zeros(T, n)
@@ -2349,6 +2350,21 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 )
                 @test res_swap <= rtol
                 @test Array(p_a) ≈ Array(p_b) rtol = 2e-3
+
+                # A much longer first batch reuses the same six-phase cycle.
+                # Early convergence must not finalize pressure on every replay.
+                fill!(p_a, zero(T))
+                ws.last_pcg_iters = 100
+                before = ws.readbacks
+                it_long, res_long = solve_ppe!(
+                    p_a, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; common..., preconditioner = :jacobi, check_every = 8,
+                )
+                @test it_long == it_a
+                @test res_long <= rtol
+                @test ws.readbacks == before + 1
+                @test Array(p_a) ≈ Array(p_b) rtol = 2e-3
+                @test all(k.chunk_size <= 6 for k in keys(ws.graphs) if k.kind === :solve_pipeline)
             end
 
             # Warm-start iter-0 early exit & maxiter=0 / maxiter=1 / zero-RHS edge cases

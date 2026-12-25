@@ -503,6 +503,7 @@ function _ensure_mixed_ppe_workspace!(ws::PPEWorkspace{Float64}, n::Int)
     return mixed::MixedPPEWorkspace{PPEWorkspace{Float32}}
 end
 
+@inline _captured_graph_count(ws::PPEWorkspace) = length(ws.graphs) + length(ws.graph_alternates)
 @inline _pcg_graph_pointer(::Nothing) = zero(UInt)
 @inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
 @inline _pcg_graph_pointer(x::AbstractArray) = UInt(pointer(x))
@@ -8129,9 +8130,9 @@ device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
 preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`).
-With `use_graph = true`, the reset/RHS/preconditioner setup, adaptive first PCG
-chunk, and guarded pressure finalization are replayed together; later PCG
-chunks use cached graphs until convergence is read back.
+With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
+cycles after setup, with pressure finalization only at the readback boundary.
+Later PCG batches use cached graphs until convergence is read back.
 For incremental solves, `incremental_guess_is_zero = false` applies the PPE
 operator to a supplied nonzero initial increment; the default preserves the
 zero-increment fast path.
@@ -8371,6 +8372,11 @@ function solve_ppe!(
     # 5. Pipelined chunked PCG loop (with optional CUDA graph replay)
     base_chunk = maxiter > 0 ? min(check_every, maxiter) : 0
     first_chunk = _first_pcg_chunk(use_graph, ws.last_pcg_iters, base_chunk, maxiter)
+    # Three scalar banks and two direction buffers return to their initial
+    # phase after six iterations. Share that graph across adaptive batch sizes
+    # without moving the convergence readback or finalizing pressure twice.
+    first_span = use_graph ? min(first_chunk, 6) : first_chunk
+    first_finalizes = first_span == first_chunk
     mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
     precond_param = precond_id == 2 ? cheb_degree : ((precond_id == 3 || precond_id == 4) ? eff_mg_iters : 0)
     pipeline_finalized = false
@@ -8395,9 +8401,9 @@ function solve_ppe!(
         mg_cap = mg === nothing ? 0 : mg.capacity
         mg_gen = mg === nothing ? Int64(0) : Int64(mg.generation)
         fg_ints = (
-            Int64(n), Int64(launch_nf), Int64(first_chunk), Int64(mg_key_blocks),
+            Int64(n), Int64(launch_nf), Int64(first_span), Int64(mg_key_blocks),
             Int64(precond_param), Int64(thr), Int64(maxiter), Int64(mg_cap),
-            mg_gen, Int64(0),
+            mg_gen, Int64(first_finalizes),
         )
         fg_floats = (
             Float64(m0), Float64(rho0), Float64(g_T), Float64(gauge),
@@ -8434,11 +8440,6 @@ function solve_ppe!(
         if fast_exec !== nothing
             CUDA.launch(fast_exec)
             ws.graph_batches += 1
-            enqueued = first_chunk
-            _readback_pcg_state!(ws, device_dt, dt_readback_host)
-            status, iters_done, device_status = _update_pcg_host_status!(ws)
-            pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
-            pcg_done = status != Int32(0) || iters_done >= maxiter
             fast_hit = true
         end
     end
@@ -8463,7 +8464,7 @@ function solve_ppe!(
     end
 
     if fast_hit
-        # Already launched and read back via zero-allocation fast slot.
+        # Setup and the first span already launched via the fast slot.
     elseif maxiter <= 0
         _enqueue_ppe_initial_pipeline!(pipeline_plan)
         ws.direct_batches += 1
@@ -8471,14 +8472,14 @@ function solve_ppe!(
     elseif use_graph
         # Reset and initial preconditioning in this graph establish bank and direction parity 0.
         start_phase = 0
-        prep_key = (precond_id, first_chunk, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
+        prep_key = (precond_id, first_span, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
         if !(prep_key in ws.graph_prepared)
             stopped_flags = CUDA.fill(Int32(1), PCG_NUM_FLAGS)
             try
                 _enqueue_pcg_chunk!(
                     Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                     nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                    ws.pcg_scalars, stopped_flags, first_chunk, start_phase,
+                    ws.pcg_scalars, stopped_flags, first_span, start_phase,
                     part_val, clip_val, fastmath, always_inline, thr, fblocks,
                     precond_id, cheb_degree, cheb_alpha, cheb_beta,
                     mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
@@ -8492,7 +8493,7 @@ function solve_ppe!(
 
         pipeline_key = (
             kind = :solve_pipeline,
-            n, launch_nf, chunk_size = first_chunk, precond_id, start_phase,
+            n, launch_nf, chunk_size = first_span, precond_id, start_phase, finalizes = first_finalizes,
             mg_key_blocks, precond_param, cache_mode, partitioned, use_clip,
             fastmath, always_inline, threads = thr, use_geo_fs, use_wall_stamp,
             incremental, zero_incremental_guess, has_rhs_override,
@@ -8548,12 +8549,12 @@ function solve_ppe!(
             _enqueue_pcg_chunk!(
                 Pressure, ws, Position, ParticleType, GroupMarker, CellStart, CellID,
                 nf_dev, grid, SimKernel, neg2_vol0, open_cfg, periodicity,
-                ws.pcg_scalars, ws.pcg_flags, first_chunk, start_phase,
+                ws.pcg_scalars, ws.pcg_flags, first_span, start_phase,
                 part_val, clip_val, fastmath, always_inline, thr, fblocks,
                 precond_id, cheb_degree, cheb_alpha, cheb_beta,
                 mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
             )
-            _enqueue_ppe_graph_finalization!(
+            first_finalizes && _enqueue_ppe_graph_finalization!(
                 Pressure, ws, Position, ParticleType, GroupMarker,
                 nf_dev, open_cfg, rho0, g_T, incremental, thr, fblocks,
             )
@@ -8572,14 +8573,19 @@ function solve_ppe!(
                 ))
             end
         end
-        enqueued = first_chunk
-        _readback_pcg_state!(ws, device_dt, dt_readback_host)
-        status, iters_done, device_status = _update_pcg_host_status!(ws)
-        pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
-        pcg_done = status != Int32(0) || iters_done >= maxiter
     else
         _enqueue_ppe_initial_pipeline!(pipeline_plan)
         ws.direct_batches += 1
+    end
+
+    if use_graph && maxiter > 0
+        enqueued = first_span
+        if first_finalizes
+            _readback_pcg_state!(ws, device_dt, dt_readback_host)
+            status, iters_done, device_status = _update_pcg_host_status!(ws)
+            pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
+            pcg_done = status != Int32(0) || iters_done >= maxiter
+        end
     end
 
     if mg !== nothing
@@ -8599,7 +8605,10 @@ function solve_ppe!(
     end
 
     while enqueued < maxiter && !pcg_done
-        chunk_size = enqueued == 0 ? first_chunk : min(base_chunk, maxiter - enqueued)
+        remaining = first_chunk - enqueued
+        chunk_size = use_graph && remaining > 0 ? min(6, remaining) : min(base_chunk, maxiter - enqueued)
+        finalizes = chunk_size >= remaining
+        repeats = 1
         start_phase = mod(enqueued, 6)
         if use_graph
             prep_key = (precond_id, chunk_size, start_phase, partitioned, use_clip, fastmath, mg_single_block, Int(cache_mode))
@@ -8624,7 +8633,7 @@ function solve_ppe!(
                 kind = :pcg_chunk,
                 n, launch_nf, chunk_size, precond_id, start_phase,
                 mg_key_blocks, precond_param, cache_mode, partitioned, use_clip,
-                fastmath, always_inline, threads = thr, finalizes = true,
+                fastmath, always_inline, threads = thr, finalizes,
                 type_signature = (
                     typeof(Pressure), typeof(Position), typeof(ParticleType), typeof(GroupMarker),
                     typeof(CellStart), typeof(CellID), typeof(nf_dev), typeof(grid),
@@ -8654,7 +8663,7 @@ function solve_ppe!(
                     precond_id, cheb_degree, cheb_alpha, cheb_beta,
                     mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
                 )
-                _enqueue_ppe_graph_finalization!(
+                finalizes && _enqueue_ppe_graph_finalization!(
                     Pressure, ws, Position, ParticleType, GroupMarker,
                     nf_dev, open_cfg, rho0, g_T, incremental, thr, fblocks,
                 )
@@ -8663,6 +8672,14 @@ function solve_ppe!(
                 ws.graph_capture_failures += 1
                 ws.direct_batches += 1
                 enqueue_chunk()
+            elseif !finalizes
+                # Leave 1:6 iterations for the graph carrying finalization.
+                repeats = (remaining - 1) ÷ 6
+                exec = ws.graphs[chunk_key]
+                for _ in 2:repeats
+                    CUDA.launch(exec)
+                end
+                ws.graph_batches += repeats - 1
             end
         else
             ws.direct_batches += 1
@@ -8675,7 +8692,8 @@ function solve_ppe!(
                 mg, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, cache_mode, w_scale,
             )
         end
-        enqueued += chunk_size
+        enqueued += repeats * chunk_size
+        finalizes || continue
         _readback_pcg_state!(ws, device_dt, dt_readback_host)
         status, iters_done, device_status = _update_pcg_host_status!(ws)
         if use_graph

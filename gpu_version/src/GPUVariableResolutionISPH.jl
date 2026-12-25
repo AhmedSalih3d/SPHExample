@@ -1382,7 +1382,7 @@ function run_variable_resolution_isph(;
         grid_status_readbacks = sum(c.grid_status_readbacks for c in cells_all),
         capacity_growths = sum(c.capacity_growths for c in cells_all),
         bbox_host_readbacks = sum(c.bbox_host_readbacks for c in cells_all),
-        captured_graphs = length(vcoarse.ppe.graphs) + length(vfine.ppe.graphs),
+        captured_graphs = GPUPPE._captured_graph_count(vcoarse.ppe) + GPUPPE._captured_graph_count(vfine.ppe),
         isph = (;
             coarse_pcg_iters = vcoarse.ppe.total_pcg_iters,
             fine_pcg_iters = vfine.ppe.total_pcg_iters,

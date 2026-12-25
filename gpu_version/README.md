@@ -6550,6 +6550,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   recapturing every step. Replay requires a matching signature, including
   device addresses and captured parameters. A third distinct signature
   replaces one executable, so more complex swaps can still trigger captures.
+  The adaptive first PCG batch replays six iterations at a time, the cycle
+  length of the three scalar banks and two direction buffers. Changing the
+  predicted iteration count no longer requires capturing a full new solve.
+  Convergence checks remain on-device each iteration; only the last segment
+  of the batch handles pressure finalization and host readback.
   With cell-list reuse and a fixed timestep, advancing the simulation clock
   alone does not invalidate the predictor or projection graph. External
   forces in the predictor and damping in the corrector use direct launches
