@@ -6607,9 +6607,15 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   avoiding an intermediate vector write and read without another grid barrier.
   If the estimated fine-grid working set exceeds L2, the unsmoothed solver
   can keep pressure, residual and operator output in shared memory across
-  iterations. The launch checks the padded capacity against hardware limits
-  and cooperative occupancy. Small or oversized problems keep the global
+  iterations. If all three do not fit, 2D tries residual plus operator output,
+  then residual alone. Each candidate must fit the padded allocation and
+  preserve cooperative occupancy. Small or oversized problems keep the global
   path. Staging reduces traffic, not the size of the allocated workspace.
+  In five alternating warmed pairs on an RTX A1000 Laptop GPU, the median
+  whole-solver speedups over global memory were 1.10x (400² nonperiodic
+  vortex, two arrays) and 1.11x (480², one array). The corresponding 3D
+  tank trials (49³ and 56³ fluid particles) took about 8–9% longer, so 3D
+  retains all-or-none staging.
   When the cooperative grid can assign a thread to each coarse row, the
   Chebyshev recurrence stays thread-local across sweeps, including the eight
   2D off-diagonal weights. Larger coarse grids use strided global scratch.

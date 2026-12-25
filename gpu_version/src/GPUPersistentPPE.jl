@@ -130,15 +130,15 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
         n = nf_dev[1]
         # Only the owning thread accesses these entries. Directions still
         # need to be visible to neighbours in other blocks.
-        if Stage
+        if Stage > 0
             width = cld(Int32(length(pressure)), stride) * blockDim().x
-            local_Ad = CUDA.CuDynamicSharedArray(Float32, width)
-            local_r = CUDA.CuDynamicSharedArray(Float32, width, Int32(4) * width)
-            local_p = CUDA.CuDynamicSharedArray(Float32, width, Int32(8) * width)
+            local_r = CUDA.CuDynamicSharedArray(Float32, width)
+            local_Ad = Stage >= 2 ? CUDA.CuDynamicSharedArray(Float32, width, Int32(4) * width) : Ad
+            local_p = Stage == 3 ? CUDA.CuDynamicSharedArray(Float32, width, Int32(8) * width) : pressure
             lane = threadIdx().x
             for i in tid:stride:n
                 local_r[lane] = r[i]
-                local_p[lane] = pressure[i]
+                Stage == 3 && (local_p[lane] = pressure[i])
                 lane += blockDim().x
             end
         else
@@ -187,7 +187,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             for i in tid:stride:n
                 ai = _ppe_apply_at(i, d, fs, pos, pt, nothing, starts, rows, grid, kernel,
                     neg2_vol0, gauge, dir, nothing, nothing, Val(true), Val(false), Val(true))
-                local_Ad[Stage ? lane : i] = ai
+                local_Ad[Stage >= 2 ? lane : i] = ai
                 lane += blockDim().x
                 dad += d[i] * ai
             end
@@ -207,9 +207,9 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 ci = Int32(0)
                 ri = 0f0
                 if i <= n
-                    idx = Stage ? lane : i
-                    local_p[idx] += step * d[i]
-                    ri = local_r[idx] - step * local_Ad[idx]
+                    idx = Stage > 0 ? lane : i
+                    local_p[Stage == 3 ? lane : i] += step * d[i]
+                    ri = local_r[idx] - step * local_Ad[Stage >= 2 ? lane : i]
                     local_r[idx] = ri
                     lane += blockDim().x
                     rr += ri * ri
@@ -251,17 +251,17 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             lane = threadIdx().x
             for i in tid:stride:n
                 ci = mg.id[i]
-                zi = inv_diag[i] * local_r[Stage ? lane : i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
+                zi = inv_diag[i] * local_r[Stage > 0 ? lane : i] + (ci > Int32(0) ? mg.u[ci] : 0f0)
                 d[i] = zi + factor * d[i]
                 lane += blockDim().x
             end
             CUDA.CG.sync(group)
         end
-        if Stage
+        if Stage > 0
             lane = threadIdx().x
             for i in tid:stride:n
                 r[i] = local_r[lane]
-                pressure[i] = local_p[lane]
+                Stage == 3 && (pressure[i] = local_p[lane])
                 lane += blockDim().x
             end
         end
@@ -272,6 +272,11 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
         end
     end
     return nothing
+end
+
+function _persistent_stage_candidates(dim, vector_bytes, capacity)
+    # Partial staging slowed down the 3D neighbour loop in paired solver runs.
+    return min(3, capacity ÷ vector_bytes):-1:(dim == 2 ? 1 : 3)
 end
 
 function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, grid, kernel, neg2_vol0,
@@ -285,24 +290,25 @@ function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, gr
     # Use the allocation length, not the current device fluid count: the same
     # cooperative launch can replay with a different fluid count.
     working_bytes = sizeof(pos) + 6 * sizeof(pressure) + (rows isa NamedTuple ? sizeof(rows.masks) : 0)
-    stage_bytes = 3 * sizeof(Float32)
-    if smooth isa Val{false} && working_bytes > ws.l2_bytes &&
-       stage_bytes * length(pressure) <= sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
-        # Leave room for five 128-thread blocks in a 64K register file.
-        staged = @cuda launch=false maxregs=96 fastmath=fastmath _persistent_pcg_kernel!(args..., Val(true))
-        blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(staged.fun, threads))
-        if blocks > 0
-            bytes = stage_bytes * threads * cld(length(pressure), blocks * threads)
-            limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+    if smooth isa Val{false} && working_bytes > ws.l2_bytes
+        capacity = sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
+        limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+        # r is read twice per iteration; Ad needs no copy in or out.
+        for stage in _persistent_stage_candidates(length(eltype(pos)), sizeof(pressure), capacity)
+            # Leave room for five 128-thread blocks in a 64K register file.
+            staged = @cuda launch=false maxregs=96 fastmath=fastmath _persistent_pcg_kernel!(args..., Val(stage))
+            blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(staged.fun, threads))
+            blocks > 0 || continue
+            bytes = stage * sizeof(Float32) * threads * cld(length(pressure), blocks * threads)
             if bytes + CUDA.memory(staged).shared <= limit && blocks <= sms * CUDA.active_blocks(staged.fun, threads; shmem = bytes)
-                staged(args..., Val(true); threads, blocks, cooperative = true, shmem = bytes)
+                staged(args..., Val(stage); threads, blocks, cooperative = true, shmem = bytes)
                 return nothing
             end
         end
     end
-    launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args..., Val(false))
+    launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args..., Val(0))
     blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(launch.fun, threads))
     blocks > 0 || error("Persistent PCG cannot schedule a resident grid")
-    launch(args..., Val(false); threads, blocks, cooperative = true)
+    launch(args..., Val(0); threads, blocks, cooperative = true)
     return nothing
 end

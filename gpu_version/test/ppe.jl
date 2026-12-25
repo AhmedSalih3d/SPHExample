@@ -3933,6 +3933,16 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "Resident PCG staging candidates before occupancy checks" begin
+        candidates = SPHExampleGPU.GPUPPE._persistent_stage_candidates
+        @test candidates(2, 512, 1536) == [3, 2, 1]
+        @test candidates(2, 512, 1535) == [2, 1]
+        @test candidates(2, 512, 1023) == [1]
+        @test isempty(candidates(2, 512, 511))
+        @test candidates(3, 512, 1536) == [3]
+        @test isempty(candidates(3, 512, 1535))
+    end
+
     @testset "Multigrid coarse operator reuse between rebuilds" begin
         T = Float32
         dx = T(0.05)
