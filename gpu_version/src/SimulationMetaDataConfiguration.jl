@@ -367,6 +367,11 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `p_guess = pⁿ + (Δtₙ / Δtₙ₋₁) (pⁿ - pⁿ⁻¹)` for full-pressure solves and
   `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹` for Van Kan solves, clamping free-surface full-pressure
   guesses nonnegative and falling back when particle IDs/types/groups change).
+  Experimental `:residual_history` also minimizes the current PPE residual
+  successively along the previous pressure (or increment) and its first and
+  second differences. `:recycle` additionally uses the previous PCG direction.
+  These require fixed-population, partitioned, nonperiodic closed flow without
+  a free surface or mixed precision. Both recompute the residual before PCG.
 - `pressure_incremental = false`: Enable Van Kan (1986) 2nd-order
   pressure-incremental projection. Includes `-∇pⁿ / ρ₀` in the viscous
   predictor, solves the PPE only for the small pressure increment

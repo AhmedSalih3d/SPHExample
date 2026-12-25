@@ -3962,6 +3962,39 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         end
     end
 
+    @testset "Residual history and recycled directions use the current PPE" begin
+        T = Float32
+        P = SPHExampleGPU.GPUPPE
+        dx = 0.025f0
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); h = 1.5f0 * dx)
+        consts = SimulationConstants{T}(2; dx, g = 0.0, c₀ = 10.0)
+        points = [SVector{2, T}(i, j) * dx for i in 1:24 for j in 1:12]
+        n = length(points)
+        src = (CuArray(points), CuArray([sin.(p) for p in points]), CUDA.fill(Fluid, n))
+        pos, vel, pt = map(similar, src)
+        cl = CellListWorkspace{2, T}(n; partitioned = true)
+        update_cell_list!(cl, src[1], kernel.H⁻¹, src, (pos, vel, pt); particle_types = src[3])
+        for (recycle, col) in ((false, 3), (true, 4))
+            ws = PPEWorkspace{T}(n)
+            ws.subspace = P.PressureSubspace{T}(n, recycle)
+            p = CUDA.zeros(T, n)
+            function solve()
+                fill!(p, zero(T))
+                solve_ppe!(p, ws, pos, vel, pt, cl.CellStart, cl.grid_dev, kernel, consts, 1f-3;
+                    WallCellStart = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev, n_fluid = n,
+                    host_grid = cl.grid, rtol = 1e-3, use_graph = true, preconditioner = :multigrid_additive)
+            end
+            it, res = solve()
+            ref = Array(p)
+            @test it > 1 && res <= 1e-3
+            copyto!(ws.subspace.basis[col], 2f0 .* ref)
+            it2, res2 = solve()
+            @test it2 < it && res2 <= 1e-3
+            @test Array(p) ≈ ref rtol = 0.002
+            @test ws.graph_capture_failures == 0
+        end
+    end
+
     @testset "Implicit viscous ISPH predictor (θ-method)" begin
         # 1. Timestep consistency across compute_isph_dt, compute_isph_dt_device!, and compute_isph_dt_with_diagnostics
         let

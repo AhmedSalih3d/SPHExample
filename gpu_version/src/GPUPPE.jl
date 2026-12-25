@@ -318,6 +318,16 @@ struct PPEFastGraphEntry
     gm_type::DataType
 end
 
+struct PressureSubspace{T}
+    basis::NTuple{4, CuVector{T}}
+    scratch::CuVector{T}
+    dots::CuVector{Float64}
+    recycle::Bool
+end
+
+PressureSubspace{T}(n, recycle) where {T} = PressureSubspace(
+    ntuple(_ -> CUDA.zeros(T, n), 4), CuVector{T}(undef, n), CUDA.zeros(Float64, 8), recycle)
+
 mutable struct PPEWorkspace{T<:AbstractFloat}
     b::CuVector{T}                # PPE RHS
     diag::CuVector{T}             # Jacobi diagonal D_i > 0
@@ -385,6 +395,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     coarse_assemblies::Int
     coarse_reuses::Int
     mixed::Union{Nothing, MixedPPEWorkspace}
+    subspace::Union{Nothing, PressureSubspace{T}}
 end
 
 const STEP_PARAMS_RAW_BYTES = 2 * sizeof(Float64) + sizeof(Int32)
@@ -491,6 +502,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false) where {T<:AbstractFloat}
         0,
         0,
         nothing,
+        nothing,
     )
 end
 
@@ -528,6 +540,7 @@ function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
         map(_pcg_graph_pointer, input_arrays)...,
         map(_pcg_graph_pointer, workspace_arrays)...,
         map(_pcg_graph_pointer, mg_arrays)...,
+        ws.subspace === nothing ? () : (map(_pcg_graph_pointer, ws.subspace.basis), _pcg_graph_pointer(ws.subspace.dots), ws.subspace.recycle),
     )
 end
 
@@ -7763,6 +7776,7 @@ function _enqueue_pcg_iter!(
 end
 
 include("GPUPersistentPPE.jl")
+include("GPUPressureHistory.jl")
 
 function _enqueue_pcg_chunk!(
     Pressure::CuVector{T}, ws::PPEWorkspace{T}, Position, ParticleType, GroupMarker,
@@ -7996,6 +8010,9 @@ end
                 ws.pcg_scalars, ws.pcg_flags, part_val, clip_val,
             )
         end
+    end
+    if ws.subspace !== nothing && !zero_incremental_guess
+        _project_history!(plan, CellID)
     end
     if precond_id == 1
         @cuda threads=thr blocks=fblocks pcg_init_rz_kernel!(
@@ -8467,7 +8484,7 @@ function solve_ppe!(
     w_sizeof = cache_weights_fp16 ? sizeof(Float16) : sizeof(T)
     est_avg_width = D == 2 ? 28 : 56
     cache_bytes = launch_nf * (est_avg_width * (sizeof(Int32) + w_sizeof) + sizeof(Int32))
-    use_cache = if precond_id == 5
+    use_cache = if precond_id == 5 || ws.subspace !== nothing
         false
     elseif cache_weights !== nothing
         cache_weights && maxiter >= 1
@@ -8528,7 +8545,7 @@ function solve_ppe!(
     enqueued = 0
 
     # Zero-allocation fast-path lookup before constructing NamedTuples, closures, or Dict keys.
-    can_fast_graph = use_graph && maxiter > 0 && open_cfg === nothing &&
+    can_fast_graph = use_graph && ws.subspace === nothing && maxiter > 0 && open_cfg === nothing &&
                      periodicity === nothing && _rhs_override === nothing && cache_mode in (Int32(0), Int32(3))
     fg_flags = UInt64(0)
     fg_ints = ntuple(_ -> Int64(0), Val(10))

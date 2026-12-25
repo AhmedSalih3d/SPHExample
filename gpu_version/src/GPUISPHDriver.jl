@@ -275,6 +275,14 @@ function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{In
         perm, (isph_state.pressure,), (isph_state.pressure_scratch,), n,
     )
     isph_state.pressure, isph_state.pressure_scratch = isph_state.pressure_scratch, isph_state.pressure
+    history = isph_state.ppe.subspace
+    if history !== nothing
+        for v in history.basis
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+                perm, (v,), (history.scratch,), n)
+            copyto!(v, history.scratch)
+        end
+    end
     if isph_state.pressure_history_valid && length(isph_state.pressure_history) == n
         @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
             perm, (isph_state.pressure_history,), (isph_state.pressure_scratch,), n,
@@ -312,10 +320,10 @@ end
 ) where {D, T}
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
     warm_start = scheme.pressure_warm_start
-    if warm_start !== :value && warm_start !== :extrapolate
-        throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value or :extrapolate"))
+    if warm_start ∉ (:value, :extrapolate, :residual_history, :recycle)
+        throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value, :extrapolate, :residual_history or :recycle"))
     end
-    use_extrapolate = warm_start === :extrapolate
+    use_extrapolate = warm_start !== :value
     θ_inc = Float64(scheme.incremental_pressure_weight)
     if !(isfinite(θ_inc) && 0.0 <= θ_inc <= 1.0)
         throw(ArgumentError("ISPH incremental_pressure_weight must lie in [0, 1], got $θ_inc"))
@@ -332,6 +340,16 @@ end
     has_ext = external_forces !== nothing && !isempty(external_forces)
     has_damp = damping !== nothing && !isempty(damping)
     has_open = open_boundary !== nothing
+    if warm_start in (:residual_history, :recycle)
+        cl.partitioned && !has_open && per === nothing && !scheme.free_surface && !scheme.mixed_precision ||
+            throw(ArgumentError("Pressure subspace prediction requires partitioned closed nonperiodic ISPH without free surface or mixed precision"))
+        h = isph_state.ppe.subspace
+        if h === nothing || h.recycle != (warm_start === :recycle) || length(h.scratch) != length(gpu)
+            isph_state.ppe.subspace = GPUPPE.PressureSubspace{T}(length(gpu), warm_start === :recycle)
+        end
+    else
+        isph_state.ppe.subspace = nothing
+    end
     open_cfg = has_open ? open_boundary.configuration : nothing
     boundary_forces = meta.GPUBoundaryForces
     store_kernel = typeof(meta).parameters[4] === StoreKernelOutput
@@ -773,6 +791,12 @@ end
                 threads,
             )
             isph_state.coarse_nrebuilds = cl.nrebuilds
+            if isph_state.ppe.subspace !== nothing
+                ws = isph_state.ppe
+                last_d = scheme.preconditioner === :multigrid_persistent || isodd(ws.last_pcg_iters) ? ws.d : ws.d_alt
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) GPUPPE.store_pressure_basis!(
+                    ws.subspace.basis, ppe_target, last_d, nf_dev, ws.last_pcg_iters > 0)
+            end
             if device_dt_step
                 dt = dt_host[1]
                 dt_T = T(dt)

@@ -27,10 +27,12 @@ let
     end
     isph_projection = let raw = lowercase(strip(get(ENV, "SPH_ISPH_PROJECTION", "chorin")))
         raw == "chorin" ? (;) :
-        raw == "balanced" ? (; pressure_incremental = true, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
-            pressure_warm_start = :extrapolate) :
+        raw == "balanced" ? (; pressure_incremental = true, incremental_pressure_weight = 0.5, trapezoidal_predictor = true) :
         throw(ArgumentError("Unsupported SPH_ISPH_PROJECTION=$(raw); use \"chorin\" or \"balanced\""))
     end
+    warm_start = Symbol(lowercase(strip(get(ENV, "SPH_ISPH_WARM_START", isempty(isph_projection) ? "value" : "extrapolate"))))
+    warm_start in (:value, :extrapolate, :residual_history, :recycle) ||
+        throw(ArgumentError("Unsupported SPH_ISPH_WARM_START=$warm_start"))
     # The layer of slow fluid on the square is only a few particles thick; a compact kernel resolves it (README.md).
     h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", "1.5"))
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")
@@ -232,6 +234,7 @@ let
         shifting_strength = 0.5,
         max_shift_fraction = 0.05,
         preconditioner = isph_preconditioner,
+        pressure_warm_start = warm_start,
         isph_projection...,
     ) : SymplecticTimeStepping()
 
