@@ -818,4 +818,41 @@ end
     submerged_slot = only([s for s in eachindex(gidx_g) if abs(pos_g[gidx_g[s]][2] - 10 * dx) < 1e-9])
     @test !act_g[grazing_slot]
     @test act_g[submerged_slot] && prs_g[gidx_g[submerged_slot]] < -100.0
+
+    # ArtificialViscosity under SalihBC must use physical wall_velocity (not mirrored tangent_velocity)
+    # while preserving exact fluid-floating linear momentum conservation.
+    vel_sh = [SVector(0.5, 0.0) for _ in fluid]
+    geom_av = [
+        SPHGeometry{2, Float64}(vec(box); Density = rho0, GroupMarker = 1, Type = Floating),
+        SPHGeometry{2, Float64}(Particles = particle_struct_array(fluid, rho0; Velocity = vel_sh), GroupMarker = 2, Type = Fluid),
+    ]
+    parts_av = AllocateDataStructures(geom_av, meta)
+    gpu_av = cell_list.upload_particles(parts_av, meta)
+    cl_av = cell_list.CellListWorkspace{2, Float64}(length(parts_av))
+    sup_av = cell_list.GPUSupportArrays{2, Float64}(gpu_av, meta; kernel = kern)
+    cell_list.rebuild_cell_list!(gpu_av, cl_av, kern.H⁻¹; boundary_mode = SalihBC(), support = sup_av, kernel = kern)
+    grid_av = cell_list.kernel_grid(cl_av)
+    kernels.launch_salih_bc!(gpu_av.Density, gpu_av.Position, gpu_av.Velocity, gpu_av.GhostIndex, gpu_av.Type, cl_av.CellStart,
+        grid_av, step, kern, consts_ng, sup_av.boundary_data)
+    # Compare ArtificialViscosity acceleration with SalihBC's mirrored tangent_velocity intact vs zeroed to wall_velocity:
+    # they must be identical because ArtificialViscosity uses physical wall_velocity.
+    fill!(gpu_av.Acceleration, zero(SVector{2, Float64}))
+    fill!(sup_av.dρdtI, 0.0)
+    kernels.launch_interactions!(
+        sup_av.dρdtI, gpu_av.Acceleration, gpu_av.Kernel, gpu_av.KernelGradient, sup_av.∇Cᵢ, sup_av.∇◌rᵢ,
+        gpu_av.Position, gpu_av.Density, gpu_av.Velocity, gpu_av.Type, cl_av.CellStart, gpu_av.CellID, grid_av, step,
+        ZeroDensityDiffusion(), ArtificialViscosity(α = 0.02), kern, consts_ng, Val(false), Val(false);
+        boundary_data = sup_av.boundary_data, boundary_forces = Val(true))
+    acc_av1 = Array(gpu_av.Acceleration)
+    @test norm(sum(acc_av1)) < 1e-10
+    fill!(sup_av.boundary_data.tangent_velocity, zero(SVector{2, Float64}))
+    fill!(gpu_av.Acceleration, zero(SVector{2, Float64}))
+    fill!(sup_av.dρdtI, 0.0)
+    kernels.launch_interactions!(
+        sup_av.dρdtI, gpu_av.Acceleration, gpu_av.Kernel, gpu_av.KernelGradient, sup_av.∇Cᵢ, sup_av.∇◌rᵢ,
+        gpu_av.Position, gpu_av.Density, gpu_av.Velocity, gpu_av.Type, cl_av.CellStart, gpu_av.CellID, grid_av, step,
+        ZeroDensityDiffusion(), ArtificialViscosity(α = 0.02), kern, consts_ng, Val(false), Val(false);
+        boundary_data = sup_av.boundary_data, boundary_forces = Val(true))
+    acc_av2 = Array(gpu_av.Acceleration)
+    @test acc_av1 == acc_av2
 end

@@ -1158,7 +1158,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         volume_j = mass_j * ρⱼ⁻¹
                         vᵢⱼ  = vᵢ - vⱼ
                         need_v_dot_x = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
-                            radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosityLike)
+                            radial_grad || ((boundary_data === nothing || salih_anti_stick_enabled(boundary_data)) && SimViscosity isa ArtificialViscosityLike)
                         v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
                         need_inv_d2 = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
                             !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
@@ -1306,20 +1306,22 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                     acc -= (mass_j / ρ₀ * weight) * contact
                                 end
                             end
-                            viscous_velocity = boundary_data === nothing ? vᵢⱼ :
+                            use_mirrored_visc = boundary_data !== nothing &&
+                                !(SimViscosity isa ArtificialViscosityLike && salih_anti_stick_enabled(boundary_data))
+                            viscous_velocity = !use_mirrored_visc ? vᵢⱼ :
                                 viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
                             if boundary_data !== nothing && (SimViscosity isa Union{LaminarLike, LaminarSPSLike})
                                 viscous_velocity = project_wall_viscous_velocity(boundary_data, viscous_velocity,
                                     is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(ParticleType[j]), slotⱼ, source_i, j)
                             end
                             if viscous_dt !== nothing && SimViscosity isa ArtificialViscosityLike
-                                dot_velocity = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
+                                dot_velocity = !use_mirrored_visc ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 mu = SimKernel.h * dot_velocity * inverse_distance
                                 coefficient = dot_velocity < zero(T) ?
                                     (-T(SimViscosity.α) * c₀ * mu / ((ρᵢ + ρⱼ) / 2)) * m₀ : zero(T)
                                 visc = -coefficient * ∇ᵢWᵢⱼ
                             elseif (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
-                                visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
+                                visc_v_dot_x = !use_mirrored_visc ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance)
                             elseif laminar_radial
@@ -2030,7 +2032,7 @@ end
         volume_j = mass_j * ρⱼ⁻¹
     end
     vᵢⱼ = (StationaryFixedJ && boundary_data === nothing) ? vᵢ : (vᵢ - vⱼ)
-    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosityLike)
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || ((boundary_data === nothing || salih_anti_stick_enabled(boundary_data)) && SimViscosity isa ArtificialViscosityLike)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) ||
         !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion, AntuonoDensityDiffusion}) ||
@@ -2120,14 +2122,16 @@ end
                 acc -= (mass_j / ρ₀ * weight) * contact
             end
         end
-        viscous_velocity = boundary_data === nothing ? vᵢⱼ :
+        use_mirrored_visc = boundary_data !== nothing &&
+            !(SimViscosity isa ArtificialViscosityLike && salih_anti_stick_enabled(boundary_data))
+        viscous_velocity = !use_mirrored_visc ? vᵢⱼ :
             viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
         if boundary_data !== nothing && (SimViscosity isa Union{LaminarLike, LaminarSPSLike})
             viscous_velocity = project_wall_viscous_velocity(boundary_data, viscous_velocity,
                 is_pressure_boundary(typeᵢ), slotᵢ, is_pressure_boundary(typeⱼ), slotⱼ, i, j)
         end
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
-            visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
+            visc_v_dot_x = !use_mirrored_visc ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
         elseif laminar_radial
