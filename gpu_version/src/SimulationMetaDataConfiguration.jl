@@ -398,6 +398,9 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   with `xⁿ + Δt (vⁿ + v*) / 2` instead of `xⁿ + Δt v*`, which removes the
   first-order position error of the predictor accelerations. Not applied by
   the implicit viscous predictor.
+- `batch_steps = false`: Queue consecutive persistent GPU solves between
+  skin checks, reading their convergence records together. Requires a
+  fixed timestep or a bounded adaptive device timestep.
 - `implicit_viscous = false`, `implicit_viscous_theta = 0.5`,
   `implicit_viscous_iters = 4`: Opt-in θ-method implicit viscous predictor for
   `Laminar` viscosity. Scales the explicit fluid viscous acceleration by
@@ -436,6 +439,7 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     pressure_incremental::Bool = false
     incremental_pressure_weight::Float64 = 1.0
     trapezoidal_predictor::Bool = false
+    batch_steps::Bool = false
     implicit_viscous::Bool = false
     implicit_viscous_theta::Float64 = 0.5
     implicit_viscous_iters::Int = 4

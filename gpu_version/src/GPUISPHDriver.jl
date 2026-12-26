@@ -91,15 +91,7 @@ end
     dt::Float64,
     dt_base::Float64,
 )
-    relaxed_rtol = max(base_rtol, min(1e-2, 10.0 * base_rtol))
-    if completed_solves > 0 && (!isfinite(previous_relres) || previous_relres > relaxed_rtol)
-        return base_rtol
-    end
-    if completed_solves < 3 || dt < dt_base * (1.0 - 1e-12)
-        return relaxed_rtol
-    end
-    ew_rtol = sqrt(base_rtol * max(previous_relres, base_rtol))
-    return clamp(ew_rtol, base_rtol, relaxed_rtol)
+    return GPUPPE.effective_rtol(base_rtol, previous_relres, completed_solves, dt, dt_base)
 end
 
 @inline function _isph_history_tag_matches(history_tags, ids, particle_types, group_markers, i::Int32)
@@ -125,6 +117,8 @@ function _isph_full_pressure_guess_kernel!(
     n::Int32,
     device_dt = nothing,
     previous_dt::T = one(T),
+    records = nothing,
+    slot = 0,
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
@@ -132,7 +126,8 @@ function _isph_full_pressure_guess_kernel!(
         p_n = Pressure[i]
         has_history = history_valid &&
                       _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
+        prev = records === nothing ? previous_dt : T(records[slot - 1].dt)
+        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / prev
         p_guess = has_history ? p_n + ratio * (p_n - PressureHistory[i]) : p_n
         isfinite(p_guess) || (p_guess = p_n)
         if clamp_nonnegative && p_guess < zero(T)
@@ -157,13 +152,16 @@ function _isph_incremental_pressure_guess_kernel!(
     n::Int32,
     device_dt = nothing,
     previous_dt::T = one(T),
+    records = nothing,
+    slot = 0,
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
         has_history = history_valid &&
                       _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / previous_dt
+        prev = records === nothing ? previous_dt : T(records[slot - 1].dt)
+        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / prev
         p_guess = has_history ? ratio * PressureHistory[i] : zero(T)
         isfinite(p_guess) || (p_guess = zero(T))
         Guess[i] = p_guess
@@ -322,6 +320,9 @@ end
     sample_deadline::Float64 = Inf,
 ) where {D, T}
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
+    if scheme.fixed_dt !== nothing && !(isfinite(scheme.fixed_dt) && scheme.fixed_dt > 0)
+        throw(ArgumentError("ISPH fixed_dt must be finite and positive"))
+    end
     warm_start = scheme.pressure_warm_start
     if warm_start ∉ (:value, :extrapolate, :residual_history, :recycle)
         throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value, :extrapolate, :residual_history or :recycle"))
@@ -439,6 +440,27 @@ end
         rotation === nothing && !has_ext && !has_damp && !implicit_visc_enabled &&
         !meta.GPUSyncTimers && !has_dt_diag && meta.GPUTimestepDiagnosticsEvery == 0
     did_step = false
+    batch_slot = batch_size = 0
+    batch_limit = 0.0
+    if scheme.batch_steps
+        use_graph && use_skin && skin_check_interval >= 2 && !floats && !use_sph_clip &&
+            scheme.preconditioner === :multigrid_persistent && scheme.maxiter > 0 &&
+            isph_state.ppe.subspace === nothing ||
+            throw(ArgumentError("ISPH batch_steps needs persistent graph PCG, skin reuse, at least two steps per sync, and no clipping stencil, floating bodies, diagnostics or projected history"))
+        if scheme.fixed_dt === nothing
+            use_device_dt && !meta.GPUClipTimeStepToOutput ||
+                throw(ArgumentError("Adaptive batch_steps requires device timesteps without host clipping or prescribed motion"))
+            # Same speed floor as finish_isph_dt_kernel!; never enqueue a step
+            # beyond the frame or measurement deadline.
+            g = abs(Float64(constants.g))
+            floor_u = g > 0 ? sqrt(g * Float64(kernel.h)) : 1.0
+            batch_limit = min(scheme.max_dt, scheme.cfl_convective * Float64(constants.dx) / max(floor_u, 1e-6))
+        else
+            batch_limit = scheme.fixed_dt
+        end
+        isfinite(batch_limit) && batch_limit > 0 || throw(ArgumentError("ISPH batch_steps requires a positive finite timestep bound"))
+        GPUPPE.prepare_step_batch!(isph_state.ppe, skin_check_interval)
+    end
 
     while isph_state.time < stop_deadline
         t_cur = isph_state.time
@@ -446,6 +468,17 @@ end
         check_skin_step = use_skin && (meta.Iteration + 1) % skin_check_interval == 0
         device_dt_step = use_device_dt &&
             !meta.GPUClipTimeStepToOutput && sample_deadline >= frame_deadline
+        if scheme.batch_steps && batch_slot == 0 && isph_state.ppe.total_steps >= 3 &&
+           (device_dt_step || scheme.fixed_dt !== nothing)
+            # Device-mode skin checks precede the predictor. Host-mode checks
+            # follow it, so end the batch on (not before) that step.
+            available = skin_check_interval - mod(meta.Iteration + Int(device_dt_step), skin_check_interval)
+            while available >= 2 && available * batch_limit >= rem - 1e-12 * max(1.0, abs(stop_deadline))
+                available -= 1
+            end
+            batch_size = available >= 2 ? available : 0
+        end
+        batch_size > 0 && (batch_slot += 1)
         need_rebuild_pre = false
         if has_dt_diag
             dt_base, dt_info = GPUPPE.compute_isph_dt_with_diagnostics(
@@ -480,6 +513,8 @@ end
                 else
                     dt_base = isph_state.dt
                 end
+            elseif batch_slot > 0
+                dt_base = scheme.fixed_dt
             else
                 copyto!(dt_host, dt_device)
                 dt_base = dt_host[1]
@@ -738,20 +773,21 @@ end
                 has_pressure_history = isph_state.pressure_history_valid &&
                                        isfinite(history_dt_ratio) && history_dt_ratio > zero(T)
                 history_dt_ratio = has_pressure_history ? history_dt_ratio : one(T)
+                records = device_dt_step && batch_slot > 1 ? isph_state.ppe.step_batch.device : nothing
                 if scheme.pressure_incremental
                     inc_guess_is_zero = !has_pressure_history
                     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_incremental_pressure_guess_kernel!(
                         isph_state.pressure_scratch, isph_state.pressure_scratch,
                         isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
                         history_dt_ratio, has_pressure_history, n_p,
-                        device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                        device_dt_step ? dt_device : nothing, T(isph_state.dt), records, batch_slot,
                     )
                 else
                     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_full_pressure_guess_kernel!(
                         isph_state.pressure_scratch, isph_state.pressure, isph_state.pressure_history,
                         isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
                         history_dt_ratio, has_pressure_history, scheme.free_surface, n_p,
-                        device_dt_step ? dt_device : nothing, T(isph_state.dt),
+                        device_dt_step ? dt_device : nothing, T(isph_state.dt), records, batch_slot,
                     )
                 end
                 isph_state.pressure_scratch
@@ -764,7 +800,8 @@ end
             GPUPPE.solve_ppe!(
                 ppe_target, isph_state.ppe, gpu.Position, gpu.Velocity, gpu.Type,
                 cl.CellStart, clip_grid, kernel, constants, dt_T;
-                rtol = _isph_effective_rtol(
+                _batch_slot = batch_slot,
+                rtol = batch_slot > 1 ? scheme.rtol : _isph_effective_rtol(
                     scheme.rtol, isph_state.ppe.last_rel_res, isph_state.ppe.total_steps, dt, dt_base,
                 ),
                 maxiter = scheme.maxiter,
@@ -812,10 +849,12 @@ end
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) GPUPPE.store_pressure_basis!(
                     ws.subspace.basis, ppe_target, last_d, nf_dev, ws.last_pcg_iters > 0)
             end
-            if device_dt_step
+            if device_dt_step && batch_slot == 0
                 dt = dt_host[1]
                 dt_T = T(dt)
                 step = HostStep(dt_T, t_cur)
+            elseif device_dt_step && scheme.fixed_dt !== nothing
+                dt_T = T(scheme.fixed_dt)
             end
             if scheme.pressure_incremental
                 # Accumulate pⁿ⁺¹ = pⁿ + δp into ppe_target (pressure_scratch) with optional FS clamping
@@ -892,8 +931,8 @@ end
             # Motion needs the host clock in the predictor, but the corrector can
             # still read the device CFL result unless the host clipped the step.
             graph_eligible = use_graph && use_skin && !floats && !has_damp && !need_rebuild
-            project_device_dt = graph_eligible && scheme.fixed_dt === nothing && !has_dt_diag &&
-                                (device_dt_step || dt == dt_base)
+            project_device_dt = scheme.fixed_dt === nothing && !has_dt_diag &&
+                                ((device_dt_step && batch_slot > 0) || (graph_eligible && (device_dt_step || dt == dt_base)))
             capture_project_shift = graph_eligible && (project_device_dt || scheme.fixed_dt !== nothing)
             project_dt = project_device_dt ? zero(T) : dt_T
             if capture_project_shift && do_shift && isempty(isph_state.shift)
@@ -1126,8 +1165,16 @@ end
             end
         end
 
-        isph_state.time = t_cur + dt
-        isph_state.dt = dt
+        if batch_slot > 0 && batch_slot == batch_size
+            batch_time, last_dt = GPUPPE.finish_step_batch!(isph_state.ppe, batch_size, t_cur)
+            isph_state.time = device_dt_step ? batch_time : t_cur + dt
+            isph_state.dt = last_dt
+            dt_T = T(last_dt)
+            batch_slot = batch_size = 0
+        elseif batch_slot == 0 || !device_dt_step
+            isph_state.time = t_cur + dt
+            isph_state.dt = dt
+        end
         meta.TotalTime = isph_state.time
         meta.CurrentTimeStep = dt_T
         meta.Iteration += 1
@@ -1158,6 +1205,7 @@ end
         end
     end
 
+    batch_slot == 0 || error("ISPH frame ended with an unfinished step batch")
     if store_kernel && did_step
         @timeit HourGlass "05 ISPH Kernel Output" begin
             GPUPPE.launch_isph_kernel_output!(

@@ -330,6 +330,19 @@ end
 PressureSubspace{T}(n, recycle) where {T} = PressureSubspace(
     ntuple(_ -> CUDA.zeros(T, n), 4), CuVector{T}(undef, n), CUDA.zeros(Float64, 8), recycle)
 
+struct ISPHStepRecord
+    dt::Float64
+    residual::Float64
+    iterations::Int32
+    status::Int32
+    free_surface::Int32
+end
+
+struct ISPHStepBatch
+    device::CuVector{ISPHStepRecord}
+    host::Vector{ISPHStepRecord}
+end
+
 mutable struct PPEWorkspace{T<:AbstractFloat}
     b::CuVector{T}                # PPE RHS
     diag::CuVector{T}             # Jacobi diagonal D_i > 0
@@ -399,6 +412,7 @@ mutable struct PPEWorkspace{T<:AbstractFloat}
     coarse_reuses::Int
     mixed::Union{Nothing, MixedPPEWorkspace}
     subspace::Union{Nothing, PressureSubspace{T}}
+    step_batch::Union{Nothing, ISPHStepBatch}
 end
 
 const STEP_PARAMS_RAW_BYTES = 2 * sizeof(Float64) + sizeof(Int32)
@@ -505,6 +519,7 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) 
         Int32(0),
         0,
         0,
+        nothing,
         nothing,
         nothing,
     )
@@ -651,6 +666,8 @@ function pcg_telemetry_summary(ws::PPEWorkspace)
         max_free_surface_particles = ws.max_free_surface_count,
     )
 end
+
+include("GPUISPHBatch.jl")
 
 function _readback_pcg_state!(ws::PPEWorkspace, dt_device = nothing, dt_host = nothing)
     if (dt_device === nothing) != (dt_host === nothing)
@@ -8443,6 +8460,7 @@ function solve_ppe!(
     mixed_precision::Bool = false,
     device_dt = nothing,
     dt_readback_host = nothing,
+    _batch_slot::Int = 0,
     _rhs_override = nothing,
     _diag_override = nothing,
     _free_surface_override = nothing,
@@ -8470,6 +8488,11 @@ function solve_ppe!(
         throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, :multigrid, :multigrid_additive, :multigrid_persistent or :multigrid_smoothed"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))
+    if _batch_slot != 0
+        use_graph && preconditioner === :multigrid_persistent && maxiter > 0 &&
+            ws.step_batch !== nothing && 1 <= _batch_slot <= length(ws.step_batch.device) ||
+            throw(ArgumentError("ISPH step batching requires a prepared persistent PCG graph batch"))
+    end
     (device_dt === nothing) == (dt_readback_host === nothing) ||
         throw(ArgumentError("ISPH device timestep requires a paired host readback buffer"))
     device_dt === nothing || length(device_dt) == 1 ||
@@ -8638,7 +8661,12 @@ function solve_ppe!(
     step_f64 = use_graph ? ws.step_params_f64 : nothing
     step_i32 = (use_graph && use_wall_stamp) ? ws.step_params_i32 : nothing
     if use_graph
-        _upload_step_params!(ws, Float64(rtol)^2, Float64(dt), Int32(stamp_val))
+        if _batch_slot == 0
+            _upload_step_params!(ws, Float64(rtol)^2, Float64(dt), Int32(stamp_val))
+        else
+            @cuda threads=1 blocks=1 _batch_step_params!(ws.step_params_f64, ws.step_params_i32,
+                ws.step_batch.device, _batch_slot, Float64(rtol), Float64(dt), Int32(stamp_val))
+        end
         # Update coarse metadata eagerly outside the graph so cmeta growth never triggers a graph re-capture.
         if store_mg_meta && mg !== nothing
             @cuda threads=1 blocks=1 _store_mg_meta_kernel!(mg.meta_dev, cmeta)
@@ -8859,7 +8887,7 @@ function solve_ppe!(
 
     if use_graph && maxiter > 0
         enqueued = first_span
-        if first_finalizes
+        if first_finalizes && _batch_slot == 0
             _readback_pcg_state!(ws, device_dt, dt_readback_host)
             status, iters_done, device_status = _update_pcg_host_status!(ws)
             pipeline_finalized = device_status != Int32(0) || iters_done >= maxiter
@@ -8881,6 +8909,12 @@ function solve_ppe!(
             mg.steps_since_assemble += 1
             ws.coarse_reuses += 1
         end
+    end
+
+    if _batch_slot != 0
+        @cuda threads=1 blocks=1 _save_step_record!(ws.step_batch.device, _batch_slot, ws.pcg_scalars,
+            ws.pcg_flags, device_dt, Float64(dt))
+        return nothing
     end
 
     while enqueued < maxiter && !pcg_done
@@ -9025,6 +9059,10 @@ function solve_ppe!(
     end
 
     rel = (b2 > 0.0 && isfinite(b2) && isfinite(r2)) ? sqrt(max(0.0, r2) / b2) : 0.0
+    return _record_pcg_result!(ws, iter, rel, n_fs)
+end
+
+function _record_pcg_result!(ws, iter, rel, n_fs)
     ws.last_pcg_iters = iter
     ws.last_rel_res = rel
     ws.last_free_surface_count = n_fs

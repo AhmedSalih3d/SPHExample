@@ -6612,6 +6612,17 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   PCG and reorder scratch, then recompute the residual before starting PCG.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
+  **Batched ISPH steps (experimental):** `ISPHTimeStepping(batch_steps=true,
+  preconditioner=:multigrid_persistent)` keeps timestep and convergence
+  dependencies on the device between skin checks. The host queues the phases
+  on one stream and reads the batch of solver records together. The first
+  three solves, short tails near output deadlines, and clipped steps are
+  handled individually. The existing skin interval (at most four steps)
+  limits the batch; skin checks and grid rebuilds still synchronize. Requires
+  graph execution, skin reuse, at least two steps per sync, no diagnostics,
+  floating bodies, spherical clipping or projected history. Adaptive runs
+  require the device CFL path and no output clipping. Prescribed motion
+  requires `fixed_dt`. No step is taken beyond the normal output policy.
   For unsmoothed additive iterations, the dot product is accumulated as
   `rᵀ D⁻¹ r + (Pᵀ r)ᵀ u` using the restricted residual and coarse solution.
   The direction update reconstructs the preconditioned residual in registers,

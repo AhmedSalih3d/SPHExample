@@ -2353,6 +2353,57 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test st.ppe.graph_capture_failures == 0
     end
 
+    @testset "Resident ISPH step batches preserve outputs and convergence telemetry" begin
+        CL = SPHExampleGPU.SPHCellList
+        function run_batch(enabled, fixed, clip)
+            dx = 0.05f0
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.3f0 * dx)
+            constants = SimulationConstants{Float32}(2; dx, ρ₀ = 1000f0, g = 0f0, c₀ = 10f0)
+            points = [SVector(i * dx, j * dx) for i in 1:12 for j in 1:12]
+            data = particle_struct_array(points, 1000f0; Velocity = [0.02f0 * sin.(p) for p in points])
+            geoms = [SPHGeometry{2, Float32}(Particles = data, GroupMarker = 1, Type = Fluid)]
+            scheme = ISPHTimeStepping(max_dt = 1 / 1024, fixed_dt = fixed, batch_steps = enabled,
+                pressure_gradient = :difference, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
+                shifting_strength = 0.0,
+                pressure_warm_start = :extrapolate, pressure_incremental = true, preconditioner = :multigrid_persistent)
+            meta = SimulationMetaData{2, Float32}(SimulationName = "step_batch", SaveLocation = tempdir(),
+                SimulationTime = 24.5 / 1024, OutputTimes = 12.25 / 1024, GPUClipTimeStepToOutput = clip,
+                GPURebuildSkin = 0.04, GPUMaxStepsPerSync = 4, GPUUseGraph = true, TimeSteppingMode = scheme)
+            particles = AllocateDataStructures(geoms, meta)
+            gpu = upload_particles(particles, meta)
+            cl = CellListWorkspace{2, Float32}(length(gpu); partitioned = true)
+            sup = CL.GPUSupportArrays{2, Float32}(gpu, meta; kernel)
+            motion = CL.MotionArrays(geoms, particles)
+            state = SPHExampleGPU.GPUStepState.StepState{Float32}(; dx = 1f0 + kernel.h)
+            st = CL.allocate_isph_state(gpu, ZeroViscosity())
+            for frame in 1:2
+                meta.OutputIterationCounter = frame
+                CL.isph_simulation_loop!(ZeroViscosity(), kernel, meta, constants, gpu, cl, sup,
+                    motion, nothing, nothing, nothing, nothing, state, st)
+                @test meta.Iteration == st.ppe.total_steps == st.ppe.interval_steps
+                @test st.ppe.graph_capture_failures == 0
+                @test st.time >= frame * 12.25 / 1024
+            end
+            order = sortperm(Array(gpu.ID))
+            return (; st, x = Array(gpu.Position)[order], v = Array(gpu.Velocity)[order], rebuilds = cl.nrebuilds)
+        end
+        if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+            @test_throws ArgumentError run_batch(true, nothing, true)
+            @test_throws ArgumentError run_batch(true, -1.0, false)
+            for (fixed, clip) in ((nothing, false), (1 / 1024, false), (1 / 1024, true))
+                ref = run_batch(false, fixed, clip)
+                bat = run_batch(true, fixed, clip)
+                @test bat.st.time == ref.st.time
+                @test bat.st.ppe.readbacks < ref.st.ppe.readbacks
+                @test bat.st.ppe.total_steps == ref.st.ppe.total_steps
+                @test bat.st.ppe.total_pcg_iters > 0
+                @test bat.rebuilds == ref.rebuilds
+                @test bat.x ≈ ref.x rtol = 1f-5
+                @test bat.v ≈ ref.v rtol = 1f-3
+            end
+        end
+    end
+
     @testset "GPU PPE / PCG Optimizations: Pipelining, Partitioned, 3D SphClip, Graphs, Chebyshev & Multigrid" begin
         CL = SPHExampleGPU.SPHCellList
         P = SPHExampleGPU.GPUPPE

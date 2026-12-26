@@ -233,6 +233,8 @@ let
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     SimTimeStepping = use_isph ? ISPHTimeStepping(;
+        batch_steps = parse(Bool, get(ENV, "SPH_ISPH_BATCH_STEPS", "false")),
+        fixed_dt = haskey(ENV, "SPH_ISPH_FIXED_DT") ? parse(Float64, ENV["SPH_ISPH_FIXED_DT"]) : nothing,
         rtol = 1e-3,
         maxiter = 150,
         shifting_strength = 0.5,
