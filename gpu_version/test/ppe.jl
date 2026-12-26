@@ -2499,7 +2499,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             for (fixed, clip) in ((nothing, false), (1 / 1024, false), (1 / 1024, true))
                 compare_batch(fixed, clip)
             end
-            compare_batch(nothing, false; preconditioner = :multigrid_complement, warm_start = :balanced_extrapolate)
+            for preconditioner in (:multigrid_complement, :multigrid_folded)
+                compare_batch(nothing, false; preconditioner, warm_start = :balanced_extrapolate)
+            end
         end
     end
 
@@ -4134,6 +4136,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test size(ws.row_masks) == (nf, 9)
                 @test res_mask <= 1e-6
                 @test Array(p_mask) ≈ Array(p_ref) rtol = 1e-4
+                @test_throws ArgumentError solve_ppe!(p_mask, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; WallCellStart = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
+                    n_fluid = nf, host_grid = cl.grid, preconditioner = :multigrid_folded)
                 if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
                     p_comp = CUDA.zeros(T, n)
                     _, res_comp = solve_ppe!(p_comp, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -4308,7 +4313,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 gauge = 1e-5, rtol = 1e-5, check_every = 1)
             ws = PPEWorkspace{T}(n; lazy_pcg = true)
             ws.l2_bytes = 0  # also exercise on-chip staging on large-L2 GPUs
-            for preconditioner in (:multigrid_persistent, :multigrid_threelevel, :multigrid_complement, :multigrid_smoothed), use_graph in (false, true, true)
+            for preconditioner in (:multigrid_persistent, :multigrid_threelevel, :multigrid_complement, :multigrid_folded, :multigrid_smoothed), use_graph in (false, true, true)
                 fill!(p_add, zero(T))
                 before = ws.readbacks
                 it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -4353,10 +4358,10 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             original = Array(d_pos)
             moved = copy(original)
             moved[1] += SVector(dx / 10, zero(T))
-            function first_direction(preconditioner)
+            function first_direction(preconditioner; reassemble_coarse = false, mg_coarse_iters = 0)
                 fill!(p_global, zero(T))
                 solve_ppe!(p_global, global_ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
-                    kernel, consts, dt; opts..., preconditioner, maxiter = 1, use_graph = true, reassemble_coarse = false)
+                    kernel, consts, dt; opts..., preconditioner, maxiter = 1, use_graph = true, reassemble_coarse, mg_coarse_iters)
                 return Array(global_ws.d)[1:nf]
             end
             last_sums = nothing
@@ -4382,17 +4387,31 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             end
             copyto!(d_pos, original)
             @test global_ws.coarse_assemblies == 1 && global_ws.coarse_reuses == 4
+
+            @test_throws ArgumentError first_direction(:multigrid_folded; mg_coarse_iters = 9)
+            @test global_ws.mg.folded_stencil === nothing
+            reference = first_direction(:multigrid_persistent)
+            for _ in 1:3
+                @test first_direction(:multigrid_folded) ≈ reference rtol = 2e-5
+            end
+            @test global_ws.coarse_assemblies == 2 && global_ws.coarse_reuses == 7
+            # An intervening ordinary assembly makes the old two-hop stencil invalid.
+            fill!(global_ws.mg.folded_stencil, NaN32)
+            reference = first_direction(:multigrid_persistent; reassemble_coarse = true)
+            @test first_direction(:multigrid_folded) ≈ reference rtol = 2e-5
+            @test global_ws.coarse_assemblies == 4
             @test global_ws.graph_capture_failures == 0
 
             # A distant wall forces more coarse rows than resident threads.
             pos_h[end] = SVector{2, T}(20, 20)
             copyto!(d_pos0, pos_h)
             update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
-            for (p, preconditioner) in ((p_refresh, :multigrid_additive), (p_add, :multigrid_persistent), (p_add, :multigrid_complement))
+            for (p, preconditioner) in ((p_refresh, :multigrid_additive), (p_add, :multigrid_persistent),
+                                        (p_add, :multigrid_complement), (p_add, :multigrid_folded))
                 fill!(p, zero(T))
                 _, res = solve_ppe!(p, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
                     opts..., preconditioner, WallCellStart = cl.WallCellStart, host_grid = cl.grid,
-                    mg_coarse_iters = 9, maxiter = 200, use_graph = true)
+                    mg_coarse_iters = preconditioner === :multigrid_folded ? 10 : 9, maxiter = 200, use_graph = true)
                 @test res <= opts.rtol
                 if p === p_add
                     @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4

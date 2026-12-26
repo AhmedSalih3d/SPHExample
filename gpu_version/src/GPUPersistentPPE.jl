@@ -78,6 +78,13 @@ end
     return nothing
 end
 
+@inline function _resident_coarse_apply!(group, tid, stride, mg, alpha, beta, sweeps, ::Val{Mode}) where {Mode}
+    if Mode == PPE_MODE.multigrid_folded
+        return _resident_folded_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+    end
+    return _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+end
+
 @inline function _complement_coarse_value(u, r, diagonal_sum, coarse_invd)
     # A reused coarse operator may not support a newly occupied cell.
     # Keep Jacobi there instead of subtracting a mode the coarse solve cannot restore.
@@ -92,7 +99,7 @@ function _resident_coarse_init_kernel!(mg, flags, sweeps, alpha, beta, mode::Val
     group = CUDA.CG.this_grid()
     tid = _thread_id()
     stride = gridDim().x * blockDim().x
-    _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+    _resident_coarse_apply!(group, tid, stride, mg, alpha, beta, sweeps, mode)
     if Mode == PPE_MODE.multigrid_complement
         @inbounds for c in tid:stride:mg.meta[1].ncoarse
             mg.u[c] = _resident_complement_at(mg, c)
@@ -297,7 +304,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 scalars[SC_B1_RZ] = 0f0
             end
             smooth && continue
-            _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+            _resident_coarse_apply!(group, tid, stride, mg, alpha, beta, sweeps, mode)
             if Mode == PPE_MODE.multigrid_threelevel
                 for c in tid:stride:nc
                     _parent_correction!(mg.u, mg.r, mg.diag, mg.off, mg.capacity, mg.meta[1], c)
@@ -379,10 +386,11 @@ function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, gr
     if Mode != PPE_MODE.multigrid_smoothed && working_bytes > ws.l2_bytes
         capacity = sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
         limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+        # The 25-weight folded stencil spills heavily at the usual five-block register budget.
+        register_limit = Mode == PPE_MODE.multigrid_folded ? 160 : 96
         # r is read twice per iteration; Ad needs no copy in or out.
         for stage in _persistent_stage_candidates(length(eltype(pos)), sizeof(pressure), capacity)
-            # Leave room for five 128-thread blocks in a 64K register file.
-            staged = @cuda launch=false maxregs=96 fastmath=fastmath _persistent_pcg_kernel!(args..., Val(stage))
+            staged = @cuda launch=false maxregs=register_limit fastmath=fastmath _persistent_pcg_kernel!(args..., Val(stage))
             blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(staged.fun, threads))
             blocks > 0 || continue
             bytes = stage * sizeof(Float32) * threads * cld(length(pressure), blocks * threads)

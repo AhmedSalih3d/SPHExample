@@ -41,6 +41,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
   `multigrid_smoothed` is an experimental cooperative alternative with smoothed restriction and prolongation.
   `multigrid_threelevel` adds an experimental diagonal parent-grid correction; it was slower than `multigrid_persistent` on this case.
   `multigrid_complement` removes the overlap between the Jacobi and coarse corrections. It also supports `SPH_ISPH_BATCH_STEPS=true`.
+  `multigrid_folded` is an opt-in 2D experiment: eight wider Chebyshev sweeps replace sixteen ordinary sweeps. It was slower here.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -258,6 +259,27 @@ Median pressure times over eight alternating rounds were 1.920, 1.741
 and 1.706 ms respectively (ordinary, balanced start, both). All three
 stayed below 0.001 independently recomputed relative residual. The paired
 0.217 ms saving for both changes is **not** an end-to-end step saving.
+
+In a second eight-round replay on those inputs, the paired saving was
+0.220 ms. With the balanced guess, folded and ordinary Chebyshev both
+averaged 14.15 iterations, but median pressure time was 1.999 vs 1.796 ms.
+The 25-point stencil adds 248,400 bytes at 2,484 coarse rows. Increasing
+the folded kernel's register budget reduced compiler-reported local memory
+from 336 to 32 bytes per thread on this GPU, but did not make folding faster
+than the ordinary 9-point stencil.
+
+Continuous adaptive batches, frames 25–150, one run each:
+
+| Pressure guess | Preconditioner | Elapsed (s) | ms/step | PCG iterations/step | Total drag RMSE |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `extrapolate` | `multigrid_persistent` | 3.615 | 2.523 | 14.09 | 0.23220 |
+| `balanced_extrapolate` | `multigrid_persistent` | 3.564 | 2.485 | 14.14 | 0.23332 |
+| `balanced_extrapolate` | `multigrid_complement` | 3.542 | 2.472 | 14.02 | 0.23420 |
+| `balanced_extrapolate` | `multigrid_folded` | 3.923 | 2.738 | 14.15 | 0.23421 |
+
+The first and third rows use the short window of the eight-second runs below.
+The timing differences between the first three rows are small. Leave `auto`
+unchanged rather than treating any one run as a universal ranking.
 
 The additive algorithm reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.

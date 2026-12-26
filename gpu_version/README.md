@@ -6672,6 +6672,17 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   on first use. This option supports step batching and does not change the
   pressure operator or stopping tolerance.
 
+  `:multigrid_folded` is an experimental 2D persistent alternative, **not
+  a recommended speed setting**. For `H = D_c⁻¹ A_c`, `g = D_c⁻¹ r_c` and
+  Chebyshev bounds `[a,b]`, it solves with `H ((a+b)I - H)` and right-hand
+  side `((a+b)I - H) g` on `[ab, (a+b)²/4]`. The identity
+  `T₂ₘ(x) = Tₘ(2x² - 1)` gives the same zero-start polynomial in exact
+  arithmetic with half the sweeps. The low-level `mg_coarse_iters` must be
+  even (0 selects 16). Assembly builds a 25-point stencil, costing 100
+  extra bytes per allocated coarse row on first use. The wider stencil
+  took longer despite halving the sweep count on the
+  [MovingSquare test](<validation cases/spheric_test_06/README.md#speed-and-accuracy>).
+
   `:multigrid_threelevel` adds an experimental third level to persistent PCG.
   For the piecewise-constant transfer `Q` grouping adjacent 2-by-2 (or
   2-by-2-by-2) coarse cells, it adds `Q diag(Q' A_c Q)^-1 Q'` to the

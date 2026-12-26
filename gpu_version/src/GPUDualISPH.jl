@@ -860,7 +860,7 @@ function _dual_isph_solve_ppe!(
     if scheme.mixed_precision && T === Float64
         throw(ArgumentError("ISPH mixed_precision is not supported by the DualGPU PPE solver"))
     end
-    scheme.preconditioner in (:multigrid_threelevel, :multigrid_complement) &&
+    scheme.preconditioner in (:multigrid_threelevel, :multigrid_complement, :multigrid_folded) &&
         throw(ArgumentError("ISPH :$(scheme.preconditioner) requires a single uniform GPU"))
     scheme.predictor_ab2 && throw(ArgumentError("ISPH predictor_ab2 requires a single uniform GPU"))
     if scheme.batch_steps

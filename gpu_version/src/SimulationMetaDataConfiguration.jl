@@ -346,6 +346,8 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   aggregates of the persistent coarse grid (experimental).
   `:multigrid_complement` subtracts the aggregate component of Jacobi from
   the persistent coarse correction, using current fine-grid diagonal sums.
+  `:multigrid_folded` is an experimental 2D persistent mode using a wider
+  coarse stencil to halve the Chebyshev sweep count. It can be slower.
   `:multigrid_smoothed` uses the same grid with damped-Jacobi smoothing of
   both transfers, retaining the original coarse operator.
 - `mixed_precision = false`: For Float64 single-GPU uniform-grid PPE solves,

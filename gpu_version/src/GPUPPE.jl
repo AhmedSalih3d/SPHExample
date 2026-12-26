@@ -222,7 +222,8 @@ end
 
 const CoarseAssembleKey = Tuple{Int, Int, Int, Bool, Bool, Float64, Float64}
 const PPE_MODE = (jacobi = 1, chebyshev = 2, multigrid = 3, multigrid_additive = 4,
-    multigrid_persistent = 5, multigrid_smoothed = 6, multigrid_threelevel = 7, multigrid_complement = 8)
+    multigrid_persistent = 5, multigrid_smoothed = 6, multigrid_threelevel = 7,
+    multigrid_complement = 8, multigrid_folded = 9)
 
 @inline function _ppe_preconditioner_id(name::Symbol)
     id = get(PPE_MODE, name, 0)
@@ -245,6 +246,8 @@ mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     u_alt::CuVector{T}
     p_c::CuVector{T}
     complement_diag::Union{Nothing, CuVector{T}}
+    folded_stencil::Union{Nothing, CuVector{T}}
+    folded_operator::Union{Nothing, Tuple{SPHKernelInstance, CellGrid, Bool}}
     meta::CoarseGridMeta{D}
     meta_dev::CuVector{CoarseGridMeta{D}}
     generation::Int
@@ -273,6 +276,8 @@ function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) whe
         CUDA.zeros(T, cap),
         CUDA.zeros(T, cap),
         nothing,
+        nothing,
+        nothing,
         m,
         CuArray([m]),
         0,
@@ -289,7 +294,7 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     new_cap = max(ncoarse, (3 * mg.capacity) ÷ 2 + 64)
     old_diag, old_inv, old_off = mg.diag, mg.inv_diag, mg.off
     old_r, old_u, old_u_alt, old_p = mg.r_c, mg.u_c, mg.u_alt, mg.p_c
-    old_complement = mg.complement_diag
+    old_complement, old_folded = mg.complement_diag, mg.folded_stencil
     mg.diag = CUDA.zeros(T, new_cap)
     mg.inv_diag = CUDA.zeros(T, new_cap)
     mg.off = CUDA.zeros(T, mg.nstencil * new_cap)
@@ -298,12 +303,15 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     mg.u_alt = CUDA.zeros(T, new_cap)
     mg.p_c = CUDA.zeros(T, new_cap)
     mg.complement_diag = nothing
+    mg.folded_stencil = nothing
+    mg.folded_operator = nothing
     mg.capacity = new_cap
     mg.generation += 1
     mg.assembled = false
     CUDA.unsafe_free!(old_diag); CUDA.unsafe_free!(old_inv); CUDA.unsafe_free!(old_off)
     CUDA.unsafe_free!(old_r); CUDA.unsafe_free!(old_u); CUDA.unsafe_free!(old_u_alt); CUDA.unsafe_free!(old_p)
     old_complement === nothing || CUDA.unsafe_free!(old_complement)
+    old_folded === nothing || CUDA.unsafe_free!(old_folded)
     return nothing
 end
 
@@ -313,6 +321,11 @@ function _ensure_mg_variant!(mg::CoarseGridWorkspace{D, T}, precond_id) where {D
             mg.complement_diag = CuVector{T}(undef, mg.capacity)
         end
         return mg.complement_diag
+    elseif precond_id == PPE_MODE.multigrid_folded
+        if mg.folded_stencil === nothing
+            mg.folded_stencil = CuVector{T}(undef, 25 * mg.capacity)
+        end
+        return mg.folded_stencil
     end
     return nothing
 end
@@ -7927,6 +7940,7 @@ function _enqueue_pcg_iter!(
     return nothing
 end
 
+include("GPUFoldedPPE.jl")
 include("GPUPersistentPPE.jl")
 include("GPUPressureHistory.jl")
 
@@ -7942,7 +7956,8 @@ function _enqueue_pcg_chunk!(
 ) where {T, Partitioned, SphClip}
     if _resident_ppe_preconditioner(precond_id)
         rows = cache_mode == Int32(3) ? (; ids = CellID, masks = ws.row_masks) : CellID
-        variant = precond_id == PPE_MODE.multigrid_complement ? mg.complement_diag : nothing
+        variant = precond_id == PPE_MODE.multigrid_complement ? mg.complement_diag :
+            precond_id == PPE_MODE.multigrid_folded ? mg.folded_stencil : nothing
         return _launch_persistent_pcg!(Pressure, ws, Position, ParticleType, CellStart, rows, nf_dev,
             grid, SimKernel, neg2_vol0, flags, mg, mg_coarse_iters, mg_alpha, mg_beta, fastmath, Val(precond_id), variant)
     end
@@ -8109,6 +8124,11 @@ end
             @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
                 mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
             )
+            if precond_id == PPE_MODE.multigrid_folded
+                @cuda threads=128 blocks=c_init_blocks _prepare_folded_stencil_kernel!(
+                    coarse_variant, mg.diag, mg.inv_diag, mg.off, Int32(mg.capacity), mg.meta_dev, mg_alpha + mg_beta,
+                )
+            end
         end
     else
         @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
@@ -8204,7 +8224,7 @@ end
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
             mg.coarse_id, mg.r_c, one(typeof(m0)), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2), zero_ad_val,
         )
-        if precond_id == PPE_MODE.multigrid_complement
+        if precond_id in (PPE_MODE.multigrid_complement, PPE_MODE.multigrid_folded)
             _launch_resident_coarse_init!(mg, ws.pcg_flags, eff_mg_iters, mg_alpha, mg_beta, fastmath, Val(precond_id), coarse_variant)
         else
             _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
@@ -8435,7 +8455,7 @@ end
                sph_clip = false, fastmath = true, always_inline = true,
                use_graph = false, graph_generation = 0,
                preconditioner = :jacobi, check_every = 8,
-               cheb_degree = 4, mg_stride = 0, mg_coarse_iters = 16,
+               cheb_degree = 4, mg_stride = 0, mg_coarse_iters = 0,
                incremental_guess_is_zero = true,
                mixed_precision = false,
                threads = 128)
@@ -8446,9 +8466,11 @@ device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
 preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`,
-experimental `:multigrid_persistent`, `:multigrid_threelevel`, `:multigrid_smoothed`
-or `:multigrid_complement`). The complementary resident solver removes the
+experimental `:multigrid_persistent`, `:multigrid_threelevel`, `:multigrid_smoothed`,
+`:multigrid_complement` or `:multigrid_folded`). The complementary resident solver removes the
 aggregate part of Jacobi using the current fine diagonal, even on coarse reuse.
+Folded Chebyshev is a 2D resident experiment requiring an even number of
+coarse sweeps (`mg_coarse_iters = 0` selects 16). It is not selected automatically.
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
@@ -8526,6 +8548,11 @@ function solve_ppe!(
     precond_id = _ppe_preconditioner_id(preconditioner)
     resident = _resident_ppe_preconditioner(precond_id)
     unsmoothed_resident = _unsmoothed_resident_ppe_preconditioner(precond_id)
+    if precond_id == PPE_MODE.multigrid_folded
+        D == 2 || throw(ArgumentError("Folded multigrid PCG requires a 2D grid"))
+        mg_coarse_iters >= 0 && iseven(mg_coarse_iters) ||
+            throw(ArgumentError("Folded multigrid PCG requires an even positive mg_coarse_iters or 0 for the default"))
+    end
     if resident
         T === Float32 && n_fluid_dev !== nothing && WallCellStart !== nothing &&
             open_boundary === nothing && periodicity === nothing && !sph_clip &&
@@ -8632,6 +8659,7 @@ function solve_ppe!(
     mg_blocks = 0
     c_init_blocks = 0
     coarse_variant = nothing
+    folded_operator = nothing
     eff_mg_iters = mg_coarse_iters > 0 ? mg_coarse_iters : (D == 2 ? 16 : 10)
     mg_alpha = D == 2 ? T(0.02) : T(0.04)
     mg_beta = T(2.0)
@@ -8643,6 +8671,9 @@ function solve_ppe!(
         ncoarse = Int(cmeta.ncoarse)
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
         coarse_variant = _ensure_mg_variant!(mg, precond_id)
+        if precond_id == PPE_MODE.multigrid_folded
+            folded_operator = (SimKernel, g_host, fastmath)
+        end
         if !mg.meta_loaded || mg.meta != cmeta
             mg.meta = cmeta
             store_mg_meta = true
@@ -8661,6 +8692,8 @@ function solve_ppe!(
     if mg !== nothing
         mg_akey = (graph_generation, mg.generation, launch_nf, free_surface, open_cfg !== nothing, Float64(gauge), Float64(neg2_vol0))
         need_assemble = reassemble_coarse || !mg.assembled || mg.assembled_key != mg_akey || mg.assembled_meta != cmeta
+        # Capture folding with assembly so the two stencils always describe the same operator.
+        need_assemble |= folded_operator !== nothing && mg.folded_operator != folded_operator
     end
 
     # 3b. L2-size-gated per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache
@@ -8952,6 +8985,7 @@ function solve_ppe!(
             mg.assembled = true
             mg.assembled_key = mg_akey
             mg.assembled_meta = cmeta
+            mg.folded_operator = folded_operator
             mg.steps_since_assemble = 0
             ws.coarse_assemblies += 1
         else
