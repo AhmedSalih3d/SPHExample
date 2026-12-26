@@ -47,15 +47,14 @@ function _convert_bench_case(kw, ::Val{:salih_wcsph}, case_name)
             regularization = 0.0, regularization_radius = 0.85, regularization_damping = 0.0,
             pressure_projection = 0.0,
             conservative_viscosity = 0.0, salih_consistent_operators = true,
-            velocity_filter = 0.10,
+            velocity_filter = 0.0,
         )
     else
         ConservativePressure(;
             iterations = 2, solve_every = 2, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
             apply_to_density = false, bulk_viscosity = 0.15,
-            regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
+            shifting_pressure_coeff = 0.0005, shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale,
             conservative_viscosity = 0.0, salih_consistent_operators = true,
-            velocity_filter = 0.05, edge_weight = :linear2,
         )
     end
     return merge(kw, (;

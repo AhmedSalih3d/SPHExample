@@ -67,7 +67,7 @@ function report_salih_cp_ale(D::Int, n_fluid::Int, n_wall::Int, label::AbstractS
         max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
         shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0,
         shifting_mode = :conservative_ale, conservative_viscosity = 0.0,
-        salih_consistent_operators = true, velocity_filter = 0.10, edge_weight = :kernel)
+        salih_consistent_operators = true, velocity_filter = 0.0, edge_weight = :kernel)
     n_total = n_fluid + n_wall
 
     meta_full = SimulationMetaData{D, T, NoShifting, NoKernelOutput, SalihBC}(

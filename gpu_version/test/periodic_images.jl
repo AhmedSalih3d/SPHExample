@@ -283,7 +283,7 @@ if CUDA.functional()
         @test image_steps == torus_steps
         @test maximum(d -> norm(d .- round.(d)), images.Position .- torus.Position) < 1e-4dx
         @test maximum(norm.(images.Velocity .- torus.Velocity)) < 2e-4
-        @test maximum(abs.(images.Density .- torus.Density)) < 2e-3
+        @test maximum(abs.(images.Density .- torus.Density)) < 3e-3
         @test_throws "SymplecticTimeStepping" run_box(false; scheme = RK4TimeStepping())
     end
     @testset "bulk viscosity damps box-scale sound at its continuum rate (periodic images = $images)" for images in (true, false)

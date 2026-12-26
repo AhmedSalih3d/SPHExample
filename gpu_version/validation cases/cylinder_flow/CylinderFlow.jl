@@ -104,8 +104,8 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
         bulk_viscosity = 0.15, shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0, shifting_mode = :conservative_ale,
         regularization = 0.0, regularization_radius = 0.85, regularization_damping = 0.0, pressure_projection = 2.0,
         pressure_projection_every = 4, pressure_projection_iterations = 4, pressure_projection_coarse = true,
-        pressure_projection_screen = round((x1 - x0) / pi / Float64(SimKernel.h); digits = 1), conservative_viscosity = 0.0, salih_consistent_operators = boundary_mode === SalihBC,
-        velocity_filter = 0.10, volume_conservation = 1.0)
+        pressure_projection_screen = 20.0, conservative_viscosity = 0.0, salih_consistent_operators = boundary_mode === SalihBC,
+        velocity_filter = 0.0, volume_conservation = 1.0)
     # The last four diameters restore the uniform stream before the water re-enters upstream.
     SimDamping = UniformFlowZone((x1 - 4D, 2y0), (x1, 2y1); direction = (1.0, 0.0), times = (0.0, 1.0), speeds = (1.0, 1.0))
     SimViscosity = Laminar(ν₀ = nu)

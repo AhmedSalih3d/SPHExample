@@ -97,18 +97,19 @@ end
     wcsph_enclosed_cp(; kwargs...)
 
 Default improved WCSPH `ConservativePressure` configuration for enclosed,
-periodic, and moving-body internal flows paired with `SalihBC`:
-- Strictly-central 1st-order momentum projection (`iterations = 2, solve_every = 2` -> 1.5
-  CP neighbor passes/step on average with fused RHS+Diag+VelFilter+ShiftVel and fused
-  interaction+ALE apply) with standard symmetric SPH continuity (`apply_to_density = false`),
+periodic, and moving-body internal flows paired with `SalihBC` using physical
+concepts only:
+- Strictly-central 1st-order momentum projection (`iterations = 2, solve_every = 2`)
+  with standard symmetric SPH continuity (`apply_to_density = false`) and natural
+  kernel edge weights (`edge_weight = :kernel`),
 - Consistent `SalihBC` wall operators (`salih_consistent_operators = true`, `conservative_viscosity = 0.0`),
-- End-to-end variable-mass `:conservative_ale` shifting (`shifting_pressure_coeff = 0.001`,
+- Zero-lag physical Stokes bulk (dilatational) viscosity (`bulk_viscosity = 0.15`),
+- End-to-end variable-mass `:conservative_ale` transport (`shifting_pressure_coeff = 0.001`,
   `shifting_flow_coeff = 12.0`, symmetric pairwise mass-bound limiter, exact global mass,
   finite-dt linear momentum, kinetic-energy neutrality, and Galilean invariance),
-- Compact 4th-order high-pass velocity filter (`velocity_filter = 0.10`),
-- Closed-domain volume constraint (`volume_conservation = 1.0`), which keeps the mean pressure of
-  a sealed or periodic domain from drifting,
-- No screened Helmholtz pressure projection (`pressure_projection = 0.0`).
+- Closed-domain geometric volume constraint (`volume_conservation = 1.0`),
+- Zero non-physical numerical dampers (`velocity_filter = 0.0`, `regularization = 0.0`,
+  `regularization_damping = 0.0`, `shifting_damping = 0.0`, `pressure_projection = 0.0`).
 """
 function wcsph_enclosed_cp(;
     iterations::Int = 2,
@@ -129,7 +130,7 @@ function wcsph_enclosed_cp(;
     pressure_projection_screen::Real = 20.0,
     conservative_viscosity::Real = 0.0,
     salih_consistent_operators::Bool = true,
-    velocity_filter::Real = 0.10,
+    velocity_filter::Real = 0.0,
     volume_conservation::Real = 1.0,
     edge_weight::Symbol = :kernel,
 )
@@ -163,16 +164,18 @@ end
     wcsph_free_surface_cp(; kwargs...)
 
 Default improved WCSPH `ConservativePressure` configuration for free-surface,
-wave, dam-break, sloshing, open-boundary, and floating-body flows paired with `SalihBC`:
+wave, dam-break, sloshing, open-boundary, and floating-body flows paired with `SalihBC`
+using physical concepts only (unified with `wcsph_enclosed_cp`):
 - Strictly-central 1st-order momentum projection (`iterations = 2, solve_every = 2`) with
-  C¹ free-surface ramp (`free_surface_threshold = 0.85`),
-- Standard symmetric SPH continuity (`apply_to_density = false`): the independent `K = 1`
-  continuity projection is not energy-adjoint to the momentum correction and pumps
-  particle-scale pressure noise into violent free-surface flows (≈3× interior and ≈14×
-  wall-probe high-frequency pressure noise in the sloshing tank),
+  C¹ free-surface ramp (`free_surface_threshold = 0.85`) and natural kernel edge weights
+  (`edge_weight = :kernel`),
+- Standard symmetric SPH continuity (`apply_to_density = false`),
 - Consistent `SalihBC` wall operators (`salih_consistent_operators = true`, `conservative_viscosity = 0.0`),
-- Zero-shear 1st-order acoustic bulk viscosity (`bulk_viscosity = 0.15`),
-- Decoupled `:linear2` edge weights + compact 4th-order high-pass velocity filter (`velocity_filter = 0.05`).
+- Zero-lag physical Stokes bulk (dilatational) viscosity (`bulk_viscosity = 0.15`),
+- Exact continuum variable-mass `:conservative_ale` transport (`shifting_pressure_coeff = 0.0005`,
+  `shifting_flow_coeff = 8.0`), smoothly ramping to purely Lagrangian `δv = 0` on free surfaces,
+- Zero non-physical numerical dampers (`velocity_filter = 0.0`, `regularization = 0.0`,
+  `regularization_damping = 0.0`, `shifting_damping = 0.0`, `pressure_projection = 0.0`).
 """
 function wcsph_free_surface_cp(;
     iterations::Int = 2,
@@ -181,13 +184,16 @@ function wcsph_free_surface_cp(;
     max_correction_ratio::Real = 0.5,
     apply_to_density::Bool = false,
     bulk_viscosity::Real = 0.15,
-    regularization::Real = 0.005,
+    shifting_pressure_coeff::Real = 0.0005,
+    shifting_flow_coeff::Real = 8.0,
+    shifting_mode::Symbol = :conservative_ale,
+    regularization::Real = 0.0,
     regularization_radius::Real = 0.85,
-    regularization_damping::Real = 0.25,
+    regularization_damping::Real = 0.0,
     conservative_viscosity::Real = 0.0,
     salih_consistent_operators::Bool = true,
-    velocity_filter::Real = 0.05,
-    edge_weight::Symbol = :linear2,
+    velocity_filter::Real = 0.0,
+    edge_weight::Symbol = :kernel,
     pressure_projection::Real = 0.0,
     pressure_projection_every::Int = 8,
     pressure_projection_iterations::Int = 4,
@@ -201,6 +207,9 @@ function wcsph_free_surface_cp(;
         max_correction_ratio = max_correction_ratio,
         apply_to_density = apply_to_density,
         bulk_viscosity = bulk_viscosity,
+        shifting_pressure_coeff = shifting_pressure_coeff,
+        shifting_flow_coeff = shifting_flow_coeff,
+        shifting_mode = shifting_mode,
         regularization = regularization,
         regularization_radius = regularization_radius,
         regularization_damping = regularization_damping,

@@ -4658,7 +4658,7 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
                     "shiftingPressureCoeff" => 0.001,
                     "shiftingFlowCoeff" => is_tgv ? 16.0 : 12.0,
                     "shiftingMode" => "conservative_ale",
-                    "regularization" => is_tgv ? 0.005 : 0.0,
+                    "regularization" => 0.0,
                     "regularizationRadius" => 0.85,
                     "regularizationDamping" => 0.0,
                     "pressureProjection" => is_cavity ? 2.0 : 0.0,
@@ -4668,7 +4668,7 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
                     "pressureProjectionScreen" => 20.0,
                     "conservativeViscosity" => 0.0,
                     "salihConsistentOperators" => !is_periodic_box,
-                    "velocityFilter" => 0.10,
+                    "velocityFilter" => 0.0,
                 )
             else
                 Dict{String, Any}(
@@ -4679,13 +4679,16 @@ function _wcsph_salih_ported_templates(base_templates::AbstractVector)
                     "maxCorrectionRatio" => 0.5,
                     "applyToDensity" => false,
                     "bulkViscosity" => 0.15,
-                    "regularization" => 0.005,
+                    "shiftingPressureCoeff" => 0.0005,
+                    "shiftingFlowCoeff" => 8.0,
+                    "shiftingMode" => "conservative_ale",
+                    "regularization" => 0.0,
                     "regularizationRadius" => 0.85,
-                    "regularizationDamping" => 0.25,
+                    "regularizationDamping" => 0.0,
                     "conservativeViscosity" => 0.0,
                     "salihConsistentOperators" => true,
-                    "velocityFilter" => 0.05,
-                    "edgeWeight" => "linear2",
+                    "velocityFilter" => 0.0,
+                    "edgeWeight" => "kernel",
                 )
             end
         else

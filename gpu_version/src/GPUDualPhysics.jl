@@ -1344,7 +1344,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     nu0_t = T(nu0)
     use_visc = cfg.conservative_viscosity > zero(T) && nu0_t > zero(T) && !isempty(ranks[1].cp.ws.tau)
     use_vfilt = cfg.velocity_filter > zero(T) && !isempty(ranks[1].cp.ws.vel_grad)
-    if cfg.iterations == 0 && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) &&
+    use_bulk = cfg.bulk_viscosity > zero(T) && !isempty(ranks[1].cp.ws.p_bulk)
+    if cfg.iterations == 0 && !use_bulk && cfg.regularization <= zero(T) && cfg.regularization_damping <= zero(T) &&
             cfg.shifting_pressure <= zero(T) && cfg.shifting_pressure_coeff <= zero(T) && !use_visc && !use_vfilt
         return nothing
     end
@@ -1355,7 +1356,6 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     ρ₀⁻¹ = inv(ρ₀)
     p_bg = T(SimConstants.BackgroundPressure)
     apply_rho = cfg.apply_to_density && !isempty(ranks[1].cp.ws.mu)
-    use_bulk = cfg.bulk_viscosity > zero(T) && !isempty(ranks[1].cp.ws.p_bulk)
     is_pred = !half && !SingleNeighbor
     eff_iters = if is_pred && cfg.predictor_iterations >= 0
         cfg.predictor_iterations
@@ -1375,6 +1375,18 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     p_shift = cfg.shifting_pressure + cfg.shifting_pressure_coeff * ρ₀ * (c₀ * c₀)
     use_advect_shift = GCP._cp_uses_advect_shift(cfg) && !isempty(ranks[1].cp.ws.shift_vel)
     use_vmas = use_advect_shift && cfg.shifting_mode === :conservative_ale && !isempty(ranks[1].cp.ws.pmass)
+    if use_vmas
+        for r in ranks
+            ws_r = r.cp.ws
+            if !ws_r.pmass_ready
+                CUDA.device!(r.dev) do
+                    fill!(ws_r.pmass, m₀)
+                    fill!(ws_r.pmass_half, m₀)
+                end
+                ws_r.pmass_ready = true
+            end
+        end
+    end
     shift_val = GCP._cp_shift_val(p_shift, cfg.shifting_mode)
     use_pot = p_shift > zero(T) && cfg.shifting_mode === :kernel_potential
     p_shift_lim = (p_shift > zero(T) && !use_pot && !use_advect_shift) ? p_shift : zero(T)
@@ -1410,7 +1422,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                   part_val = Val(r.cl.partitioned && wcs !== nothing))
     end
 
-    if use_self_fs && (eff_iters > 0 || (cfg.iterations == 0 && (use_visc || use_vfilt || use_advect_shift)))
+    if use_self_fs && (eff_iters > 0 || (cfg.iterations == 0 && (use_bulk || use_visc || use_vfilt || use_advect_shift)))
         for r_idx in 1:2
             r = ranks[r_idx]
             a = _rank_cp_args(r)
@@ -1569,6 +1581,27 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
+    if use_bulk && eff_iters == 0
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            a = _rank_cp_args(r)
+            a.n_active <= Int32(0) && continue
+            ws = r.cp.ws
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    blocks = cld(Int(a.n_active), GCP._CP_THREADS)
+                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_bulk_pressure_kernel!(
+                        ws.p_bulk, a.fs_mask,
+                        a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
+                        r.cl.CellStart, a.wcs, nothing, nothing, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
+                        m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
+                        a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true))
+                end
+            end
+        end
+        _exchange_halo_scalar!(ranks, r -> r.cp.ws.p_bulk, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+    end
+
     # 2. Optional conservative_viscosity (tau) and velocity_filter (vel_grad) + halo sync!
     r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
@@ -1619,7 +1652,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio, p_shift_lim, p_shift_pot,
                     r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
                     a.n_active, step_pair[r_idx], a.per, a.part_val, Val(apply_rho), a.sc, Val(true),
-                    Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt))
+                    Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt),
+                    nothing, use_bulk ? ws.p_bulk : nothing)
             end
         end
     end
@@ -1681,7 +1715,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio, p_shift_lim, p_shift_pot,
                         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
                         n_fl, step_pair[r_idx], a.per, a.part_val, a.sc, Val(true),
-                        Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall)
+                        Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall,
+                        nothing, use_bulk ? ws.p_bulk : nothing)
                 end
             end
         end

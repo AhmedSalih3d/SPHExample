@@ -3084,11 +3084,10 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                                 r.cl.Perm, (ws.mu,), (dtmp,), Int32(n_tot))
                             copyto!(ws.mu, 1, dtmp, 1, n_tot)
                         end
-                        if !isempty(ws.pmass)
+                        if !isempty(ws.pmass) && ws.pmass_ready
                             @cuda threads=256 blocks=cld(n_tot, 256) gather_kernel!(
                                 r.cl.Perm, (ws.pmass,), (dtmp,), Int32(n_tot))
                             copyto!(ws.pmass, 1, dtmp, 1, n_tot)
-                            ws.pmass_ready = true
                         end
                     end
 

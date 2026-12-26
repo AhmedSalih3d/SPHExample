@@ -156,8 +156,10 @@ RunSimulation(;
 ```
 
 `GPUConservativePressure` projects the 1st-order renormalized pressure force
-`F_i^corr = -V_i B_i⁻¹ ∑_j V_j (p_j - p_i) ∇_i W_ij` (with the
-`ε (M_w + ε I)⁻¹` wall-normal no-penetration filter at solid and moving walls)
+`F_i^corr = -V_i B_i⁻¹ ∑_j V_j (p_j - p_i) ∇_i W_ij` (unfiltered at solid walls
+so the projected force remains curl-free, while `max_correction_ratio = 0.5` and
+`SalihBC` preserve strictly repulsive wall interactions; `ε (M_w + ε I)⁻¹` is
+used exclusively for wall-tangential kinematic shifting)
 onto strictly-central pairwise edge corrections `ΔF_ij = clamp(w_ij ((λ_i - λ_j)·e_ij), -lim_ij, +lim_ij) e_ij`
 by solving the `D`-component tensor Graph-Laplacian (`K = 2` in 2D, `K = 3` in 3D)
 via warm-started matrix-free Block-PCG with zero host-device synchronizations:
@@ -192,35 +194,28 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   cuts Sensor 1 RMSE by `-9.4%` (`789.8 -> 715.3 Pa`, beating DualSPHysics 6.0's
   `758.9 Pa`) at `+1.0%` wall time (`351.4 s`, `2.5%` fewer steps). Pass
   `apply_to_density = false` to revert to 0th-order symmetric SPH continuity.
-- **Zero-shear 1st-order bulk divergence damping (`bulk_viscosity`):** Optional
-  dimensionless `α_bulk >= 0` (default `0.0`; recommended `0.10–0.15` for
-  acoustic-spike damping, `0.5` in the periodic Test 22). Evaluates
-  `p_bulk,i = -α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)` with homogeneous Neumann at solid walls
-  and `0` on free surfaces. The pair force `-V_i V_j (p_bulk,i + p_bulk,j) ∇W_ij` is
-  applied directly, as in the acoustic damper of
-  [Sun et al. (2023)](https://doi.org/10.1016/j.jcp.2023.112056), and the solver only
-  supplies the remaining 1st-order correction. Sound of wavenumber `k` then decays at the
-  continuum rate `α_bulk c_0 h k² / 2`. Sending the whole force through two solver sweeps
-  damped a box-length wave at only 22 % of that rate. Produces machine-zero extra force on
-  linear incompressible shear (`< 1e-9`) and exact linear + angular momentum conservation,
-  and costs about 8 % per step in Test 22 at `N = 200`. Note that `bulk_viscosity` damps
-  acoustic divergence (`∇·v ≠ 0`) rather than shifting particles.
-  Dual-GPU runs still send the whole force through the solver.
-- **Strictly-central short-range pair regularizer (`regularization`, `regularization_radius`,
-  `regularization_damping`):** Optional dimensionless Hamiltonian elastic bumper
-  (`regularization >= 0`, default `0.0`) active only for `r_ij < r_0 = regularization_radius * dx`
-  (default `1.05`; recommended `0.85–0.90` strictly below equilibrium lattice spacing to
-  avoid crystal jamming) with optional approaching-pair radial dashpot
-  (`regularization_damping >= 0`, default `0.0`). Applies `a_ij = (α_reg c_0² / r_0) ξ² e_ij`
-  (where `ξ = 1 - r_ij / r_0`) symmetrically across fluid–fluid, fluid–wall, and
-  fluid–floating pairs (zero force on uniform lattices with spacing `>= r_0`, zero overhead
-  via `Val(false)` when disabled, exact fluid + floating linear and angular momentum
-  conservation to `< 1e-10`). On closed/confined shear flows (2D Taylor–Green vortex,
-  `Re = 100`), `NoShifting` + `regularization = 0.05, regularization_radius = 0.85`
-  outperforms `ConsistentShifting` on velocity L2 error (`3.15%` vs `5.52%`), kinetic
-  energy (`-2.02%` vs `+8.28%`), and spacing uniformity (`r_min = 0.713 dx` vs `0.480 dx`)
-  while conserving exact momentum; open free-surface wave propagation still requires
-  `ConsistentShifting` for void-filling near air interfaces.
+- **Zero-shear 1st-order Stokes bulk viscosity (`bulk_viscosity`):** Optional
+  dimensionless `α_bulk >= 0` (default `0.0`; recommended `0.15` across both
+  internal and free-surface flows, `0.5` in periodic Test 22). Evaluates
+  `p_bulk,i = -s_fs α_bulk ρ_i c_0 h tr(B_i⁻¹ ∇v_i)` with homogeneous Neumann at solid
+  and floating walls (`p_bulk,w = p_bulk,i`) and `0` on free surfaces (`s_fs = 0`).
+  The strictly-central pair force `-V_i V_j (p_bulk,i + p_bulk,j) ∇W_ij` is applied
+  directly (Sun et al. 2023, [JCP](https://doi.org/10.1016/j.jcp.2023.112056)) with
+  **zero temporal lag** on every predictor and corrector half-step (including
+  `solve_every > 1`, standalone `iterations = 0`, and Dual-GPU runs), without injecting
+  lagged or unramped remainders into the pressure PCG target. Sound of wavenumber `k`
+  decays at the continuum rate `α_bulk c_0 h k² / 2` across Single-GPU, Dual-GPU, and
+  CPU reference, while incompressible flows (`∇·v = 0`, including linear shear, vortices,
+  and potential surface gravity waves) receive machine-zero force (`< 1e-9`) and exact
+  fluid + floating linear and angular momentum conservation. This is the **sole
+  physical acoustic damper** used in the shipped WCSPH presets.
+- **Legacy opt-in short-range pair regularizer (`regularization`, `regularization_radius`,
+  `regularization_damping`):** Non-continuum DEM-style elastic bumper and approaching-pair
+  radial collision dashpot (all default `0.0` and **disabled in all shipped WCSPH presets,
+  validation cases, and benchmarks**). Unlike physical Stokes bulk viscosity, the dashpot
+  scales with artificial `c_0` and `dx`, acts on incompressible shear/wave compression and
+  floating-body contact, and has no continuum PDE limit; particle regularity is instead
+  maintained by exact continuum `:conservative_ale` transport.
 - **Momentum-equation & advection shifting (`shifting_pressure`, `shifting_pressure_coeff`, `shifting_flow_coeff`, `shifting_mode`):**
   Optional particle-disorder shifting pressure `p_s = shifting_pressure + shifting_pressure_coeff * ρ_0 * c_0²`
   (`shifting_pressure_coeff >= 0` provides dimensionless scale-invariant scaling across arbitrary
@@ -395,40 +390,15 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   yields `ζ = ω_p/2` at this screening-scale mode in the unclipped linearized equations.
   The tensor moments and corrected gain use the existing compact wall normals, and the
   deviatoric shear stress uses `fluid_wall_normals`, so no further particle buffers are needed.
-- **Compact 4th-order conservative high-pass velocity filter (`velocity_filter`):**
-  Optional dimensionless hyperviscosity gain `α_hp >= 0` (default `0.0`, `"0.10"` in
-  `MovingSquare.jl`, diffusivity `ν_hp = α_hp c_0 h`) that eliminates particle-scale
-  velocity jitter, leading-corner spikes, and elastic shifting wall-bouncing without
-  adding `O(h²)` artificial shear viscosity or damping thin separation shear layers.
-  In `_cp_visc_tau_kernel!` (which also early-exits inactive deep wall layers via
-  `boundary_data.active[slot]`), it computes an unprojected compactly weighted 1st-order
-  velocity gradient `G_c = J_c B_c⁻¹` within `r_g = min(H, 2.85 dx)` (weight `(1 - d/r_g)²`,
-  scale-invariant trace conditioning `_safe_B_inv_scaled`), then exchanges compact
-  (`r < r_hp = min(h, 1.8 dx)`, weight `(1 - d/r_hp)²`) strictly antisymmetric fluid–fluid
-  pair forces `F_ij^hp = (4 m_0² ν_hp (1 - d/r_hp)² (x_ij · ∇_i W_ij)) / ((r_ij² + η²)(ρ_i + ρ_j)) * [(v_i - v_j) - ½(G_c,i + G_c,j) x_ij]`.
-  This vanishes identically on uniform flow, linear shear, rigid-body rotation, **and**
-  quadratic Poiseuille flow (`< 1e-12`), conserves fluid linear momentum to `< 1e-10`,
-  has strictly negative disordered-cloud eigenvalues (`max Re(eig) <= 1e-15`), cuts
-  thin-shear-layer (`λ = 0.25 m`) attenuation `5.3×` vs `r < h` wide `G` (eliminating
-  separation-bubble damping on `t = 1.2–2.5 s`), and skips `~90%` of outer pairs in 2D.
-  When only the filter is active (`conservative_viscosity = 0`), the pass skips the
-  full-support `B`/`J` moments, and predictor half-steps with `predictor_iterations = 0`
-  reuse the corrector's `G_c` (permuted with the particles at each cell-list rebuild,
-  through the PCG scratch buffers). This removes one of the two neighbor traversals per
-  step while keeping the pair forces exactly antisymmetric.
-  On SPHERIC Test 06 (`MovingSquare`, `L/dp = 40`, `88,596` pts, `8.0 s`, `Symplectic`,
-  `NoShifting`, `SalihBC`, `salih_consistent_operators = true`, `cp_visc = 0.5`,
-  `velocity_filter = 0.10`, `regularization_damping = 0.25`, `M = 4`, `iterations = 3`):
-  - **Speed:** **`207 s`** (`8.83 ms/step`, **`10.04 M particle-steps/s`** — `2×` faster
-    than RK4 `403 s` and `-9%` faster than `228 s` baseline).
-  - **Drag accuracy:** `Cd_p` RMSE = **`0.2104`** (steady **`0.1279`**), `Cd_v` RMSE =
-    **`0.0151`** (**`-80.5%`** vs Standard WCSPH's `0.0773`; steady **`0.0134`**,
-    `t = 0.70 s` `0.802` vs FD `0.788`, `t = 1.0 s` `0.538/0.536`, `t = 1.4 s` `0.356/0.345`,
-    `t = 1.6 s` `0.315/0.301`, `t = 4.0 s` `0.199/0.188`), `Cd_tot` RMSE = **`0.2092`**,
-    `in_body = 0`, `voids = 0`.
-  - **Velocity smoothness:** cuts `t = 8 s` near-square jitter `-38%` (`0.157 -> 0.098`),
-    `t = 8 s` wake jitter **`0.0270`** (cleaner than `ISPH_40`'s `0.0271`), `t = 8 s`
-    top/bottom wall-normal max `2.9×` lower (`0.263 -> 0.090`), and `pG = 72.6 Pa`.
+- **Legacy opt-in 4th-order high-pass velocity filter (`velocity_filter`):**
+  Non-continuum biharmonic hyperviscosity filter (`α_hp >= 0`, default `0.0` and
+  **disabled in all shipped WCSPH presets, validation cases, and benchmarks**).
+  Because it scales with artificial `c_0`, uses particle-spacing cutoffs
+  (`r_g = min(H, 2.85 dx)`, `r_hp = min(h, 1.8 dx)`), and exchanges non-central
+  pair forces (breaking angular momentum conservation), physical WCSPH runs rely
+  instead on Stokes `bulk_viscosity` + exact continuum `:conservative_ale` transport
+  (which match or beat `velocity_filter = 0.10` on TGV, MovingSquare, and Cavity while
+  preserving surface wave height and floating-body dynamics).
 - **Decoupled Graph-Laplacian edge weights (`edge_weight`):** Optional symmetric
   positive edge-weight profile decoupled from the SPH kernel (`:kernel` default
   `V_i V_j |∇W_ij|`, `:flat1` for `(1-u)`, `:flat2` for `(1-u)²`, `:linear1` for
@@ -463,16 +433,15 @@ via warm-started matrix-free Block-PCG with zero host-device synchronizations:
   - *Default `Float32`-optimized scheduling & opt-in modes (all preserve exact
     pairwise linear & angular momentum conservation):*
     - **`iterations = 4` (default), `predictor_iterations = 0` (default),
-      `tolerance = -1.0` (auto: `1e-3` in `Float32` solver calls, `0.0` in
-      `Float64` / standalone solves), and `mu_iterations = -1` (auto: `min(2, iterations)`
-      in `Float32` solver calls, `iterations` in `Float64`):** delivers **~2.5×
-      whole-solver `Float32` speedup** vs. fixed 8-sweep baseline (`< 0.04% dx`
-      RMS trajectory difference, `~0.014%` KE difference, `+1.4–2.6 Pa`
-      hydrostatic RMSE out of `122 Pa` CP gain over Sym SPH; measured with `1e-2`).
-      Particle-scale modes dominate the residual, so a tolerance of `1e-2` skips sweeps
-      while long waves still lag. That tripled the kinetic-energy error of Test 22. Pass
-      `predictor_iterations = -1, tolerance = 0.0` to force fixed-sweep solves on
-      both half-steps.
+      `tolerance = -1.0` (auto: `0.0` fixed sweeps so warm-started pressurized
+      flows never skip PCG sweeps against a static hydrostatic background and
+      enter a relaxation limit cycle), and `mu_iterations = -1` (auto:
+      `min(2, iterations)` in `Float32` solver calls, `iterations` in `Float64`):**
+      pass `tolerance > 0` explicitly if you want adaptive early-exit on large
+      sweep counts, or `predictor_iterations = -1` to also solve PCG on predictor
+      half-steps. Physical Stokes `bulk_viscosity` always evaluates fresh
+      `p_bulk` on every predictor and corrector half-step regardless of
+      `predictor_iterations` or `solve_every`.
     - `solve_every = M` (default `1`): CUDA-graph-safe device-side multi-rate
       scheduling (`step.i[I_ITER] % M == 0`), reusing cached `λ`/`μ` with fresh
       geometry and exact symmetric limiter on intermediate steps.

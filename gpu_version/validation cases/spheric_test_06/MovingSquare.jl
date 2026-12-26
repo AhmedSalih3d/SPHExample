@@ -64,15 +64,14 @@ let
     cp_shift_coeff = parse(Float64, get(ENV, "SPH_CP_SHIFT_COEFF", (no_shifting && isempty(cp_shift_pressure_raw)) ? (cp_advect ? "0.001" : "0.001875") : "0.0"))
     cp_flow_coeff = parse(Float64, get(ENV, "SPH_CP_FLOW_COEFF", (no_shifting && cp_advect) ? "12.0" : "0.0"))
     cp_shift_damping = parse(Float64, get(ENV, "SPH_CP_SHIFT_DAMPING", "0.0"))
-    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", (no_shifting && !cp_advect) ? "0.005" : "0.0"))
+    cp_reg = parse(Float64, get(ENV, "SPH_CP_REG", "0.0"))
     cp_reg_radius = parse(Float64, get(ENV, "SPH_CP_REG_RADIUS", "0.85"))
-    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", (no_shifting && !cp_advect) ? "0.25" : "0.0"))
+    cp_reg_damping = parse(Float64, get(ENV, "SPH_CP_REG_DAMP", "0.0"))
     cp_ppe = parse(Float64, get(ENV, "SPH_CP_PPE", "2.0"))
     cp_ppe_every = parse(Int, get(ENV, "SPH_CP_PPE_EVERY", "4"))
     cp_ppe_iters = parse(Int, get(ENV, "SPH_CP_PPE_ITERS", "4"))
     cp_ppe_coarse = get(ENV, "SPH_CP_PPE_COARSE", "1") in ("1", "true")
-    default_ppe_screen = round((tank_size[1] / π) / (h_over_dx * dx); digits = 1)
-    cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
+    cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", "20.0"))
     c0_override = strip(get(ENV, "SPH_C0", ""))
     c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 40.0) : parse(Float64, c0_override)
     cfl_override = strip(get(ENV, "SPH_CFL", ""))
@@ -107,7 +106,7 @@ let
     salih_consistent_operators = boundary_mode === SalihBC &&
         get(ENV, "SPH_CP_SALIH_CONSISTENCY", "1") in ("1", "true")
     cp_visc = parse(Float64, get(ENV, "SPH_CP_VISC", salih_consistent_operators ? "0.0" : "0.25"))
-    cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", salih_consistent_operators ? "0.10" : "0.0"))
+    cp_vel_filter = parse(Float64, get(ENV, "SPH_CP_VEL_FILTER", "0.0"))
     open_paraview = get(ENV, "SPH_OPEN_PARAVIEW", "true") == "true" # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 

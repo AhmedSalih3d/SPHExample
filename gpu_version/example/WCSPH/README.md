@@ -9,31 +9,28 @@ configured with our improved Weakly-Compressible SPH formulation:
   leaving submerged walls and negative pressures untouched), and bounded
   per-layer no-slip tangential extrapolation across `Fixed`, `Moving`, and
   `Floating` bodies with **zero `GhostPoints` and zero `GhostNormals`**.
-- **Strictly-central 1st-order `ConservativePressure`:** matrix-free Block-PCG
-  momentum projection (`iterations = 2, solve_every = 2`, fused setup pass +
-  interaction-fused pair delta = **1.5 CP neighbor passes/step average**,
-  down from 8–9) with standard symmetric SPH continuity
-  (`apply_to_density = false`, `salih_consistent_operators = true`,
-  `conservative_viscosity = 0.0`, `bulk_viscosity = 0.15`, compact 4th-order
-  `velocity_filter`) preserving exact pairwise linear and angular momentum,
-  paired with `GPUBoundaryForces = false`, `GPUFuseCorrector = true`, and
-  dimension-aware interaction caching (`GPUCacheInteractionFields = true` in 2D;
-  `false` in 3D, where 16-byte `VelRho{3, Float32}` is faster and saves
-  8 bytes/particle of VRAM). The optional `K = 1` continuity
-  projection (`apply_to_density = true`) is not energy-adjoint to the momentum
-  correction and amplified particle-scale pressure noise in sloshing (≈3×
-  interior, ≈14× wall-probe high-frequency noise), so the presets leave it off.
-- **Regime-tailored regularization:**
-  - *Enclosed & periodic internal flows:* Galilean-invariant variable-mass
-    `:conservative_ale` shifting (`shifting_pressure_coeff = 0.001`,
-    `shifting_flow_coeff = 12.0`, eliminating vacuum voids on internal walls
-    and wakes while conserving mass, linear momentum, and kinetic energy). The
-    screened Helmholtz pressure projection is opt-in (`pressure_projection = 2.0`,
-    `pressure_projection_every = 8`; the lid-driven cavity keeps it); combined
-    with `apply_to_density = true` it made the near-inviscid moving square diverge.
-  - *Free-surface, wave, open-boundary & floating flows:* smooth C¹ free-surface
-    ramp (`free_surface_threshold = 0.85`) and `:linear2` Graph-Laplacian edge
-    weights.
+- **Strictly-central 1st-order `ConservativePressure` (physical-only damping):**
+  matrix-free Block-PCG momentum projection (`iterations = 2, solve_every = 2`)
+  with standard symmetric SPH continuity (`apply_to_density = false`,
+  `salih_consistent_operators = true`, `conservative_viscosity = 0.0`,
+  `edge_weight = :kernel`) preserving exact pairwise linear and angular momentum,
+  paired with zero-lag physical Stokes bulk (dilatational) viscosity
+  (`bulk_viscosity = 0.15`, zero on incompressible shear, vortices, and potential
+  surface gravity waves), `GPUBoundaryForces = false`, `GPUFuseCorrector = true`,
+  and dimension-aware interaction caching (`GPUCacheInteractionFields = true` in 2D;
+  `false` in 3D). Non-physical numerical dampers (`velocity_filter`,
+  `regularization`, `regularization_damping`, `shifting_damping`) are disabled (`0.0`).
+- **Unified continuum ALE particle transport (`:conservative_ale`):**
+  - *Enclosed & periodic internal flows:* variable-mass `:conservative_ale`
+    (`shifting_pressure_coeff = 0.001`, `shifting_flow_coeff = 12.0`,
+    `volume_conservation = 1.0`) conserving exact mass, finite-`Δt` linear
+    momentum, kinetic-energy neutrality, and Galilean invariance. Helmholtz–Hodge
+    incompressible projection (`pressure_projection`) is opt-in (`0.0` by default;
+    kept on the sealed lid-driven cavity).
+  - *Free-surface, wave, open-boundary & floating flows:* the same `:conservative_ale`
+    transport (`shifting_pressure_coeff = 0.0005`, `shifting_flow_coeff = 8.0`)
+    with smooth C¹ free-surface ramp (`free_surface_threshold = 0.85`) ramping to
+    purely Lagrangian `δv = 0` at the air interface, and zero DEM contact dampers.
 
 Every case writes to its own isolated subfolder under
 `gpu_version/output/wcsph/<case_name>/`.

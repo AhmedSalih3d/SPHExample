@@ -1762,6 +1762,99 @@ end
                 @test rs_f.res.diagnostics.frozen_particles == 0
                 @test maximum(norm.(rs_f.pos .- rs_u.pos)) < 1f-3 * dx_s
                 @test maximum(abs.(rs_f.rho .- rs_u.rho)) / ρ₀_s < 1f-3
+
+                # Physical-only damping regressions:
+                # (a) Standalone Stokes bulk_viscosity works when iterations == 0 (zero-shear + acoustic damping)
+                dx_b = 0.04; ρ₀_b = 1000.0; c₀_b = 20.0
+                kern_b = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx_b)
+                consts_b = SimulationConstants{Float64}(2; dx = dx_b, ρ₀ = ρ₀_b, c₀ = c₀_b, g = 0.0)
+                pts_b = [SVector(ix * dx_b + 0.06 * dx_b * sin(1.7 * ix + 2.3 * iy),
+                                 iy * dx_b + 0.06 * dx_b * cos(2.1 * ix - 1.3 * iy))
+                         for ix in -6:6 for iy in -6:6]
+                n_b = length(pts_b)
+                geom_b = [SPHGeometry{2, Float64}(pts_b; Density = ρ₀_b, GroupMarker = 1, Type = Fluid)]
+                meta_b = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "CP_BulkStandalone", SaveLocation = tempdir(), GPUDoublePosition = true)
+                gpu_b = upload_particles(AllocateDataStructures(geom_b, meta_b); position_type = Float64)
+                cl_b = CellListWorkspace{2, Float64}(n_b)
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_b, cl_b, kern_b.H⁻¹)
+                pos_b = Array(gpu_b.Position)
+                k_b = 2pi / (12 * dx_b)
+                vel_wave = [SVector(sin(k_b * p[1]), 0.0) for p in pos_b]
+                copyto!(gpu_b.Velocity, vel_wave)
+                st_b0 = ConservativePressureState(ConservativePressure(; iterations = 0, apply_to_density = false,
+                    free_surface_threshold = 0.85, bulk_viscosity = 0.2), Val(2), Float64, n_b)
+                acc_b = CUDA.zeros(SVector{2, Float64}, n_b)
+                launch_conservative_pressure_delta!(st_b0, acc_b, gpu_b.Position, gpu_b.Density, gpu_b.Type,
+                    cl_b.CellStart, nothing, cl_b.grid_dev, kern_b, consts_b, n_b; Velocity = gpu_b.Velocity)
+                CUDA.synchronize()
+                acc_wave = Array(acc_b)
+                @test sum(dot(vel_wave[i], acc_wave[i]) for i in 1:n_b) < -1e-2
+                @test norm(sum(acc_wave)) / max(norm(acc_wave), 1e-30) < 1e-10
+                vel_lin = [SVector(0.4 * p[1] + 0.9 * p[2], -0.4 * p[2]) for p in pos_b]
+                copyto!(gpu_b.Velocity, vel_lin)
+                fill!(acc_b, zero(SVector{2, Float64}))
+                launch_conservative_pressure_delta!(st_b0, acc_b, gpu_b.Position, gpu_b.Density, gpu_b.Type,
+                    cl_b.CellStart, nothing, cl_b.grid_dev, kern_b, consts_b, n_b; Velocity = gpu_b.Velocity)
+                CUDA.synchronize()
+                @test maximum(norm, Array(acc_b)) < 1e-9
+
+                # (b) Legacy velocity_filter preserves exact zero on linear shear across the free-surface ramp
+                st_vf_fs = ConservativePressureState(ConservativePressure(; iterations = 2, apply_to_density = false,
+                    free_surface_threshold = 0.85, velocity_filter = 0.10, tolerance = 0.0), Val(2), Float64, n_b)
+                st_vf_0 = ConservativePressureState(ConservativePressure(; iterations = 2, apply_to_density = false,
+                    free_surface_threshold = 0.85, velocity_filter = 0.0, tolerance = 0.0), Val(2), Float64, n_b)
+                acc_vf1 = CUDA.zeros(SVector{2, Float64}, n_b); acc_vf0 = CUDA.zeros(SVector{2, Float64}, n_b)
+                launch_conservative_pressure_delta!(st_vf_fs, acc_vf1, gpu_b.Position, gpu_b.Density, gpu_b.Type,
+                    cl_b.CellStart, nothing, cl_b.grid_dev, kern_b, consts_b, n_b; Velocity = gpu_b.Velocity)
+                launch_conservative_pressure_delta!(st_vf_0, acc_vf0, gpu_b.Position, gpu_b.Density, gpu_b.Type,
+                    cl_b.CellStart, nothing, cl_b.grid_dev, kern_b, consts_b, n_b; Velocity = gpu_b.Velocity)
+                CUDA.synchronize()
+                @test maximum(norm, Array(acc_vf1) .- Array(acc_vf0)) < 1e-9
+
+                # (c) Curl-free sealed pressurized tank with solid walls (SalihBC + Laminar 1e-6, physical bulk_viscosity only)
+                dx_w = 0.02f0; ρ₀_w = 1000.0f0
+                kern_w = SPHKernelInstance{2, Float32}(WendlandC2(); h = 2.0f0 * dx_w)
+                consts_w = SimulationConstants{Float32}(2; dx = dx_w, ρ₀ = ρ₀_w, c₀ = 40.0f0, g = 0.0f0,
+                    BackgroundPressure = 4000.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+                wpts_w = SVector{2, Float32}[]; fpts_w = SVector{2, Float32}[]
+                for ix in -3:23, iy in -3:13
+                    if 1 <= ix <= 19 && 1 <= iy <= 9
+                        jx = (2 <= ix <= 18 && 2 <= iy <= 8) ? 0.18f0 * dx_w * sin(17.3f0 * (ix + 31 * iy)) : 0.0f0
+                        jy = (2 <= ix <= 18 && 2 <= iy <= 8) ? 0.18f0 * dx_w * cos(31.7f0 * (ix + 19 * iy)) : 0.0f0
+                        push!(fpts_w, SVector(ix * dx_w + jx, iy * dx_w + jy))
+                    else
+                        push!(wpts_w, SVector(ix * dx_w, iy * dx_w))
+                    end
+                end
+                geom_w = [
+                    SPHGeometry{2, Float32}(wpts_w; Density = ρ₀_w, GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{2, Float32}(fpts_w; Density = ρ₀_w, GroupMarker = 2, Type = Fluid),
+                ]
+                cp_phys_w = ConservativePressure(; iterations = 4, solve_every = 1, predictor_iterations = -1,
+                    free_surface_threshold = 0.0, apply_to_density = false, bulk_viscosity = 0.15,
+                    salih_consistent_operators = true)
+                mktempdir() do out_dir
+                    meta_w = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                        SimulationName = "CP_CurlFreeWall", SaveLocation = out_dir, SimulationTime = 0.1f0, OutputTimes = [0.1f0],
+                        VisualizeInParaview = false, ExportSingleVTKHDF = false, ExportGridCells = false, OpenLogFile = false,
+                        GPUCacheInteractionFields = true, GPUTensileInstabilityControl = false, GPUFuseCorrector = true)
+                    logger_w = SimulationLogger(out_dir)
+                    parts_w = AllocateDataStructures(geom_w, meta_w)
+                    res_w = try
+                        redirect_stdout(devnull) do
+                            RunSimulation(SimGeometry = geom_w, SimMetaData = meta_w, SimConstants = consts_w, SimKernel = kern_w,
+                                SimLogger = logger_w, SimParticles = parts_w,
+                                SimViscosity = Laminar(ν₀ = 1f-6), SimDensityDiffusion = AntuonoDensityDiffusion(),
+                                SimTimeStepping = SymplecticTimeStepping(), SimConservativePressure = cp_phys_w)
+                        end
+                    finally
+                        isopen(logger_w.LoggerIo) && close(logger_w.LoggerIo)
+                    end
+                    fl_w = findall(==(Fluid), res_w.final_state.particles.Type)
+                    vs_w = [norm(res_w.final_state.particles.Velocity[k]) for k in fl_w]
+                    @test sqrt(sum(abs2, vs_w) / length(vs_w)) < 5f-3
+                end
             end
         end
     end
