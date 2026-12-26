@@ -157,16 +157,24 @@ function _isph_incremental_pressure_guess_kernel!(
     previous_dt::T = one(T),
     records = nothing,
     slot = 0,
+    retained_pressure = nothing,
 ) where {T}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i <= n || return nothing
     @inbounds begin
-        has_history = history_valid &&
-                      _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
-        prev = records === nothing ? previous_dt : T(records[slot - 1].dt)
-        ratio = device_dt === nothing || !history_valid ? dt_ratio : T(device_dt[1]) / prev
-        p_guess = has_history ? ratio * PressureHistory[i] : zero(T)
-        isfinite(p_guess) || (p_guess = zero(T))
+        p_guess = zero(T)
+        if history_valid && _isph_history_tag_matches(HistoryTags, ID, ParticleTypes, GroupMarkers, i)
+            prev = records === nothing ? previous_dt : T(records[slot - 1].dt)
+            ratio = device_dt === nothing ? dt_ratio : T(device_dt[1]) / prev
+            if retained_pressure === nothing
+                p_guess = ratio * PressureHistory[i]
+            elseif isfinite(ratio) && ratio > zero(T) && (device_dt === nothing || prev > zero(T))
+                # The predictor already scaled the full pressure to h = 0.5 pⁿ.
+                h = retained_pressure[i]
+                p_guess = h + T(2) * (ratio * (PressureHistory[i] - h))
+            end
+            isfinite(p_guess) || (p_guess = zero(T))
+        end
         Guess[i] = p_guess
         HistoryTags[i] = ISPHParticleHistoryTag(ID[i], ParticleTypes[i], GroupMarkers[i])
     end
@@ -361,8 +369,12 @@ end
         throw(ArgumentError("ISPH fixed_dt must be finite and positive"))
     end
     warm_start = scheme.pressure_warm_start
-    if warm_start ∉ (:value, :extrapolate, :residual_history, :recycle)
-        throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value, :extrapolate, :residual_history or :recycle"))
+    if warm_start ∉ (:value, :extrapolate, :balanced_extrapolate, :residual_history, :recycle)
+        throw(ArgumentError("Unsupported ISPH pressure_warm_start :$warm_start; expected :value, :extrapolate, :balanced_extrapolate, :residual_history or :recycle"))
+    end
+    balanced_extrapolate = warm_start === :balanced_extrapolate
+    if balanced_extrapolate && !(scheme.pressure_incremental && scheme.incremental_pressure_weight == 0.5)
+        throw(ArgumentError("ISPH pressure_warm_start = :balanced_extrapolate requires pressure_incremental = true and incremental_pressure_weight = 0.5"))
     end
     use_extrapolate = warm_start !== :value
     history_length = scheme.pressure_incremental ? 0 : length(gpu)
@@ -826,7 +838,7 @@ end
         nf_dev = cl.partitioned ? cl.n_fluid_dev : nothing
         nf_host = (cl.partitioned && !has_open && cl.n_fluid >= 0) ? cl.n_fluid : -1
 
-        # 3. Matrix-free GPU PPE solve (default :value reuses pⁿ in-place or zero δp; :extrapolate predicts linearly in time)
+        # 3. Matrix-free GPU PPE solve (default :value reuses pⁿ in-place or zero δp)
         @timeit HourGlass "03 ISPH PPE Solve" begin
             n_p = Int32(length(isph_state.pressure))
             inc_guess_is_zero = true
@@ -837,7 +849,13 @@ end
                     isph_state.pressure_history_tags_scratch = CuVector{tag_T}(undef, Int(n_p))
                     isph_state.pressure_history_valid = false
                 end
-                history_dt_ratio = isph_state.dt > 0.0 ? T(dt / isph_state.dt) : one(T)
+                history_dt_ratio = if balanced_extrapolate && device_dt_step
+                    one(T)  # Use the live timestep and, in later batch slots, the previous record.
+                elseif isph_state.dt > 0.0
+                    T(dt / isph_state.dt)
+                else
+                    balanced_extrapolate ? zero(T) : one(T)
+                end
                 has_pressure_history = isph_state.pressure_history_valid &&
                                        isfinite(history_dt_ratio) && history_dt_ratio > zero(T)
                 history_dt_ratio = has_pressure_history ? history_dt_ratio : one(T)
@@ -849,6 +867,7 @@ end
                         isph_state.pressure_history_tags, gpu.ID, gpu.Type, gpu.GroupMarker,
                         history_dt_ratio, has_pressure_history, n_p,
                         device_dt_step ? dt_device : nothing, T(isph_state.dt), records, batch_slot,
+                        balanced_extrapolate ? isph_state.pressure : nothing,
                     )
                 else
                     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) _isph_full_pressure_guess_kernel!(

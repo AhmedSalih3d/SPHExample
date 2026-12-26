@@ -36,8 +36,11 @@ let
         throw(ArgumentError("Unsupported SPH_ISPH_PROJECTION=$(raw); use \"chorin\" or \"balanced\""))
     end
     warm_start = Symbol(lowercase(strip(get(ENV, "SPH_ISPH_WARM_START", isempty(isph_projection) ? "value" : "extrapolate"))))
-    warm_start in (:value, :extrapolate, :residual_history, :recycle) ||
+    warm_start in (:value, :extrapolate, :balanced_extrapolate, :residual_history, :recycle) ||
         throw(ArgumentError("Unsupported SPH_ISPH_WARM_START=$warm_start"))
+    if warm_start === :balanced_extrapolate && (!use_isph || isempty(isph_projection))
+        throw(ArgumentError("SPH_ISPH_WARM_START=balanced_extrapolate requires SPH_ISPH=true and SPH_ISPH_PROJECTION=balanced"))
+    end
     # The layer of slow fluid on the square is only a few particles thick; a compact kernel resolves it (README.md).
     h_over_dx = parse(Float64, get(ENV, "SPH_H_OVER_DX", "1.5"))
     use_cp = !use_isph && get(ENV, "SPH_CONSERVATIVE_PRESSURE", "1") in ("1", "true")

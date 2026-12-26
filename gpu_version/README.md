@@ -6607,6 +6607,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Closed Neumann solves form the exact increment from the rounded, clamped
   pressure in the same pass. Adami and open boundaries defer differencing
   until after pressure extrapolation.
+  For balanced incremental projection (`pressure_incremental = true`,
+  `incremental_pressure_weight = 0.5`), `pressure_warm_start = :balanced_extrapolate`
+  predicts the next increment as `h + 2r(q - h)`. Here `h` is the retained
+  half-pressure, `q` the last increment and `r` the new/previous timestep
+  ratio. Unlike scaling the entire increment by `r`, this preserves a steady
+  pressure as the timestep changes. It reuses the same buffers and history
+  checks as `:extrapolate`. This is a uniform single-GPU option, not a change
+  to the projection or stopping tolerance.
   The experimental `:residual_history` and `:recycle` starts evaluate all
   three or four basis products in one current-neighbour traversal. They reuse
   PCG and reorder scratch, then recompute the residual before starting PCG.

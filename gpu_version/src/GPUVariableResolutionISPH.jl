@@ -1117,6 +1117,9 @@ function run_variable_resolution_isph(;
     ParticleNormalsPath, SimMeasurements, SimExternalForces, SimDamping,
     SimRotation, SimMotion, ParaviewPressureRange, SimStateSampling = nothing, SimLiveViewer = nothing,
 )
+    if SimTimeStepping.pressure_warm_start === :balanced_extrapolate
+        throw(ArgumentError("ISPH pressure_warm_start = :balanced_extrapolate is not supported by variable-resolution ISPH"))
+    end
     meta, config = SimMetaData, SimMetaData.VariableResolution
     D = length(eltype(SimParticles.Position))
     T = eltype(SimParticles.Density)

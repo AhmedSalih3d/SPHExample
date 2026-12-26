@@ -371,6 +371,12 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `p_guess = pⁿ + (Δtₙ / Δtₙ₋₁) (pⁿ - pⁿ⁻¹)` for full-pressure solves and
   `(Δtₙ / Δtₙ₋₁) δpⁿ⁻¹` for Van Kan solves, clamping free-surface full-pressure
   guesses nonnegative and falling back when particle IDs/types/groups change).
+  `:balanced_extrapolate` requires `pressure_incremental = true` and
+  `incremental_pressure_weight = 0.5`. It guesses `h + 2r(q - h)` from the
+  latest increment `q = pⁿ - 0.5pⁿ⁻¹`, retained pressure `h = 0.5pⁿ`, and
+  timestep ratio `r = Δtₙ / Δtₙ₋₁`. This preserves steady pressures under
+  changing timesteps and starts from zero without valid history. It is not
+  supported by DualGPU or variable-resolution ISPH.
   Experimental `:residual_history` also minimizes the current PPE residual
   successively along the previous pressure (or increment) and its first and
   second differences. `:recycle` additionally uses the previous PCG direction.

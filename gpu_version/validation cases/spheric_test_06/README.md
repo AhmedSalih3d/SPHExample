@@ -26,7 +26,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 
 - `SPH_ISPH`: `true` by default. This uses matrix-free GPU ISPH with the multigrid PPE preconditioner, `GPURebuildSkin = 0.04` (skipping per-step cell-list rebuilds and coarse Galerkin `A_c` reassembly while particle cell-face overflow stays below `0.04 H`); set it to `false` to run the WCSPH comparison.
 - `SPH_ISPH_PROJECTION`: `chorin` or `balanced` (default), the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
-- `SPH_ISPH_WARM_START`: `value` (Chorin default), `extrapolate` (balanced default), `residual_history` or `recycle`. The experimental last two use three pressure-history vectors; `recycle` also projects along the last PCG direction. Extra operator evaluations can outweigh iteration savings.
+- `SPH_ISPH_WARM_START`: `value` (Chorin default), `extrapolate` (balanced default), `balanced_extrapolate`, `residual_history` or `recycle`. `balanced_extrapolate` requires balanced ISPH and scales only the changing part of the pressure with the timestep ratio. The last two use three pressure-history vectors; `recycle` also projects along the last PCG direction. Extra operator evaluations can outweigh iteration savings.
 - `SPH_ISPH_PREDICTOR_AB2=true` enables the experimental variable-step nonpressure predictor without changing the projection or CFL limits.
 - `SPH_ISPH_BATCH_STEPS=true` queues persistent pressure solves between skin checks. A device clock samples the square's prescribed trajectory using the actual adaptive timesteps. `SPH_ISPH_FIXED_DT` optionally selects a positive constant step in seconds; compare against **the same fixed step** with batching off. The default remains adaptive with batching disabled.
 
@@ -242,8 +242,14 @@ residual of the staged replay was 0.000999.
 Smoothing reduced iterations by 21% but took 22% more time per step than
 `auto` on this GPU. Each iteration adds two fine-grid neighbour passes.
 
-Keep extrapolation for this case. Minimizing the initial Euclidean residual
-along history vectors did not reduce the subsequent preconditioned iterations.
+Keep `extrapolate` as the default for this case. Minimizing the initial Euclidean
+residual along history vectors did not reduce the subsequent preconditioned
+iterations. On 48 recorded steps with retained half-pressure, `balanced_extrapolate`
+reduced the mean from 16.23 to 14.15 iterations. That comparison resets the
+history to the same inputs before each solve. In a continuous three-second
+batched run the warmed mean was 14.14 versus 14.16 with `extrapolate`
+(2.485 vs 2.545 ms/step; drag RMSE 0.23332 vs 0.23375). These are single
+trajectory measurements, not a repeatable speedup estimate.
 
 The additive algorithm reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.

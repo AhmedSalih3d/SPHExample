@@ -5490,6 +5490,9 @@ function SPHCellList.run_dual_gpu(;
         ParaviewPressureRange = nothing, SimL2Policy = nothing,
         SimLiveViewer = nothing, SimRestart = nothing)
 
+    if SimTimeStepping isa ISPHTimeStepping && SimTimeStepping.pressure_warm_start === :balanced_extrapolate
+        throw(ArgumentError("ISPH pressure_warm_start = :balanced_extrapolate is not supported by the DualGPU solver"))
+    end
     if SimRestart !== nothing && (SimRigidBodyDynamics !== nothing || any(g -> g.Type == Floating || g.Floating !== nothing, SimGeometry))
         throw(ArgumentError("Floating-body restart is not supported on dual GPU; use the single-GPU solver."))
     end

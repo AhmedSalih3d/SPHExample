@@ -161,7 +161,40 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         )
         @test all(iszero, Array(d_increment_guess))
 
-        # End-to-end validation of default :value vs opt-in :extrapolate and invalid mode rejection
+        @testset "Balanced incremental pressure guesses" begin
+            increments = Float32[5, 7, -3, 9, 9, 9, NaN, 4]
+            d_retained = CuArray(Float32[5, 5, -2, 2, 2, 2, 2, Inf])
+            d_scratch = CuArray(increments)
+            ids = Int32.(eachindex(increments))
+            types = fill(Fluid, length(increments))
+            groups = UInt32.(ids)
+            d_ids, d_types, d_groups = CuArray(ids), CuArray(types), CuArray(groups)
+            tags = tag_type.(ids, types, groups)
+            previous_tags = copy(tags)
+            previous_tags[4] = tag_type(Int32(99), Fluid, groups[4])
+            previous_tags[5] = tag_type(ids[5], Fixed, groups[5])
+            previous_tags[6] = tag_type(ids[6], Fluid, UInt32(99))
+            d_history_tags = CuArray(previous_tags)
+            function balanced_guess(ratio; history_valid = true, device_dt = nothing, previous_dt = 1f0, records = nothing, slot = 0)
+                copyto!(d_scratch, increments)
+                copyto!(d_history_tags, previous_tags)
+                @cuda threads=32 blocks=1 driver._isph_incremental_pressure_guess_kernel!(
+                    d_scratch, d_scratch, d_history_tags, d_ids, d_types, d_groups,
+                    ratio, history_valid, Int32(length(increments)), device_dt, previous_dt, records, slot, d_retained,
+                )
+                return Array(d_scratch)
+            end
+            @test all(iszero, balanced_guess(1f0; history_valid = false))
+            @test Array(d_history_tags) == tags
+            @test balanced_guess(0.25f0) == Float32[5, 6, -2.5, 0, 0, 0, 0, 0]
+            live_dt = CuArray([0.375])
+            @test balanced_guess(0.25f0; device_dt = live_dt, previous_dt = 0.25f0) == Float32[5, 11, -5, 0, 0, 0, 0, 0]
+            records = CuArray([SPHExampleGPU.GPUPPE.ISPHStepRecord(dt, 0.0, 1, 1, 0) for dt in (0.5, 0.125, 0.375)])
+            @test balanced_guess(0.25f0; device_dt = live_dt, previous_dt = 0.25f0, records, slot = 3) == Float32[5, 17, -8, 0, 0, 0, 0, 0]
+            @test all(iszero, balanced_guess(1f0; device_dt = live_dt, previous_dt = Inf32))
+            @test all(iszero, balanced_guess(1f0; device_dt = CuArray([NaN])))
+        end
+
         mktempdir() do tmpdir
             dx_ws = 0.05f0
             pts_f = [SVector(x, y) for x in dx_ws:dx_ws:6*dx_ws for y in dx_ws:dx_ws:4*dx_ws]
@@ -197,20 +230,32 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             driver._reorder_isph_pressure!(st_check, CuArray(perm))
             @test Array(st_check.pressure) == perm
             @test Array(st_check.pressure_scratch) == -perm
-            @test Array(st_check.pressure_history_tags) == tags[perm]
+            sorted_tags = tags[perm]
+            @test Array(st_check.pressure_history_tags) == sorted_tags
             @test isempty(st_check.pressure_history)
+            sorted_ids, sorted_types, sorted_groups = map(f -> CuArray(getproperty.(sorted_tags, f)), (:id, :particle_type, :group_marker))
+            @cuda threads=32 blocks=cld(m, 32) driver._isph_incremental_pressure_guess_kernel!(
+                st_check.pressure_scratch, st_check.pressure_scratch, st_check.pressure_history_tags,
+                sorted_ids, sorted_types, sorted_groups, 2f0, true, Int32(m), nothing, 1f0, nothing, 0, st_check.pressure,
+            )
+            @test Array(st_check.pressure_scratch) == -7 .* perm
 
-            for (ws_mode, inc_mode) in ((:value, false), (:value, true), (:extrapolate, false), (:extrapolate, true))
+            for (ws_mode, inc_mode) in (
+                (:value, false), (:value, true), (:extrapolate, false), (:extrapolate, true), (:balanced_extrapolate, true),
+            )
                 run_dir = joinpath(tmpdir, "$(ws_mode)_$(inc_mode)")
                 mkpath(run_dir)
+                balanced = ws_mode === :balanced_extrapolate
+                end_time = balanced ? 0.007 : 0.008
                 ts_ws = ISPHTimeStepping(
                     rtol = 1e-4, maxiter = 150, free_surface = true,
                     boundary_pressure_bc = :adami, shifting_strength = 0.0, fixed_dt = 0.002,
                     pressure_warm_start = ws_mode, pressure_incremental = inc_mode,
+                    incremental_pressure_weight = balanced ? 0.5 : 1.0,
                 )
                 m_ws = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
                     SimulationName = "ws_$(ws_mode)", SaveLocation = run_dir,
-                    SimulationTime = 0.008, OutputTimes = 0.008,
+                    SimulationTime = end_time, OutputTimes = end_time,
                     VisualizeInParaview = false, OpenLogFile = false,
                     GPUUseGraph = true, GPUClipTimeStepToOutput = true, TimeSteppingMode = ts_ws,
                 )
@@ -230,25 +275,36 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test all(isfinite, sp_ws.Pressure)
             end
 
-            bad_dir = joinpath(tmpdir, "bad_ws")
-            mkpath(bad_dir)
-            ts_bad = ISPHTimeStepping(fixed_dt = 0.002, pressure_warm_start = :invalid_mode)
-            m_bad = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
-                SimulationName = "ws_bad", SaveLocation = bad_dir,
-                SimulationTime = 0.004, OutputTimes = 0.004,
-                VisualizeInParaview = false, OpenLogFile = false, TimeSteppingMode = ts_bad,
+            balanced_opts = (pressure_warm_start = :balanced_extrapolate, fixed_dt = 0.002)
+            balanced_scheme = ISPHTimeStepping(; balanced_opts..., pressure_incremental = true, incremental_pressure_weight = 0.5)
+            refinement = VariableResolutionConfig(VariableResolutionBox((0.05, 0.05), (0.3, 0.2)); fine_geometry = geoms_ws)
+            rejected = (
+                (ISPHTimeStepping(fixed_dt = 0.002, pressure_warm_start = :invalid_mode), nothing, nothing, "Unsupported ISPH pressure_warm_start"),
+                (ISPHTimeStepping(; balanced_opts..., incremental_pressure_weight = 0.5), nothing, nothing, "requires pressure_incremental = true"),
+                (ISPHTimeStepping(; balanced_opts..., pressure_incremental = true), nothing, nothing, "incremental_pressure_weight = 0.5"),
+                (balanced_scheme, DualGPUConfig(devices = (0, 0)), nothing, "not supported by the DualGPU solver"),
+                (balanced_scheme, nothing, refinement, "not supported by variable-resolution ISPH"),
             )
-            sp_bad = AllocateDataStructures(geoms_ws, m_bad)
-            log_bad = SimulationLogger(bad_dir)
-            try
-                @test_throws ArgumentError RunSimulation(
-                    SimGeometry = geoms_ws, SimMetaData = m_bad, SimConstants = consts_ws,
-                    SimLogger = log_bad, SimParticles = sp_bad, SimKernel = kern_ws,
-                    SimViscosity = Laminar(ν₀ = 1e-3), SimDensityDiffusion = ZeroDensityDiffusion(),
-                    SimTimeStepping = ts_bad,
+            for (j, (ts_bad, dual, vr, expected)) in enumerate(rejected)
+                bad_dir = joinpath(tmpdir, "bad_ws_$j")
+                mkpath(bad_dir)
+                m_bad = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "ws_bad", SaveLocation = bad_dir,
+                    SimulationTime = 0.004, OutputTimes = 0.004,
+                    VisualizeInParaview = false, OpenLogFile = false, TimeSteppingMode = ts_bad, VariableResolution = vr,
                 )
-            finally
-                isopen(log_bad.LoggerIo) && close(log_bad.LoggerIo)
+                sp_bad = AllocateDataStructures(geoms_ws, m_bad)
+                log_bad = SimulationLogger(bad_dir)
+                try
+                    @test_throws expected RunSimulation(
+                        SimGeometry = geoms_ws, SimMetaData = m_bad, SimConstants = consts_ws,
+                        SimLogger = log_bad, SimParticles = sp_bad, SimKernel = kern_ws,
+                        SimViscosity = Laminar(ν₀ = 1e-3), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = ts_bad, SimDualGPU = dual,
+                    )
+                finally
+                    isopen(log_bad.LoggerIo) && close(log_bad.LoggerIo)
+                end
             end
         end
 
