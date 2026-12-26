@@ -575,6 +575,7 @@ function _solve_vr_isph_domain_ppe!(
     if scheme.mixed_precision && T === Float64
         throw(ArgumentError("ISPH mixed_precision is not supported by variable-resolution PPE solves"))
     end
+    scheme.predictor_ab2 && throw(ArgumentError("ISPH predictor_ab2 requires a single uniform GPU"))
     if scheme.batch_steps
         throw(ArgumentError("ISPH batch_steps requires a single uniform GPU"))
     end

@@ -15,6 +15,9 @@ mutable struct ISPHRuntimeState{D, T, I <: Integer, G <: Unsigned}
     pressure_history_tags_scratch::CuVector{ISPHParticleHistoryTag{I, G}}
     acc_proj::CuVector{SVector{D, T}}
     visc_rhs::CuVector{SVector{D, T}}
+    ab2_previous::CuVector{SVector{D, T}}
+    ab2_scratch::CuVector{SVector{D, T}}
+    ab2_dt::CuVector{T}
     shift::CuVector{SVector{D, T}}
     dt_device::CuVector{Float64}
     dt_host::Vector{Float64}
@@ -78,7 +81,7 @@ function allocate_isph_state(
     CUDA.pin(dt_host)
     return ISPHRuntimeState{D, T, I, G}(
         ppe, pressure, pressure_scratch, pressure_history, pressure_history_tags,
-        pressure_history_tags_scratch, acc_proj, visc_rhs, shift,
+        pressure_history_tags_scratch, acc_proj, visc_rhs, similar(visc_rhs), similar(visc_rhs), CuVector{T}(undef, 0), shift,
         dt_device, dt_host,
         0.0, 0.0, false, -1, false,
     )
@@ -257,9 +260,34 @@ function _isph_update_cell_overflow!(cl, gpu, H, has_active_walls::Bool)
     return nothing
 end
 
+@inline function _isph_ab2_acceleration(current, previous, dt, previous_dt)
+    return previous_dt > 0 ? current + (dt / (2 * previous_dt)) * (current - previous) : current
+end
+
+function _isph_ab2_kernel!(acc, previous, types, dt, device_dt, previous_dt)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    @inbounds if i <= length(acc) && types[i] == Fluid
+        current = acc[i]
+        h = device_dt === nothing ? dt : typeof(dt)(device_dt[1])
+        acc[i] = _isph_ab2_acceleration(current, previous[i], h, previous_dt[1])
+        previous[i] = current
+    end
+    return nothing
+end
+
+function _isph_ab2_dt_kernel!(previous_dt, dt, device_dt)
+    @inbounds previous_dt[1] = device_dt === nothing ? dt : typeof(dt)(device_dt[1])
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     n == Int32(0) && return nothing
+    if !isempty(isph_state.ab2_previous)
+        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+            perm, (isph_state.ab2_previous,), (isph_state.ab2_scratch,), n)
+        isph_state.ab2_previous, isph_state.ab2_scratch = isph_state.ab2_scratch, isph_state.ab2_previous
+    end
     # For incremental extrapolation the projection buffer still holds the
     # last increment. Preserve its sorted values until the pressure swap.
     incremental_history = isph_state.pressure_history_valid && isempty(isph_state.pressure_history)
@@ -351,6 +379,17 @@ end
     has_ext = external_forces !== nothing && !isempty(external_forces)
     has_damp = damping !== nothing && !isempty(damping)
     has_open = open_boundary !== nothing
+    if scheme.predictor_ab2
+        (has_open || GPUPPE._use_implicit_viscous(scheme, viscosity)) &&
+            throw(ArgumentError("ISPH predictor_ab2 requires closed particle membership and explicit viscosity"))
+        if isempty(isph_state.ab2_dt)
+            isph_state.ab2_previous = CUDA.zeros(SVector{D, T}, length(gpu))
+            isph_state.ab2_scratch = similar(isph_state.ab2_previous)
+            isph_state.ab2_dt = CUDA.zeros(T, 1)
+        end
+    elseif !isempty(isph_state.ab2_dt)
+        throw(ArgumentError("Cannot disable predictor_ab2 on an active ISPH state"))
+    end
     if warm_start in (:residual_history, :recycle)
         cl.partitioned && !has_open && per === nothing && !scheme.free_surface && !scheme.mixed_precision ||
             throw(ArgumentError("Pressure subspace prediction requires partitioned closed nonperiodic ISPH without free surface or mixed precision"))
@@ -588,6 +627,12 @@ end
                         gpu.Type, gpu.GroupMarker, step, constants.g,
                     )
                 end
+                if scheme.predictor_ab2
+                    live_dt = device_dt_step ? dt_device : nothing
+                    @cuda threads=threads blocks=cld(length(gpu), threads) _isph_ab2_kernel!(
+                        gpu.Acceleration, isph_state.ab2_previous, gpu.Type, dt_T, live_dt, isph_state.ab2_dt)
+                    @cuda threads=1 blocks=1 _isph_ab2_dt_kernel!(isph_state.ab2_dt, dt_T, live_dt)
+                end
                 if scheme.pressure_incremental
                     if pressure_weight != one(T)
                         # Keep θ pⁿ in the predictor; the PPE then solves for p^{n+1} - θ pⁿ.
@@ -682,6 +727,7 @@ end
                     pressure_incremental = scheme.pressure_incremental,
                     pressure_weight,
                     trapezoidal_predictor = scheme.trapezoidal_predictor,
+                    predictor_ab2 = scheme.predictor_ab2,
                     use_implicit_visc,
                     has_ext, use_visc_mirror, has_ghosts, has_active_walls,
                     boundary_forces, motion_active = motion.active,
@@ -699,6 +745,7 @@ end
                     gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.BoundarySlot,
                     cl.CellStart, cl.grid_dev, cl.cell_overflow, gpu.CellID, wcs_pre, wrm_pre, nf_dev_pre,
                     isph_state.acc_proj, isph_state.visc_rhs, isph_state.pressure, isph_state.ppe.free_surface,
+                    isph_state.ab2_previous, isph_state.ab2_dt,
                     boundary_arrays...,
                     device_dt_step ? dt_device : nothing,
                 )

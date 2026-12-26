@@ -6612,6 +6612,14 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   PCG and reorder scratch, then recompute the residual before starting PCG.
   This mode materializes the search direction once per iteration, synchronizes
   coarse Chebyshev sweeps on-device, and reads back once at termination.
+  **Variable-step AB2 (experimental):** `predictor_ab2=true` integrates the
+  explicit nonpressure acceleration with an Euler startup and a two-step
+  Adams-Bashforth update. The previous acceleration follows particle sorting;
+  the previous accepted timestep stays on the GPU. This costs two vector
+  buffers and requires a single uniform GPU without open boundaries or
+  implicit viscosity. Only the acceleration substep is second-order; neither
+  a larger stability limit nor second-order pressure projection is implied.
+
   **Batched ISPH steps (experimental):** `ISPHTimeStepping(batch_steps=true,
   preconditioner=:multigrid_persistent)` keeps timestep and convergence
   dependencies on the device between skin checks. The host queues the phases

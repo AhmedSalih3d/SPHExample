@@ -234,6 +234,7 @@ let
 
     SimTimeStepping = use_isph ? ISPHTimeStepping(;
         batch_steps = parse(Bool, get(ENV, "SPH_ISPH_BATCH_STEPS", "false")),
+        predictor_ab2 = parse(Bool, get(ENV, "SPH_ISPH_PREDICTOR_AB2", "false")),
         fixed_dt = haskey(ENV, "SPH_ISPH_FIXED_DT") ? parse(Float64, ENV["SPH_ISPH_FIXED_DT"]) : nothing,
         rtol = 1e-3,
         maxiter = 150,
