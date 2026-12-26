@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="960" height="520" fill="#0f172a" rx="10"/>
+  <text x="480" y="34" text-anchor="middle" fill="#f8fafc" font-size="18" font-weight="700">Why Surge &amp; Heave Match Experiment While Roll (θ) Depends on GM / T_roll Resonance</text>
+  <text x="480" y="54" text-anchor="middle" fill="#94a3b8" font-size="12">Ren et al. (2015) / CaseFloatingWavesVal2: 0.30 × 0.20 m box, ρ = 500 kg/m³, d = 0.40 m, H = 0.10 m, T_wave = 1.20 s</text>
+
+  <!-- LEFT PANEL: Cross-section physics sketch -->
+  <rect x="24" y="72" width="444" height="424" fill="#1e293b" stroke="#334155" stroke-width="1.5" rx="8"/>
+  <text x="246" y="96" text-anchor="middle" fill="#e2e8f0" font-size="14" font-weight="700">A. Metacentric Height GM = W²/(12 d) − BG</text>
+
+  <!-- Water region -->
+  <rect x="44" y="210" width="404" height="125" fill="#0c4a6e" fill-opacity="0.55"/>
+  <line x1="44" y1="210" x2="448" y2="210" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="52" y="203" fill="#38bdf8" font-size="11">Waterline (z = 0.40 m)</text>
+
+  <!-- DBC ghost gap halo -->
+  <rect x="131" y="138" width="230" height="156" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 4" rx="3"/>
+  <text x="246" y="310" text-anchor="middle" fill="#fbbf24" font-size="11" font-weight="600">NoMDBC (DBC) ~1.5 dx boundary gap → inflates W_eff → GM ↑ +50%</text>
+  <text x="246" y="325" text-anchor="middle" fill="#fbbf24" font-size="11">Drops T_roll from 1.53 s → 1.24 s (accidental resonance with T_wave = 1.20 s!)</text>
+
+  <!-- Physical box 0.30 x 0.20 -->
+  <rect x="146" y="140" width="200" height="134" fill="#334155" stroke="#e2e8f0" stroke-width="2.5" rx="2"/>
+  <line x1="246" y1="126" x2="246" y2="290" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Width dimension -->
+  <line x1="146" y1="122" x2="346" y2="122" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="246" y="117" text-anchor="middle" fill="#e2e8f0" font-size="11">W = 0.30 m (H_box = 0.20 m, draft d = 0.10 m)</text>
+
+  <!-- Key points M, G, G_ballast, B -->
+  <!-- M at +0.025m above G -> y = 190 -->
+  <circle cx="246" cy="186" r="5" fill="#38bdf8"/>
+  <text x="256" y="190" fill="#38bdf8" font-size="11" font-weight="700">M (Metacenter: BM = W²/12d = 75 mm)</text>
+
+  <!-- G homogeneous at waterline y = 210 -->
+  <circle cx="246" cy="210" r="5" fill="#f8fafc"/>
+  <text x="256" y="214" fill="#f8fafc" font-size="11" font-weight="700">G₀ (Solid block: GM = 25 mm, T ≈ 1.53 s)</text>
+
+  <!-- G ballasted -15mm -> y = 224 -->
+  <circle cx="246" cy="226" r="5" fill="#4ade80"/>
+  <text x="256" y="230" fill="#4ade80" font-size="11" font-weight="700">G_bal (−15 mm: GM = 40 mm, T ≈ 1.21 s)</text>
+
+  <!-- B center of buoyancy at -50mm -> y = 248 -->
+  <circle cx="246" cy="252" r="5" fill="#c084fc"/>
+  <text x="256" y="256" fill="#c084fc" font-size="11" font-weight="700">B (Buoyancy: KB = 50 mm)</text>
+
+  <!-- Physics summary box -->
+  <rect x="44" y="346" width="404" height="134" fill="#0f172a" stroke="#475569" stroke-width="1" rx="6"/>
+  <text x="56" y="366" fill="#f8fafc" font-size="12" font-weight="700">Key Takeaway for Contributors &amp; AI Models:</text>
+  <text x="56" y="386" fill="#cbd5e1" font-size="11">1. Surge &amp; heave do NOT depend on GM → SalihBC + LaminarSPS hits</text>
+  <text x="68" y="401" fill="#4ade80" font-size="11" font-weight="600">Surge RMSE = 19.3 mm (3.7× better than NoMDBC) &amp; Mean Heave +3.5 vs +3.4 mm.</text>
+  <text x="56" y="421" fill="#cbd5e1" font-size="11">2. GM = 75 − 50 = 25 mm is a tiny difference of two large numbers.</text>
+  <text x="68" y="436" fill="#cbd5e1" font-size="11">All physical BCs (SimpleMDBC 1.52 s, SalihBC 1.56 s, UpdatedMDBC 1.60 s)</text>
+  <text x="68" y="451" fill="#cbd5e1" font-size="11">reproduce the true wet T_roll ≈ 1.53 s (off resonance with T_wave = 1.20 s).</text>
+  <text x="56" y="470" fill="#fbbf24" font-size="11">3. Lowering CoG by 15 mm (ballast) shifts T_roll → 1.21 s resonance (−18.3°).</text>
+
+  <!-- RIGHT TOP PANEL: Free-roll decay T_roll comparison -->
+  <rect x="492" y="72" width="444" height="196" fill="#1e293b" stroke="#334155" stroke-width="1.5" rx="8"/>
+  <text x="714" y="96" text-anchor="middle" fill="#e2e8f0" font-size="14" font-weight="700">B. Calm-Water Free-Roll Period T_roll (from +15°)</text>
+
+  <!-- Vertical line for T_wave = 1.20 s and Theory = 1.53 s -->
+  <!-- x scale: 0.8s -> 585, 1.8s -> 905 (320 px / 1.0 s) -->
+  <line x1="713" y1="112" x2="713" y2="242" stroke="#f43f5e" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="713" y="256" text-anchor="middle" fill="#fb7185" font-size="11" font-weight="700">T_wave = 1.20 s</text>
+
+  <line x1="818.6" y1="112" x2="818.6" y2="242" stroke="#4ade80" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="818.6" y="256" text-anchor="middle" fill="#4ade80" font-size="11" font-weight="700">Theory ≈ 1.53 s</text>
+
+  <!-- Bars -->
+  <!-- NoMDBC: 1.240 s -> 585 + 0.44*320 = 725.8 -->
+  <text x="578" y="132" text-anchor="end" fill="#fbbf24" font-size="11" font-weight="600">NoMDBC</text>
+  <rect x="585" y="120" width="140.8" height="18" fill="#f59e0b" rx="3"/>
+  <text x="732" y="133" fill="#fde68a" font-size="11" font-weight="700">1.24 s (DBC gap!)</text>
+
+  <!-- SimpleMDBC: 1.520 s -> 585 + 0.72*320 = 815.4 -->
+  <text x="578" y="164" text-anchor="end" fill="#cbd5e1" font-size="11">SimpleMDBC</text>
+  <rect x="585" y="152" width="230.4" height="18" fill="#64748b" rx="3"/>
+  <text x="822" y="165" fill="#e2e8f0" font-size="11">1.52 s</text>
+
+  <!-- SalihBC: 1.560 s -> 585 + 0.76*320 = 828.2 -->
+  <text x="578" y="196" text-anchor="end" fill="#38bdf8" font-size="11" font-weight="700">SalihBC</text>
+  <rect x="585" y="184" width="243.2" height="18" fill="#38bdf8" rx="3"/>
+  <text x="835" y="197" fill="#bae6fd" font-size="11" font-weight="700">1.56 s</text>
+
+  <!-- UpdatedMDBC: 1.600 s -> 585 + 0.80*320 = 841.0 -->
+  <text x="578" y="228" text-anchor="end" fill="#cbd5e1" font-size="11">UpdatedMDBC</text>
+  <rect x="585" y="216" width="256.0" height="18" fill="#818cf8" rx="3"/>
+  <text x="847" y="229" fill="#e0e7ff" font-size="11">1.60 s</text>
+
+  <!-- RIGHT BOTTOM PANEL: SalihBC CoG Resonance Curve -->
+  <rect x="492" y="284" width="444" height="212" fill="#1e293b" stroke="#334155" stroke-width="1.5" rx="8"/>
+  <text x="714" y="308" text-anchor="middle" fill="#e2e8f0" font-size="14" font-weight="700">C. SalihBC + LaminarSPS Roll Resonance vs CoG Shift</text>
+
+  <!-- Axes: x = T_roll/T_wave from 0.90 to 1.35 (550..905, 355px); y = p2p roll 25°..38° (458..330, 128px) -->
+  <line x1="550" y1="330" x2="550" y2="458" stroke="#94a3b8" stroke-width="1.2"/>
+  <line x1="550" y1="458" x2="905" y2="458" stroke="#94a3b8" stroke-width="1.2"/>
+  <!-- Gridlines y = 28, 32, 36 deg -->
+  <line x1="550" y1="428.5" x2="905" y2="428.5" stroke="#334155" stroke-width="1"/>
+  <line x1="550" y1="389.1" x2="905" y2="389.1" stroke="#334155" stroke-width="1"/>
+  <line x1="550" y1="349.7" x2="905" y2="349.7" stroke="#334155" stroke-width="1"/>
+  <text x="543" y="432" text-anchor="end" fill="#94a3b8" font-size="10">28°</text>
+  <text x="543" y="393" text-anchor="end" fill="#94a3b8" font-size="10">32°</text>
+  <text x="543" y="353" text-anchor="end" fill="#94a3b8" font-size="10">36°</text>
+  <text x="508" y="396" fill="#94a3b8" font-size="10" transform="rotate(-90 508 396)" text-anchor="middle">Roll p2p (deg)</text>
+
+  <!-- Resonance line T_roll/T_wave = 1.00 -> x = 550 + (0.10/0.45)*355 = 628.9 -->
+  <line x1="628.9" y1="326" x2="628.9" y2="458" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <text x="628.9" y="474" text-anchor="middle" fill="#fb7185" font-size="10" font-weight="700">1.00 (Resonance)</text>
+  <text x="727.5" y="489" text-anchor="middle" fill="#94a3b8" font-size="10">Period Ratio T_roll / T_wave</text>
+
+  <!-- Data points:
+       (-20mm): ratio 0.95 -> x=589.4, p2p=33.5 -> y=374.3 (-17.7°)
+       (-15mm): ratio 1.01 -> x=636.8, p2p=35.5 -> y=354.6 (-18.3°)
+       (-10mm): ratio 1.08 -> x=692.0, p2p=33.3 -> y=376.3 (-16.7°)
+       (  0mm): ratio 1.28 -> x=849.8, p2p=28.9 -> y=419.6 (-14.7°)
+  -->
+  <polyline points="589.4,374.3 636.8,354.6 692.0,376.3 849.8,419.6" fill="none" stroke="#38bdf8" stroke-width="2.5"/>
+  <circle cx="589.4" cy="374.3" r="5" fill="#38bdf8"/>
+  <text x="589.4" y="366" text-anchor="middle" fill="#bae6fd" font-size="10">−20 mm</text>
+
+  <circle cx="636.8" cy="354.6" r="6" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+  <text x="692" y="346" text-anchor="middle" fill="#4ade80" font-size="11" font-weight="700">−15 mm: −18.3° (peak!)</text>
+
+  <circle cx="692.0" cy="376.3" r="5" fill="#38bdf8"/>
+  <text x="720" y="372" text-anchor="start" fill="#bae6fd" font-size="10">−10 mm (−16.7°)</text>
+
+  <circle cx="849.8" cy="419.6" r="5" fill="#c084fc"/>
+  <text x="849.8" y="438" text-anchor="middle" fill="#e9d5ff" font-size="10">0 mm (−14.7°)</text>
+</svg>
