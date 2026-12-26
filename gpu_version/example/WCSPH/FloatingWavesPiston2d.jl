@@ -31,8 +31,9 @@ function run_wcsph_floating_waves_piston_2d(;
     beach_end = (beach_toe[1] + tank_top / beach_slope, tank_top)
     shoreline = beach_toe[1] + water_depth / beach_slope
 
-    tank = polyline([(0.0, 0.0), beach_toe, beach_end]; thickness = 3 * dx, side = :right)
-    piston = rectangle((piston_x - 3 * dx, dx), 3 * dx, tank_top - dx)
+    # 4 * dx thickness (5 layers) to fully contain H = 2h = 4.0 * dx.
+    tank = polyline([(0.0, 0.0), beach_toe, beach_end]; thickness = 4 * dx, side = :right)
+    piston = rectangle((piston_x - 4 * dx, dx), 4 * dx, tank_top - dx)
     box = rectangle(box_corner, box_width, box_height)
     water = polygon([(piston_x, 0.0), beach_toe, (shoreline, water_depth), (piston_x, water_depth)])
 
@@ -51,10 +52,20 @@ function run_wcsph_floating_waves_piston_2d(;
     )
     density(particles) = hydrostatic_density(particles.positions, SimConstants; water_level)
 
+    # Match exact physical box line mass M = ρ_box * W * H and solid-block inertia I = M (W² + H²) / 12
+    # regardless of inclusive-endpoint particle count on the sampled lattice.
+    exact_line_mass = box_relative_density * Float64(SimConstants.ρ₀) * box_width * box_height
+    exact_line_inertia = exact_line_mass * (box_width^2 + box_height^2) / 12.0
+    box_center = (box_corner[1] + 0.5 * box_width, box_corner[2] + 0.5 * box_height)
+
     Tank = SPHGeometry{Dimensions, FloatType}(TankParticles.positions; Density = density(TankParticles), GroupMarker = 1, Type = Fixed)
     Piston = SPHGeometry{Dimensions, FloatType}(PistonParticles.positions; Density = density(PistonParticles), GroupMarker = 2, Type = Moving)
     Box = SPHGeometry{Dimensions, FloatType}(BoxParticles.positions; Density = density(BoxParticles), GroupMarker = 3, Type = Floating,
-        Floating = FloatingDetails{FloatType}(RelativeWeight = box_relative_density))
+        Floating = FloatingDetails{FloatType}(
+            RelativeWeight = exact_line_mass / (Float64(SimConstants.m₀) * length(BoxParticles.positions)),
+            Center = box_center,
+            Inertia = exact_line_inertia,
+        ))
     Water = SPHGeometry{Dimensions, FloatType}(WaterParticles.positions; Density = density(WaterParticles), GroupMarker = 4, Type = Fluid)
     SimulationGeometry = [Tank, Piston, Box, Water]
 
@@ -99,7 +110,7 @@ function run_wcsph_floating_waves_piston_2d(;
         ExportGridCells = true,
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
         GPUBoundaryForces = false,
         GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
@@ -107,12 +118,12 @@ function run_wcsph_floating_waves_piston_2d(;
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(1.2 * sqrt(2) * dx),
+        h = FloatType(2.0 * dx),
     )
-    SimViscosity = ArtificialViscosity(α = 0.02)
+    SimViscosity = ArtificialViscosity(α = 0.01)
     SimDensityDiffusion = LinearDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
-    SimConservativePressure = wcsph_free_surface_cp()
+    SimConservativePressure = nothing
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
