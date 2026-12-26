@@ -2353,9 +2353,32 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test st.ppe.graph_capture_failures == 0
     end
 
+    @testset "Galerkin parent diagonal on incomplete grids" begin
+        P = SPHExampleGPU.GPUPPE
+        for dims in ((3, 3), (3, 3, 3))
+            D = length(dims)
+            n = prod(dims)
+            meta = P._make_coarse_meta(ntuple(_ -> Int32(1), D), ntuple(_ -> Int32(0), D), Int32.(dims))
+            r = Float32.(1:n)
+            diag = fill(4f0, n)
+            off = zeros(Float32, n * (3^D - 1))
+            # A single internal edge cancels twice in the first parent's diagonal.
+            off[1 + n * (P._coarse_slot(Int32(1), Int32(0), ntuple(_ -> Int32(0), D-2)...) - 1)] = 1
+            off[2 + n * (P._coarse_slot(Int32(-1), Int32(0), ntuple(_ -> Int32(0), D-2)...) - 1)] = 1
+            diag[end] = 0
+            u = CUDA.zeros(Float32, n)
+            @cuda threads=32 blocks=1 P._parent_correction_kernel!(u, CuArray(r), CuArray(diag), CuArray(off), Int32(n), CuArray([meta]))
+            result = Array(u)
+            children = vec(LinearIndices(dims)[ntuple(_ -> 1:2, D)...])
+            @test all(≈(sum(r[children]) / (4 * length(children) - 2)), result[children])
+            @test result[3] ≈ sum(r[children[1:2:end] .+ 2]) / (4 * length(children) ÷ 2)
+            @test iszero(result[end])
+        end
+    end
+
     @testset "Resident ISPH step batches preserve outputs and convergence telemetry" begin
         CL = SPHExampleGPU.SPHCellList
-        function run_batch(enabled, fixed, clip)
+        function run_batch(enabled, fixed, clip; combined = false)
             dx = 0.05f0
             kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.3f0 * dx)
             constants = SimulationConstants{Float32}(2; dx, ρ₀ = 1000f0, g = 0f0, c₀ = 10f0)
@@ -2365,7 +2388,8 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             scheme = ISPHTimeStepping(max_dt = 1 / 1024, fixed_dt = fixed, batch_steps = enabled,
                 pressure_gradient = :difference, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
                 shifting_strength = 0.0,
-                pressure_warm_start = :extrapolate, pressure_incremental = true, preconditioner = :multigrid_persistent)
+                pressure_warm_start = :extrapolate, pressure_incremental = true, predictor_ab2 = combined,
+                preconditioner = combined ? :multigrid_threelevel : :multigrid_persistent)
             meta = SimulationMetaData{2, Float32}(SimulationName = "step_batch", SaveLocation = tempdir(),
                 SimulationTime = 24.5 / 1024, OutputTimes = 12.25 / 1024, GPUClipTimeStepToOutput = clip,
                 GPURebuildSkin = 0.04, GPUMaxStepsPerSync = 4, GPUUseGraph = true, TimeSteppingMode = scheme)
@@ -2390,6 +2414,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
             @test_throws ArgumentError run_batch(true, nothing, true)
             @test_throws ArgumentError run_batch(true, -1.0, false)
+            combined = run_batch(true, nothing, false; combined = true)
+            @test only(Array(combined.st.ab2_dt)) == Float32(combined.st.dt)
+            @test combined.st.ppe.readbacks < combined.st.ppe.total_steps
             for (fixed, clip) in ((nothing, false), (1 / 1024, false), (1 / 1024, true))
                 ref = run_batch(false, fixed, clip)
                 bat = run_batch(true, fixed, clip)
@@ -4185,7 +4212,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 gauge = 1e-5, rtol = 1e-5, check_every = 1)
             ws = PPEWorkspace{T}(n; lazy_pcg = true)
             ws.l2_bytes = 0  # also exercise on-chip staging on large-L2 GPUs
-            for preconditioner in (:multigrid_persistent, :multigrid_smoothed), use_graph in (false, true, true)
+            for preconditioner in (:multigrid_persistent, :multigrid_threelevel, :multigrid_smoothed), use_graph in (false, true, true)
                 fill!(p_add, zero(T))
                 before = ws.readbacks
                 it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -4198,7 +4225,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     n_fluid_dev = cl.n_fluid_dev, n_fluid = nf)
                 rhs = Array(ws.b)[1:nf]
                 @test norm(rhs - Array(ws.Ad)[1:nf]) / norm(rhs) <= 2 * opts.rtol
-                @test isempty(ws.d_alt) && isempty(ws.z) == (preconditioner === :multigrid_persistent)
+                @test isempty(ws.d_alt) && isempty(ws.z) == (preconditioner !== :multigrid_smoothed)
             end
             # Change modes on the same workspace, then replay the resident graph.
             for preconditioner in (:multigrid_additive, :multigrid_persistent)

@@ -31,6 +31,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_ISPH_BATCH_STEPS=true` queues persistent pressure solves between skin checks. The prescribed square needs a host clock, so supply a stable `SPH_ISPH_FIXED_DT` in seconds for this experiment. Compare against **the same fixed step** with batching off. The default remains adaptive with batching disabled.
 - `SPH_ISPH_PRECONDITIONER`: `auto` (default) selects `multigrid_persistent` on cooperative-launch GPUs and `multigrid_additive` otherwise. Both use Jacobi plus a coarse correction. Explicit selections override `auto`. For the former defaults, use `multigrid` (symmetric V-cycle) with `SPH_ISPH_PROJECTION=chorin` and leave the warm start unset.
   `multigrid_smoothed` is an experimental cooperative alternative with smoothed restriction and prolongation.
+  `multigrid_threelevel` adds an experimental diagonal parent-grid correction; it was slower than `multigrid_persistent` on this case.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).

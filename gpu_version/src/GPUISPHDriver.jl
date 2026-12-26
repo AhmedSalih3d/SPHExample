@@ -483,7 +483,7 @@ end
     batch_limit = 0.0
     if scheme.batch_steps
         use_graph && use_skin && skin_check_interval >= 2 && !floats && !use_sph_clip &&
-            scheme.preconditioner === :multigrid_persistent && scheme.maxiter > 0 &&
+            scheme.preconditioner in (:multigrid_persistent, :multigrid_threelevel) && scheme.maxiter > 0 &&
             isph_state.ppe.subspace === nothing ||
             throw(ArgumentError("ISPH batch_steps needs persistent graph PCG, skin reuse, at least two steps per sync, and no clipping stencil, floating bodies, diagnostics or projected history"))
         if scheme.fixed_dt === nothing
@@ -892,7 +892,7 @@ end
             isph_state.coarse_nrebuilds = cl.nrebuilds
             if isph_state.ppe.subspace !== nothing
                 ws = isph_state.ppe
-                last_d = scheme.preconditioner in (:multigrid_persistent, :multigrid_smoothed) || isodd(ws.last_pcg_iters) ? ws.d : ws.d_alt
+                last_d = scheme.preconditioner in (:multigrid_persistent, :multigrid_smoothed, :multigrid_threelevel) || isodd(ws.last_pcg_iters) ? ws.d : ws.d_alt
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_p, ELEMENTWISE_THREADS) GPUPPE.store_pressure_basis!(
                     ws.subspace.basis, ppe_target, last_d, nf_dev, ws.last_pcg_iters > 0)
             end

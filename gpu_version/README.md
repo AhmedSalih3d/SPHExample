@@ -6649,6 +6649,15 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   When the cooperative grid can assign a thread to each coarse row, the
   Chebyshev recurrence stays thread-local across sweeps, including the eight
   2D off-diagonal weights. Larger coarse grids use strided global scratch.
+  `:multigrid_threelevel` adds an experimental third level to persistent PCG.
+  For the piecewise-constant transfer `Q` grouping adjacent 2-by-2 (or
+  2-by-2-by-2) coarse cells, it adds `Q diag(Q' A_c Q)^-1 Q'` to the
+  Chebyshev preconditioner. The parent diagonal is computed directly from
+  the current coarse stencil, with no new matrix allocation. Empty or
+  numerically singular parents contribute zero. This is an additive Jacobi
+  correction, not an exact coarsest solve. It increased iterations on
+  MovingSquare and is not the default.
+
   `:multigrid_smoothed` has the same requirements and uses
   `S = (I - (2/3) D⁻¹ A) P` for prolongation and its transpose for restriction.
   It retains the original coarse solver built on `Pᵀ A P`, unlike the

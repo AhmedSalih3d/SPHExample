@@ -78,6 +78,43 @@ end
     return nothing
 end
 
+# Add Q diag(Q' A_c Q)^-1 Q' r_c. One owner per 2^D block handles
+# restriction and prolongation, including incomplete edge aggregates.
+@inline function _parent_correction!(u, r, diag, off, capacity, meta::CoarseGridMeta{D}, c) where {D}
+    xyz = _coarse_coords_from_id(meta, c)
+    any(isodd, xyz) && return nothing
+    nx, ny = meta.dims[1], meta.dims[2]
+    xmax = min(Int32(1), nx - xyz[1] - Int32(1))
+    ymax = min(Int32(1), ny - xyz[2] - Int32(1))
+    zmax = D == 2 ? Int32(0) : min(Int32(1), meta.dims[3] - xyz[3] - Int32(1))
+    rhs = diagonal = scale = 0f0
+    @inbounds for z in Int32(0):zmax, y in Int32(0):ymax, x in Int32(0):xmax
+        i = c + x + nx * (y + ny * z)
+        rhs += r[i]
+        scale += diag[i]
+        diagonal += diag[i]
+        for dz in -z:(zmax-z), dy in -y:(ymax-y), dx in -x:(xmax-x)
+            dx == dy == dz == 0 && continue
+            slot = D == 2 ? _coarse_slot(dx, dy) : _coarse_slot(dx, dy, dz)
+            diagonal -= off[i + (slot - Int32(1)) * capacity]
+        end
+    end
+    # Skip empty and numerically singular Neumann aggregates.
+    diagonal > 32f0 * eps(Float32) * scale || return nothing
+    correction = rhs / diagonal
+    @inbounds for z in Int32(0):zmax, y in Int32(0):ymax, x in Int32(0):xmax
+        u[c + x + nx * (y + ny * z)] += correction
+    end
+    return nothing
+end
+
+function _parent_correction_kernel!(u, r, diag, off, capacity, metadata)
+    c = _thread_id()
+    @inbounds meta = metadata[1]
+    c <= meta.ncoarse && _parent_correction!(u, r, diag, off, capacity, meta, c)
+    return nothing
+end
+
 # With S = (I - omega D^-1 A)P, apply D^-1 + S B S' without storing
 # a wider stencil. B remains the original aggregate Chebyshev correction.
 @inline function _resident_smoothed!(group, tid, stride, n, mg, r, z, tmp, inv_diag,
@@ -121,7 +158,7 @@ end
 end
 
 function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, starts, rows,
-    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}, ::Val{Stage}) where {Smooth, Stage}
+    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}, ::Val{Third}, ::Val{Stage}) where {Smooth, Third, Stage}
     @inbounds flags[FL_STATUS] == Int32(0) || return nothing
     group = CUDA.CG.this_grid()
     tid = _thread_id()
@@ -237,6 +274,12 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             end
             Smooth && continue
             _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+            if Third
+                for c in tid:stride:nc
+                    _parent_correction!(mg.u, mg.r, mg.diag, mg.off, mg.capacity, mg.meta[1], c)
+                end
+                CUDA.CG.sync(group)
+            end
             # r'z = r'D^-1 r + (P'r)'u. Reduce both terms together, without
             # materializing z or adding a second grid-wide reduction.
             for c in tid:stride:nc
@@ -280,11 +323,11 @@ function _persistent_stage_candidates(dim, vector_bytes, capacity)
 end
 
 function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, grid, kernel, neg2_vol0,
-    flags, mg, sweeps, alpha, beta, fastmath, smooth)
+    flags, mg, sweeps, alpha, beta, fastmath, smooth, third = Val(false))
     coarse = (; id = mg.coarse_id, meta = mg.meta_dev, diag = mg.diag, inv_diag = mg.inv_diag,
         off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c)
     args = (pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, ws.free_surface, pos, pt, starts, rows,
-        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, smooth)
+        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, smooth, third)
     threads = 128
     sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
     # Use the allocation length, not the current device fluid count: the same
