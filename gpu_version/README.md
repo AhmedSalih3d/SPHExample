@@ -6629,8 +6629,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   limits the batch; skin checks and grid rebuilds still synchronize. Requires
   graph execution, skin reuse, at least two steps per sync, no diagnostics,
   floating bodies, spherical clipping or projected history. Adaptive runs
-  require the device CFL path and no output clipping. Prescribed motion
-  requires `fixed_dt`. No step is taken beyond the normal output policy.
+  require the device CFL path and no output clipping. Sampled prescribed
+  trajectories use a Float64 device clock between checks. Their skin-check
+  step runs individually to retain the post-predictor rebuild decision.
+  Legacy motion arrays require `fixed_dt`. No step is taken beyond the
+  normal output policy.
   For unsmoothed additive iterations, the dot product is accumulated as
   `rᵀ D⁻¹ r + (Pᵀ r)ᵀ u` using the restricted residual and coarse solution.
   The direction update reconstructs the preconditioned residual in registers,

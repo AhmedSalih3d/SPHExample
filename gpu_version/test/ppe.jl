@@ -2378,6 +2378,18 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
     @testset "Resident ISPH step batches preserve outputs and convergence telemetry" begin
         CL = SPHExampleGPU.SPHCellList
+        SS = SPHExampleGPU.GPUStepState
+        clock = SS.StepState{Float32}(; dx = 0.05f0)
+        t = 4096.125
+        for (first_step, dt) in ((true, 0.00113), (false, 0.00084), (false, 0.00121), (true, 0.00017))
+            first_step && (t += 0.125)
+            @cuda threads=1 blocks=1 CL._isph_motion_clock_kernel!(clock.f, clock.i, CuArray([dt]), t, first_step)
+            step = SS.DeviceStep{Float32}(Array(clock.f), Array(clock.i))
+            @test SS.step_active(step)
+            @test SS.step_time(step) == t
+            @test SS.step_dt(step) == Float32(dt)
+            t += dt
+        end
         function run_batch(enabled, fixed, clip; combined = false)
             dx = 0.05f0
             kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.3f0 * dx)

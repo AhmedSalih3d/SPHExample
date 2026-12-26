@@ -275,6 +275,15 @@ function _isph_ab2_kernel!(acc, previous, types, dt, device_dt, previous_dt)
     return nothing
 end
 
+function _isph_motion_clock_kernel!(f, i, dt, time, first_step)
+    @inbounds begin
+        f[F_TIME] = first_step ? time : f[F_TIME] + f[F_DT]
+        f[F_DT] = dt[1]
+        i[I_STOP] = STOP_NONE
+    end
+    return nothing
+end
+
 function _isph_ab2_dt_kernel!(previous_dt, dt, device_dt)
     @inbounds previous_dt[1] = device_dt === nothing ? dt : typeof(dt)(device_dt[1])
     return nothing
@@ -475,9 +484,11 @@ end
     last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
     has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
     implicit_visc_enabled = GPUPPE._use_implicit_viscous(scheme, viscosity)
-    use_device_dt = use_skin && T === Float32 && !floats && !motion.active &&
-        rotation === nothing && !has_ext && !has_damp && !implicit_visc_enabled &&
+    device_cfl = use_skin && T === Float32 && !floats && !motion.active &&
+        !has_ext && !has_damp && !implicit_visc_enabled &&
         !meta.GPUSyncTimers && !has_dt_diag && meta.GPUTimestepDiagnosticsEvery == 0
+    use_device_dt = device_cfl && rotation === nothing
+    batch_motion = scheme.batch_steps && scheme.fixed_dt === nothing && rotation !== nothing
     did_step = false
     batch_slot = batch_size = 0
     batch_limit = 0.0
@@ -487,8 +498,8 @@ end
             isph_state.ppe.subspace === nothing ||
             throw(ArgumentError("ISPH batch_steps needs persistent graph PCG, skin reuse, at least two steps per sync, and no clipping stencil, floating bodies, diagnostics or projected history"))
         if scheme.fixed_dt === nothing
-            use_device_dt && !meta.GPUClipTimeStepToOutput ||
-                throw(ArgumentError("Adaptive batch_steps requires device timesteps without host clipping or prescribed motion"))
+            device_cfl && !meta.GPUClipTimeStepToOutput ||
+                throw(ArgumentError("Adaptive batch_steps requires device timesteps without host clipping or legacy motion"))
             # Same speed floor as finish_isph_dt_kernel!; never enqueue a step
             # beyond the frame or measurement deadline.
             g = abs(Float64(constants.g))
@@ -508,16 +519,21 @@ end
         device_dt_step = use_device_dt &&
             !meta.GPUClipTimeStepToOutput && sample_deadline >= frame_deadline
         if scheme.batch_steps && batch_slot == 0 && isph_state.ppe.total_steps >= 3 &&
-           (device_dt_step || scheme.fixed_dt !== nothing)
+           (device_dt_step || scheme.fixed_dt !== nothing || (batch_motion && sample_deadline >= frame_deadline))
             # Device-mode skin checks precede the predictor. Host-mode checks
             # follow it, so end the batch on (not before) that step.
             available = skin_check_interval - mod(meta.Iteration + Int(device_dt_step), skin_check_interval)
+            # Preserve the moving-wall check after the predictor. Run that
+            # step individually so its rebuild has an exact host timestamp.
+            batch_motion && (available -= 1)
             while available >= 2 && available * batch_limit >= rem - 1e-12 * max(1.0, abs(stop_deadline))
                 available -= 1
             end
             batch_size = available >= 2 ? available : 0
         end
         batch_size > 0 && (batch_slot += 1)
+        motion_clock = batch_motion && batch_slot > 0
+        device_dt_step |= motion_clock
         need_rebuild_pre = false
         if has_dt_diag
             dt_base, dt_info = GPUPPE.compute_isph_dt_with_diagnostics(
@@ -576,7 +592,12 @@ end
             break
         end
         dt_T = device_dt_step ? zero(T) : T(dt)
-        step = device_dt_step ? HostStep(zero(T), 0.0) : HostStep(dt_T, t_cur)
+        step = if motion_clock
+            @cuda threads=1 blocks=1 _isph_motion_clock_kernel!(state.f, state.i, dt_device, t_cur, batch_slot == 1)
+            DeviceStep{T}(state.f, state.i)
+        else
+            device_dt_step ? HostStep(zero(T), 0.0) : HostStep(dt_T, t_cur)
+        end
 
         # 1. Viscous + gravity + external-force predictor (also accumulates fluid-on-wall viscous forces)
         @timeit HourGlass "01 ISPH Predictor" begin
@@ -712,7 +733,7 @@ end
 
             # Motion and time-dependent forces need the current clock. The
             # remaining predictor kernels only consume dt (or its device slot).
-            capture_predictor = use_graph && use_skin && !floats && !has_ext &&
+            capture_predictor = use_graph && use_skin && !floats && !has_ext && !motion_clock &&
                 (!use_visc_mirror || sup.boundary_data !== nothing) &&
                 (!scheme.pressure_incremental || !scheme.free_surface || isph_state.ppe.total_steps > 0) &&
                 (device_dt_step || (scheme.fixed_dt !== nothing && !motion.active && rotation === nothing))

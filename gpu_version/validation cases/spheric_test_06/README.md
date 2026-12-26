@@ -28,7 +28,15 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_ISPH_PROJECTION`: `chorin` or `balanced` (default), the second-order energy-balanced incremental projection (`incremental_pressure_weight = 0.5`, `trapezoidal_predictor = true`, `pressure_warm_start = :extrapolate`); see [ISPH projection](#isph-projection).
 - `SPH_ISPH_WARM_START`: `value` (Chorin default), `extrapolate` (balanced default), `residual_history` or `recycle`. The experimental last two use three pressure-history vectors; `recycle` also projects along the last PCG direction. Extra operator evaluations can outweigh iteration savings.
 - `SPH_ISPH_PREDICTOR_AB2=true` enables the experimental variable-step nonpressure predictor without changing the projection or CFL limits.
-- `SPH_ISPH_BATCH_STEPS=true` queues persistent pressure solves between skin checks. The prescribed square needs a host clock, so supply a stable `SPH_ISPH_FIXED_DT` in seconds for this experiment. Compare against **the same fixed step** with batching off. The default remains adaptive with batching disabled.
+- `SPH_ISPH_BATCH_STEPS=true` queues persistent pressure solves between skin checks. A device clock samples the square's prescribed trajectory using the actual adaptive timesteps. `SPH_ISPH_FIXED_DT` optionally selects a positive constant step in seconds; compare against **the same fixed step** with batching off. The default remains adaptive with batching disabled.
+
+  On an RTX A1000 Laptop GPU (Re 100, 86,100 particles, balanced projection,
+  extrapolation, persistent PCG), adaptive batching reduced step-state transfers
+  from 4,720/4,720 to 2,983/4,717 over eight simulated seconds. Frames 25–400
+  took 12.063 vs 11.835 s, with wall-resolved total drag RMSE through 7 s of
+  0.16514 vs 0.16635. Frames 0–400 including compilation instead took 45.482
+  vs 64.156 s. These are single runs, not a guaranteed speedup. The host still
+  queues kernels and handles skin checks, rebuilds and output.
 - `SPH_ISPH_PRECONDITIONER`: `auto` (default) selects `multigrid_persistent` on cooperative-launch GPUs and `multigrid_additive` otherwise. Both use Jacobi plus a coarse correction. Explicit selections override `auto`. For the former defaults, use `multigrid` (symmetric V-cycle) with `SPH_ISPH_PROJECTION=chorin` and leave the warm start unset.
   `multigrid_smoothed` is an experimental cooperative alternative with smoothed restriction and prolongation.
   `multigrid_threelevel` adds an experimental diagonal parent-grid correction; it was slower than `multigrid_persistent` on this case.
