@@ -1,6 +1,6 @@
 # A single resident grid owns the entire PCG recurrence. The regular pipeline
-# supplies r and owns pressure finalization. Only the unsmoothed variant
-# also receives the initial direction and its dot product from setup.
+# supplies r and owns pressure finalization. The unsmoothed variants also
+# receive the initial direction and its dot product from setup.
 @inline function _resident_sum!(group, scalars, slot, value)
     s = _block_sum_T(value)
     if threadIdx().x == Int32(1)
@@ -74,6 +74,29 @@ end
         end
         CUDA.CG.sync(group)
         u, out = out, u
+    end
+    return nothing
+end
+
+@inline function _complement_coarse_value(u, r, diagonal_sum, coarse_invd)
+    # A reused coarse operator may not support a newly occupied cell.
+    # Keep Jacobi there instead of subtracting a mode the coarse solve cannot restore.
+    return diagonal_sum > 0 && coarse_invd > 0 ? u - r / diagonal_sum : zero(u)
+end
+
+@inline _resident_complement_at(mg, c) =
+    @inbounds _complement_coarse_value(mg.u[c], mg.r[c], mg.variant[c], mg.inv_diag[c])
+
+function _resident_coarse_init_kernel!(mg, flags, sweeps, alpha, beta, mode::Val{Mode}) where {Mode}
+    @inbounds flags[FL_STATUS] == Int32(0) || return nothing
+    group = CUDA.CG.this_grid()
+    tid = _thread_id()
+    stride = gridDim().x * blockDim().x
+    _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
+    if Mode == PPE_MODE.multigrid_complement
+        @inbounds for c in tid:stride:mg.meta[1].ncoarse
+            mg.u[c] = _resident_complement_at(mg, c)
+        end
     end
     return nothing
 end
@@ -158,11 +181,12 @@ end
 end
 
 function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, starts, rows,
-    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, ::Val{Smooth}, ::Val{Third}, ::Val{Stage}) where {Smooth, Third, Stage}
+    nf_dev, grid, kernel, neg2_vol0, scalars, flags, mg, sweeps, alpha, beta, mode::Val{Mode}, ::Val{Stage}) where {Mode, Stage}
     @inbounds flags[FL_STATUS] == Int32(0) || return nothing
     group = CUDA.CG.this_grid()
     tid = _thread_id()
     stride = gridDim().x * blockDim().x
+    smooth = Mode == PPE_MODE.multigrid_smoothed
     @inbounds begin
         n = nf_dev[1]
         # Only the owning thread accesses these entries. Directions still
@@ -197,7 +221,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 break
             end
             it >= limit && break
-            if Smooth
+            if smooth
                 dot_rz = _resident_smoothed!(group, tid, stride, n, mg, r, z, Ad, inv_diag,
                     fs, pos, pt, starts, rows, grid, kernel, neg2_vol0, gauge, dir, sweeps, alpha, beta)
                 rz_new = _resident_sum!(group, scalars, SC_B1_RZ, dot_rz)
@@ -214,7 +238,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 status = Int32(2)
                 break
             end
-            if !Smooth
+            if !smooth
                 for c in tid:stride:nc
                     mg.r[c] = 0f0
                 end
@@ -250,12 +274,12 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                     local_r[idx] = ri
                     lane += blockDim().x
                     rr += ri * ri
-                    if !Smooth
+                    if !smooth
                         dot_rz += ri * (inv_diag[i] * ri)
                     end
                     ci = mg.id[i]
                 end
-                if !Smooth
+                if !smooth
                     # XOR pairs adjacent lanes; only the first (one-based odd) lane emits a shared sum.
                     same = CUDA.shfl_xor_sync(0xffffffff, ci, Int32(1)) == ci
                     other = CUDA.shfl_xor_sync(0xffffffff, ri, Int32(1))
@@ -272,9 +296,9 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
                 scalars[SC_B0_DAD] = 0f0
                 scalars[SC_B1_RZ] = 0f0
             end
-            Smooth && continue
+            smooth && continue
             _resident_chebyshev!(group, tid, stride, mg, alpha, beta, sweeps)
-            if Third
+            if Mode == PPE_MODE.multigrid_threelevel
                 for c in tid:stride:nc
                     _parent_correction!(mg.u, mg.r, mg.diag, mg.off, mg.capacity, mg.meta[1], c)
                 end
@@ -283,6 +307,10 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
             # r'z = r'D^-1 r + (P'r)'u. Reduce both terms together, without
             # materializing z or adding a second grid-wide reduction.
             for c in tid:stride:nc
+                if Mode == PPE_MODE.multigrid_complement
+                    # The reduction's existing grid sync also publishes u to prolongation.
+                    mg.u[c] = _resident_complement_at(mg, c)
+                end
                 dot_rz += mg.r[c] * mg.u[c]
             end
             rz_new = _resident_sum!(group, scalars, SC_B1_RZ, dot_rz)
@@ -322,18 +350,33 @@ function _persistent_stage_candidates(dim, vector_bytes, capacity)
     return min(3, capacity ÷ vector_bytes):-1:(dim == 2 ? 1 : 3)
 end
 
+@inline _resident_coarse_buffers(mg, variant) =
+    (; id = mg.coarse_id, meta = mg.meta_dev, diag = mg.diag, inv_diag = mg.inv_diag,
+        off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c, variant)
+
+function _launch_resident_coarse_init!(mg, flags, sweeps, alpha, beta, fastmath, mode, variant)
+    coarse = _resident_coarse_buffers(mg, variant)
+    args = (coarse, flags, Int32(sweeps), alpha, beta, mode)
+    threads = 128
+    sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    launch = @cuda launch=false fastmath=fastmath _resident_coarse_init_kernel!(args...)
+    blocks = min(cld(mg.capacity, threads), sms * CUDA.active_blocks(launch.fun, threads))
+    blocks > 0 || error("Persistent PCG cannot schedule a resident coarse grid")
+    launch(args...; threads, blocks, cooperative = true)
+    return nothing
+end
+
 function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, grid, kernel, neg2_vol0,
-    flags, mg, sweeps, alpha, beta, fastmath, smooth, third = Val(false))
-    coarse = (; id = mg.coarse_id, meta = mg.meta_dev, diag = mg.diag, inv_diag = mg.inv_diag,
-        off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c)
+    flags, mg, sweeps, alpha, beta, fastmath, mode::Val{Mode}, variant) where {Mode}
+    coarse = _resident_coarse_buffers(mg, variant)
     args = (pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, ws.free_surface, pos, pt, starts, rows,
-        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, smooth, third)
+        nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, mode)
     threads = 128
     sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
     # Use the allocation length, not the current device fluid count: the same
     # cooperative launch can replay with a different fluid count.
     working_bytes = sizeof(pos) + 6 * sizeof(pressure) + (rows isa NamedTuple ? sizeof(rows.masks) : 0)
-    if smooth isa Val{false} && working_bytes > ws.l2_bytes
+    if Mode != PPE_MODE.multigrid_smoothed && working_bytes > ws.l2_bytes
         capacity = sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
         limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
         # r is read twice per iteration; Ad needs no copy in or out.

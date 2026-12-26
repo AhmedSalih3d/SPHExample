@@ -344,6 +344,8 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   (partitioned Float32, no periodicity, open boundaries or spherical clipping).
   `:multigrid_threelevel` adds a diagonal Galerkin correction on 2^D-cell
   aggregates of the persistent coarse grid (experimental).
+  `:multigrid_complement` subtracts the aggregate component of Jacobi from
+  the persistent coarse correction, using current fine-grid diagonal sums.
   `:multigrid_smoothed` uses the same grid with damped-Jacobi smoothing of
   both transfers, retaining the original coarse operator.
 - `mixed_precision = false`: For Float64 single-GPU uniform-grid PPE solves,

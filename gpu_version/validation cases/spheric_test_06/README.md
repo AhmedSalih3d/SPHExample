@@ -40,6 +40,7 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_ISPH_PRECONDITIONER`: `auto` (default) selects `multigrid_persistent` on cooperative-launch GPUs and `multigrid_additive` otherwise. Both use Jacobi plus a coarse correction. Explicit selections override `auto`. For the former defaults, use `multigrid` (symmetric V-cycle) with `SPH_ISPH_PROJECTION=chorin` and leave the warm start unset.
   `multigrid_smoothed` is an experimental cooperative alternative with smoothed restriction and prolongation.
   `multigrid_threelevel` adds an experimental diagonal parent-grid correction; it was slower than `multigrid_persistent` on this case.
+  `multigrid_complement` removes the overlap between the Jacobi and coarse corrections. It also supports `SPH_ISPH_BATCH_STEPS=true`.
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.025`; must divide `10`, `5`, and `1`).
 - `SPH_H_OVER_DX`: smoothing length divided by the particle spacing (default `1.5`).
@@ -251,6 +252,13 @@ batched run the warmed mean was 14.14 versus 14.16 with `extrapolate`
 (2.485 vs 2.545 ms/step; drag RMSE 0.23332 vs 0.23375). These are single
 trajectory measurements, not a repeatable speedup estimate.
 
+On the same 48 recorded systems, adding `multigrid_complement` to
+`balanced_extrapolate` reduced the mean further to 13.81 iterations.
+Median pressure times over eight alternating rounds were 1.920, 1.741
+and 1.706 ms respectively (ordinary, balanced start, both). All three
+stayed below 0.001 independently recomputed relative residual. The paired
+0.217 ms saving for both changes is **not** an end-to-end step saving.
+
 The additive algorithm reduces fine-grid
 work per iteration but may need more iterations than the V-cycle to converge.
 These single measurements are not a repeatability study or full-duration
@@ -303,6 +311,28 @@ reference (through 7 s) was 0.164395 archived vs 0.164661 resident. For
 7–8 s there is no wall reference: the RMS difference from the archived
 total drag interpolated to 50 resident frame times was 0.157695, not a
 measure of error against independent data.
+
+### Eight-second adaptive batch comparison
+
+Same ISPH case, `SPH_ISPH_BATCH_STEPS=true` and adaptive timesteps. The new
+run sets `SPH_ISPH_WARM_START=balanced_extrapolate` and
+`SPH_ISPH_PRECONDITIONER=multigrid_complement`. Timings include output
+between frames 25 and 400; total drag RMSE uses the 324 frames after
+frame 25 within the wall-resolved reference through 7 s.
+
+| Configuration | Steps | Elapsed (s) | ms/step | PCG iterations/step | Total drag RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Persistent, extrapolate | 4,517 | 11.835 | 2.620 | 14.12 | 0.16635 |
+| Complement, balanced extrapolate | 4,516 | 11.476 | 2.541 | 13.90 | 0.16581 |
+| WCSPH, conservative pressure | 40,852 | 82.677 | 2.024 | — | 0.14067 |
+
+One continuous run per configuration, not paired repeats. The two ISPH
+runs each rebuilt the cell list 1,140 times, with a maximum logged warm
+residual of 0.001 or less. The combined change saved 0.079 ms/step here;
+most of the elapsed difference came after 5.5 s. The WCSPH comparison
+matches spacing, kernel length and output cadence but uses SalihBC and
+no shifting rather than NoMDBC with shifting. It compares working setups,
+not just pressure algorithms.
 
 ### Historical timings
 

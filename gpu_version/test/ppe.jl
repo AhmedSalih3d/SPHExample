@@ -1,6 +1,6 @@
 using Test
 using CUDA
-using LinearAlgebra: norm, dot, cross
+using LinearAlgebra: norm, dot, cross, Diagonal, diag, I, Symmetric, isposdef
 using Random: MersenneTwister
 using Statistics: mean
 using StaticArrays
@@ -2446,7 +2446,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test SS.step_dt(step) == Float32(dt)
             t += dt
         end
-        function run_batch(enabled, fixed, clip; combined = false)
+        function run_batch(enabled, fixed, clip; combined = false, preconditioner = :multigrid_persistent, warm_start = :extrapolate)
             dx = 0.05f0
             kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.3f0 * dx)
             constants = SimulationConstants{Float32}(2; dx, ρ₀ = 1000f0, g = 0f0, c₀ = 10f0)
@@ -2456,8 +2456,8 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             scheme = ISPHTimeStepping(max_dt = 1 / 1024, fixed_dt = fixed, batch_steps = enabled,
                 pressure_gradient = :difference, incremental_pressure_weight = 0.5, trapezoidal_predictor = true,
                 shifting_strength = 0.0,
-                pressure_warm_start = :extrapolate, pressure_incremental = true, predictor_ab2 = combined,
-                preconditioner = combined ? :multigrid_threelevel : :multigrid_persistent)
+                pressure_warm_start = warm_start, pressure_incremental = true, predictor_ab2 = combined,
+                preconditioner = combined ? :multigrid_threelevel : preconditioner)
             meta = SimulationMetaData{2, Float32}(SimulationName = "step_batch", SaveLocation = tempdir(),
                 SimulationTime = 24.5 / 1024, OutputTimes = 12.25 / 1024, GPUClipTimeStepToOutput = clip,
                 GPURebuildSkin = 0.04, GPUMaxStepsPerSync = 4, GPUUseGraph = true, TimeSteppingMode = scheme)
@@ -2485,9 +2485,9 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             combined = run_batch(true, nothing, false; combined = true)
             @test only(Array(combined.st.ab2_dt)) == Float32(combined.st.dt)
             @test combined.st.ppe.readbacks < combined.st.ppe.total_steps
-            for (fixed, clip) in ((nothing, false), (1 / 1024, false), (1 / 1024, true))
-                ref = run_batch(false, fixed, clip)
-                bat = run_batch(true, fixed, clip)
+            function compare_batch(fixed, clip; kwargs...)
+                ref = run_batch(false, fixed, clip; kwargs...)
+                bat = run_batch(true, fixed, clip; kwargs...)
                 @test bat.st.time == ref.st.time
                 @test bat.st.ppe.readbacks < ref.st.ppe.readbacks
                 @test bat.st.ppe.total_steps == ref.st.ppe.total_steps
@@ -2496,6 +2496,10 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test bat.x ≈ ref.x rtol = 1f-5
                 @test bat.v ≈ ref.v rtol = 1f-3
             end
+            for (fixed, clip) in ((nothing, false), (1 / 1024, false), (1 / 1024, true))
+                compare_batch(fixed, clip)
+            end
+            compare_batch(nothing, false; preconditioner = :multigrid_complement, warm_start = :balanced_extrapolate)
         end
     end
 
@@ -4130,6 +4134,15 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test size(ws.row_masks) == (nf, 9)
                 @test res_mask <= 1e-6
                 @test Array(p_mask) ≈ Array(p_ref) rtol = 1e-4
+                if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+                    p_comp = CUDA.zeros(T, n)
+                    _, res_comp = solve_ppe!(p_comp, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                        kernel, consts, dt; CellID = cid, WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
+                        n_fluid_dev = cl.n_fluid_dev, n_fluid = nf, host_grid = cl.grid, reassemble_coarse = false,
+                        preconditioner = :multigrid_complement, rtol = 1e-6, maxiter = 200, use_graph = true)
+                    @test res_comp <= 1e-6
+                    @test Array(p_comp) ≈ Array(p_ref) rtol = 1e-4
+                end
                 force = similar(d_pos)
                 args = (; WallCellStart = cl.WallCellStart, WallRowMask = cl.WallRowMask,
                     CellID = cid, n_fluid_dev = cl.n_fluid_dev, n_fluid = nf,
@@ -4193,6 +4206,21 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test isempty(candidates(2, 512, 511))
         @test candidates(3, 512, 1536) == [3]
         @test isempty(candidates(3, 512, 1535))
+    end
+
+    @testset "Complementary correction keeps Jacobi on unsupported cells" begin
+        D = Diagonal(Float32[2, 3, 4, 5, 6])
+        P = Float32[1 0 0 0; 1 0 0 0; 0 1 0 0; 0 1 0 0; 0 0 1 0]
+        B = Float32[0.08 0.02 0 0.01; 0.02 0.09 0 0; 0 0 0 0; 0.01 0 0 0.1]
+        S = diag(P' * D * P)
+        inv_coarse = Float32[1, 1, 0, 1]
+        Z = mapreduce(hcat, eachcol(Matrix{Float32}(I, 5, 5))) do r
+            rc = P' * r
+            uc = GPUPPE._complement_coarse_value.(B * rc, rc, S, inv_coarse)
+            D \ r + P * uc
+        end
+        @test Z ≈ inv(D) + P * (B - Diagonal(Float32[inv(S[1]), inv(S[2]), 0, 0])) * P'
+        @test isposdef(Symmetric(Z))
     end
 
     @testset "Multigrid coarse operator reuse between rebuilds" begin
@@ -4280,7 +4308,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 gauge = 1e-5, rtol = 1e-5, check_every = 1)
             ws = PPEWorkspace{T}(n; lazy_pcg = true)
             ws.l2_bytes = 0  # also exercise on-chip staging on large-L2 GPUs
-            for preconditioner in (:multigrid_persistent, :multigrid_threelevel, :multigrid_smoothed), use_graph in (false, true, true)
+            for preconditioner in (:multigrid_persistent, :multigrid_threelevel, :multigrid_complement, :multigrid_smoothed), use_graph in (false, true, true)
                 fill!(p_add, zero(T))
                 before = ws.readbacks
                 it, res = solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -4319,19 +4347,58 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test_throws ArgumentError solve_ppe!(p_add, ws, d_pos, d_vel, d_pt, cl.CellStart,
                 cl.grid_dev, kernel, consts, dt; opts..., cache_weights = true)
 
+            # Compare the first direction at zero initial pressure. Moving a particle
+            # changes the fine diagonal, but must not force a new Galerkin matrix.
+            @test global_ws.mg.complement_diag === nothing
+            original = Array(d_pos)
+            moved = copy(original)
+            moved[1] += SVector(dx / 10, zero(T))
+            function first_direction(preconditioner)
+                fill!(p_global, zero(T))
+                solve_ppe!(p_global, global_ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
+                    kernel, consts, dt; opts..., preconditioner, maxiter = 1, use_graph = true, reassemble_coarse = false)
+                return Array(global_ws.d)[1:nf]
+            end
+            last_sums = nothing
+            for positions in (original, moved)
+                copyto!(d_pos, positions)
+                initial_d = first_direction(:multigrid_persistent)
+                complement_d = first_direction(:multigrid_complement)
+                mg = global_ws.mg
+                ids = Array(mg.coarse_id)[1:nf]
+                diagonal = inv.(Float64.(Array(global_ws.inv_diag)[1:nf]))
+                b = Array(global_ws.b)
+                sums, rc = zeros(Float64, mg.meta.ncoarse), zeros(Float64, mg.meta.ncoarse)
+                for i in 1:nf
+                    sums[ids[i]] += diagonal[i]
+                    rc[ids[i]] += b[i]
+                end
+                @test sums ≈ Array(mg.complement_diag)[1:length(sums)] rtol = 2e-6
+                @test complement_d ≈ initial_d - rc[ids] ./ sums[ids] rtol = 2e-5
+                if last_sums !== nothing
+                    @test !isapprox(sums, last_sums; rtol = 1e-6)
+                end
+                last_sums = sums
+            end
+            copyto!(d_pos, original)
+            @test global_ws.coarse_assemblies == 1 && global_ws.coarse_reuses == 4
+            @test global_ws.graph_capture_failures == 0
+
             # A distant wall forces more coarse rows than resident threads.
             pos_h[end] = SVector{2, T}(20, 20)
             copyto!(d_pos0, pos_h)
             update_cell_list!(cl, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos, d_vel, d_pt); particle_types = d_pt0)
-            for (p, preconditioner) in ((p_refresh, :multigrid_additive), (p_add, :multigrid_persistent))
+            for (p, preconditioner) in ((p_refresh, :multigrid_additive), (p_add, :multigrid_persistent), (p_add, :multigrid_complement))
                 fill!(p, zero(T))
                 _, res = solve_ppe!(p, ws, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev, kernel, consts, dt;
                     opts..., preconditioner, WallCellStart = cl.WallCellStart, host_grid = cl.grid,
                     mg_coarse_iters = 9, maxiter = 200, use_graph = true)
                 @test res <= opts.rtol
+                if p === p_add
+                    @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
+                end
             end
             @test ws.mg.meta.ncoarse > cld(n, 128) * 128
-            @test Array(p_add)[1:nf] ≈ Array(p_refresh)[1:nf] rtol = 1e-4
         end
     end
 

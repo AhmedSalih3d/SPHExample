@@ -6660,6 +6660,18 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   When the cooperative grid can assign a thread to each coarse row, the
   Chebyshev recurrence stays thread-local across sweeps, including the eight
   2D off-diagonal weights. Larger coarse grids use strided global scratch.
+
+  `:multigrid_complement` is an experimental 2D/3D persistent alternative.
+  Ordinary additive PCG gives every aggregate both a Jacobi correction and
+  a coarse correction. This variant uses `D⁻¹ + P (B_c - (Pᵀ D P)⁻¹) Pᵀ`,
+  where `D` is the current fine diagonal and `B_c` the coarse Chebyshev
+  solve. The diagonal sums `Pᵀ D P` include internal pairs that cancel in
+  `Pᵀ A P`. They are refreshed during fine-grid setup even when the coarse
+  matrix is reused. Rows unsupported by the coarse solve keep Jacobi alone.
+  The additional buffer costs one Float32 per allocated coarse row, allocated
+  on first use. This option supports step batching and does not change the
+  pressure operator or stopping tolerance.
+
   `:multigrid_threelevel` adds an experimental third level to persistent PCG.
   For the piecewise-constant transfer `Q` grouping adjacent 2-by-2 (or
   2-by-2-by-2) coarse cells, it adds `Q diag(Q' A_c Q)^-1 Q'` to the

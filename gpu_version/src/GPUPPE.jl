@@ -221,6 +221,17 @@ end
 @inline _mg_sb_cap(::Type{T}) where {T} = Int32(1920)
 
 const CoarseAssembleKey = Tuple{Int, Int, Int, Bool, Bool, Float64, Float64}
+const PPE_MODE = (jacobi = 1, chebyshev = 2, multigrid = 3, multigrid_additive = 4,
+    multigrid_persistent = 5, multigrid_smoothed = 6, multigrid_threelevel = 7, multigrid_complement = 8)
+
+@inline function _ppe_preconditioner_id(name::Symbol)
+    id = get(PPE_MODE, name, 0)
+    id != 0 || throw(ArgumentError("Unsupported ISPH PPE preconditioner :$name; expected :$(join(keys(PPE_MODE), ", :"))"))
+    return id
+end
+
+@inline _resident_ppe_preconditioner(id) = id >= PPE_MODE.multigrid_persistent
+@inline _unsmoothed_resident_ppe_preconditioner(id) = _resident_ppe_preconditioner(id) && id != PPE_MODE.multigrid_smoothed
 
 mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     capacity::Int
@@ -233,6 +244,7 @@ mutable struct CoarseGridWorkspace{D, T<:AbstractFloat}
     u_c::CuVector{T}
     u_alt::CuVector{T}
     p_c::CuVector{T}
+    complement_diag::Union{Nothing, CuVector{T}}
     meta::CoarseGridMeta{D}
     meta_dev::CuVector{CoarseGridMeta{D}}
     generation::Int
@@ -260,6 +272,7 @@ function CoarseGridWorkspace{D, T}(n_particles::Int, initial_cap::Int = 512) whe
         CUDA.zeros(T, cap),
         CUDA.zeros(T, cap),
         CUDA.zeros(T, cap),
+        nothing,
         m,
         CuArray([m]),
         0,
@@ -276,6 +289,7 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     new_cap = max(ncoarse, (3 * mg.capacity) ÷ 2 + 64)
     old_diag, old_inv, old_off = mg.diag, mg.inv_diag, mg.off
     old_r, old_u, old_u_alt, old_p = mg.r_c, mg.u_c, mg.u_alt, mg.p_c
+    old_complement = mg.complement_diag
     mg.diag = CUDA.zeros(T, new_cap)
     mg.inv_diag = CUDA.zeros(T, new_cap)
     mg.off = CUDA.zeros(T, mg.nstencil * new_cap)
@@ -283,11 +297,23 @@ function _ensure_mg_capacity!(mg::CoarseGridWorkspace{D, T}, ncoarse::Int) where
     mg.u_c = CUDA.zeros(T, new_cap)
     mg.u_alt = CUDA.zeros(T, new_cap)
     mg.p_c = CUDA.zeros(T, new_cap)
+    mg.complement_diag = nothing
     mg.capacity = new_cap
     mg.generation += 1
     mg.assembled = false
     CUDA.unsafe_free!(old_diag); CUDA.unsafe_free!(old_inv); CUDA.unsafe_free!(old_off)
     CUDA.unsafe_free!(old_r); CUDA.unsafe_free!(old_u); CUDA.unsafe_free!(old_u_alt); CUDA.unsafe_free!(old_p)
+    old_complement === nothing || CUDA.unsafe_free!(old_complement)
+    return nothing
+end
+
+function _ensure_mg_variant!(mg::CoarseGridWorkspace{D, T}, precond_id) where {D, T}
+    if precond_id == PPE_MODE.multigrid_complement
+        if mg.complement_diag === nothing
+            mg.complement_diag = CuVector{T}(undef, mg.capacity)
+        end
+        return mg.complement_diag
+    end
     return nothing
 end
 
@@ -312,7 +338,7 @@ struct PPEFastGraphEntry
     flags::UInt64
     ints::NTuple{10, Int64}
     floats::NTuple{18, Float64}
-    ptrs::NTuple{24, UInt}
+    ptrs::NTuple{25, UInt}
     kernel_type::DataType
     pos_type::DataType
     vel_type::DataType
@@ -543,7 +569,7 @@ end
 @inline _pcg_graph_pointer(x::ClipOverflowGrid) = hash(_pcg_graph_pointer(x.cell_overflow), hash(_pcg_graph_pointer(x.grid)))
 @inline _pcg_graph_pointer(x) = zero(UInt)
 
-function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
+function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg, coarse_variant = nothing)
     workspace_arrays = (
         ws.b, ws.diag, ws.inv_diag, ws.r, ws.z, ws.d, ws.d_alt, ws.Ad,
         ws.cheb_aux, ws.free_surface, ws.lambda_min, ws.fs_normal, ws.strain_rate,
@@ -553,7 +579,7 @@ function _pcg_graph_pointer_signature(ws::PPEWorkspace, input_arrays::Tuple, mg)
     )
     mg_arrays = mg === nothing ? () : (
         mg.coarse_id, mg.meta_dev, mg.diag, mg.inv_diag, mg.off,
-        mg.r_c, mg.u_c, mg.u_alt, mg.p_c,
+        mg.r_c, mg.u_c, mg.u_alt, mg.p_c, coarse_variant,
     )
     return (
         map(_pcg_graph_pointer, input_arrays)...,
@@ -3574,6 +3600,7 @@ function ppe_prepare_kernel!(
     CellID = nothing,
     gridarg = nothing,
     Hinv_p = zero(T),
+    coarse_diag_sum = nothing,
 ) where {T}
     i = _thread_id()
     n = Int32(length(Pressure))
@@ -3588,6 +3615,8 @@ function ppe_prepare_kernel!(
         b_mean = (!has_dir && nfl > Int32(0)) ? T(scalars[SC_SUM] / T(nfl)) : zero(T)
     end
     b2_contrib = zero(T)
+    coarse_cell = Int32(0)
+    active_diagonal = zero(T)
     if i <= n
         @inbounds begin
             if n_fluid_dev !== nothing && i > nf
@@ -3605,13 +3634,15 @@ function ppe_prepare_kernel!(
                     bi = has_dir ? b[i] : (b[i] - b_mean)
                     b[i] = bi
                     b2_contrib = bi * bi
-                    inv_diag[i] = inv(diag[i] + g_reg)
+                    di = diag[i] + g_reg
+                    inv_diag[i] = inv(di)
                     if mg_coarse_id !== nothing
                         grid = load_grid(gridarg)
                         meta = mg_meta_dev[1]
                         ci_fine = CellID !== nothing ? CellID[i] : linear_cell(grid, cell_coords(Position[i], bin_scale(grid, Hinv_p)))
-                        _, Ci = _coarse_coords_and_id(grid, meta, ci_fine)
-                        mg_coarse_id[i] = Ci
+                        _, coarse_cell = _coarse_coords_and_id(grid, meta, ci_fine)
+                        mg_coarse_id[i] = coarse_cell
+                        active_diagonal = di
                     end
                 else
                     Pressure[i] = zero(T)
@@ -3623,6 +3654,9 @@ function ppe_prepare_kernel!(
                 end
             end
         end
+    end
+    if coarse_diag_sum !== nothing
+        _warp_add_coarse!(coarse_diag_sum, coarse_cell, active_diagonal)
     end
     blk_b2 = _block_sum_T(b2_contrib)
     if threadIdx().x == Int32(1) && blk_b2 != zero(T)
@@ -4168,6 +4202,7 @@ function mg_zero_matrix_kernel!(
     meta_dev::CuDeviceVector{CoarseGridMeta{D}},
     off_stride::Int32,
     dirty = nothing,
+    coarse_diag_sum = nothing,
 ) where {D, T}
     c = _thread_id()
     nc = @inbounds meta_dev[1].ncoarse
@@ -4175,6 +4210,7 @@ function mg_zero_matrix_kernel!(
     nst = D == 2 ? Int32(8) : Int32(26)
     @inbounds begin
         r_c[c] = zero(T)
+        coarse_diag_sum === nothing || (coarse_diag_sum[c] = zero(T))
         dirty !== nothing && !dirty[c] && return nothing
         diag[c] = zero(T)
         for s in Int32(1):nst
@@ -4188,12 +4224,16 @@ function mg_zero_rc_kernel!(
     r_c::CuDeviceVector{T},
     meta_dev::CuDeviceVector{CoarseGridMeta{D}},
     flags::CuDeviceVector{Int32},
+    coarse_diag_sum = nothing,
 ) where {D, T}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     c = _thread_id()
     nc = @inbounds meta_dev[1].ncoarse
     c <= nc || return nothing
-    @inbounds r_c[c] = zero(T)
+    @inbounds begin
+        r_c[c] = zero(T)
+        coarse_diag_sum === nothing || (coarse_diag_sum[c] = zero(T))
+    end
     return nothing
 end
 
@@ -7900,10 +7940,11 @@ function _enqueue_pcg_chunk!(
     mg, mg_single_block::Bool, mg_blocks::Int, mg_coarse_iters::Int,
     mg_alpha::T, mg_beta::T, cache_mode::Int32, w_scale::T,
 ) where {T, Partitioned, SphClip}
-    if precond_id in (5, 6, 7)
+    if _resident_ppe_preconditioner(precond_id)
         rows = cache_mode == Int32(3) ? (; ids = CellID, masks = ws.row_masks) : CellID
+        variant = precond_id == PPE_MODE.multigrid_complement ? mg.complement_diag : nothing
         return _launch_persistent_pcg!(Pressure, ws, Position, ParticleType, CellStart, rows, nf_dev,
-            grid, SimKernel, neg2_vol0, flags, mg, mg_coarse_iters, mg_alpha, mg_beta, fastmath, Val(precond_id == 6), Val(precond_id == 7))
+            grid, SimKernel, neg2_vol0, flags, mg, mg_coarse_iters, mg_alpha, mg_beta, fastmath, Val(precond_id), variant)
     end
     for s in 0:(chunk_size - 1)
         ph = mod(start_phase + s, 6)
@@ -7975,7 +8016,7 @@ end
         kernel_gradient_renormalization, renormalization_min_eigenvalue, update_density,
         incremental, use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr,
         stamp_val, thr, fblocks, all_blocks, precond_id, gauge_T, mg,
-        mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
+        mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble, coarse_variant,
         cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val,
         clip_val, cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
         zero_ad_val, _rhs_override, _diag_override, _free_surface_override, _flags_override,
@@ -8043,16 +8084,22 @@ end
     end
 
     if mg !== nothing
+        # Reset S_c before the fine preparation pass, regardless of A_c reuse.
+        diagonal_sum = precond_id == PPE_MODE.multigrid_complement ? coarse_variant : nothing
+        if need_assemble
+            @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
+                mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity), nothing, diagonal_sum,
+            )
+        else
+            @cuda threads=128 blocks=c_init_blocks mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, ws.pcg_flags, diagonal_sum)
+        end
         TP = eltype(eltype(Position))
         @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
             Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
             nf_dev, open_cfg, gauge_T, ws.pcg_scalars, ws.pcg_flags,
-            mg.coarse_id, mg.meta_dev, Position, CellID, grid, TP(SimKernel.H⁻¹),
+            mg.coarse_id, mg.meta_dev, Position, CellID, grid, TP(SimKernel.H⁻¹), diagonal_sum,
         )
         if need_assemble
-            @cuda threads=128 blocks=c_init_blocks mg_zero_matrix_kernel!(
-                mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity),
-            )
             @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fblocks ppe_coarse_assemble_kernel!(
                 mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
                 ws.free_surface, Position, ParticleType, GroupMarker, CellStart, CellID,
@@ -8061,10 +8108,6 @@ end
             )
             @cuda threads=128 blocks=c_init_blocks mg_coarse_finalize_kernel!(
                 mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
-            )
-        else
-            @cuda threads=128 blocks=c_init_blocks mg_zero_rc_kernel!(
-                mg.r_c, mg.meta_dev, ws.pcg_flags,
             )
         end
     else
@@ -8156,18 +8199,22 @@ end
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
             nothing, nothing, one(typeof(m0)), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), zero_ad_val,
         )
-    elseif precond_id in (4, 5, 7)
+    elseif precond_id == 4 || _unsmoothed_resident_ppe_preconditioner(precond_id)
         @cuda threads=thr blocks=fblocks pcg_init_r_kernel!(
             Pressure, ws.b, ws.Ad, ws.r, ws.z, nothing, ws.inv_diag,
             mg.coarse_id, mg.r_c, one(typeof(m0)), nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(2), zero_ad_val,
         )
-        _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
+        if precond_id == PPE_MODE.multigrid_complement
+            _launch_resident_coarse_init!(mg, ws.pcg_flags, eff_mg_iters, mg_alpha, mg_beta, fastmath, Val(precond_id), coarse_variant)
+        else
+            _enqueue_mg_coarse_solve!(mg, ws.pcg_flags, mg_single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath)
+        end
         if precond_id == 7
             @cuda threads=128 blocks=cld(mg.capacity, 128) _parent_correction_kernel!(
                 mg.u_c, mg.r_c, mg.diag, mg.off, Int32(mg.capacity), mg.meta_dev)
         end
         @cuda threads=thr blocks=fblocks pcg_mg_prolong_dot_kernel!(
-            precond_id in (5, 7) ? nothing : ws.z, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
+            precond_id == 4 ? ws.z : nothing, ws.d, ws.r, ws.inv_diag, mg.coarse_id, mg.u_c,
             nf_dev, ws.pcg_scalars, ws.pcg_flags, Val(0), Val(true),
         )
     else
@@ -8294,8 +8341,9 @@ end
     renorm::Bool, free_surface::Bool, density_invariant::Bool, update_density::Bool,
     cache_fp16::Bool,
 )::UInt64
-    f = UInt64(precond_id & 0x7)
-    f |= UInt64(cache_mode & Int32(0x3)) << 3
+    # Bits 0:4 identify the preconditioner, 5:19 are booleans, 20:21 the cache.
+    f = UInt64(precond_id)
+    f |= UInt64(cache_mode) << 20
     partitioned && (f |= UInt64(1) << 5)
     use_clip && (f |= UInt64(1) << 6)
     fastmath && (f |= UInt64(1) << 7)
@@ -8316,7 +8364,7 @@ end
 
 @inline function _lookup_fast_graph(
     ws::PPEWorkspace, flags::UInt64, ints::NTuple{10, Int64},
-    floats::NTuple{18, Float64}, ptrs::NTuple{24, UInt},
+    floats::NTuple{18, Float64}, ptrs::NTuple{25, UInt},
     kt::DataType, pt::DataType, vt::DataType, tt::DataType, gt::DataType,
 )
     entries = ws.fast_graphs
@@ -8398,7 +8446,9 @@ device-scalar kernels, pipelined chunked convergence checks (`check_every`),
 optional CUDA graph replay (`use_graph`), fluid-only partitioned cell-list
 launches, 3D exact spherical row clipping (`sph_clip`), and selectable SPD
 preconditioners (`:jacobi`, `:chebyshev`, `:multigrid`, `:multigrid_additive`,
-experimental `:multigrid_persistent`, `:multigrid_threelevel` or `:multigrid_smoothed`).
+experimental `:multigrid_persistent`, `:multigrid_threelevel`, `:multigrid_smoothed`
+or `:multigrid_complement`). The complementary resident solver removes the
+aggregate part of Jacobi using the current fine diagonal, even on coarse reuse.
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
@@ -8473,27 +8523,19 @@ function solve_ppe!(
     threads::Int = 128,
 ) where {D, T<:AbstractFloat}
     ws.row_masks_active = false
-    precond_id = if preconditioner === :jacobi
-        1
-    elseif preconditioner === :chebyshev
-        2
-    elseif preconditioner === :multigrid
-        3
-    elseif preconditioner === :multigrid_additive
-        4
-    elseif preconditioner in (:multigrid_persistent, :multigrid_smoothed, :multigrid_threelevel)
+    precond_id = _ppe_preconditioner_id(preconditioner)
+    resident = _resident_ppe_preconditioner(precond_id)
+    unsmoothed_resident = _unsmoothed_resident_ppe_preconditioner(precond_id)
+    if resident
         T === Float32 && n_fluid_dev !== nothing && WallCellStart !== nothing &&
             open_boundary === nothing && periodicity === nothing && !sph_clip &&
             cache_weights !== true || throw(ArgumentError("Persistent PCG requires partitioned Float32, nonperiodic closed boundaries, no spherical clipping and no SELL cache"))
         CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1 ||
             throw(ArgumentError("Persistent PCG requires CUDA cooperative launch support"))
-        preconditioner === :multigrid_persistent ? 5 : preconditioner === :multigrid_smoothed ? 6 : 7
-    else
-        throw(ArgumentError("Unsupported ISPH PPE preconditioner :$preconditioner; expected :jacobi, :chebyshev, :multigrid, :multigrid_additive, :multigrid_persistent, :multigrid_threelevel or :multigrid_smoothed"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))
     if _batch_slot != 0
-        use_graph && precond_id in (5, 7) && maxiter > 0 &&
+        use_graph && unsmoothed_resident && maxiter > 0 &&
             ws.step_batch !== nothing && 1 <= _batch_slot <= length(ws.step_batch.device) ||
             throw(ArgumentError("ISPH step batching requires a prepared persistent PCG graph batch"))
     end
@@ -8575,10 +8617,10 @@ function solve_ppe!(
 
     # Preconditioner metadata setup (before prepare so :multigrid coarse IDs fuse into ppe_prepare_kernel!)
     # Resident PCG updates d in place. Only smoothing and history need a separate z.
-    if isempty(ws.z) && (!(precond_id in (5, 7)) || ws.subspace !== nothing)
+    if isempty(ws.z) && (!unsmoothed_resident || ws.subspace !== nothing)
         ws.z = CUDA.zeros(T, n)
     end
-    if isempty(ws.d_alt) && !(precond_id in (5, 6, 7))
+    if isempty(ws.d_alt) && !resident
         ws.d_alt = CUDA.zeros(T, n)
     end
     cheb_alpha = T(0.05)
@@ -8589,16 +8631,18 @@ function solve_ppe!(
     mg_single_block = false
     mg_blocks = 0
     c_init_blocks = 0
+    coarse_variant = nothing
     eff_mg_iters = mg_coarse_iters > 0 ? mg_coarse_iters : (D == 2 ? 16 : 10)
     mg_alpha = D == 2 ? T(0.02) : T(0.04)
     mg_beta = T(2.0)
     if precond_id == 2
         _ensure_cheb_aux!(ws, n)
-    elseif precond_id in (3, 4, 5, 6, 7)
+    elseif precond_id >= PPE_MODE.multigrid
         g_host = host_grid === nothing ? only(Array(grid)) : host_grid
         cmeta = _compute_coarse_meta(g_host, T, mg_stride, periodicity, SimKernel.H)
         ncoarse = Int(cmeta.ncoarse)
         mg = _ensure_mg_workspace!(ws, Val(D), n, ncoarse)
+        coarse_variant = _ensure_mg_variant!(mg, precond_id)
         if !mg.meta_loaded || mg.meta != cmeta
             mg.meta = cmeta
             store_mg_meta = true
@@ -8627,7 +8671,7 @@ function solve_ppe!(
     w_sizeof = cache_weights_fp16 ? sizeof(Float16) : sizeof(T)
     est_avg_width = D == 2 ? 28 : 56
     cache_bytes = launch_nf * (est_avg_width * (sizeof(Int32) + w_sizeof) + sizeof(Int32))
-    use_cache = if precond_id in (5, 6, 7) || ws.subspace !== nothing
+    use_cache = if resident || ws.subspace !== nothing
         false
     elseif cache_weights !== nothing
         cache_weights && maxiter >= 1
@@ -8685,8 +8729,8 @@ function solve_ppe!(
     # Three scalar banks and two direction buffers return to their initial
     # phase after six iterations. Share that graph across adaptive batch sizes
     # without moving the convergence readback or finalizing pressure twice.
-    first_span = precond_id in (5, 6, 7) ? maxiter : (use_graph ? min(first_chunk, 6) : first_chunk)
-    first_finalizes = precond_id in (5, 6, 7) || first_span == first_chunk
+    first_span = resident ? maxiter : (use_graph ? min(first_chunk, 6) : first_chunk)
+    first_finalizes = resident || first_span == first_chunk
     mg_key_blocks = mg === nothing ? 0 : (mg_single_block ? -1 : mg_blocks)
     precond_param = precond_id == 2 ? cheb_degree : (mg === nothing ? 0 : eff_mg_iters)
     pipeline_finalized = false
@@ -8699,7 +8743,7 @@ function solve_ppe!(
     fg_flags = UInt64(0)
     fg_ints = ntuple(_ -> Int64(0), Val(10))
     fg_floats = ntuple(_ -> 0.0, Val(18))
-    fg_ptrs = ntuple(_ -> zero(UInt), Val(24))
+    fg_ptrs = ntuple(_ -> zero(UInt), Val(25))
     fast_hit = false
     if can_fast_graph
         fg_flags = _fast_graph_flags(
@@ -8742,6 +8786,7 @@ function solve_ppe!(
             mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.p_c),
             mg === nothing ? zero(UInt) : _pcg_graph_pointer(mg.r_c),
             _pcg_graph_pointer(ws.row_masks),
+            _pcg_graph_pointer(coarse_variant),
         )
         fast_exec = _lookup_fast_graph(
             ws, fg_flags, fg_ints, fg_floats, fg_ptrs,
@@ -8766,7 +8811,7 @@ function solve_ppe!(
             renormalization_min_eigenvalue, update_density, incremental, incremental_guess_is_zero,
             use_clip, fastmath, always_inline, use_wall_stamp, stamp_arr, stamp_val,
             thr, fblocks, all_blocks, precond_id, rtol, gauge_T = T(gauge), gauge, maxiter,
-            mg, mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble,
+            mg, mg_single_block, mg_blocks, c_init_blocks, cmeta, store_mg_meta, need_assemble, coarse_variant,
             cache_mode, n_slices, kmax, w_scale, inv_w_scale, neg2_vol0, part_val, clip_val,
             cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta, zero_ad_val,
             _rhs_override, _diag_override, _free_surface_override, _flags_override,
@@ -8838,7 +8883,7 @@ function solve_ppe!(
                 partitioned ? WallRowMask : nothing, stamp_arr,
                 _rhs_override, _diag_override, _free_surface_override, _flags_override, device_dt,
             ),
-            mg,
+            mg, coarse_variant,
         )
         pipeline_signature = (
             pipeline_pointers,
@@ -8960,7 +9005,7 @@ function solve_ppe!(
             chunk_pointers = _pcg_graph_pointer_signature(
                 ws,
                 (Pressure, Position, ParticleType, GroupMarker, CellStart, CellID, nf_dev, grid),
-                mg,
+                mg, coarse_variant,
             )
             chunk_signature = (
                 chunk_pointers,
