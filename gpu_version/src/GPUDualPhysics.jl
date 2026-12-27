@@ -1371,7 +1371,7 @@ function _dual_cp_sum_mapped_2_kernel!(sc::CuDeviceVector{Float64}, idx1::Int32,
 end
 
 @inline _dual_cp_can_device_reduce(ranks::Tuple{DualRankState, DualRankState}) =
-    CUDA.is_capturing(ranks[1].compute_stream) &&
+    ranks[1].capturing_cp_graph &&
     ranks[1].cp_dot_mapped_dev !== nothing && ranks[1].cp_dot_mapped_peer_dev !== nothing &&
     ranks[2].cp_dot_mapped_dev !== nothing && ranks[2].cp_dot_mapped_peer_dev !== nothing
 

@@ -77,15 +77,19 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
     counts = fluid_only ? (ranks[1].n_send_state, ranks[2].n_send_state) : (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
 
-    # Record pack_ready on compute_stream and pack on copy_stream for each rank.
+    use_cs = ranks[1].capturing_cp_graph
+    # Record pack_ready on compute_stream and pack on copy_stream (or directly on compute_stream when capturing CP graph).
     for r_idx in 1:2
         r = ranks[r_idx]
         n_s = fluid_only ? r.n_send_state : r.n_send
         s_idx = fluid_only ? r.send_state_indices : r.send_indices
         CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+            s = use_cs ? r.compute_stream : r.copy_stream
+            if !use_cs
+                CUDA.record(r.pack_ready_ev, r.compute_stream)
+                CUDA.wait(r.pack_ready_ev, s)
+            end
+            CUDA.stream!(s) do
                 if n_s > 0
                     pos, vel, rho, vr = if half
                         ph, vh = predictor_arrays(r.sup, r.gpu)
@@ -106,7 +110,7 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
         (ranks[1].send_state_buf, ranks[2].send_state_buf),
         (ranks[1].recv_state_buf, ranks[2].recv_state_buf),
         (ranks[1].host_state_stage, ranks[2].host_state_stage),
-        counts, transfer_mode; wait_pack_ready = false)
+        counts, transfer_mode; wait_pack_ready = false, use_compute_stream = use_cs)
     if record_telemetry
         telemetry.halo_exchanges += 1
         telemetry.total_halo_bytes += bytes
@@ -118,7 +122,8 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
         n_r = fluid_only ? r.n_recv_state : r.n_recv
         r_idx_buf = fluid_only ? r.recv_state_indices : r.recv_indices
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
+            s = use_cs ? r.compute_stream : r.copy_stream
+            CUDA.stream!(s) do
                 if n_r > 0
                     pos, vel, rho, vr, pc, inv_d, p_c = if half
                         ph, vh = predictor_arrays(r.sup, r.gpu)
@@ -135,8 +140,8 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                         SimConstants, boundary_mode,
                         r.recv_state_buf, r_idx_buf, Int32(n_r), steps[r_idx])
                 end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
+                CUDA.record(r.halo_ready_ev, s)
+                CUDA.record(r.unpack_done_ev, s)
             end
         end
     end
@@ -282,9 +287,7 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+            CUDA.stream!(r.compute_stream) do
                 if r.n_send_walls > 0
                     rho = half ? predictor_density(r.sup, r.gpu) : r.gpu.Density
                     vr = half ? predictor_vel_rho(r.sup, r.gpu) : accepted_vel_rho(r.gpu)
@@ -307,21 +310,21 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
             (ranks[1].send_bstate_buf, ranks[2].send_bstate_buf),
             (ranks[1].recv_bstate_buf, ranks[2].recv_bstate_buf),
             (ranks[1].host_bstate_stage, ranks[2].host_bstate_stage),
-            wcounts, transfer_mode; wait_pack_ready = false)
+            wcounts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     else
         _bidirectional_transfer!(
             ranks,
             (ranks[1].send_wall_rho, ranks[2].send_wall_rho),
             (ranks[1].recv_wall_rho, ranks[2].recv_wall_rho),
             (ranks[1].host_wall_rho_stage, ranks[2].host_wall_rho_stage),
-            wcounts, transfer_mode; wait_pack_ready = false)
+            wcounts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     end
     record_telemetry && (telemetry.total_halo_bytes += wbytes)
 
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
+            CUDA.stream!(r.compute_stream) do
                 if r.n_recv_walls > 0
                     vel, rho, vr, inv_d, p_c = if half
                         _, vh = predictor_arrays(r.sup, r.gpu)
@@ -341,10 +344,8 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                             r.recv_wall_rho, r.recv_wall_indices, Int32(r.n_recv_walls), step_pair[r_idx])
                     end
                 end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
     return nothing
@@ -1591,6 +1592,76 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
         ranks[2].graphs_dirty = true
         return false
     end
+end
+
+function _dual_capture_cp_step_graph!(ranks::Tuple{DualRankState, DualRankState},
+                                      fn, telemetry::DualSimTelemetry)
+    r1, r2 = ranks[1], ranks[2]
+    s1 = r1.compute_stream
+    old_s2 = r2.compute_stream
+    old_exec = r1.cp_step_graph
+    try
+        CUDA.device!(r1.dev) do
+            CUDA.synchronize(s1)
+            CUDA.synchronize(old_s2)
+            CUDA.synchronize(r1.copy_stream)
+            CUDA.synchronize(r2.copy_stream)
+            r2.compute_stream = s1
+            r1.capturing_cp_graph = true
+            graph = try
+                CUDA.stream!(s1) do
+                    CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = true) do
+                        # Re-record pre-synchronized "free" events inside the capture so CUDA stream-capture
+                        # isolation sees every wait dependency originate inside this graph.
+                        CUDA.record(r1.unpack_done_ev, s1); CUDA.record(r1.cp_dot_free_ev, s1); CUDA.record(r1.stats_free_ev, s1)
+                        CUDA.record(r2.unpack_done_ev, s1); CUDA.record(r2.cp_dot_free_ev, s1); CUDA.record(r2.stats_free_ev, s1)
+                        fn()
+                    end
+                end
+            finally
+                r1.capturing_cp_graph = false
+                r2.compute_stream = old_s2
+            end
+            if old_exec !== nothing
+                if CUDA.update(old_exec, graph; throw_error = false)
+                    telemetry.graph_updates += 1
+                    r1.graphs_dirty = false
+                    r2.graphs_dirty = false
+                    return true
+                end
+            end
+            r1.cp_step_graph = CUDA.instantiate(graph)
+            telemetry.graph_instantiations += 1
+            r1.graphs_dirty = false
+            r2.graphs_dirty = false
+            telemetry.total_captured_graphs = max(telemetry.total_captured_graphs, 1)
+            return true
+        end
+    catch err
+        r1.capturing_cp_graph = false
+        r2.compute_stream = old_s2
+        CUDA.device!(r1.dev) do
+            CUDA.record(r1.unpack_done_ev, s1); CUDA.record(r1.cp_dot_free_ev, s1); CUDA.record(r1.stats_free_ev, s1)
+            CUDA.record(r2.unpack_done_ev, old_s2); CUDA.record(r2.cp_dot_free_ev, old_s2); CUDA.record(r2.stats_free_ev, old_s2)
+        end
+        telemetry.graph_capture_failures += 1
+        if telemetry.graph_capture_error === nothing
+            telemetry.graph_capture_error = sprint(showerror, err)
+        end
+        r1.cp_step_graph = nothing
+        r1.graphs_dirty = true
+        r2.graphs_dirty = true
+        return false
+    end
+end
+
+function _dual_launch_cp_step_graph!(ranks::Tuple{DualRankState, DualRankState})
+    r1 = ranks[1]
+    exec = r1.cp_step_graph::CUDA.CuGraphExec
+    CUDA.device!(r1.dev) do
+        CUDA.launch(exec, r1.compute_stream)
+    end
+    return nothing
 end
 
 # Replay ONE complete step across BOTH GPUs purely via captured `CuGraphExec` launches

@@ -528,18 +528,26 @@ function SPHCellList.run_dual_gpu(;
         divergence_cleaning = cln_stub, conservative_pressure = cp_stub,
         density_observer = SimDensityObserver, diagnostics = diag_stub,
         symmetric_interactions = false, lanes = eff.lanes_per_particle, kernel = SimKernel)
-    use_graph = no_simple_extra && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift
-    # Advanced modes with per-step host checks (periodic wrap, open events, cleaning/CP dots, rigid contacts, observer)
-    # run 1 step per readback; standard direct/graph modes batch up to GPUMaxStepsPerSync steps!
-    need_single_step_sync = SimMetaData.GPUSyncTimers || has_cleaning || has_cp || has_open || per_plan.active ||
-                            has_fixed_grid || has_floating || SimDensityObserver !== nothing || is_rk4
-    kmax = need_single_step_sync ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
-    dt_sync_every = need_single_step_sync ? 1 : SimDualGPU.dt_sync_every
-    use_dt_accum = dt_sync_every > 1
-    dt_margin = use_dt_accum ? SimDualGPU.dt_sync_margin : 1.0
     can_map_both = dev_info.can_map_host_memory[1] && dev_info.can_map_host_memory[2]
     use_zero_copy_stats = SimDualGPU.zero_copy_stats &&
         (transfer_mode === :same_device || (transfer_mode === :host_staged && can_map_both))
+    use_cp_graph = has_cp && transfer_mode === :same_device && SimMetaData.GPUUseGraph &&
+                   !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift &&
+                   !is_isph && !is_rk4 && !is_dual_symp && !has_rotation && !has_floating &&
+                   !has_cleaning && !has_open && !per_plan.active && !has_fixed_grid &&
+                   !has_diagnostics && SimDensityObserver === nothing && SimOutputClipTimes === nothing &&
+                   SimStateSampling === nothing && use_zero_copy_stats &&
+                   SimConservativePressure.solve_every <= 1 &&
+                   SimConservativePressure.pressure_projection_every <= 1
+    use_graph = (no_simple_extra && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift) || use_cp_graph
+    # Advanced modes with per-step host checks (periodic wrap, open events, cleaning/CP dots, rigid contacts, observer)
+    # run 1 step per readback; standard direct/graph modes (and graph-captured CP) batch up to GPUMaxStepsPerSync steps!
+    need_single_step_sync = SimMetaData.GPUSyncTimers || has_cleaning || (has_cp && !use_cp_graph) || has_open || per_plan.active ||
+                            has_fixed_grid || has_floating || SimDensityObserver !== nothing || is_rk4
+    kmax = need_single_step_sync ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
+    dt_sync_every = (need_single_step_sync || use_cp_graph) ? 1 : SimDualGPU.dt_sync_every
+    use_dt_accum = dt_sync_every > 1
+    dt_margin = use_dt_accum ? SimDualGPU.dt_sync_margin : 1.0
     orientation_invariant_diff = eff.radial_interactions ||
         !(SimDensityDiffusion isa Union{LinearDensityDiffusion, ZeroGravityLinearDensityDiffusion})
     use_zone_grid = orientation_invariant_diff &&
@@ -805,7 +813,7 @@ function SPHCellList.run_dual_gpu(;
                     CuArray(FloatType[zero(FloatType), FloatType(Inf), zero(FloatType), zero(FloatType), zero(FloatType), zero(FloatType)]),
                     CUDA.zeros(Int32, 1), use_zero_copy_stats,
                     CUDA.zeros(SVector{4, FloatType}, fuse_corrector ? max(1, cld(est_n * eff.lanes_per_particle, SimMetaData.GPUInteractionThreads) + 4) : 1),
-                    0, 0, nothing, true,
+                    0, 0, nothing, nothing, false, true,
                     nothing, nothing, false,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     CuVector{Int32}(undef, 0), CuVector{Int32}(undef, 0), CuVector{Int32}(undef, 0),
@@ -1217,6 +1225,46 @@ function SPHCellList.run_dual_gpu(;
                     skipped_first_accepted = true
 
                     if K > 1
+                        if use_cp_graph
+                            if ranks[1].cp_step_graph === nothing || ranks[1].graphs_dirty
+                                @timeit HourGlass "03a Dual-GPU Capture CP Graph" _dual_capture_cp_step_graph!(
+                                    ranks, () -> _dual_enqueue_one_step_direct!(
+                                        ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                        FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                                        exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
+                                        fuse_predictor, fuse_corrector, cache_final = cache_fields,
+                                        legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
+                                        rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                        nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                        SimParticles, origin, sync_stats = true,
+                                        use_accum = false, dt_margin = 1.0),
+                                    telemetry)
+                            end
+                            if ranks[1].cp_step_graph !== nothing && !ranks[1].graphs_dirty
+                                @timeit HourGlass "03b Dual-GPU CP Graph Batch" begin
+                                    for _ in 2:K
+                                        _dual_launch_cp_step_graph!(ranks)
+                                    end
+                                    telemetry.graph_batches += 1
+                                end
+                            else
+                                @timeit HourGlass "03 Dual-GPU Direct Batch" begin
+                                    for _ in 2:K
+                                        _dual_enqueue_one_step_direct!(
+                                            ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                                            exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
+                                            fuse_predictor, fuse_corrector, cache_final = cache_fields,
+                                            legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
+                                            rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                            nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                            SimParticles, origin, sync_stats = true,
+                                            use_accum = false, dt_margin = 1.0)
+                                    end
+                                    telemetry.direct_batches += 1
+                                end
+                            end
+                        else
                         if use_graph && (ranks[1].graphs === nothing || ranks[1].graphs_dirty)
                             @timeit HourGlass "03a Dual-GPU Capture Graphs" _dual_capture_step_graphs!(
                                 ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
@@ -1251,6 +1299,46 @@ function SPHCellList.run_dual_gpu(;
                                 end
                                 telemetry.direct_batches += 1
                             end
+                        end
+                        end
+                    end
+                elseif use_cp_graph
+                    if ranks[1].cp_step_graph === nothing || ranks[1].graphs_dirty
+                        @timeit HourGlass "03a Dual-GPU Capture CP Graph" _dual_capture_cp_step_graph!(
+                            ranks, () -> _dual_enqueue_one_step_direct!(
+                                ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                                exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
+                                fuse_predictor, fuse_corrector, cache_final = cache_fields,
+                                legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
+                                rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                SimParticles, origin, sync_stats = true,
+                                use_accum = false, dt_margin = 1.0),
+                            telemetry)
+                    end
+                    if ranks[1].cp_step_graph !== nothing && !ranks[1].graphs_dirty
+                        @timeit HourGlass "03b Dual-GPU CP Graph Batch" begin
+                            for _ in 1:K
+                                _dual_launch_cp_step_graph!(ranks)
+                            end
+                            telemetry.graph_batches += 1
+                        end
+                    else
+                        @timeit HourGlass "03 Dual-GPU Direct Batch" begin
+                            for _ in 1:K
+                                _dual_enqueue_one_step_direct!(
+                                    ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                    FlagKernel, FlagShift, boundary_mode, inter_opts, transfer_mode, telemetry;
+                                    exchange_accepted = true, SingleNeighbor, UseMDBC, cloned_boundary,
+                                    fuse_predictor, fuse_corrector, cache_final = cache_fields,
+                                    legacy_timestep = SimMetaData.GPULegacyTimestep, use_net_disp_rebuild,
+                                    rebuild_limit, rebuild_skin, halo_skin_trigger,
+                                    nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
+                                    SimParticles, origin, sync_stats = true,
+                                    use_accum = false, dt_margin = 1.0)
+                            end
+                            telemetry.direct_batches += 1
                         end
                     end
                 else

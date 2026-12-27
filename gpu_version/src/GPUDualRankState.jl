@@ -313,6 +313,8 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     n_int_corr_blocks::Int
     n_ifc_corr_blocks::Int
     graphs::Union{Nothing, DualStepGraphs}
+    cp_step_graph::Union{Nothing, CUDA.CuGraphExec}
+    capturing_cp_graph::Bool
     graphs_dirty::Bool
     # Custom contiguous zone grid (`YMajorCellGrid` for 3D :y, `SplitXCellGrid` for 2D/3D :x)
     custom_grid_dev::Any
