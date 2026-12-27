@@ -5454,7 +5454,6 @@ end
                 !SimConservativePressure.mixed_precision &&
                 !cp_has_visc &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic)
-            cp_need_binv = SimConservativePressure.bulk_viscosity > zero(SimConservativePressure.bulk_viscosity) && !cp_fused_setup
             cp_can_fuse_apply = cp_fluid_only &&
                 !SimConservativePressure.apply_to_density &&
                 !cp_has_visc &&
@@ -5465,7 +5464,7 @@ end
             cp_reorder_scratch = (SimMetaData.GPUCompactBuffers && open_boundary === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
                 cl.ReorderScratch : nothing
             ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, n_cp;
-                n_tau = NumberOfPoints, n_total = NumberOfPoints, need_binv = cp_need_binv,
+                n_tau = NumberOfPoints, n_total = NumberOfPoints,
                 prefer_fused = cp_fused_setup,
                 r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch)
         end

@@ -611,7 +611,7 @@ end
                 pack_vel_rho = gpu_c.VelRho isa CuVector{SPHExampleGPU.GPUCellGrid.VelRho{D, Float32}},
                 partitioned_salih = true, omit_salih_velocity = true, n_fluid = n_fluid)
             cp_c = ConservativePressureState(cp_ale, Val(D), Float32, n_fluid;
-                n_tau = n_total, n_total = n_total, need_binv = false, prefer_fused = true,
+                n_tau = n_total, n_total = n_total, prefer_fused = true,
                 r_scratch = gpu_c.AccRate !== nothing ? gpu_c.AccRate : gpu_c.Acceleration,
                 reorder_scratch = cl_c.ReorderScratch)
 
@@ -624,7 +624,8 @@ end
                 @test sup_c.InvDensity === sup_c.InvDensityₙ⁺
                 @test sup_c.Pressure === sup_c.Pressureₙ⁺
             end
-            @test isempty(cp_c.ws.binv)
+            @test !hasfield(typeof(cp_c.ws), :binv)
+            @test !hasfield(typeof(cp_c.ws), :p_bulk_next)
             @test length(cp_c.ws.lambda) == n_fluid
             @test length(cp_c.ws.vel_grad) == n_fluid
             @test length(cp_c.ws.pmass) == n_fluid
@@ -640,7 +641,7 @@ end
             @test GPUMemoryBenchmark.device_buffer_bytes((gpu_c, sup_c, cl_c, cp_c)) <
                   GPUMemoryBenchmark.device_buffer_bytes((gpu_c, sup_c, cl_c, cp_full))
 
-            # 2. End-to-end RunSimulation parity (compact vs non-compact) + zero lazy binv growth
+            # 2. End-to-end RunSimulation parity (compact vs non-compact) + zero lazy auxiliary growth
             run_cp(compact::Bool) = mktempdir() do save
                 m = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, SalihBC, StoreLog}(
                     SimulationName = "SalihCPParity", SaveLocation = save,
@@ -681,7 +682,7 @@ end
             ref = run_cp(false)
             cmp = run_cp(true)
             @test cmp.steps == ref.steps && cmp.steps > 1
-            @test cmp.aux_start == cmp.aux_final # zero lazy binv allocation on fused path
+            @test cmp.aux_start == cmp.aux_final # zero lazy auxiliary allocation on fused path
             @test cmp.tot_final < ref.tot_final
             @test maximum(norm, cmp.pos .- ref.pos) < 1f-5
             @test maximum(norm, cmp.vel .- ref.vel) < 1f-4

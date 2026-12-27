@@ -69,8 +69,9 @@ using SPHExampleGPU
             end
         end
 
-        # The bulk pressure has the same homogeneous-Neumann wall condition.
-        # Its saved inverse moment must also recover an affine tangential field.
+        # Zero-lag Stokes bulk pressure p_bulk = -(α_bulk ρ c₀ h) tr(B_i⁻¹ ∇v_i) at a flat
+        # SalihBC wall: zero on quiescent / divergence-free Couette shear, and exact to machine
+        # precision on a constant-divergence linear tangential velocity field right up to the wall.
         cfg = ConservativePressure(; iterations = 1, apply_to_density = false,
             bulk_viscosity = 0.15, conservative_viscosity = 0.5, salih_consistent_operators = true)
         state = cp.ConservativePressureState(cfg, Val(D), Float64, length(particles))
@@ -79,25 +80,31 @@ using SPHExampleGPU
             state, velocity, gpu.Position, gpu.Density, gpu.Type, cl.CellStart, cl.WallCellStart,
             grid, kern, consts, partitioned ? length(fluid_pts) : nothing;
             boundary_data = sup.boundary_data, Velocity = gpu.Velocity, nu0 = 0.01)
-        bulk_inverse = Array(state.ws.binv)
-        tangential_gradient = SVector{D, Float64}(ntuple(d -> d == 1 ? gradient : 0.0, D))
-        max_error = 0.0
-        for i in interior
-            pressure_difference = zero(tangential_gradient)
-            for j in eachindex(types)
-                types[j] == Fluid || continue
-                xij = positions[i] - positions[j]
-                r2 = dot(xij, xij)
-                0 < r2 <= kern.H² || continue
-                d = sqrt(r2)
-                pressure_difference += -(consts.m₀ / rho0) * dot(tangential_gradient, xij) *
-                    ∇Wᵢⱼ(kern, d * kern.h⁻¹, xij, d)
-            end
-            max_error = max(max_error, norm(bulk_inverse[i] * pressure_difference - tangential_gradient))
-        end
-        # The production pressure solve uses fast math for its neighbor sums.
-        @test max_error / gradient < 2e-6
+        @test all(iszero, Array(state.ws.p_bulk))
         @test all(iszero, Array(state.ws.tau))
+
+        # Pure incompressible wall shear v = (γ * x_D, 0, ...) must produce zero p_bulk at the wall.
+        shear_vel = CuArray([SVector{D, Float64}(ntuple(d -> d == 1 ? 2.5 * positions[i][D] : 0.0, D)) for i in eachindex(positions)])
+        fill!(velocity, zero(eltype(velocity)))
+        cp.launch_conservative_pressure_delta!(
+            state, velocity, gpu.Position, gpu.Density, gpu.Type, cl.CellStart, cl.WallCellStart,
+            grid, kern, consts, partitioned ? length(fluid_pts) : nothing;
+            boundary_data = sup.boundary_data, Velocity = shear_vel, nu0 = 0.01)
+        p_bulk_shear = Array(state.ws.p_bulk)
+        @test maximum(abs(p_bulk_shear[i]) for i in interior) < 1e-10
+
+        # Uniform tangential dilatation v = (α * x_1, 0, ...) has ∇·v = α everywhere;
+        # p_bulk must match -(α_bulk ρ₀ c₀ h) * α right next to the SalihBC wall.
+        div_rate = 1.75
+        div_vel = CuArray([SVector{D, Float64}(ntuple(d -> d == 1 ? div_rate * positions[i][1] : 0.0, D)) for i in eachindex(positions)])
+        fill!(velocity, zero(eltype(velocity)))
+        cp.launch_conservative_pressure_delta!(
+            state, velocity, gpu.Position, gpu.Density, gpu.Type, cl.CellStart, cl.WallCellStart,
+            grid, kern, consts, partitioned ? length(fluid_pts) : nothing;
+            boundary_data = sup.boundary_data, Velocity = div_vel, nu0 = 0.01)
+        p_bulk_div = Array(state.ws.p_bulk)
+        expected_p_bulk = -(0.15 * rho0 * consts.c₀ * kern.h) * div_rate
+        @test maximum(abs(p_bulk_div[i] - expected_p_bulk) for i in interior) / abs(expected_p_bulk) < 1e-11
     end
 end
 

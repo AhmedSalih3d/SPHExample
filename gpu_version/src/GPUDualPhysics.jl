@@ -1456,14 +1456,15 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 CUDA.stream!(r.compute_stream) do
                     blocks = cld(Int(a.n_active), GCP._CP_THREADS)
                     has_dirs = Val(GCP._cp_wall_directions(r.sup.boundary_data, consistent_wall) !== nothing)
-                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_rhs_mask_kernel!(
-                        ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
+                    fm = (T === Float32)
+                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=fm GCP._cp_rhs_mask_kernel!(
+                        ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk,
                         ws.active, ws.scalars, a.fs_mask,
                         a.pos, a.rho, a.inv_d, a.vel, a.p_c, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift, cfg.shifting_damping,
                         a.n_active, step_pair[r_idx], a.per,
-                        a.part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), has_dirs, consistent_wall, a.sc, Val(true), shift_val)
+                        a.part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), has_dirs, consistent_wall, a.sc, Val(fm), shift_val)
                 end
             end
         end
@@ -1486,14 +1487,15 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     blocks = cld(Int(a.n_active), GCP._CP_THREADS)
-                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_diag_init_kernel!(
+                    fm = (T === Float32)
+                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=fm GCP._cp_diag_init_kernel!(
                         ws.lambda, ws.r, ws.p, ws.dmat,
                         ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
-                        ws.p_bulk, ws.binv, ws.active, ws.scalars,
+                        ws.active, ws.scalars,
                         nothing, nothing, nothing, ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D)),
                         a.pos, a.rho, a.inv_d, r.gpu.Type, r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, a.n_active, step_pair[r_idx], a.per,
-                        a.part_val, Val(true), Val(true), Val(apply_rho), Val(use_bulk), Val(true), a.sc, Val(true), Val(false), Val(false), ew_val)
+                        a.part_val, Val(true), Val(true), Val(apply_rho), Val(true), a.sc, Val(fm), Val(false), Val(false), ew_val)
                 end
             end
         end

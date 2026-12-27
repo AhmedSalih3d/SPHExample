@@ -95,7 +95,7 @@ function report_salih_cp_ale(D::Int, n_fluid::Int, n_wall::Int, label::AbstractS
     sup_comp = GPUSupportArrays{D, T}(gpu_comp, meta_comp; kernel, fuse_predictor = false, fuse_corrector = true,
         partitioned_salih = true, omit_salih_velocity = true, n_fluid = n_fluid)
     cp_comp = ConservativePressureState(cp_cfg, Val(D), T, n_fluid;
-        n_tau = n_total, n_total = n_total, need_binv = false, prefer_fused = true,
+        n_tau = n_total, n_total = n_total, prefer_fused = true,
         r_scratch = gpu_comp.AccRate !== nothing ? gpu_comp.AccRate : gpu_comp.Acceleration,
         reorder_scratch = cl_comp.ReorderScratch)
     comp_bytes = device_buffer_bytes((gpu_comp, sup_comp, cl_comp, cp_comp))

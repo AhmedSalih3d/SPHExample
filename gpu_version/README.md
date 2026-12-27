@@ -5187,15 +5187,15 @@ the simulation equations, particle order or implicit cell-range neighbor search:
     symmetric diagonal inverse on the fly from `dmat`), eliminates separate
     `z` / `z_mu` / `ppe.z` buffers by sharing `Ap` / `Ap_mu` / `ppe.Ap` across
     disjoint SpMV and preconditioned-residual phases, aliases `:conservative_ale`
-    `dm_dt` onto `Ap` (disjoint with PCG), and omits `binv` on the single-GPU
-    fused setup path (`prefer_fused = true`, keeping a lazy fallback if unfused
-    `_run_force_pcg!` is invoked).
+    `dm_dt` onto `Ap` (disjoint with PCG), and permanently retires the old
+    lagged-bulk `binv` and `p_bulk_next` buffers now that zero-lag Stokes
+    `p_bulk` is written directly.
   - On partitioned single-GPU runs without open boundaries or periodic image
     duplication, fluid-only `ConservativePressure` arrays (`lambda`, `dmat`,
     `vel_grad`, `shift_vel`, `p_bulk`, `pmass`, `pmass_half`, `active`, etc.) are
     sized to `n_fluid` instead of `N` (keeping `tau` at `N` when
     `conservative_viscosity > 0`), with `FluidOnlyMass` guarding wall accesses.
-  - Ephemeral PCG/commit scratch (`r`, `p`, `p_bulk_next`, `active_scratch`,
+  - Ephemeral PCG/commit scratch (`r`, `p`, `active_scratch`,
     `fs_skin_next`) aliases idle non-swapping buffers (`gpu.AccRate` /
     `gpu.Acceleration` before interaction on the fused path, and the contiguous
     `2N` `CellListWorkspace.ReorderScratch` backing `(Perm, CellIDScratch)`

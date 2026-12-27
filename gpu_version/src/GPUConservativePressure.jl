@@ -541,10 +541,8 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     p_mu::CuVector{T}
     Ap_mu::CuVector{T}              # shared between SpMV output Ap_mu and preconditioned residual z_mu
     d_mu::CuVector{T}
-    # Optional zero-shear 1st-order bulk divergence damping buffers (empty when bulk_viscosity == 0)
+    # Optional zero-shear 1st-order bulk divergence damping buffer (empty when bulk_viscosity == 0)
     p_bulk::CuVector{T}
-    p_bulk_next::CuVector{T}
-    binv::CuVector{SMatrix{D, D, T, L}}
     # Optional 1st-order variational adjoint viscous stress tensor tau_k = mu_k*(G_k+G_k^T)*B_k^{-T} (fluid + wall)
     tau::CuVector{SMatrix{D, D, T, L}}
     # Optional 1st-order velocity gradient G_k = J_k*B_k^{-1} for 4th-order conservative high-pass velocity filter
@@ -566,7 +564,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     fused_ready::Bool
     # Set true by RunSimulation when single-GPU fused setup is guaranteed so step-0
     # graph preparation / STOP_REBUILD no-op launches stay on the fused path without
-    # lazily allocating `binv` or compiling unfused kernels.
+    # compiling unfused kernels.
     prefer_fused::Bool
     # Tracks whether fluid-only partitioned workspaces have completed the initial reorder.
     partitioned_order_ready::Bool
@@ -581,7 +579,6 @@ end
 function ConservativePressureWorkspace{D, T}(n::Integer;
                                              apply_to_density::Bool = true,
                                              bulk_viscosity::Bool = false,
-                                             need_binv::Bool = bulk_viscosity,
                                              prefer_fused::Bool = false,
                                              mixed_precision::Bool = false,
                                              pressure_projection::Bool = false,
@@ -601,7 +598,6 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     n_fs = free_surface ? n_i : 0
     n_mu = apply_to_density ? n_i : 0
     n_bk = bulk_viscosity ? n_i : 0
-    n_bv = (bulk_viscosity && need_binv) ? n_i : 0
     n_tv = conservative_viscosity ? Int(n_tau) : 0
     n_vg = velocity_filter ? n_i : 0
     n_sv = advect_shift ? n_i : 0
@@ -616,21 +612,18 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     end
 
     p_buf = nothing
-    p_bulk_next_buf = nothing
     active_scratch_buf = nothing
     fs_skin_next_buf = nothing
     if reorder_scratch !== nothing && n_i > 0
         raw_u8 = reinterpret(UInt8, reorder_scratch)
         off = Ref(0)
         p_bytes = n_i * sizeof(SVector{D, T})
-        aux_bytes = n_bk * sizeof(T) + n_i + n_fs
+        aux_bytes = n_i + n_fs
         if p_bytes <= length(raw_u8) && p_bytes >= aux_bytes
             p_buf = _cp_take_scratch_slice!(raw_u8, off, SVector{D, T}, n_i)
-            n_bk > 0 && (p_bulk_next_buf = _cp_take_scratch_slice!(raw_u8, off, T, n_bk))
             active_scratch_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_i)
             n_fs > 0 && (fs_skin_next_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_fs))
         else
-            n_bk > 0 && (p_bulk_next_buf = _cp_take_scratch_slice!(raw_u8, off, T, n_bk))
             active_scratch_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_i)
             n_fs > 0 && (fs_skin_next_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_fs))
             p_buf = _cp_take_scratch_slice!(raw_u8, off, SVector{D, T}, n_i)
@@ -640,8 +633,6 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     active_scratch_vec = active_scratch_buf === nothing ? CUDA.zeros(UInt8, n_i) : active_scratch_buf
     fs_skin_next_vec = n_fs == 0 ? CUDA.zeros(UInt8, 0) :
         (fs_skin_next_buf === nothing ? CUDA.zeros(UInt8, n_fs) : fs_skin_next_buf)
-    p_bulk_next_vec = n_bk == 0 ? CUDA.zeros(T, 0) :
-        (p_bulk_next_buf === nothing ? CUDA.zeros(T, n_bk) : p_bulk_next_buf)
 
     Ap_vec = CUDA.zeros(SVector{D, T}, n_i)
     dm_dt_vec = n_pm == 0 ? CUDA.zeros(T, 0) : view(reinterpret(T, Ap_vec), 1:n_pm)
@@ -665,8 +656,6 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_mu),
         CUDA.zeros(T, n_bk),
-        p_bulk_next_vec,
-        CUDA.zeros(SMatrix{D, D, T, L}, n_bv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
         CUDA.zeros(SVector{D, T}, n_sv),
@@ -732,7 +721,6 @@ ConservativePressureState(::Nothing, ::Val{D}, ::Type{T}, n::Integer; kwargs...)
 function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T}, n::Integer;
                                    n_tau::Integer = n,
                                    n_total::Integer = n,
-                                   need_binv::Bool = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
                                    prefer_fused::Bool = false,
                                    r_scratch = nothing,
                                    reorder_scratch = nothing) where {D, T}
@@ -753,7 +741,6 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
     ws = ConservativePressureWorkspace{D, T}(n;
         apply_to_density = cfg.apply_to_density,
         bulk_viscosity = cfg.bulk_viscosity > zero(cfg.bulk_viscosity),
-        need_binv = need_binv,
         prefer_fused = prefer_fused,
         mixed_precision = cfg.mixed_precision,
         pressure_projection = cfg.pressure_projection > zero(cfg.pressure_projection),
@@ -1268,7 +1255,7 @@ function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, per
     n_re <= 0 && return nothing
     n = Int32(n_re)
     blocks = cld(n_re, _CP_VEC_THREADS)
-    # Use ONLY ws.Ap and ws.dmat as reorder scratch (never ws.r, ws.p, ws.p_bulk_next,
+    # Use ONLY ws.Ap and ws.dmat as reorder scratch (never ws.r, ws.p,
     # ws.active_scratch, or ws.fs_skin_next, which may alias cl.Perm/cl.CellIDScratch
     # or gpu.Acceleration during steps). Keep persistent workspace device pointers
     # invariant across rebuilds so captured CUDA step graphs never observe rotated pointers.
@@ -1677,7 +1664,7 @@ function _cp_detect_fs_skin_kernel!(fs_skin_out, Position, Density, InvDensity, 
     return nothing
 end
 
-function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv_out,
+function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out,
                               active, scalars, free_surface_mask,
                               Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                               CellStart, WallCellStart, CellID, boundary_data, gridarg, cell_overflow, SimKernel,
@@ -1716,7 +1703,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
             end
             if UseBulk
                 p_bulk_out[i] = zero(T)
-                binv_out[i] = zero(SMatrix{D, D, T, L})
             end
         end
         return nothing
@@ -1750,11 +1736,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
         grad_C = zero(SVector{D, T})
         v_diff_sum = zero(SVector{D, T})
         Bi = zero(SMatrix{D, D, T, L})
-        # The bulk-pressure gradient omits wall pressure differences. Complete
-        # only its normal moment at SalihBC walls, keeping Bi intact for the
-        # momentum and continuity gradients.
-        neumann_bulk = UseBulk && ConsistentWall
-        B_bulk_deficit = neumann_bulk ? zero(Bi) : nothing
         Mw_acc = HasDirections ? zero(SMatrix{D, D, T, L}) : nothing
         wall_dir = HasDirections ? nothing : zero(SVector{D, T})
         w_wall_sum = HasDirections ? nothing : zero(T)
@@ -1829,9 +1810,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 grad_C += V0 * g
                             end
                             Bi += -Vj * (xij * g')
-                            if neumann_bulk && !is_fluid_j
-                                B_bulk_deficit += -Vj * (xij * g') - _cp_neumann_wall_moment(boundary_data, j, xij, g, Vj)
-                            end
                             if need_vel
                                 vj = Velocity[j]
                                 if ApplyDensity
@@ -1897,9 +1875,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                                 grad_C += V0 * g
                             end
                             Bi += -Vw * (xij * g')
-                            if neumann_bulk
-                                B_bulk_deficit += -Vw * (xij * g') - _cp_neumann_wall_moment(boundary_data, widx, xij, g, Vw)
-                            end
                             if need_vel
                                 vw = Velocity[widx]
                                 if ApplyDensity
@@ -2005,12 +1980,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
                 end
                 if UseBulk
                     p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr
-                    if neumann_bulk && has_wall
-                        ok_bulk, Binv_bulk = _safe_B_inv(Bi - B_bulk_deficit)
-                        binv_out[i] = si * (ok_bulk ? Binv_bulk : Binv)
-                    else
-                        binv_out[i] = si * Binv
-                    end
                 end
             end
         else
@@ -2023,7 +1992,6 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out, binv
             end
             if UseBulk
                 p_bulk_out[i] = zero(T)
-                binv_out[i] = zero(SMatrix{D, D, T, L})
             end
         end
     end
@@ -2034,18 +2002,18 @@ end
     radial_gradient_factor(SimKernel, q, d) * xij : ∇Wᵢⱼ(SimKernel, q, xij, d)
 
 # Pass 2: Assemble compact symmetric block diagonal D_i, warm-started momentum residual r_0,
-# optional zero-shear bulk force F_bulk, optional K=1 continuity setup, and (when CoarseGrid=true)
+# optional K=1 continuity setup, and (when CoarseGrid=true)
 # fused 2-level Galerkin coarse operator A_c = P^T A P + r_c = P^T r_0 in the same traversal!
 function _cp_diag_init_kernel!(lam_io, r_io, p_out, dmat_out,
                                mu_io, r_mu_io, p_mu_out, d_mu_out,
-                               p_bulk, binv, active, scalars,
+                               active, scalars,
                                r_c, dmat_c, off_c, cdims, shifts,
                                Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, gridarg, cell_overflow,
                                SimKernel, m₀::T, n_active::Int32, step, periodicity,
                                ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{NeumannFS},
-                               ::Val{ApplyDensity}, ::Val{UseBulk}, ::Val{WarmStart},
+                               ::Val{ApplyDensity}, ::Val{WarmStart},
                                ::Val{SphClip}, ::Val{FastMath}, ::Val{TrackRef}, ::Val{CoarseGrid},
-                               ::Val{EdgeWeight}, pmass = nothing, ::Val{DirectBulk} = Val(false)) where {T, Partitioned, CheckTypes, NeumannFS, ApplyDensity, UseBulk, WarmStart, SphClip, FastMath, TrackRef, CoarseGrid, EdgeWeight, DirectBulk}
+                               ::Val{EdgeWeight}, pmass = nothing) where {T, Partitioned, CheckTypes, NeumannFS, ApplyDensity, WarmStart, SphClip, FastMath, TrackRef, CoarseGrid, EdgeWeight}
     _cp_step_active(step) || return nothing
     i = thread_index()
     D = length(eltype(Position))
@@ -2291,21 +2259,6 @@ end
     SMatrix{2, 2, T, 4}(m[1], m[2], m[2], m[3])
 @inline _cp_sym_to_mat(m::SVector{6, T}) where {T} =
     SMatrix{3, 3, T, 9}(m[1], m[2], m[3], m[2], m[4], m[5], m[3], m[5], m[6])
-@inline function _cp_neumann_wall_moment_sym(boundary_data, w, xij::SVector{D, T}, g::SVector{D, T}, Vw::T) where {D, T}
-    if hasproperty(boundary_data, :wall_normals)
-        @inbounds begin
-            slots = boundary_data.slots
-            slot = slots === nothing ? w : slots[w]
-            if slot != Int32(0)
-                n = boundary_data.wall_normals[slot]
-                if dot(n, n) > zero(T)
-                    return _cp_sym_outer(-(Vw * dot(n, xij) * dot(n, g)), n)
-                end
-            end
-        end
-    end
-    return _cp_sym_b_accum(zero(SVector{D == 2 ? 3 : 6, T}), xij, g, Vw)
-end
 
 # Startup one-shot initialization of ws.active (and ws.fs_skin when free_surface_threshold > 0)
 # before entering the CUDA-graph time-stepping loop so every subsequent step runs the
@@ -2595,8 +2548,9 @@ end
 #   3. Block-PCG diagonal D_i, inverse D_i^{-1}, warm-start residual r_0 = r_target - A * lam_0
 #   4. Compact 1st-order velocity gradient G_c for the 4th-order high-pass velocity filter
 # Reads active_in (fixed across this fused pass, SpMV, and apply_delta for exact SPD A = A^T
-# and exact Newton's 3rd law F_ij = -F_ji) and writes active_out / fs_skin_out / p_bulk_out
-# committed after apply_delta via _cp_commit_fused_state_kernel! (pointer-invariant for graphs).
+# and exact Newton's 3rd law F_ij = -F_ji), writes zero-lag Stokes p_bulk_out directly, and
+# stages active_out / fs_skin_out committed after apply_delta via _cp_commit_fused_state_kernel!
+# (pointer-invariant for CUDA graphs).
 @inline function _cp_load_state(vel_rho, ::Nothing, Density, InvDensity, Pressure, j::Int32,
                                 c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, ::Bool, ::Val{NeedRho} = Val(false)) where {T, NeedRho}
     @inbounds begin
@@ -2630,7 +2584,7 @@ end
 end
 
 function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
-                                    vel_grad_out, p_bulk_in, p_bulk_out,
+                                    vel_grad_out, p_bulk_out,
                                     active_in, active_out, fs_skin_in, fs_skin_out, scalars,
                                     Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                                     CellStart, WallCellStart, WallRowMask, vel_rho, CellID, boundary_data, gridarg, cell_overflow, SimKernel,
@@ -3427,8 +3381,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
 end
 
 function _cp_commit_fused_state_kernel!(active, active_next, lam, fs_skin, fs_skin_next,
-                                        p_bulk, p_bulk_next, n_active::Int32, step,
-                                        ::Val{SelfFS}, ::Val{UseBulk}) where {SelfFS, UseBulk}
+                                        n_active::Int32, step,
+                                        ::Val{SelfFS}) where {SelfFS}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -3440,9 +3394,6 @@ function _cp_commit_fused_state_kernel!(active, active_next, lam, fs_skin, fs_sk
         end
         if SelfFS
             fs_skin[i] = fs_skin_next[i]
-        end
-        if UseBulk
-            p_bulk[i] = p_bulk_next[i]
         end
     end
     return nothing
@@ -4760,13 +4711,9 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
         @cuda threads=_CP_VEC_THREADS blocks=cblocks _cp_coarse_zero_kernel!(
             cws.r_c, cws.lam_c, cws.dmat_c, cws.off_c, cws.scalars_c, nc, step, Val(D), Val(T), Val(S))
     end
-    if UseBulk && isempty(ws.binv)
-        L = D * D
-        ws.binv = CUDA.zeros(SMatrix{D, D, T, L}, length(ws.lambda))
-    end
     if fastmath
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_rhs_mask_kernel!(
-            ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
+            ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk,
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
@@ -4775,13 +4722,13 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
         @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
-            ws.p_bulk, ws.binv, ws.active, ws.scalars,
+            ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass, Val(true))
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass)
     else
         @cuda threads=_CP_THREADS blocks=blocks _cp_rhs_mask_kernel!(
-            ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk, ws.binv,
+            ws.lambda, ws.r, ws.mu, ws.r_mu, ws.p_bulk,
             ws.active, ws.scalars, free_surface_mask,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
@@ -4790,10 +4737,10 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
         @cuda threads=_CP_THREADS blocks=blocks _cp_diag_init_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.mu, ws.r_mu, ws.p_mu, ws.d_mu,
-            ws.p_bulk, ws.binv, ws.active, ws.scalars,
+            ws.active, ws.scalars,
             r_c_arg, dmat_c_arg, off_c_arg, cdims_arg, shifts_arg,
             Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, use_bulk, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass, Val(true))
+            m₀, n_active, step, periodicity, part_val, check_types, neumann_fs, apply_density, warm_start, sph_clip, fm_val, use_tol, coarse_val, ew_val, pmass)
     end
 
     # Optional 2-level cell-aggregate Galerkin coarse-grid warm-start (A_c = P^T A P, fused into diag_init!)
@@ -5722,7 +5669,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
-            ws.vel_grad, ws.p_bulk, ws.p_bulk,
+            ws.vel_grad, ws.p_bulk,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, WallRowMask, vel_rho, CellID, boundary_data, grid, cell_overflow, SimKernel,
@@ -5860,7 +5807,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     if use_fused
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_commit_fused_state_kernel!(
             ws.active, ws.active_scratch, ws.lambda, ws.fs_skin, ws.fs_skin_next,
-            ws.p_bulk, ws.p_bulk_next, n_active, solve_step, Val(use_self_fs), Val(false))
+            n_active, solve_step, Val(use_self_fs))
     end
     return nothing
 end
@@ -5961,7 +5908,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
-            ws.vel_grad, ws.p_bulk, ws.p_bulk,
+            ws.vel_grad, ws.p_bulk,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
             Position, Density, InvDensity, Velocity, Pressure, ParticleType,
             CellStart, WallCellStart, WallRowMask, vel_rho, CellID, boundary_data, grid, cell_overflow, SimKernel,
@@ -6143,8 +6090,7 @@ function launch_conservative_pressure_post_interaction!(state::ConservativePress
         vec_blocks = cld(Int(commit_info.n_active), _CP_VEC_THREADS)
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_commit_fused_state_kernel!(
             ws.active, ws.active_scratch, ws.lambda, ws.fs_skin, ws.fs_skin_next,
-            ws.p_bulk, ws.p_bulk_next, commit_info.n_active, commit_info.solve_step,
-            Val(commit_info.use_self_fs), Val(false))
+            commit_info.n_active, commit_info.solve_step, Val(commit_info.use_self_fs))
     end
     return nothing
 end
