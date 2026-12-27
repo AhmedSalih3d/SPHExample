@@ -135,6 +135,85 @@ function _exchange_halo_generic!(ranks::Tuple{DualRankState, DualRankState},
     return nothing
 end
 
+function dual_pack_pair_kernel!(dst::CuDeviceVector{Tuple{E1, E2}}, src1, src2,
+                                send_indices, n::Int32, step = nothing) where {E1, E2}
+    _dual_step_active(step) || return nothing
+    idx = thread_index()
+    idx > n && return nothing
+    @inbounds begin
+        s = send_indices[idx]
+        dst[idx] = (src1[s], src2[s])
+    end
+    return nothing
+end
+
+function dual_unpack_pair_kernel!(dst1, dst2, src::CuDeviceVector{Tuple{E1, E2}},
+                                  recv_indices, n::Int32, step = nothing) where {E1, E2}
+    _dual_step_active(step) || return nothing
+    idx = thread_index()
+    idx > n && return nothing
+    @inbounds begin
+        r = recv_indices[idx]
+        v1, v2 = src[idx]
+        dst1[r] = v1
+        dst2[r] = v2
+    end
+    return nothing
+end
+
+# Fused single-round-trip halo exchange for paired CP fields (e.g. (p, p_mu), (lambda, mu), (tau, vel_grad)).
+function _exchange_halo_pair!(ranks::Tuple{DualRankState, DualRankState},
+                              get_a, get_b, transfer_mode::Symbol, telemetry::DualSimTelemetry;
+                              steps = (nothing, nothing), record_telemetry::Bool = true)
+    counts = (ranks[1].n_send, ranks[2].n_send)
+    (counts[1] == 0 && counts[2] == 0) && return nothing
+    E1 = eltype(get_a(ranks[1]))
+    E2 = eltype(get_b(ranks[1]))
+    PairT = Tuple{E1, E2}
+    elem_bytes = sizeof(PairT)
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                if r.n_send > 0
+                    need_s = r.n_send * elem_bytes
+                    r.send_gen_buf = _ensure_cuvec!(r.send_gen_buf, need_s)
+                    sview = unsafe_wrap(CuArray, convert(CuPtr{PairT}, pointer(r.send_gen_buf)), r.n_send; own = false)
+                    @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_pair_kernel!(
+                        sview, get_a(r), get_b(r), r.send_indices, Int32(r.n_send), steps[r_idx])
+                end
+                if r.n_recv > 0
+                    r.recv_gen_buf = _ensure_cuvec!(r.recv_gen_buf, r.n_recv * elem_bytes)
+                end
+            end
+        end
+    end
+    byte_counts = (counts[1] * elem_bytes, counts[2] * elem_bytes)
+    bytes = _bidirectional_transfer!(
+        ranks,
+        (ranks[1].send_gen_buf, ranks[2].send_gen_buf),
+        (ranks[1].recv_gen_buf, ranks[2].recv_gen_buf),
+        (ranks[1].host_gen_stage, ranks[2].host_gen_stage),
+        byte_counts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
+    record_telemetry && (telemetry.total_halo_bytes += bytes)
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                if r.n_recv > 0
+                    rview = unsafe_wrap(CuArray, convert(CuPtr{PairT}, pointer(r.recv_gen_buf)), r.n_recv; own = false)
+                    @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_pair_kernel!(
+                        get_a(r), get_b(r), rview, r.recv_indices, Int32(r.n_recv), steps[r_idx])
+                end
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
+            end
+        end
+    end
+    _dual_refresh_box_images_field!(ranks, get_a; steps)
+    _dual_refresh_box_images_field!(ranks, get_b; steps)
+    return nothing
+end
+
 #---------------------------------------------------------------
 # Global GPUFixedGrid + GPUGridExpansion across both ranks
 #---------------------------------------------------------------
@@ -1661,9 +1740,10 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         end
         # Warm-start (lam, mu) halos stay valid across non-rebuild stages; only resync after a rebuild.
         if !halos_synced
-            _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
             if apply_rho
-                _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+                _exchange_halo_pair!(ranks, r -> r.cp.ws.lambda, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            else
+                _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
             end
         end
 
@@ -1695,9 +1775,10 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             solve_mu_k = apply_rho && k <= eff_mu
             cur = Int32((k - 1) & 1)
             nxt = Int32(k & 1)
-            _exchange_halo_vector!(ranks, r -> r.cp.ws.p, transfer_mode, telemetry; steps = step_pair, record_telemetry)
             if solve_mu_k
-                _exchange_halo_scalar!(ranks, r -> r.cp.ws.p_mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+                _exchange_halo_pair!(ranks, r -> r.cp.ws.p, r -> r.cp.ws.p_mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            else
+                _exchange_halo_vector!(ranks, r -> r.cp.ws.p, transfer_mode, telemetry; steps = step_pair, record_telemetry)
             end
             for r_idx in 1:2
                 r = ranks[r_idx]
@@ -1754,17 +1835,19 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     # When eff_iters > 0, `active` was already synced right after rhs_mask and never changes during PCG.
     # When eff_iters == 0 and no rebuild occurred, all three are already synced from the previous corrector.
     if eff_iters > 0
-        _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
         if apply_rho
-            _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            _exchange_halo_pair!(ranks, r -> r.cp.ws.lambda, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        else
+            _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
         end
         ranks[1].cp_halo_rebuild = ranks[1].cl.nrebuilds
         ranks[2].cp_halo_rebuild = ranks[2].cl.nrebuilds
     elseif !halos_synced
         _exchange_halo_u8!(ranks, r -> r.cp.ws.active, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-        _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
         if apply_rho
-            _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            _exchange_halo_pair!(ranks, r -> r.cp.ws.lambda, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        else
+            _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
         end
         ranks[1].cp_halo_rebuild = ranks[1].cl.nrebuilds
         ranks[2].cp_halo_rebuild = ranks[2].cl.nrebuilds
@@ -1813,8 +1896,12 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 end
             end
         end
-        use_visc && _exchange_halo_generic!(ranks, r -> r.cp.ws.tau, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-        do_vfilt_now && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        if use_visc && do_vfilt_now
+            _exchange_halo_pair!(ranks, r -> r.cp.ws.tau, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        else
+            use_visc && _exchange_halo_generic!(ranks, r -> r.cp.ws.tau, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            do_vfilt_now && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        end
     end
 
     # 3. Apply strictly-central conservative force & continuity deltas + optional TVF/ALE + floating reaction!
