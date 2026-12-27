@@ -448,7 +448,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             original_cells=gpu.CellID,constants=SimConstants,step,
             shift_velocity=(shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity))
         if step isa HostStep
-            only(Array(images.invalid)) == 0 || throw(ArgumentError("Invalid periodic force source; rebuild the source grid before evaluating this state"))
+            read_periodic_invalid(images) == Int32(0) || throw(ArgumentError("Invalid periodic force source; rebuild the source grid before evaluating this state"))
         end
         source=images.sorted
         pairs=images.pairs

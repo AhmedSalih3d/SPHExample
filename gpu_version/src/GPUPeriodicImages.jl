@@ -7,7 +7,9 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV,DG,PM}
     cells::CuVector{Int32}
     pairs::P
     count::CuVector{Int32}
+    count_host::Vector{Int32}
     invalid::CuVector{Int32}
+    invalid_host::Vector{Int32}
     builds::CuVector{Int32}
     order::O
     inverse_density::IC
@@ -17,6 +19,16 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV,DG,PM}
     zero_overflow::OV
     cl::C
     initialized::Bool
+end
+
+@inline function read_periodic_invalid(images::PeriodicImageWorkspace)
+    copyto!(images.invalid_host, images.invalid)
+    return @inbounds images.invalid_host[1]
+end
+
+@inline function read_periodic_count(images::PeriodicImageWorkspace)
+    copyto!(images.count_host, images.count)
+    return Int(@inbounds images.count_host[1])
 end
 
 function _alloc_periodic_image_arrays(::Val{D}, ::Type{T}, ::Type{TP}, cap::Int;
@@ -53,7 +65,7 @@ function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_
     pm = pmass ? CUDA.zeros(T, cap) : nothing
     return PeriodicImageWorkspace(raw,sorted,CuVector{Int32}(undef,cap),CuVector{Int32}(undef,n),
         CuVector{Int32}(undef,cap),pairs,
-        CuArray(Int32[n]),CUDA.zeros(Int32,1),CUDA.zeros(Int32,1),
+        CuArray(Int32[n]),Int32[n],CUDA.zeros(Int32,1),zeros(Int32,1),CUDA.zeros(Int32,1),
         preserve_pair_order ? (; owners=CuVector{Int32}(undef,cap), cells=CuVector{Int32}(undef,cap)) : nothing,
         cache_fields ? CuVector{T}(undef,cap) : nothing,
         cache_fields ? CuVector{T}(undef,cap) : nothing,

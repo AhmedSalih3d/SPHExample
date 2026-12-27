@@ -503,7 +503,7 @@ function vr_isph_interface_flux_kernel!(
 end
 
 function _vr_isph_exchange_buffers!(
-    target::VRISPHDomain, source::VRISPHDomain, limits;
+    target::VRISPHDomain, source, limits;
     update_vel_rho::Bool = true, update_pressure::Bool = true,
     pressure_dst = target.pressure, track_diff::Bool = false, clamp_neg_p::Bool = false,
 )
@@ -527,7 +527,7 @@ function _vr_isph_exchange_buffers!(
     return 0.0, 0.0
 end
 
-function _vr_isph_transfer_particles!(target::VRISPHDomain, source::VRISPHDomain, limits, dt::Float64; clamp_neg_p::Bool = false)
+function _vr_isph_transfer_particles!(target::VRISPHDomain, source, limits, dt::Float64; clamp_neg_p::Bool = false)
     td, sd = target.base, source.base
     p, s, c = td.particles, sd.particles, sd.cells
     s_lim = shift_resolution_limits(limits, s.origin)
@@ -838,27 +838,32 @@ function _solve_vr_isph_domain_ppe!(
     return (iter, relres)
 end
 
-function _vr_isph_subtract_global_mean!(vdomains::Tuple{VRISPHDomain{<:Any, T}, VRISPHDomain{<:Any, T}}, limits) where {T}
+function _vr_isph_subtract_global_mean!(vdomains::Tuple{VRISPHDomain{<:Any, T}, VRISPHDomain{<:Any, T}}, limits;
+                                        devs::Tuple{CuDevice, CuDevice} = (CUDA.device(), CUDA.device())) where {T}
     total_p = 0.0
     total_c = 0.0
-    for vd in vdomains
-        p = vd.base.particles
-        local_limits = shift_resolution_limits(limits, p.origin)
-        fill!(vd.mean_buf, 0.0)
-        @cuda threads=256 blocks=cld(length(p), 256) vr_isph_owned_pressure_sum_kernel!(
-            vd.mean_buf, vd.pressure, p.Position, p.Type, local_limits, vd.base.fine, Int32(length(p)),
-        )
-        copyto!(vd.mean_buf_host, vd.mean_buf)
-        total_p += vd.mean_buf_host[1]
-        total_c += vd.mean_buf_host[2]
+    for (idx, vd) in enumerate(vdomains)
+        CUDA.device!(devs[idx]) do
+            p = vd.base.particles
+            local_limits = shift_resolution_limits(limits, p.origin)
+            fill!(vd.mean_buf, 0.0)
+            @cuda threads=256 blocks=cld(length(p), 256) vr_isph_owned_pressure_sum_kernel!(
+                vd.mean_buf, vd.pressure, p.Position, p.Type, local_limits, vd.base.fine, Int32(length(p)),
+            )
+            copyto!(vd.mean_buf_host, vd.mean_buf)
+            total_p += vd.mean_buf_host[1]
+            total_c += vd.mean_buf_host[2]
+        end
     end
     total_c > 0.0 || return nothing
     mean_p = T(total_p / total_c)
-    for vd in vdomains
-        p = vd.base.particles
-        @cuda threads=256 blocks=cld(length(p), 256) vr_isph_subtract_mean_pressure_kernel!(
-            vd.pressure, p.Type, mean_p, Int32(length(p)),
-        )
+    for (idx, vd) in enumerate(vdomains)
+        CUDA.device!(devs[idx]) do
+            p = vd.base.particles
+            @cuda threads=256 blocks=cld(length(p), 256) vr_isph_subtract_mean_pressure_kernel!(
+                vd.pressure, p.Type, mean_p, Int32(length(p)),
+            )
+        end
     end
     return nothing
 end
@@ -878,8 +883,12 @@ function _step_vr_isph!(
     use_graph::Bool = false,
     threads::Int = 128,
     max_schwarz::Int = 24,
+    devs::Tuple{CuDevice, CuDevice} = (CUDA.device(), CUDA.device()),
+    exchange_ws = nothing,
 ) where {T, D}
     vdomains = (vcoarse, vfine)
+    ex_f2c = exchange_ws === nothing ? nothing : exchange_ws.f2c
+    ex_c2f = exchange_ws === nothing ? nothing : exchange_ws.c2f
     dt_T = T(dt)
     step = HostStep(dt_T, t_cur)
     use_visc_mirror = mirror_wall_viscosity(boundary_mode) || free_slip_wall_viscosity(boundary_mode)
@@ -898,103 +907,113 @@ function _step_vr_isph!(
     domain_damping = (shift_damping(damping, vcoarse.base.particles.origin),
         shift_damping(damping, vfine.base.particles.origin))
     for (idx, vd) in enumerate(vdomains)
-        d = vd.base
-        p, c, s = d.particles, d.cells, d.support
-        wcs = c.partitioned ? c.WallCellStart : nothing
-        wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
-        nf_dev = c.partitioned ? c.n_fluid_dev : nothing
-        nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-        has_ghosts = !isempty(p.GhostIndex)
-        GPUPPE.launch_isph_viscous!(
-            p.Acceleration, vd.ppe, p.Position, p.Velocity, p.Type,
-            c.CellStart, c.grid_dev, d.kernel, d.constants, viscosity;
-            boundary_forces = false, WallCellStart = wcs, WallRowMask = wrm,
-            n_fluid_dev = nf_dev, n_fluid = nf_host,
-            has_active_walls = false, fastmath, always_inline,
-            boundary_mode, boundary_data = (use_visc_mirror && s !== nothing) ? s.boundary_data : nothing,
-            GhostPoints = has_ghosts ? p.GhostPoints : nothing,
-            GhostNormals = has_ghosts ? p.GhostNormals : nothing,
-            GhostIndex = has_ghosts ? p.GhostIndex : nothing,
-            BoundarySlot = p.BoundarySlot,
-            compact_ghosts = Val(p.BoundarySlot !== nothing),
-            step, threads,
-        )
-        @cuda threads=128 blocks=cld(length(p), 128) vr_isph_predictor_update_kernel!(
-            p.Position, p.Velocity, p.Acceleration, p.Type, domain_limits[idx], d.fine, dt_T, Int32(length(p)),
-        )
+        CUDA.device!(devs[idx]) do
+            d = vd.base
+            p, c, s = d.particles, d.cells, d.support
+            wcs = c.partitioned ? c.WallCellStart : nothing
+            wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
+            nf_dev = c.partitioned ? c.n_fluid_dev : nothing
+            nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
+            has_ghosts = !isempty(p.GhostIndex)
+            GPUPPE.launch_isph_viscous!(
+                p.Acceleration, vd.ppe, p.Position, p.Velocity, p.Type,
+                c.CellStart, c.grid_dev, d.kernel, d.constants, viscosity;
+                boundary_forces = false, WallCellStart = wcs, WallRowMask = wrm,
+                n_fluid_dev = nf_dev, n_fluid = nf_host,
+                has_active_walls = false, fastmath, always_inline,
+                boundary_mode, boundary_data = (use_visc_mirror && s !== nothing) ? s.boundary_data : nothing,
+                GhostPoints = has_ghosts ? p.GhostPoints : nothing,
+                GhostNormals = has_ghosts ? p.GhostNormals : nothing,
+                GhostIndex = has_ghosts ? p.GhostIndex : nothing,
+                BoundarySlot = p.BoundarySlot,
+                compact_ghosts = Val(p.BoundarySlot !== nothing),
+                step, threads,
+            )
+            @cuda threads=128 blocks=cld(length(p), 128) vr_isph_predictor_update_kernel!(
+                p.Position, p.Velocity, p.Acceleration, p.Type, domain_limits[idx], d.fine, dt_T, Int32(length(p)),
+            )
+        end
     end
 
     # 2. Rebuild cell lists at x* (reordering Pressure) & MLS-exchange buffer (v*, ρ, p)
-    for vd in vdomains
-        _rebuild_vr_isph_domain!(vd)
+    for (idx, vd) in enumerate(vdomains)
+        CUDA.device!(devs[idx]) do
+            _rebuild_vr_isph_domain!(vd)
+        end
     end
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vcoarse, vfine, limits, ex_f2c, devs[1]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vfine, vcoarse, limits, ex_c2f, devs[2]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
 
     # 3. Coupled Two-Domain Alternating-Schwarz Matrix-Free PPE Solve
     # 3a. Assemble base RHS, diagonal, and physical free-surface mask once per domain
     total_phys_fs = 0
-    for vd in vdomains
-        d = vd.base
-        p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
-        wcs = c.partitioned ? c.WallCellStart : nothing
-        wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
-        nf_dev = c.partitioned ? c.n_fluid_dev : nothing
-        nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-        use_geo_fs = scheme.free_surface && (scheme.free_surface_detection === :geometric)
-        if use_geo_fs
-            GPUPPE.launch_ppe_geometric_free_surface!(
-                vd.ppe, p.Position, p.Type, c.CellStart, c.grid_dev, k, T(consts.m₀), T(consts.ρ₀);
-                lambda_low = scheme.free_surface_lambda_low, lambda_high = scheme.free_surface_lambda_high,
-                WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
-                n_fluid_dev = nf_dev, n_fluid = nf_host, fastmath, always_inline, threads,
+    for (idx, vd) in enumerate(vdomains)
+        CUDA.device!(devs[idx]) do
+            d = vd.base
+            p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
+            wcs = c.partitioned ? c.WallCellStart : nothing
+            wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
+            nf_dev = c.partitioned ? c.n_fluid_dev : nothing
+            nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
+            use_geo_fs = scheme.free_surface && (scheme.free_surface_detection === :geometric)
+            if use_geo_fs
+                GPUPPE.launch_ppe_geometric_free_surface!(
+                    vd.ppe, p.Position, p.Type, c.CellStart, c.grid_dev, k, T(consts.m₀), T(consts.ρ₀);
+                    lambda_low = scheme.free_surface_lambda_low, lambda_high = scheme.free_surface_lambda_high,
+                    WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
+                    n_fluid_dev = nf_dev, n_fluid = nf_host, fastmath, always_inline, threads,
+                )
+            end
+            @cuda threads=1 blocks=1 GPUPPE.ppe_reset_state_kernel!(
+                vd.ppe.pcg_scalars, vd.ppe.pcg_flags, Float64(scheme.rtol)^2, Float64(scheme.gauge), Int32(scheme.maxiter),
             )
+            GPUPPE.launch_ppe_rhs!(
+                vd.ppe, p.Position, p.Velocity, p.Type, c.CellStart, c.grid_dev,
+                k, T(consts.m₀), T(consts.ρ₀), dt_T;
+                Density = p.Density,
+                free_surface = scheme.free_surface,
+                precomputed_fs = use_geo_fs,
+                free_surface_threshold = scheme.free_surface_threshold,
+                density_invariant = scheme.density_invariant,
+                density_relaxation = scheme.density_relaxation,
+                update_density = scheme.density_invariant || scheme.free_surface,
+                g = T(consts.g),
+                kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
+                n_fluid_dev = nf_dev, n_fluid = nf_host,
+                fastmath, always_inline, accumulate_stats = true,
+                mirror_wall_velocity = true, threads,
+            )
+            GPUPPE._readback_pcg_state!(vd.ppe)
+            total_phys_fs += Int(vd.ppe.pcg_flags_host[GPUPPE.FL_N_DIR])
+            copyto!(vd.b_base, vd.ppe.b)
+            copyto!(vd.diag_base, vd.ppe.diag)
+            copyto!(vd.fs_phys, vd.ppe.free_surface)
+            copyto!(vd.p_buf, vd.pressure)
         end
-        @cuda threads=1 blocks=1 GPUPPE.ppe_reset_state_kernel!(
-            vd.ppe.pcg_scalars, vd.ppe.pcg_flags, Float64(scheme.rtol)^2, Float64(scheme.gauge), Int32(scheme.maxiter),
-        )
-        GPUPPE.launch_ppe_rhs!(
-            vd.ppe, p.Position, p.Velocity, p.Type, c.CellStart, c.grid_dev,
-            k, T(consts.m₀), T(consts.ρ₀), dt_T;
-            Density = p.Density,
-            free_surface = scheme.free_surface,
-            precomputed_fs = use_geo_fs,
-            free_surface_threshold = scheme.free_surface_threshold,
-            density_invariant = scheme.density_invariant,
-            density_relaxation = scheme.density_relaxation,
-            update_density = scheme.density_invariant || scheme.free_surface,
-            g = T(consts.g),
-            kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-            renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
-            WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
-            n_fluid_dev = nf_dev, n_fluid = nf_host,
-            fastmath, always_inline, accumulate_stats = true,
-            mirror_wall_velocity = true, threads,
-        )
-        GPUPPE._readback_pcg_state!(vd.ppe)
-        total_phys_fs += Int(vd.ppe.pcg_flags_host[GPUPPE.FL_N_DIR])
-        copyto!(vd.b_base, vd.ppe.b)
-        copyto!(vd.diag_base, vd.ppe.diag)
-        copyto!(vd.fs_phys, vd.ppe.free_surface)
-        copyto!(vd.p_buf, vd.pressure)
     end
 
     # 3b. Multiplicative Alternating Schwarz iterations (coarse then fine)
     schwarz_tol = max(1e-3, 2.0 * Float64(scheme.rtol))
     for k_sw in 1:max_schwarz
-        diff_c, norm_c = _vr_isph_exchange_buffers!(
-            vcoarse, vfine, limits;
+        diff_c, norm_c = _dual_vr_isph_exchange_buffers!(
+            vcoarse, vfine, limits, ex_f2c, devs[1];
             update_vel_rho = false, update_pressure = true,
             pressure_dst = vcoarse.p_buf, track_diff = true, clamp_neg_p = clamp_fluid_p,
         )
-        _solve_vr_isph_domain_ppe!(vcoarse, limits, scheme; fastmath, always_inline, use_graph, threads)
+        CUDA.device!(devs[1]) do
+            _solve_vr_isph_domain_ppe!(vcoarse, limits, scheme; fastmath, always_inline, use_graph, threads)
+        end
 
-        diff_f, norm_f = _vr_isph_exchange_buffers!(
-            vfine, vcoarse, limits;
+        diff_f, norm_f = _dual_vr_isph_exchange_buffers!(
+            vfine, vcoarse, limits, ex_c2f, devs[2];
             update_vel_rho = false, update_pressure = true,
             pressure_dst = vfine.p_buf, track_diff = true, clamp_neg_p = clamp_fluid_p,
         )
-        _solve_vr_isph_domain_ppe!(vfine, limits, scheme; fastmath, always_inline, use_graph, threads)
+        CUDA.device!(devs[2]) do
+            _solve_vr_isph_domain_ppe!(vfine, limits, scheme; fastmath, always_inline, use_graph, threads)
+        end
 
         if k_sw >= 2
             p_scale = max(norm_c, norm_f, 1.0)
@@ -1006,108 +1025,118 @@ function _step_vr_isph!(
 
     # Global zero-mean pressure gauge for closed (non-free-surface) domains
     if total_phys_fs == 0
-        _vr_isph_subtract_global_mean!(vdomains, limits)
+        _vr_isph_subtract_global_mean!(vdomains, limits; devs)
     elseif scheme.free_surface
-        for vd in vdomains
-            n_p = Int32(length(vd.pressure))
-            @cuda threads=256 blocks=cld(n_p, 256) vr_isph_clamp_negative_pressure_kernel!(vd.pressure, n_p)
+        for (idx, vd) in enumerate(vdomains)
+            CUDA.device!(devs[idx]) do
+                n_p = Int32(length(vd.pressure))
+                @cuda threads=256 blocks=cld(n_p, 256) vr_isph_clamp_negative_pressure_kernel!(vd.pressure, n_p)
+            end
         end
     end
 
     # Final buffer pressure sync so walls straddling the interface see converged pressures
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vcoarse, vfine, limits, ex_f2c, devs[1]; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vfine, vcoarse, limits, ex_c2f, devs[2]; update_vel_rho = false, update_pressure = true, clamp_neg_p = clamp_fluid_p)
 
     # 3c. Adami wall pressure extrapolation on both domains (only when :adami BC is selected)
     if use_adami
-        for vd in vdomains
-            d = vd.base
-            p, c = d.particles, d.cells
-            nf_dev = c.partitioned ? c.n_fluid_dev : nothing
-            nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-            GPUPPE.launch_adami_wall_pressure!(
-                vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev, d.kernel, d.constants;
-                clamp_negative = clamp_wall_p, Velocity = p.Velocity, step,
-                CellID = p.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
-                partitioned = c.partitioned, fastmath, always_inline, threads,
-            )
+        for (idx, vd) in enumerate(vdomains)
+            CUDA.device!(devs[idx]) do
+                d = vd.base
+                p, c = d.particles, d.cells
+                nf_dev = c.partitioned ? c.n_fluid_dev : nothing
+                nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
+                GPUPPE.launch_adami_wall_pressure!(
+                    vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev, d.kernel, d.constants;
+                    clamp_negative = clamp_wall_p, Velocity = p.Velocity, step,
+                    CellID = p.CellID, n_fluid_dev = nf_dev, n_fluid = nf_host,
+                    partitioned = c.partitioned, fastmath, always_inline, threads,
+                )
+            end
         end
     end
 
     # 4. Pressure-gradient projection, corrector update, damping, shifting
     for (idx, (vd, sc_val, ms_val)) in enumerate(((vcoarse, shift_coeff_c, max_shift_c), (vfine, shift_coeff_f, max_shift_f)))
-        d = vd.base
-        p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
-        wcs = c.partitioned ? c.WallCellStart : nothing
-        wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
-        nf_dev = c.partitioned ? c.n_fluid_dev : nothing
-        nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-        GPUPPE.launch_ppe_project!(
-            vd.acc_proj, vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev,
-            k, T(consts.m₀), T(consts.ρ₀);
-            AccTotal = p.Acceleration,
-            pressure_gradient = scheme.pressure_gradient,
-            boundary_pressure_bc = scheme.boundary_pressure_bc,
-            boundary_forces = false,
-            accumulate_total = true,
-            kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
-            renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
-            WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
-            n_fluid_dev = nf_dev, n_fluid = nf_host,
-            free_surface_mask = scheme.free_surface ? vd.ppe.free_surface : nothing,
-            has_active_walls = false, fastmath, always_inline, threads,
-        )
-        @cuda threads=128 blocks=cld(length(p), 128) vr_isph_corrector_update_kernel!(
-            p.Position, p.Velocity, vd.acc_proj, p.Type, domain_limits[idx], d.fine, dt_T, Int32(length(p)),
-        )
-        d_damp = domain_damping[idx]
-        if !isempty(d_damp)
-            launch_damping!(d_damp, p.Position, p.Velocity, p.Type, step)
-        end
-    end
-
-    # Optional ISPH particle shifting (owned fluid particles only)
-    if do_shift
-        _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-        _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-        for (idx, (vd, sc_val, ms_val)) in enumerate(((vcoarse, shift_coeff_c, max_shift_c), (vfine, shift_coeff_f, max_shift_f)))
+        CUDA.device!(devs[idx]) do
             d = vd.base
             p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
             wcs = c.partitioned ? c.WallCellStart : nothing
             wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
             nf_dev = c.partitioned ? c.n_fluid_dev : nothing
             nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
-            n_tot = length(p)
-            launch_n = (c.partitioned && 0 <= nf_host <= n_tot) ? nf_host : n_tot
-            blocks = max(1, cld(launch_n, threads))
-            fm = GPUPPE._use_fastmath(fastmath, T)
-            dx_nom = T(consts.dx)
-            @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks GPUPPE.isph_shift_kernel!(
-                vd.shift, vd.acc_proj, vd.ppe.free_surface, p.Position, p.Velocity, p.Type, nothing,
-                c.CellStart, wcs, wrm, nf_dev, c.grid_dev, k, T(consts.m₀), T(consts.ρ₀),
-                dx_nom, sc_val, ms_val, scheme.free_surface, true, nothing, nothing,
+            GPUPPE.launch_ppe_project!(
+                vd.acc_proj, vd.pressure, p.Position, p.Type, c.CellStart, c.grid_dev,
+                k, T(consts.m₀), T(consts.ρ₀);
+                AccTotal = p.Acceleration,
+                pressure_gradient = scheme.pressure_gradient,
+                boundary_pressure_bc = scheme.boundary_pressure_bc,
+                boundary_forces = false,
+                accumulate_total = true,
+                kernel_gradient_renormalization = scheme.kernel_gradient_renormalization,
+                renormalization_min_eigenvalue = scheme.renormalization_min_eigenvalue,
+                WallCellStart = wcs, WallRowMask = wrm, CellID = p.CellID,
+                n_fluid_dev = nf_dev, n_fluid = nf_host,
+                free_surface_mask = scheme.free_surface ? vd.ppe.free_surface : nothing,
+                has_active_walls = false, fastmath, always_inline, threads,
             )
-            @cuda threads=128 blocks=cld(n_tot, 128) vr_isph_zero_buffer_shift_kernel!(
-                vd.shift, vd.acc_proj, p.Position, p.Type, domain_limits[idx], d.fine, Int32(n_tot),
+            @cuda threads=128 blocks=cld(length(p), 128) vr_isph_corrector_update_kernel!(
+                p.Position, p.Velocity, vd.acc_proj, p.Type, domain_limits[idx], d.fine, dt_T, Int32(length(p)),
             )
-            @cuda threads=threads blocks=blocks GPUPPE.isph_apply_shift_kernel!(
-                p.Position, p.Velocity, vd.shift, vd.acc_proj, p.Type, nothing,
-                nf_dev, nothing, nothing,
-            )
+            d_damp = domain_damping[idx]
+            if !isempty(d_damp)
+                launch_damping!(d_damp, p.Position, p.Velocity, p.Type, step)
+            end
+        end
+    end
+
+    # Optional ISPH particle shifting (owned fluid particles only)
+    if do_shift
+        _dual_vr_isph_exchange_buffers!(vcoarse, vfine, limits, ex_f2c, devs[1]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+        _dual_vr_isph_exchange_buffers!(vfine, vcoarse, limits, ex_c2f, devs[2]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+        for (idx, (vd, sc_val, ms_val)) in enumerate(((vcoarse, shift_coeff_c, max_shift_c), (vfine, shift_coeff_f, max_shift_f)))
+            CUDA.device!(devs[idx]) do
+                d = vd.base
+                p, c, k, consts = d.particles, d.cells, d.kernel, d.constants
+                wcs = c.partitioned ? c.WallCellStart : nothing
+                wrm = (c.partitioned && !isempty(c.WallRowMask)) ? c.WallRowMask : nothing
+                nf_dev = c.partitioned ? c.n_fluid_dev : nothing
+                nf_host = (c.partitioned && c.n_fluid >= 0) ? c.n_fluid : -1
+                n_tot = length(p)
+                launch_n = (c.partitioned && 0 <= nf_host <= n_tot) ? nf_host : n_tot
+                blocks = max(1, cld(launch_n, threads))
+                fm = GPUPPE._use_fastmath(fastmath, T)
+                dx_nom = T(consts.dx)
+                @cuda always_inline=always_inline fastmath=fm threads=threads blocks=blocks GPUPPE.isph_shift_kernel!(
+                    vd.shift, vd.acc_proj, vd.ppe.free_surface, p.Position, p.Velocity, p.Type, nothing,
+                    c.CellStart, wcs, wrm, nf_dev, c.grid_dev, k, T(consts.m₀), T(consts.ρ₀),
+                    dx_nom, sc_val, ms_val, scheme.free_surface, true, nothing, nothing,
+                )
+                @cuda threads=128 blocks=cld(n_tot, 128) vr_isph_zero_buffer_shift_kernel!(
+                    vd.shift, vd.acc_proj, p.Position, p.Type, domain_limits[idx], d.fine, Int32(n_tot),
+                )
+                @cuda threads=threads blocks=blocks GPUPPE.isph_apply_shift_kernel!(
+                    p.Position, p.Velocity, vd.shift, vd.acc_proj, p.Type, nothing,
+                    nf_dev, nothing, nothing,
+                )
+            end
         end
     end
 
     # 5. Retire escaped/nonfinite particles, rebuild, interface mass-flux transfer, final buffer sync
-    for vd in vdomains
-        _vr_isph_retire_particles!(vd, limits)
-        _rebuild_vr_isph_domain!(vd)
+    for (idx, vd) in enumerate(vdomains)
+        CUDA.device!(devs[idx]) do
+            _vr_isph_retire_particles!(vd, limits)
+            _rebuild_vr_isph_domain!(vd)
+        end
     end
-    created_c = _vr_isph_transfer_particles!(vcoarse, vfine, limits, dt; clamp_neg_p = clamp_fluid_p)
-    created_f = _vr_isph_transfer_particles!(vfine, vcoarse, limits, dt; clamp_neg_p = clamp_fluid_p)
-    _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-    _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
-    created_c && _rebuild_vr_isph_domain!(vcoarse)
-    created_f && _rebuild_vr_isph_domain!(vfine)
+    created_c = _dual_vr_isph_transfer_particles!(vcoarse, vfine, limits, dt, ex_f2c, devs[1]; clamp_neg_p = clamp_fluid_p)
+    created_f = _dual_vr_isph_transfer_particles!(vfine, vcoarse, limits, dt, ex_c2f, devs[2]; clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vcoarse, vfine, limits, ex_f2c, devs[1]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    _dual_vr_isph_exchange_buffers!(vfine, vcoarse, limits, ex_c2f, devs[2]; update_vel_rho = true, update_pressure = true, clamp_neg_p = clamp_fluid_p)
+    created_c && CUDA.device!(devs[1]) do; _rebuild_vr_isph_domain!(vcoarse); end
+    created_f && CUDA.device!(devs[2]) do; _rebuild_vr_isph_domain!(vfine); end
     return nothing
 end
 
@@ -1116,6 +1145,7 @@ function run_variable_resolution_isph(;
     SimViscosity, SimDensityDiffusion, SimTimeStepping::ISPHTimeStepping,
     ParticleNormalsPath, SimMeasurements, SimExternalForces, SimDamping,
     SimRotation, SimMotion, ParaviewPressureRange, SimStateSampling = nothing, SimLiveViewer = nothing,
+    dev_info = nothing,
 )
     if SimTimeStepping.pressure_warm_start === :balanced_extrapolate
         throw(ArgumentError("ISPH pressure_warm_start = :balanced_extrapolate is not supported by variable-resolution ISPH"))
@@ -1153,6 +1183,8 @@ function run_variable_resolution_isph(;
     frames, write_seconds = 0, 0.0
     times, files = Float64[], String[]
     snapshots = nothing
+    devs = dev_info === nothing ? (CUDA.device(), CUDA.device()) : dev_info.devs
+    exchange_ws = nothing
     local vcoarse, vfine, vdomains, frame, state, vr_gpu_buffers
     history_path = joinpath(meta.SaveLocation, meta.SimulationName * "_History.csv")
 
@@ -1173,44 +1205,59 @@ function run_variable_resolution_isph(;
             compact = cfg.effective.compact_buffers
             coarse_origin = resolution_coarse_origin(coarse_geometry, config.region, use_origin_shift)
             fine_origin = resolution_box_origin(config.region, use_origin_shift)
-            coarse = make_resolution_domain(coarse_geometry, SimConstants, SimKernel, limits, false, reserves[1];
-                resident = false, standard = true, pairwise_timestep = false, shifting = false,
-                boundary_mode, x_reach, partitioned, pack_vel_rho = false, use_ghost_cache = false,
-                allocate_predictor = false, isph = true, position_type = vr_pos_type, origin = coarse_origin, compact)
-            fine = make_resolution_domain(config.fine_geometry, fine_constants, fine_kernel, limits, true, reserves[2];
-                resident = false, standard = true, pairwise_timestep = false, shifting = false,
-                boundary_mode, x_reach, partitioned, pack_vel_rho = false, use_ghost_cache = false,
-                allocate_predictor = false, isph = true, position_type = vr_pos_type, origin = fine_origin, compact)
-            for d in (coarse, fine)
+            use_isph_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
+            coarse, vcoarse = CUDA.device!(devs[1]) do
+                d = make_resolution_domain(coarse_geometry, SimConstants, SimKernel, limits, false, reserves[1];
+                    resident = false, standard = true, pairwise_timestep = false, shifting = false,
+                    boundary_mode, x_reach, partitioned, pack_vel_rho = false, use_ghost_cache = false,
+                    allocate_predictor = false, isph = true, position_type = vr_pos_type, origin = coarse_origin, compact)
                 d.cells.max_cells = meta.GPUMaxCells
                 d.cells.deterministic = meta.GPUDeterministicSort
+                vd = make_vr_isph_domain(d, SimViscosity, T, Val(D); shifting = use_isph_shift)
+                if hasproperty(SimParticles, :Pressure) && !all(iszero, SimParticles.Pressure)
+                    p_init = zeros(T, length(d.particles))
+                    n_init = min(length(SimParticles), length(p_init))
+                    p_init[1:n_init] .= T.(SimParticles.Pressure[1:n_init])
+                    copyto!(vd.pressure, p_init)
+                end
+                _vr_isph_retire_particles!(vd, limits)
+                _rebuild_vr_isph_domain!(vd)
+                (d, vd)
             end
-            use_isph_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
-            vcoarse = make_vr_isph_domain(coarse, SimViscosity, T, Val(D); shifting = use_isph_shift)
-            vfine = make_vr_isph_domain(fine, SimViscosity, T, Val(D); shifting = use_isph_shift)
+            fine, vfine = CUDA.device!(devs[2]) do
+                d = make_resolution_domain(config.fine_geometry, fine_constants, fine_kernel, limits, true, reserves[2];
+                    resident = false, standard = true, pairwise_timestep = false, shifting = false,
+                    boundary_mode, x_reach, partitioned, pack_vel_rho = false, use_ghost_cache = false,
+                    allocate_predictor = false, isph = true, position_type = vr_pos_type, origin = fine_origin, compact)
+                d.cells.max_cells = meta.GPUMaxCells
+                d.cells.deterministic = meta.GPUDeterministicSort
+                vd = make_vr_isph_domain(d, SimViscosity, T, Val(D); shifting = use_isph_shift)
+                _vr_isph_retire_particles!(vd, limits)
+                _rebuild_vr_isph_domain!(vd)
+                (d, vd)
+            end
             vdomains = (vcoarse, vfine)
-
-            # Initialize hydrostatic-consistent or zero initial pressure if host had Pressure
-            if hasproperty(SimParticles, :Pressure) && !all(iszero, SimParticles.Pressure)
-                # Map initial pressure for coarse geometry particles if supplied
-                p_init = zeros(T, length(coarse.particles))
-                n_init = min(length(SimParticles), length(p_init))
-                p_init[1:n_init] .= T.(SimParticles.Pressure[1:n_init])
-                copyto!(vcoarse.pressure, p_init)
+            if dev_info !== nothing && !dev_info.same_device
+                exchange_ws = DualVRExchangeWorkspace{D, T, vr_pos_type}(devs[1], devs[2], dev_info.transfer_mode;
+                    initial_cap = max(256, min(length(coarse.particles), length(fine.particles)) ÷ 4),
+                    x_reach, partitioned, max_cells = meta.GPUMaxCells,
+                    deterministic = meta.GPUDeterministicSort, has_pressure = true)
             end
-
-            foreach(vd -> _vr_isph_retire_particles!(vd, limits), vdomains)
-            foreach(_rebuild_vr_isph_domain!, vdomains)
-            _vr_isph_exchange_buffers!(vcoarse, vfine, limits; update_vel_rho = true, update_pressure = true,
+            ex_f2c = exchange_ws === nothing ? nothing : exchange_ws.f2c
+            ex_c2f = exchange_ws === nothing ? nothing : exchange_ws.c2f
+            _dual_vr_isph_exchange_buffers!(vcoarse, vfine, limits, ex_f2c, devs[1]; update_vel_rho = true, update_pressure = true,
                 clamp_neg_p = scheme.free_surface)
-            _vr_isph_exchange_buffers!(vfine, vcoarse, limits; update_vel_rho = true, update_pressure = true,
+            _dual_vr_isph_exchange_buffers!(vfine, vcoarse, limits, ex_c2f, devs[2]; update_vel_rho = true, update_pressure = true,
                 clamp_neg_p = scheme.free_surface)
 
             state = GPUStepState.StepState{Float64}(; time = initial_time, iteration = initial_steps)
             state.configuration = cfg
 
-            snapshots = map(vd -> solver_resolution_snapshot(vd.base, config.region, limits;
-                include_buffers = config.include_buffers, scheme, pressure = Array(vd.pressure)), vdomains)
+            snapshots = ntuple(idx -> CUDA.device!(devs[idx]) do
+                vd = vdomains[idx]
+                solver_resolution_snapshot(vd.base, config.region, limits;
+                    include_buffers = config.include_buffers, scheme, pressure = Array(vd.pressure))
+            end, 2)
             frame = vcat(snapshots...)
             replace_resolution_particles!(SimParticles, frame)
             output = SetupVTKOutput(meta, frame, SimKernel, D; constants = SimConstants, damping, variable_count = true)
@@ -1243,11 +1290,14 @@ function run_variable_resolution_isph(;
         function write_vr_isph_frame!(; initial::Bool = false)
             @timeit timer "13 Output Frame" begin
                 started = time_ns()
-                events = map(vd -> Array(vd.base.events), vdomains)
+                events = ntuple(idx -> CUDA.device!(devs[idx]) do; Array(vdomains[idx].base.events); end, 2)
                 all(e -> e[4] == 0, events) || error("Non-finite variable-resolution ISPH particle state at t=$(meta.TotalTime)")
                 if !initial
-                    snapshots = map(vd -> solver_resolution_snapshot(vd.base, config.region, limits;
-                        include_buffers = config.include_buffers, scheme, pressure = Array(vd.pressure)), vdomains)
+                    snapshots = ntuple(idx -> CUDA.device!(devs[idx]) do
+                        vd = vdomains[idx]
+                        solver_resolution_snapshot(vd.base, config.region, limits;
+                            include_buffers = config.include_buffers, scheme, pressure = Array(vd.pressure))
+                    end, 2)
                     replace_resolution_particles!(frame, vcat(snapshots...))
                 end
                 frames += 1
@@ -1297,18 +1347,22 @@ function run_variable_resolution_isph(;
         for deadline in deadlines
             t_sim >= deadline && continue
             @timeit timer "03 Launch Steps" while t_sim < deadline
-                dt_c = GPUPPE.compute_isph_dt(vcoarse.ppe, vcoarse.base.particles.Velocity,
-                    vcoarse.base.particles.Acceleration, vcoarse.base.particles.Type,
-                    vcoarse.base.kernel, vcoarse.base.constants, SimViscosity, scheme; threads)
-                dt_f = GPUPPE.compute_isph_dt(vfine.ppe, vfine.base.particles.Velocity,
-                    vfine.base.particles.Acceleration, vfine.base.particles.Type,
-                    vfine.base.kernel, vfine.base.constants, SimViscosity, scheme; threads)
+                dt_c = CUDA.device!(devs[1]) do
+                    GPUPPE.compute_isph_dt(vcoarse.ppe, vcoarse.base.particles.Velocity,
+                        vcoarse.base.particles.Acceleration, vcoarse.base.particles.Type,
+                        vcoarse.base.kernel, vcoarse.base.constants, SimViscosity, scheme; threads)
+                end
+                dt_f = CUDA.device!(devs[2]) do
+                    GPUPPE.compute_isph_dt(vfine.ppe, vfine.base.particles.Velocity,
+                        vfine.base.particles.Acceleration, vfine.base.particles.Type,
+                        vfine.base.kernel, vfine.base.constants, SimViscosity, scheme; threads)
+                end
                 dt_base = min(dt_c, dt_f)
                 rem = deadline - t_sim
                 dt = meta.GPUClipTimeStepToOutput ? min(dt_base, rem) : dt_base
                 dt <= 0.0 && break
                 _step_vr_isph!(vcoarse, vfine, limits, t_sim, dt, SimViscosity, scheme, boundary_mode, damping;
-                    fastmath, always_inline, use_graph, threads)
+                    fastmath, always_inline, use_graph, threads, devs, exchange_ws)
                 t_sim += dt
                 if meta.GPUClipTimeStepToOutput && abs(deadline - t_sim) <= 1e-12 * max(1.0, abs(deadline))
                     t_sim = deadline
@@ -1346,6 +1400,7 @@ function run_variable_resolution_isph(;
                 output === nothing || output.close_files()
             finally
                 history === nothing || close(history)
+                free_dual_vr_exchange!(exchange_ws)
             end
         catch
             status = "failed"
@@ -1401,10 +1456,24 @@ function run_variable_resolution_isph(;
             coarse_particles = length(snapshots[1]), fine_particles = length(snapshots[2]),
             capacities = (length(vcoarse.base.particles), length(vfine.base.particles)),
             dormant_slots = (vcoarse.base.cells.frozen_total, vfine.base.cells.frozen_total),
-            events = map(vd -> Array(vd.base.events), vdomains),
+            events = ntuple(idx -> CUDA.device!(devs[idx]) do; Array(vdomains[idx].base.events); end, 2),
             history_path,
         ),
     )
+    if dev_info !== nothing
+        vr_ex_diag = exchange_ws === nothing ?
+            (; mode = :direct_same_device, peak_c2f = 0, peak_f2c = 0, capacity_growths = 0) :
+            (; mode = dev_info.transfer_mode, peak_c2f = exchange_ws.c2f.peak_count,
+               peak_f2c = exchange_ws.f2c.peak_count,
+               capacity_growths = exchange_ws.c2f.growths + exchange_ws.f2c.growths)
+        dual_diag = (; devices = dev_info.ordinals, device_names = dev_info.names,
+            same_device = dev_info.same_device, peer_access = dev_info.peer_access,
+            transfer_mode = dev_info.transfer_mode, mode = :vr_isph_coarse_fine_split,
+            domain_devices = (; coarse = dev_info.ordinals[1], fine = dev_info.ordinals[2]),
+            vr_exchange = vr_ex_diag)
+        diagnostics = merge(diagnostics, (; dual_gpu = dual_diag))
+        configuration = merge(configuration, (; effective = merge(configuration.effective, (; dual_gpu = dual_diag))))
+    end
     AutoOpenParaview(meta, SimConstants, meta.OutputVariables; pressure_range = ParaviewPressureRange, show_damping = !isempty(damping))
     AutoOpenLiveViewer(meta; viewer = SimLiveViewer)
     result = SimulationResult(final_state, performance, diagnostics, status == "finished" ? :completed : Symbol(status), configuration)

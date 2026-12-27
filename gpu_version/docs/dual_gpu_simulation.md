@@ -111,9 +111,10 @@ with zero-overhead `target_indices = nothing` hooks in [GPUKernels.jl](../src/GP
   `SimRotation`/`SimMotion`, `GPUFixedGrid`, `GPUTimestepDiagnosticsEvery`, and `SimStateSampling`.
 - [GPUDualVariableResolution.jl](../src/GPUDualVariableResolution.jl): two-GPU
   `VariableResolution` backend placing the coarse domain on GPU 0 and fine domain on GPU 1
-  for 2-domain WCSPH (with device-compacted interface-zone exchange over P2P or persistent
-  portable pinned host staging and reused shadow `CellListWorkspace` buffers), and explicit
-  single-device fallback metadata for VRISPH, nested hierarchies, and body-attached VR.
+  for both 2-domain WCSPH and 2-domain ISPH (`VRISPH`, with device-compacted interface-zone
+  exchange over P2P or persistent portable pinned host staging and reused shadow
+  `CellListWorkspace` buffers), and explicit single-device fallback metadata for nested
+  hierarchies and body-attached VR.
 
 | Solver concern | Implemented two-GPU design |
 | --- | --- |
@@ -143,7 +144,7 @@ All physics modules implemented in `SPHExampleGPU` now run under `DualGPU`:
 - **Automatic fallbacks (recorded in `result.configuration.fallbacks`):**
   - `GPUSymmetricInteractions` falls back to gather kernels (`interaction_kernel!`).
   - `GPUUseGraph` falls back to direct-batched execution when per-step host reductions or non-graphable modes (`AntuonoDensityDiffusion`, `ConsistentShifting`, `SimConservativePressure`, `SimDivergenceCleaning`, `SimOpenBoundaries`, `Periodicity`, `Floating`, `RK4TimeStepping`, `SimDensityObserver`, or `GPUSyncTimers = true`) are active.
-  - `VariableResolution` splits 2-domain WCSPH across `(dev0, dev1)` (`mode = :vr_coarse_fine_split`); VRISPH, nested hierarchies (`child !== nothing`), and body-attached VR (`follow !== nothing`) run cleanly on `dev0` with `mode = :vr_single_device_fallback`.
+  - `VariableResolution` splits 2-domain WCSPH (`mode = :vr_coarse_fine_split`) and 2-domain ISPH (`mode = :vr_isph_coarse_fine_split`) across `(dev0, dev1)`; nested hierarchies (`child !== nothing`) and body-attached VR (`follow !== nothing`) run cleanly on `dev0` with `mode = :vr_single_device_fallback`.
 
 `SimRestart` is not supported with floating bodies in dual-GPU runs.
 

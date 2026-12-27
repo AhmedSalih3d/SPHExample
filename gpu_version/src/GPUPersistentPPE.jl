@@ -361,13 +361,37 @@ end
     (; id = mg.coarse_id, meta = mg.meta_dev, diag = mg.diag, inv_diag = mg.inv_diag,
         off = mg.off, capacity = Int32(mg.capacity), r = mg.r_c, u = mg.u_c, alt = mg.u_alt, p = mg.p_c, variant)
 
+const _PPE_DEV_CAPS = Dict{Int32, NamedTuple{(:coop, :sms, :smem_per_sm, :smem_per_block), Tuple{Bool, Int, Int, Int}}}()
+const _PPE_ACTIVE_BLOCKS = Dict{Tuple{Int32, UInt, Int, Int}, Int}()
+
+@inline function _ppe_device_caps()
+    dev = CUDA.device()
+    did = Int32(CUDA.deviceid(dev))
+    return get!(_PPE_DEV_CAPS, did) do
+        (;
+            coop = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1,
+            sms = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)),
+            smem_per_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)),
+            smem_per_block = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)),
+        )
+    end
+end
+
+@inline function _ppe_active_blocks(k_fun, threads::Int, shmem::Int = 0)
+    did = Int32(CUDA.deviceid(CUDA.device()))
+    key = (did, objectid(k_fun), threads, shmem)
+    return get!(_PPE_ACTIVE_BLOCKS, key) do
+        shmem == 0 ? Int(CUDA.active_blocks(k_fun, threads)) : Int(CUDA.active_blocks(k_fun, threads; shmem))
+    end
+end
+
 function _launch_resident_coarse_init!(mg, flags, sweeps, alpha, beta, fastmath, mode, variant)
     coarse = _resident_coarse_buffers(mg, variant)
     args = (coarse, flags, Int32(sweeps), alpha, beta, mode)
     threads = 128
-    sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    sms = _ppe_device_caps().sms
     launch = @cuda launch=false fastmath=fastmath _resident_coarse_init_kernel!(args...)
-    blocks = min(cld(mg.capacity, threads), sms * CUDA.active_blocks(launch.fun, threads))
+    blocks = min(cld(mg.capacity, threads), sms * _ppe_active_blocks(launch.fun, threads))
     blocks > 0 || error("Persistent PCG cannot schedule a resident coarse grid")
     launch(args...; threads, blocks, cooperative = true)
     return nothing
@@ -379,29 +403,30 @@ function _launch_persistent_pcg!(pressure, ws, pos, pt, starts, rows, nf_dev, gr
     args = (pressure, ws.r, ws.z, ws.d, ws.Ad, ws.inv_diag, ws.free_surface, pos, pt, starts, rows,
         nf_dev, grid, kernel, neg2_vol0, ws.pcg_scalars, flags, coarse, Int32(sweeps), alpha, beta, mode)
     threads = 128
-    sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    caps = _ppe_device_caps()
+    sms = caps.sms
     # Use the allocation length, not the current device fluid count: the same
     # cooperative launch can replay with a different fluid count.
     working_bytes = sizeof(pos) + 6 * sizeof(pressure) + (rows isa NamedTuple ? sizeof(rows.masks) : 0)
     if Mode != PPE_MODE.multigrid_smoothed && working_bytes > ws.l2_bytes
-        capacity = sms * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
-        limit = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
+        capacity = sms * caps.smem_per_sm
+        limit = caps.smem_per_block
         # The 25-weight folded stencil spills heavily at the usual five-block register budget.
         register_limit = Mode == PPE_MODE.multigrid_folded ? 160 : 96
         # r is read twice per iteration; Ad needs no copy in or out.
         for stage in _persistent_stage_candidates(length(eltype(pos)), sizeof(pressure), capacity)
             staged = @cuda launch=false maxregs=register_limit fastmath=fastmath _persistent_pcg_kernel!(args..., Val(stage))
-            blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(staged.fun, threads))
+            blocks = min(cld(length(pressure), threads), sms * _ppe_active_blocks(staged.fun, threads))
             blocks > 0 || continue
             bytes = stage * sizeof(Float32) * threads * cld(length(pressure), blocks * threads)
-            if bytes + CUDA.memory(staged).shared <= limit && blocks <= sms * CUDA.active_blocks(staged.fun, threads; shmem = bytes)
+            if bytes + CUDA.memory(staged).shared <= limit && blocks <= sms * _ppe_active_blocks(staged.fun, threads, Int(bytes))
                 staged(args..., Val(stage); threads, blocks, cooperative = true, shmem = bytes)
                 return nothing
             end
         end
     end
     launch = @cuda launch=false fastmath=fastmath _persistent_pcg_kernel!(args..., Val(0))
-    blocks = min(cld(length(pressure), threads), sms * CUDA.active_blocks(launch.fun, threads))
+    blocks = min(cld(length(pressure), threads), sms * _ppe_active_blocks(launch.fun, threads))
     blocks > 0 || error("Persistent PCG cannot schedule a resident grid")
     launch(args..., Val(0); threads, blocks, cooperative = true)
     return nothing

@@ -1806,7 +1806,7 @@ function solve_ppe!(
         T === Float32 && n_fluid_dev !== nothing && WallCellStart !== nothing &&
             open_boundary === nothing && periodicity === nothing && !sph_clip &&
             cache_weights !== true || throw(ArgumentError("Persistent PCG requires partitioned Float32, nonperiodic closed boundaries, no spherical clipping and no SELL cache"))
-        CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1 ||
+        _ppe_device_caps().coop ||
             throw(ArgumentError("Persistent PCG requires CUDA cooperative launch support"))
     end
     check_every >= 1 || throw(ArgumentError("ISPH pcg_check_every must be >= 1, got $check_every"))

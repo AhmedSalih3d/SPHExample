@@ -221,8 +221,8 @@ end
     if SingleNeighbor || froze_particles || rederive || initialize_external_forces
         enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
             total_acceleration = SingleNeighbor || rederive || initialize_external_forces)
-        if sup.PeriodicImages !== nothing && Array(sup.PeriodicImages.invalid)[1] == Int32(2)
-            needed = Int(Array(sup.PeriodicImages.count)[1])
+        if sup.PeriodicImages !== nothing && read_periodic_invalid(sup.PeriodicImages) == Int32(2)
+            needed = read_periodic_count(sup.PeriodicImages)
             if ensure_periodic_image_capacity!(sup.PeriodicImages, needed)
                 invalidate_graphs!(state)
                 image_generation = sup.PeriodicImages.cl.generation
@@ -365,8 +365,8 @@ function _advance_output_interval!(
             end
         elseif stop == STOP_PERIODIC_IMAGES
             imgs = ctx.sup.PeriodicImages
-            if imgs !== nothing && Array(imgs.invalid)[1] == Int32(2)
-                needed = Int(Array(imgs.count)[1])
+            if imgs !== nothing && read_periodic_invalid(imgs) == Int32(2)
+                needed = read_periodic_count(imgs)
                 if ensure_periodic_image_capacity!(imgs, needed)
                     invalidate_graphs!(state)
                     image_generation = imgs.cl.generation

@@ -66,7 +66,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_vec, r.gpu.Velocity, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Velocity, off + 1, Array(view(r.out_vec, 1:n)), 1, n)
+                    copyto!(SimParticles.Velocity, off + 1, r.out_vec, 1, n)
                 elseif f === :Density
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
                     CUDA.stream!(r.compute_stream) do
@@ -74,7 +74,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_scalar, r.gpu.Density, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Density, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)
+                    copyto!(SimParticles.Density, off + 1, r.out_scalar, 1, n)
                 elseif f === :Pressure && hasproperty(SimParticles, :Pressure)
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
                     CUDA.stream!(r.compute_stream) do
@@ -82,7 +82,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_scalar, r.sup.dρdtI, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Pressure, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)
+                    copyto!(SimParticles.Pressure, off + 1, r.out_scalar, 1, n)
                 elseif f === :Acceleration
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
@@ -90,7 +90,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_vec, r.gpu.Acceleration, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Acceleration, off + 1, Array(view(r.out_vec, 1:n)), 1, n)
+                    copyto!(SimParticles.Acceleration, off + 1, r.out_vec, 1, n)
                 elseif f === :ID
                     r.out_id = _ensure_cuvec!(r.out_id, n)
                     CUDA.stream!(r.compute_stream) do
@@ -98,10 +98,14 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_id, r.gpu.ID, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    ids_h = Array(view(r.out_id, 1:n))
-                    dst_id = SimParticles.ID
-                    @inbounds for k in 1:n
-                        dst_id[off + k] = ids_h[k]
+                    if eltype(SimParticles.ID) === eltype(r.out_id)
+                        copyto!(SimParticles.ID, off + 1, r.out_id, 1, n)
+                    else
+                        ids_h = Array(view(r.out_id, 1:n))
+                        dst_id = SimParticles.ID
+                        @inbounds for k in 1:n
+                            dst_id[off + k] = ids_h[k]
+                        end
                     end
                 elseif f === :Type
                     r.out_type = _ensure_cuvec!(r.out_type, n)
@@ -110,7 +114,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_type, r.gpu.Type, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Type, off + 1, Array(view(r.out_type, 1:n)), 1, n)
+                    copyto!(SimParticles.Type, off + 1, r.out_type, 1, n)
                 elseif f === :GroupMarker
                     r.out_grp = _ensure_cuvec!(r.out_grp, n)
                     CUDA.stream!(r.compute_stream) do
@@ -118,10 +122,14 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_grp, r.gpu.GroupMarker, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    grps_h = Array(view(r.out_grp, 1:n))
-                    dst_grp = SimParticles.GroupMarker
-                    @inbounds for k in 1:n
-                        dst_grp[off + k] = grps_h[k]
+                    if eltype(SimParticles.GroupMarker) === eltype(r.out_grp)
+                        copyto!(SimParticles.GroupMarker, off + 1, r.out_grp, 1, n)
+                    else
+                        grps_h = Array(view(r.out_grp, 1:n))
+                        dst_grp = SimParticles.GroupMarker
+                        @inbounds for k in 1:n
+                            dst_grp[off + k] = grps_h[k]
+                        end
                     end
                 elseif f === :Kernel && !isempty(r.gpu.Kernel)
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
@@ -130,7 +138,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_scalar, r.gpu.Kernel, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.Kernel, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)
+                    copyto!(SimParticles.Kernel, off + 1, r.out_scalar, 1, n)
                 elseif f === :KernelGradient && !isempty(r.gpu.KernelGradient)
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
@@ -138,7 +146,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                             r.out_vec, r.gpu.KernelGradient, r.owned_indices, Int32(n))
                     end
                     CUDA.synchronize(r.compute_stream)
-                    copyto!(SimParticles.KernelGradient, off + 1, Array(view(r.out_vec, 1:n)), 1, n)
+                    copyto!(SimParticles.KernelGradient, off + 1, r.out_vec, 1, n)
                 elseif f === :GhostPoints && !isempty(r.gpu.GhostPoints)
                     gp_h = Array(view(r.out_gp, 1:n))
                     dst_gp = SimParticles.GhostPoints
@@ -154,7 +162,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                         end
                     end
                 elseif f === :GhostNormals && !isempty(r.gpu.GhostNormals)
-                    copyto!(SimParticles.GhostNormals, off + 1, Array(view(r.out_gn, 1:n)), 1, n)
+                    copyto!(SimParticles.GhostNormals, off + 1, r.out_gn, 1, n)
                 end
             end
         end

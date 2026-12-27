@@ -15,8 +15,12 @@ struct VRInterfaceParticle{D, T, TP}
     pos::SVector{D, TP}
     vel::SVector{D, T}
     rho::T
+    p::T
     typ::ParticleType
 end
+
+@inline VRInterfaceParticle{D, T, TP}(pos::SVector{D, TP}, vel::SVector{D, T}, rho::T, typ::ParticleType) where {D, T, TP} =
+    VRInterfaceParticle{D, T, TP}(pos, vel, rho, zero(T), typ)
 
 struct VRShadowParticles{D, T, TP}
     Position::CuVector{SVector{D, TP}}
@@ -33,6 +37,7 @@ mutable struct VRDirectionalExchange{D, T, TP, CL}
     dst_dev::CuDevice
     transfer_mode::Symbol
     deterministic::Bool
+    has_pressure::Bool
     # Sender-side device buffers (on `src_dev`)
     count_dev::CuVector{Int32}
     send_buf::CuVector{VRInterfaceParticle{D, T, TP}}
@@ -46,6 +51,8 @@ mutable struct VRDirectionalExchange{D, T, TP, CL}
     vel_out::CuVector{SVector{D, T}}
     rho_in::CuVector{T}
     rho_out::CuVector{T}
+    p_in::CuVector{T}
+    p_out::CuVector{T}
     typ_in::CuVector{ParticleType}
     typ_out::CuVector{ParticleType}
     cl_reorder_scratch::CuVector{Int32}
@@ -60,7 +67,8 @@ end
 
 function VRDirectionalExchange{D, T, TP}(src_dev::CuDevice, dst_dev::CuDevice, transfer_mode::Symbol;
                                          initial_cap::Int = 256, x_reach::Int = 1, partitioned::Bool = true,
-                                         max_cells::Int = 2_000_000, deterministic::Bool = false) where {D, T, TP}
+                                         max_cells::Int = 2_000_000, deterministic::Bool = false,
+                                         has_pressure::Bool = false) where {D, T, TP}
     cap = max(64, initial_cap)
     Rec = VRInterfaceParticle{D, T, TP}
     count_dev, send_buf = CUDA.device!(src_dev) do
@@ -69,21 +77,22 @@ function VRDirectionalExchange{D, T, TP}(src_dev::CuDevice, dst_dev::CuDevice, t
     host_stage = transfer_mode === :host_staged ?
         _DualDev.PortableHostBuffer{Rec}(cap) :
         _DualDev.PortableHostBuffer{Rec}(0)
-    recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, typ_in, typ_out, cl_reorder, cl_multi, cells =
+    recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, p_in, p_out, typ_in, typ_out, cl_reorder, cl_multi, cells =
         CUDA.device!(dst_dev) do
             cl = CellListWorkspace{D, TP}(cap; reach = 1, x_reach, partitioned, max_cells, deterministic)
             (CuVector{Rec}(undef, cap),
              CuVector{SVector{D, TP}}(undef, cap), CuVector{SVector{D, TP}}(undef, cap),
              CuVector{SVector{D, T}}(undef, cap),  CuVector{SVector{D, T}}(undef, cap),
              CuVector{T}(undef, cap),              CuVector{T}(undef, cap),
+             CuVector{T}(undef, has_pressure ? cap : 0), CuVector{T}(undef, has_pressure ? cap : 0),
              CuVector{ParticleType}(undef, cap),   CuVector{ParticleType}(undef, cap),
              cl.ReorderScratch,                    cl.MultiCells,
              cl)
         end
     return VRDirectionalExchange{D, T, TP, typeof(cells)}(
-        src_dev, dst_dev, transfer_mode, deterministic,
+        src_dev, dst_dev, transfer_mode, deterministic, has_pressure,
         count_dev, send_buf, host_stage,
-        recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, typ_in, typ_out,
+        recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, p_in, p_out, typ_in, typ_out,
         cl_reorder, cl_multi, cells, cap,
         0, 0, 0)
 end
@@ -95,11 +104,12 @@ end
 
 function DualVRExchangeWorkspace{D, T, TP}(dev0::CuDevice, dev1::CuDevice, transfer_mode::Symbol;
                                            initial_cap::Int = 256, x_reach::Int = 1, partitioned::Bool = true,
-                                           max_cells::Int = 2_000_000, deterministic::Bool = false) where {D, T, TP}
+                                           max_cells::Int = 2_000_000, deterministic::Bool = false,
+                                           has_pressure::Bool = false) where {D, T, TP}
     c2f = VRDirectionalExchange{D, T, TP}(dev0, dev1, transfer_mode;
-        initial_cap, x_reach, partitioned, max_cells, deterministic)
+        initial_cap, x_reach, partitioned, max_cells, deterministic, has_pressure)
     f2c = VRDirectionalExchange{D, T, TP}(dev1, dev0, transfer_mode;
-        initial_cap, x_reach, partitioned, max_cells, deterministic)
+        initial_cap, x_reach, partitioned, max_cells, deterministic, has_pressure)
     return DualVRExchangeWorkspace(c2f, f2c)
 end
 
@@ -118,7 +128,7 @@ free_dual_vr_exchange!(::Nothing) = nothing
 
 function _vr_pack_interface_kernel!(send_buf::CuDeviceVector{VRInterfaceParticle{D, T, TP}},
                                     count_dev::CuDeviceVector{Int32},
-                                    pos, vel, rho, typ,
+                                    pos, vel, rho, press, typ,
                                     src_origin::SVector{D, Float64}, dst_origin::SVector{D, Float64},
                                     lo::SVector{D, Float64}, hi::SVector{D, Float64},
                                     n::Int32, cap::Int32) where {D, T, TP}
@@ -130,14 +140,15 @@ function _vr_pack_interface_kernel!(send_buf::CuDeviceVector{VRInterfaceParticle
             slot = CUDA.atomic_add!(pointer(count_dev, 1), Int32(1)) + Int32(1)
             if slot <= cap
                 p_dst = SVector{D, TP}(xw - dst_origin)
-                send_buf[slot] = VRInterfaceParticle{D, T, TP}(p_dst, vel[i], rho[i], typ[i])
+                pval = press === nothing ? zero(T) : press[i]
+                send_buf[slot] = VRInterfaceParticle{D, T, TP}(p_dst, vel[i], rho[i], pval, typ[i])
             end
         end
     end
     return nothing
 end
 
-function _vr_unpack_interface_kernel!(pos_in, vel_in, rho_in, typ_in,
+function _vr_unpack_interface_kernel!(pos_in, vel_in, rho_in, p_in, typ_in,
                                       recv_buf::CuDeviceVector{VRInterfaceParticle{D, T, TP}},
                                       m::Int32) where {D, T, TP}
     i = thread_index()
@@ -147,6 +158,9 @@ function _vr_unpack_interface_kernel!(pos_in, vel_in, rho_in, typ_in,
         pos_in[i] = rec.pos
         vel_in[i] = rec.vel
         rho_in[i] = rec.rho
+        if p_in !== nothing
+            p_in[i] = rec.p
+        end
         typ_in[i] = rec.typ
     end
     return nothing
@@ -163,6 +177,10 @@ function _vr_ensure_shadow_capacity!(ex::VRDirectionalExchange{D, T, TP}, m::Int
     ex.vel_out  = CuVector{SVector{D, T}}(undef, new_cap)
     ex.rho_in   = CuVector{T}(undef, new_cap)
     ex.rho_out  = CuVector{T}(undef, new_cap)
+    if ex.has_pressure
+        ex.p_in  = CuVector{T}(undef, new_cap)
+        ex.p_out = CuVector{T}(undef, new_cap)
+    end
     ex.typ_in   = CuVector{ParticleType}(undef, new_cap)
     ex.typ_out  = CuVector{ParticleType}(undef, new_cap)
     ex.cl_reorder_scratch = CuVector{Int32}(undef, 2 * new_cap)
@@ -175,7 +193,8 @@ end
 
 function _vr_pack_interface_device!(ex::VRDirectionalExchange{D, T, TP},
                                     src_domain::ResolutionDomain, dst_origin::SVector{D, Float64},
-                                    limits, src_is_fine::Bool, pad::Float64) where {D, T, TP}
+                                    limits, src_is_fine::Bool, pad::Float64;
+                                    src_pressure = nothing) where {D, T, TP}
     p = src_domain.particles
     n = Int32(length(p))
     base_lim = resolution_base(limits)
@@ -188,7 +207,7 @@ function _vr_pack_interface_device!(ex::VRDirectionalExchange{D, T, TP},
     fill!(ex.count_dev, Int32(0))
     if n > Int32(0)
         @cuda threads=threads blocks=blocks _vr_pack_interface_kernel!(
-            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, p.Type,
+            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, src_pressure, p.Type,
             src_origin, dst_origin, lo, hi, n, Int32(length(ex.send_buf)))
     end
     m = Int(Array(ex.count_dev)[1])
@@ -198,7 +217,7 @@ function _vr_pack_interface_device!(ex::VRDirectionalExchange{D, T, TP},
         ex.growths += 1
         fill!(ex.count_dev, Int32(0))
         @cuda threads=threads blocks=blocks _vr_pack_interface_kernel!(
-            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, p.Type,
+            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, src_pressure, p.Type,
             src_origin, dst_origin, lo, hi, n, Int32(new_cap))
     end
     ex.exchanges += 1
@@ -246,11 +265,13 @@ function _vr_transfer_and_build_shadow!(ex::VRDirectionalExchange{D, T, TP}, m::
         vel_out_v = _DualDev._subcu(ex.vel_out, m)
         rho_in_v  = _DualDev._subcu(ex.rho_in, m)
         rho_out_v = _DualDev._subcu(ex.rho_out, m)
+        p_in_v    = ex.has_pressure ? _DualDev._subcu(ex.p_in, m) : nothing
+        p_out_v   = ex.has_pressure ? _DualDev._subcu(ex.p_out, m) : nothing
         typ_in_v  = _DualDev._subcu(ex.typ_in, m)
         typ_out_v = _DualDev._subcu(ex.typ_out, m)
 
         @cuda threads=256 blocks=cld(m, 256) _vr_unpack_interface_kernel!(
-            pos_in_v, vel_in_v, rho_in_v, typ_in_v, ex.recv_buf, Int32(m))
+            pos_in_v, vel_in_v, rho_in_v, p_in_v, typ_in_v, ex.recv_buf, Int32(m))
 
         cl = ex.cells
         cl.Perm = _DualDev._subcu(ex.cl_reorder_scratch, m)
@@ -259,6 +280,16 @@ function _vr_transfer_and_build_shadow!(ex::VRDirectionalExchange{D, T, TP}, m::
             _DualDev._subcu(ex.cl_multi, max(1, cld(m, 2))) :
             CuVector{Int32}(undef, 0)
 
+        if ex.has_pressure
+            GPUCellGrid.update_cell_list!(cl, pos_in_v, src_kernel.H⁻¹,
+                (pos_in_v, vel_in_v, rho_in_v, p_in_v, typ_in_v),
+                (pos_out_v, vel_out_v, rho_out_v, p_out_v, typ_out_v);
+                particle_types = typ_in_v)
+            particles = VRShadowParticles{D, T, TP}(pos_out_v, vel_out_v, rho_out_v, typ_out_v, dst_origin)
+            base = (; particles, cells = cl, kernel = src_kernel, constants = src_constants, fine = src_fine)
+            return (; base, pressure = p_out_v)
+        end
+
         GPUCellGrid.update_cell_list!(cl, pos_in_v, src_kernel.H⁻¹,
             (pos_in_v, vel_in_v, rho_in_v, typ_in_v),
             (pos_out_v, vel_out_v, rho_out_v, typ_out_v);
@@ -266,6 +297,55 @@ function _vr_transfer_and_build_shadow!(ex::VRDirectionalExchange{D, T, TP}, m::
 
         particles = VRShadowParticles{D, T, TP}(pos_out_v, vel_out_v, rho_out_v, typ_out_v, dst_origin)
         return (; particles, cells = cl, kernel = src_kernel, constants = src_constants, fine = src_fine)
+    end
+end
+
+function _dual_vr_isph_exchange_buffers!(
+    target::VRISPHDomain, source::VRISPHDomain, limits,
+    ex::Union{Nothing, VRDirectionalExchange}, dst_dev::CuDevice;
+    update_vel_rho::Bool = true, update_pressure::Bool = true,
+    pressure_dst = target.pressure, track_diff::Bool = false, clamp_neg_p::Bool = false,
+)
+    if ex === nothing
+        return CUDA.device!(dst_dev) do
+            _vr_isph_exchange_buffers!(target, source, limits;
+                update_vel_rho, update_pressure, pressure_dst, track_diff, clamp_neg_p)
+        end
+    end
+    sd = source.base
+    pad = 2.0 * Float64(sd.kernel.H) + 2.0 * Float64(sd.constants.dx)
+    m = CUDA.device!(ex.src_dev) do
+        _vr_pack_interface_device!(ex, sd, target.base.particles.origin, limits, sd.fine, pad;
+            src_pressure = source.pressure)
+    end
+    shadow = _vr_transfer_and_build_shadow!(ex, m, sd.kernel, sd.constants, sd.fine, target.base.particles.origin)
+    shadow === nothing && return (0.0, 0.0)
+    return CUDA.device!(dst_dev) do
+        _vr_isph_exchange_buffers!(target, shadow, limits;
+            update_vel_rho, update_pressure, pressure_dst, track_diff, clamp_neg_p)
+    end
+end
+
+function _dual_vr_isph_transfer_particles!(
+    target::VRISPHDomain, source::VRISPHDomain, limits, dt::Float64,
+    ex::Union{Nothing, VRDirectionalExchange}, dst_dev::CuDevice;
+    clamp_neg_p::Bool = false,
+)
+    if ex === nothing
+        return CUDA.device!(dst_dev) do
+            _vr_isph_transfer_particles!(target, source, limits, dt; clamp_neg_p)
+        end
+    end
+    sd = source.base
+    pad = 2.0 * Float64(sd.kernel.H) + 2.0 * Float64(sd.constants.dx)
+    m = CUDA.device!(ex.src_dev) do
+        _vr_pack_interface_device!(ex, sd, target.base.particles.origin, limits, sd.fine, pad;
+            src_pressure = source.pressure)
+    end
+    shadow = _vr_transfer_and_build_shadow!(ex, m, sd.kernel, sd.constants, sd.fine, target.base.particles.origin)
+    shadow === nothing && return false
+    return CUDA.device!(dst_dev) do
+        _vr_isph_transfer_particles!(target, shadow, limits, dt; clamp_neg_p)
     end
 end
 
@@ -372,8 +452,16 @@ function SPHCellList.run_dual_variable_resolution(;
     validate_resolution_solver(meta, SimGeometry, SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping,
         SimMeasurements, SimExternalForces, SimRotation, SimMotion)
 
-    # For VRISPH, nested hierarchies, or body-attached VR, run cleanly on `dev0` with explicit fallback metadata.
-    if SimTimeStepping isa ISPHTimeStepping || config.child !== nothing || config.follow !== nothing
+    # For 2-domain VRISPH (no nested hierarchy or body attachment), split coarse (dev0) / fine (dev1)!
+    if SimTimeStepping isa ISPHTimeStepping && config.child === nothing && config.follow === nothing
+        return run_variable_resolution_isph(; SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
+            SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath,
+            SimMeasurements, SimExternalForces, SimDamping, SimRotation, SimMotion,
+            ParaviewPressureRange, SimStateSampling, SimLiveViewer, dev_info)
+    end
+
+    # For nested hierarchies or body-attached VR, run cleanly on `dev0` with explicit fallback metadata.
+    if config.child !== nothing || config.follow !== nothing
         res = CUDA.device!(dev0) do
             SPHCellList.run_variable_resolution(; SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
                 SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath,
@@ -381,8 +469,7 @@ function SPHCellList.run_dual_variable_resolution(;
                 ParaviewPressureRange, SimStateSampling, SimLiveViewer)
         end
         fb = (; option = :SimDualGPU, requested = SimDualGPU, effective = :single_gpu_vr_fallback,
-                reason = SimTimeStepping isa ISPHTimeStepping ? :vr_isph_single_device :
-                         config.child !== nothing ? :vr_nested_hierarchy_single_device : :vr_attached_body_single_device)
+                reason = config.child !== nothing ? :vr_nested_hierarchy_single_device : :vr_attached_body_single_device)
         cfg = merge(res.configuration, (;
             effective = merge(res.configuration.effective, (; dual_gpu = (; devices = dev_info.ordinals, mode = :vr_single_device_fallback))),
             fallbacks = (res.configuration.fallbacks..., fb)))
