@@ -1440,6 +1440,11 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 CUDA.device!(r.dev) do
                     fill!(ws_r.pmass, m₀)
                     fill!(ws_r.pmass_half, m₀)
+                    if cfg.uniform_initial_volume && r.n_total > 0
+                        n_act_r = Int32(r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total ? r.cl.n_fluid : r.n_total)
+                        n_act_r > Int32(0) && GCP.equalize_particle_volumes!(
+                            ws_r, r.gpu.Density, r.gpu.Type, m₀, ρ₀, n_act_r, Val(r.cl.partitioned))
+                    end
                 end
                 ws_r.pmass_ready = true
             end
@@ -1481,7 +1486,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     end
 
     if use_vmas
-        _exchange_halo_scalar!(ranks, r -> r.cp.ws.pmass, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        _exchange_halo_scalar!(ranks, r -> (half ? r.cp.ws.pmass_half : r.cp.ws.pmass), transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
     if use_self_fs && (eff_iters > 0 || (cfg.iterations == 0 && (use_bulk || use_visc || use_vfilt || use_advect_shift)))
@@ -1510,7 +1515,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             a = _rank_cp_args(r)
             a.n_active <= Int32(0) && continue
             ws = r.cp.ws
-            eff_pmass = use_vmas ? ws.pmass : nothing
+            eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     has_dirs = Val(GCP._cp_wall_directions(r.sup.boundary_data, consistent_wall) !== nothing)
@@ -1539,7 +1544,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             a = _rank_cp_args(r)
             a.n_active <= Int32(0) && continue
             ws = r.cp.ws
-            eff_pmass = use_vmas ? ws.pmass : nothing
+            eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_diag_init!(ws,
@@ -1574,7 +1579,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 a = _rank_cp_args(r)
                 a.n_active <= Int32(0) && continue
                 ws = r.cp.ws
-                eff_pmass = use_vmas ? ws.pmass : nothing
+                eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
                 CUDA.device!(r.dev) do
                     CUDA.stream!(r.compute_stream) do
                         GCP._cp_launch_spmv!(ws, a.pos, nothing, a.rho, a.inv_d, r.gpu.Type,
@@ -1641,7 +1646,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             a = _rank_cp_args(r)
             a.n_active <= Int32(0) && continue
             ws = r.cp.ws
-            eff_pmass = use_vmas ? ws.pmass : nothing
+            eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_bulk_pressure!(ws.p_bulk, a.fs_mask,
@@ -1665,7 +1670,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             n_v = use_visc ? Int32(r.n_total) : a.n_active
             n_v <= Int32(0) && continue
             ws = r.cp.ws
-            eff_pmass = use_vmas ? ws.pmass : nothing
+            eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_visc_tau!(ws.tau, ws.vel_grad, a.fs_mask, a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
@@ -1694,7 +1699,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         a = _rank_cp_args(r)
         a.n_active <= Int32(0) && continue
         ws = r.cp.ws
-        eff_pmass = use_vmas ? ws.pmass : nothing
+        eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 GCP._cp_launch_solver_apply_delta!(
@@ -1717,10 +1722,11 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             a = _rank_cp_args(r)
             a.n_active <= Int32(0) && continue
             ws = r.cp.ws
+            pmass_buf = half ? ws.pmass_half : ws.pmass
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_compute_shift_vel!(
-                        ws.shift_vel, a.fs_mask, ws.pmass, a.pos, a.rho, a.inv_d, r.gpu.Type,
+                        ws.shift_vel, a.fs_mask, pmass_buf, a.pos, a.rho, a.inv_d, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
                         a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, consistent_wall, Val(use_vmas),
@@ -1734,10 +1740,11 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             a = _rank_cp_args(r)
             a.n_active <= Int32(0) && continue
             ws = r.cp.ws
+            pmass_buf = half ? ws.pmass_half : ws.pmass
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_apply_tv_ale!(
-                        r.gpu.Acceleration, r.sup.dρdtI, ws.dm_dt, ws.shift_vel, ws.pmass,
+                        r.gpu.Acceleration, r.sup.dρdtI, ws.dm_dt, ws.shift_vel, pmass_buf,
                         a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, a.n_active, step_pair[r_idx], a.per, a.part_val, a.sc, Val(use_vmas))
@@ -1753,7 +1760,7 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
             n_fl <= Int32(0) && continue
             a = _rank_cp_args(r)
             ws = r.cp.ws
-            eff_pmass = use_vmas ? ws.pmass : nothing
+            eff_pmass = use_vmas ? (half ? ws.pmass_half : ws.pmass) : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     GCP._cp_launch_floating_reaction!(
@@ -1857,11 +1864,10 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 a.n_active <= Int32(0) && continue
                 CUDA.device!(r.dev) do
                     CUDA.stream!(r.compute_stream) do
-                        blocks = cld(Int(a.n_active), GCP._CP_THREADS)
-                        @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_detect_fs_skin_kernel!(
+                        GCP._cp_launch_detect_fs_skin!(
                             r.cp.ws.fs_skin, r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
                             r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
-                            m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc, fm_val)
+                            m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc)
                     end
                 end
             end

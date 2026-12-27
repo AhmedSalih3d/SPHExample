@@ -855,6 +855,27 @@ end
                 end
             end
 
+            # Float64 strict IEEE-754 + ConsALE variable-mass (pmass) Dual-GPU CP parity
+            c64 = SimulationConstants{Float64}(dx = 0.05, c₀ = 35.0, δᵩ = 0.1, CFL = 0.2)
+            k64 = SPHKernelInstance{2, Float64}(WendlandC2(); dx = c64.dx)
+            w64 = [SVector(ix * 0.05, iy * 0.05) for ix in -2:14 for iy in -2:8 if iy < 0 || ix < 0 || ix > 12]
+            f64 = [SVector((ix + 0.5) * 0.05, (iy + 0.5) * 0.05) for ix in 0:11 for iy in 0:4]
+            _mkcp64(sv) = ([SPHGeometry{2, Float64}(w64; Density = c64.ρ₀, GroupMarker = 1, Type = Fixed),
+                            SPHGeometry{2, Float64}(f64; Density = hydrostatic_density(f64, c64), GroupMarker = 2, Type = Fluid)],
+                           SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                               SimulationName = "CPDual64", SaveLocation = sv, SimulationTime = 0.004, OutputTimes = 0.004,
+                               VisualizeInParaview = false, OpenLogFile = false))
+            cp64 = ConservativePressure(; iterations = 4, predictor_iterations = 4, bulk_viscosity = 0.15,
+                apply_to_density = true, shifting_pressure_coeff = 0.002, shifting_mode = :conservative_ale,
+                salih_consistent_operators = true)
+            g64_1, m64_1 = _mkcp64(mktempdir()); g64_2, m64_2 = _mkcp64(mktempdir())
+            _, p64_1 = _run_custom(g64_1, m64_1, c64, k64, ArtificialViscosity(α = 0.02), LinearDensityDiffusion(), SymplecticTimeStepping();
+                kw_extra = (; SimConservativePressure = cp64))
+            _, p64_2 = _run_custom(g64_2, m64_2, c64, k64, ArtificialViscosity(α = 0.02), LinearDensityDiffusion(), SymplecticTimeStepping();
+                sim_dual = DualGPU(0, 0; cut = 0.3), kw_extra = (; SimConservativePressure = cp64))
+            @test maximum(norm.(p64_1.Position .- p64_2.Position)) < 1e-10
+            @test maximum(abs.(p64_1.Density .- p64_2.Density)) < 1e-6
+
             # RK4TimeStepping (SalihBC + Floating)
             dxf = 0.04
             cf = SimulationConstants{Float32}(dx = dxf, c₀ = 35.0, δᵩ = 0.1, CFL = 0.2)

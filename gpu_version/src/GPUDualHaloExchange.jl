@@ -4,6 +4,18 @@
 # Per-stage halo exchange & overlapped interaction execution
 #---------------------------------------------------------------
 
+@inline function _dual_cp_ale_bundle(r::DualRankState)
+    cp = r.cp
+    (cp === nothing || !_cp_uses_advect_shift(cp)) && return nothing
+    ws = cp.ws
+    isempty(ws.shift_vel) && return nothing
+    use_vmas = GPUConservativePressure._cp_uses_var_mass(cp) && !isempty(ws.pmass)
+    return (; shift_vel = ws.shift_vel,
+              pmass = use_vmas ? ws.pmass : nothing,
+              pmass_half = use_vmas ? ws.pmass_half : nothing,
+              dm_dt = use_vmas ? ws.dm_dt : nothing)
+end
+
 function _dual_predictor_output(r::DualRankState, SimKernel, boundary_mode, FlagShift, use_cell_overflow::Bool)
     position, velocity = predictor_arrays(r.sup, r.gpu)
     density = predictor_density(r.sup, r.gpu)
@@ -374,6 +386,14 @@ function _launch_rank_interaction_subset!(r::DualRankState,
     has_flt = flt !== nothing && flt.active
     nat_rigid = has_flt && hasproperty(flt, :mechanics)
     imass = (has_flt && flt.interaction_mass !== nothing) ? (; groups = r.gpu.GroupMarker, values = flt.interaction_mass) : nothing
+    cp_pmass = (r.cp !== nothing && GPUConservativePressure._cp_uses_var_mass(r.cp) && !isempty(r.cp.ws.pmass)) ?
+        (half ? r.cp.ws.pmass_half : r.cp.ws.pmass) : nothing
+    if cp_pmass !== nothing
+        pm_view = length(cp_pmass) >= length(rho) ? _subcu(cp_pmass, length(rho)) : cp_pmass
+        imass = imass === nothing ?
+            (length(pm_view) < length(rho) ? GPUKernels.FluidOnlyMass(pm_view, Int32(r.cl.n_fluid)) : pm_view) :
+            GPUKernels.FluidFloatingMass(pm_view, imass, Int32(r.cl.n_fluid))
+    end
     fs_masks = r.sup.FreeSurfaceMasks === nothing ? nothing :
         (half ? (r.sup.FreeSurfaceMasks[2], r.sup.FreeSurfaceMasks[1]) : (r.sup.FreeSurfaceMasks[1], r.sup.FreeSurfaceMasks[2]))
     frz_val = Val(opts.frozen_particles)
@@ -485,6 +505,28 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
         _enqueue_halo_state_exchange!(ranks, half, SimKernel, SimConstants, boundary_mode,
             transfer_mode, telemetry; use_cell_overflow = opts.use_cell_overflow,
             steps = step_pair, record_telemetry)
+    end
+    if use_cp && GPUConservativePressure._cp_uses_var_mass(ranks[1].cp) && !isempty(ranks[1].cp.ws.pmass)
+        T_cp = eltype(ranks[1].gpu.Density)
+        m₀_cp = T_cp(SimConstants.m₀)
+        ρ₀_cp = T_cp(SimConstants.ρ₀)
+        for r in ranks
+            ws_r = r.cp.ws
+            if !ws_r.pmass_ready
+                CUDA.device!(r.dev) do
+                    fill!(ws_r.pmass, m₀_cp)
+                    fill!(ws_r.pmass_half, m₀_cp)
+                    if r.cp.cfg.uniform_initial_volume && r.n_total > 0
+                        n_act_r = Int32(r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total ? r.cl.n_fluid : r.n_total)
+                        n_act_r > Int32(0) && GPUConservativePressure.equalize_particle_volumes!(
+                            ws_r, r.gpu.Density, r.gpu.Type, m₀_cp, ρ₀_cp, n_act_r, Val(r.cl.partitioned))
+                    end
+                end
+                ws_r.pmass_ready = true
+            end
+        end
+        _exchange_halo_scalar!(ranks, r -> (half ? r.cp.ws.pmass_half : r.cp.ws.pmass),
+            transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
     function _pred_out(r)
@@ -933,14 +975,11 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                         cell_overflow = opts.use_cell_overflow ? r.cl.cell_overflow : nothing,
                         shift_velocity = r.sup.ShiftVelocity, ∇Cᵢ = r.sup.∇Cᵢ,
                         flag_shift = FlagShift, shift_velocity_out = r.sup.ShiftVelocityₙ⁺,
-                        target_indices = r.owned_indices)
+                        target_indices = r.owned_indices,
+                        cp_ale = _dual_cp_ale_bundle(r))
                 end
             end
         end
-    end
-    if has_cp
-        _dual_cp_advect_shift!(ranks, true, steps, SimKernel, SimConstants, 0.5;
-            update_mass = false, use_cell_overflow = opts.use_cell_overflow)
     end
     density_observer !== nothing && _dual_observe_density!(density_observer, :predictor_stored, ranks, SimParticles, origin, ranks[1].step_state)
     if has_floats
@@ -1017,14 +1056,13 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                         vel_rho_half = vr_h,
                         shift_velocity = r.sup.ShiftVelocity,
                         shift_velocity_in = r.sup.ShiftVelocityₙ⁺,
-                        target_indices = r.owned_indices)
+                        target_indices = r.owned_indices,
+                        cp_ale = _dual_cp_ale_bundle(r))
                 end
             end
         end
     end
     if has_cp
-        _dual_cp_advect_shift!(ranks, false, steps, SimKernel, SimConstants, 1.0;
-            update_mass = true, use_cell_overflow = opts.use_cell_overflow)
         _dual_cp_projection!(ranks, steps, SimKernel, SimConstants, boundary_mode,
             transfer_mode, telemetry; cache_final, sph_clip = opts.sph_clip,
             use_cell_overflow = opts.use_cell_overflow, record_telemetry = false)
