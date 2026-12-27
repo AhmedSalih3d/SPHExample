@@ -2,79 +2,295 @@
 # - Places the coarse domain on GPU 0 (`dev0`) and the fine domain on GPU 1 (`dev1`)
 #   for 2-domain WCSPH VariableResolution (exercised on both `(0, 1)` hardware and
 #   virtual `(0, 0)` testing), overlapping coarse & fine force evaluations and splitting
-#   VRAM across both devices, with compact interface-zone particle exchange between GPUs.
+#   VRAM across both devices, with device-compacted interface-zone exchange over P2P or
+#   persistent portable pinned host staging (`MEMHOSTALLOC_PORTABLE`) and reused shadow
+#   `CellListWorkspace` buffers on each peer GPU.
 # - Nested hierarchies (`config.child !== nothing`), body-attached VR (`config.follow !== nothing`),
 #   and VRISPH (`ISPHTimeStepping`) run cleanly on `dev0` with an explicit fallback recorded
 #   in `result.configuration.fallbacks` and `result.diagnostics.dual_gpu`.
 
-function _vr_extract_interface_particles(src_domain::ResolutionDomain, limits, src_is_fine::Bool,
-                                         pad::Float64, ::Val{D}, ::Type{T}) where {D, T}
-    p = src_domain.particles
-    n = length(p)
-    pos_h = Array(p.Position)
-    vel_h = Array(p.Velocity)
-    rho_h = Array(p.Density)
-    typ_h = Array(p.Type)
-    id_h = Array(p.ID)
-    grp_h = Array(p.GroupMarker)
-    TP = eltype(eltype(pos_h))
-    orig = p.origin
-    base_lim = resolution_base(limits)
-    # Extract only live particles within `pad` of the partner's buffer/interface region
-    lo = (src_is_fine ? base_lim.coarse_outer_lo : base_lim.fine_outer_lo) .- pad
-    hi = (src_is_fine ? base_lim.coarse_outer_hi : base_lim.fine_outer_hi) .+ pad
-    keep = Int[]
-    sizehint!(keep, max(64, n ÷ 4))
-    @inbounds for i in 1:n
-        typ_h[i] == Frozen && continue
-        xw = iszero(orig) ? SVector{D, Float64}(pos_h[i]) : (SVector{D, Float64}(pos_h[i]) + orig)
-        if inside_box(xw, lo, hi)
-            push!(keep, i)
-        end
-    end
-    m = length(keep)
-    out_pos = Vector{SVector{D, Float64}}(undef, m)
-    out_vel = Vector{SVector{D, T}}(undef, m)
-    out_rho = Vector{T}(undef, m)
-    out_typ = Vector{ParticleType}(undef, m)
-    out_id  = Vector{eltype(id_h)}(undef, m)
-    out_grp = Vector{eltype(grp_h)}(undef, m)
-    @inbounds for (k, i) in enumerate(keep)
-        out_pos[k] = iszero(orig) ? SVector{D, Float64}(pos_h[i]) : (SVector{D, Float64}(pos_h[i]) + orig)
-        out_vel[k] = vel_h[i]
-        out_rho[k] = rho_h[i]
-        out_typ[k] = typ_h[i]
-        out_id[k]  = id_h[i]
-        out_grp[k] = grp_h[i]
-    end
-    return (; pos = out_pos, vel = out_vel, rho = out_rho, typ = out_typ, id = out_id, grp = out_grp,
-              constants = src_domain.constants, kernel = src_domain.kernel, fine = src_domain.fine)
+import ..GPUDualDevice as _DualDev
+
+struct VRInterfaceParticle{D, T, TP}
+    pos::SVector{D, TP}
+    vel::SVector{D, T}
+    rho::T
+    typ::ParticleType
 end
 
+struct VRShadowParticles{D, T, TP}
+    Position::CuVector{SVector{D, TP}}
+    Velocity::CuVector{SVector{D, T}}
+    Density::CuVector{T}
+    Type::CuVector{ParticleType}
+    origin::SVector{D, Float64}
+end
+
+Base.length(p::VRShadowParticles) = length(p.Position)
+
+mutable struct VRDirectionalExchange{D, T, TP, CL}
+    src_dev::CuDevice
+    dst_dev::CuDevice
+    transfer_mode::Symbol
+    deterministic::Bool
+    # Sender-side device buffers (on `src_dev`)
+    count_dev::CuVector{Int32}
+    send_buf::CuVector{VRInterfaceParticle{D, T, TP}}
+    # Persistent portable pinned host staging (used only when `transfer_mode === :host_staged`)
+    host_stage::_DualDev.PortableHostBuffer{VRInterfaceParticle{D, T, TP}}
+    # Receiver-side persistent shadow buffers + reused CellListWorkspace (on `dst_dev`)
+    recv_buf::CuVector{VRInterfaceParticle{D, T, TP}}
+    pos_in::CuVector{SVector{D, TP}}
+    pos_out::CuVector{SVector{D, TP}}
+    vel_in::CuVector{SVector{D, T}}
+    vel_out::CuVector{SVector{D, T}}
+    rho_in::CuVector{T}
+    rho_out::CuVector{T}
+    typ_in::CuVector{ParticleType}
+    typ_out::CuVector{ParticleType}
+    cl_reorder_scratch::CuVector{Int32}
+    cl_multi::CuVector{Int32}
+    cells::CL
+    shadow_cap::Int
+    # Diagnostics
+    growths::Int
+    exchanges::Int
+    peak_count::Int
+end
+
+function VRDirectionalExchange{D, T, TP}(src_dev::CuDevice, dst_dev::CuDevice, transfer_mode::Symbol;
+                                         initial_cap::Int = 256, x_reach::Int = 1, partitioned::Bool = true,
+                                         max_cells::Int = 2_000_000, deterministic::Bool = false) where {D, T, TP}
+    cap = max(64, initial_cap)
+    Rec = VRInterfaceParticle{D, T, TP}
+    count_dev, send_buf = CUDA.device!(src_dev) do
+        (CUDA.zeros(Int32, 1), CuVector{Rec}(undef, cap))
+    end
+    host_stage = transfer_mode === :host_staged ?
+        _DualDev.PortableHostBuffer{Rec}(cap) :
+        _DualDev.PortableHostBuffer{Rec}(0)
+    recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, typ_in, typ_out, cl_reorder, cl_multi, cells =
+        CUDA.device!(dst_dev) do
+            cl = CellListWorkspace{D, TP}(cap; reach = 1, x_reach, partitioned, max_cells, deterministic)
+            (CuVector{Rec}(undef, cap),
+             CuVector{SVector{D, TP}}(undef, cap), CuVector{SVector{D, TP}}(undef, cap),
+             CuVector{SVector{D, T}}(undef, cap),  CuVector{SVector{D, T}}(undef, cap),
+             CuVector{T}(undef, cap),              CuVector{T}(undef, cap),
+             CuVector{ParticleType}(undef, cap),   CuVector{ParticleType}(undef, cap),
+             cl.ReorderScratch,                    cl.MultiCells,
+             cl)
+        end
+    return VRDirectionalExchange{D, T, TP, typeof(cells)}(
+        src_dev, dst_dev, transfer_mode, deterministic,
+        count_dev, send_buf, host_stage,
+        recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, typ_in, typ_out,
+        cl_reorder, cl_multi, cells, cap,
+        0, 0, 0)
+end
+
+struct DualVRExchangeWorkspace{D, T, TP, CL}
+    c2f::VRDirectionalExchange{D, T, TP, CL}
+    f2c::VRDirectionalExchange{D, T, TP, CL}
+end
+
+function DualVRExchangeWorkspace{D, T, TP}(dev0::CuDevice, dev1::CuDevice, transfer_mode::Symbol;
+                                           initial_cap::Int = 256, x_reach::Int = 1, partitioned::Bool = true,
+                                           max_cells::Int = 2_000_000, deterministic::Bool = false) where {D, T, TP}
+    c2f = VRDirectionalExchange{D, T, TP}(dev0, dev1, transfer_mode;
+        initial_cap, x_reach, partitioned, max_cells, deterministic)
+    f2c = VRDirectionalExchange{D, T, TP}(dev1, dev0, transfer_mode;
+        initial_cap, x_reach, partitioned, max_cells, deterministic)
+    return DualVRExchangeWorkspace(c2f, f2c)
+end
+
+function free_dual_vr_exchange!(ex::VRDirectionalExchange)
+    _DualDev.free_portable!(ex.host_stage)
+    return nothing
+end
+
+function free_dual_vr_exchange!(ws::DualVRExchangeWorkspace)
+    free_dual_vr_exchange!(ws.c2f)
+    free_dual_vr_exchange!(ws.f2c)
+    return nothing
+end
+
+free_dual_vr_exchange!(::Nothing) = nothing
+
+function _vr_pack_interface_kernel!(send_buf::CuDeviceVector{VRInterfaceParticle{D, T, TP}},
+                                    count_dev::CuDeviceVector{Int32},
+                                    pos, vel, rho, typ,
+                                    src_origin::SVector{D, Float64}, dst_origin::SVector{D, Float64},
+                                    lo::SVector{D, Float64}, hi::SVector{D, Float64},
+                                    n::Int32, cap::Int32) where {D, T, TP}
+    i = thread_index()
+    i > n && return nothing
+    @inbounds if typ[i] != Frozen
+        xw = SVector{D, Float64}(pos[i]) + src_origin
+        if inside_box(xw, lo, hi)
+            slot = CUDA.atomic_add!(pointer(count_dev, 1), Int32(1)) + Int32(1)
+            if slot <= cap
+                p_dst = SVector{D, TP}(xw - dst_origin)
+                send_buf[slot] = VRInterfaceParticle{D, T, TP}(p_dst, vel[i], rho[i], typ[i])
+            end
+        end
+    end
+    return nothing
+end
+
+function _vr_unpack_interface_kernel!(pos_in, vel_in, rho_in, typ_in,
+                                      recv_buf::CuDeviceVector{VRInterfaceParticle{D, T, TP}},
+                                      m::Int32) where {D, T, TP}
+    i = thread_index()
+    i > m && return nothing
+    @inbounds begin
+        rec = recv_buf[i]
+        pos_in[i] = rec.pos
+        vel_in[i] = rec.vel
+        rho_in[i] = rec.rho
+        typ_in[i] = rec.typ
+    end
+    return nothing
+end
+
+function _vr_ensure_shadow_capacity!(ex::VRDirectionalExchange{D, T, TP}, m::Int) where {D, T, TP}
+    m <= ex.shadow_cap && return nothing
+    new_cap = max(m, ceil(Int, 1.35 * m), 256)
+    Rec = VRInterfaceParticle{D, T, TP}
+    ex.recv_buf = CuVector{Rec}(undef, new_cap)
+    ex.pos_in   = CuVector{SVector{D, TP}}(undef, new_cap)
+    ex.pos_out  = CuVector{SVector{D, TP}}(undef, new_cap)
+    ex.vel_in   = CuVector{SVector{D, T}}(undef, new_cap)
+    ex.vel_out  = CuVector{SVector{D, T}}(undef, new_cap)
+    ex.rho_in   = CuVector{T}(undef, new_cap)
+    ex.rho_out  = CuVector{T}(undef, new_cap)
+    ex.typ_in   = CuVector{ParticleType}(undef, new_cap)
+    ex.typ_out  = CuVector{ParticleType}(undef, new_cap)
+    ex.cl_reorder_scratch = CuVector{Int32}(undef, 2 * new_cap)
+    ex.cells.ReorderScratch = ex.cl_reorder_scratch
+    ex.cl_multi = ex.deterministic ? CuVector{Int32}(undef, max(1, cld(new_cap, 2))) : CuVector{Int32}(undef, 0)
+    ex.shadow_cap = new_cap
+    ex.growths += 1
+    return nothing
+end
+
+function _vr_pack_interface_device!(ex::VRDirectionalExchange{D, T, TP},
+                                    src_domain::ResolutionDomain, dst_origin::SVector{D, Float64},
+                                    limits, src_is_fine::Bool, pad::Float64) where {D, T, TP}
+    p = src_domain.particles
+    n = Int32(length(p))
+    base_lim = resolution_base(limits)
+    lo = (src_is_fine ? base_lim.coarse_outer_lo : base_lim.fine_outer_lo) .- pad
+    hi = (src_is_fine ? base_lim.coarse_outer_hi : base_lim.fine_outer_hi) .+ pad
+    src_origin = p.origin
+    threads = 256
+    blocks = cld(Int(n), threads)
+
+    fill!(ex.count_dev, Int32(0))
+    if n > Int32(0)
+        @cuda threads=threads blocks=blocks _vr_pack_interface_kernel!(
+            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, p.Type,
+            src_origin, dst_origin, lo, hi, n, Int32(length(ex.send_buf)))
+    end
+    m = Int(Array(ex.count_dev)[1])
+    if m > length(ex.send_buf)
+        new_cap = max(m, ceil(Int, 1.35 * m), 256)
+        ex.send_buf = CuVector{VRInterfaceParticle{D, T, TP}}(undef, new_cap)
+        ex.growths += 1
+        fill!(ex.count_dev, Int32(0))
+        @cuda threads=threads blocks=blocks _vr_pack_interface_kernel!(
+            ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, p.Type,
+            src_origin, dst_origin, lo, hi, n, Int32(new_cap))
+    end
+    ex.exchanges += 1
+    if m > ex.peak_count
+        ex.peak_count = m
+    end
+    return m
+end
+
+function _vr_transfer_and_build_shadow!(ex::VRDirectionalExchange{D, T, TP}, m::Int,
+                                        src_kernel, src_constants, src_fine::Bool,
+                                        dst_origin::SVector{D, Float64}) where {D, T, TP}
+    m == 0 && return nothing
+    bytes = m * sizeof(VRInterfaceParticle{D, T, TP})
+
+    CUDA.device!(ex.dst_dev) do
+        _vr_ensure_shadow_capacity!(ex, m)
+    end
+
+    if ex.transfer_mode === :host_staged
+        _DualDev.ensure_capacity!(ex.host_stage, m)
+        CUDA.device!(ex.src_dev) do
+            GC.@preserve ex unsafe_copyto!(pointer(ex.host_stage.arr), pointer(ex.send_buf), m; async = false)
+        end
+        CUDA.device!(ex.dst_dev) do
+            GC.@preserve ex unsafe_copyto!(pointer(ex.recv_buf), pointer(ex.host_stage.arr), m; async = false)
+        end
+    elseif ex.src_dev == ex.dst_dev
+        CUDA.device!(ex.dst_dev) do
+            copyto!(view(ex.recv_buf, 1:m), view(ex.send_buf, 1:m))
+        end
+    else
+        src_ctx = CUDA.device!(ex.src_dev) do; CUDA.context(); end
+        dst_ctx = CUDA.device!(ex.dst_dev) do; CUDA.context(); end
+        CUDA.device!(ex.src_dev) do
+            CUDA.CUDACore.cuMemcpyPeerAsync(pointer(ex.recv_buf), dst_ctx, pointer(ex.send_buf), src_ctx, bytes, CUDA.stream())
+            CUDA.synchronize()
+        end
+    end
+
+    return CUDA.device!(ex.dst_dev) do
+        pos_in_v  = _DualDev._subcu(ex.pos_in, m)
+        pos_out_v = _DualDev._subcu(ex.pos_out, m)
+        vel_in_v  = _DualDev._subcu(ex.vel_in, m)
+        vel_out_v = _DualDev._subcu(ex.vel_out, m)
+        rho_in_v  = _DualDev._subcu(ex.rho_in, m)
+        rho_out_v = _DualDev._subcu(ex.rho_out, m)
+        typ_in_v  = _DualDev._subcu(ex.typ_in, m)
+        typ_out_v = _DualDev._subcu(ex.typ_out, m)
+
+        @cuda threads=256 blocks=cld(m, 256) _vr_unpack_interface_kernel!(
+            pos_in_v, vel_in_v, rho_in_v, typ_in_v, ex.recv_buf, Int32(m))
+
+        cl = ex.cells
+        cl.Perm = _DualDev._subcu(ex.cl_reorder_scratch, m)
+        cl.CellIDScratch = _DualDev._subcu_offset(ex.cl_reorder_scratch, ex.shadow_cap, m)
+        cl.MultiCells = ex.deterministic ?
+            _DualDev._subcu(ex.cl_multi, max(1, cld(m, 2))) :
+            CuVector{Int32}(undef, 0)
+
+        GPUCellGrid.update_cell_list!(cl, pos_in_v, src_kernel.H⁻¹,
+            (pos_in_v, vel_in_v, rho_in_v, typ_in_v),
+            (pos_out_v, vel_out_v, rho_out_v, typ_out_v);
+            particle_types = typ_in_v)
+
+        particles = VRShadowParticles{D, T, TP}(pos_out_v, vel_out_v, rho_out_v, typ_out_v, dst_origin)
+        return (; particles, cells = cl, kernel = src_kernel, constants = src_constants, fine = src_fine)
+    end
+end
+
+# Legacy host-side shadow builder retained for unit tests that supply host-resident `iface` tuples.
 function _vr_build_shadow_source(iface, dst_origin::SVector{D, Float64}, ::Type{TP}, ::Type{T},
                                  x_reach::Int, partitioned::Bool) where {D, TP, T}
     m = length(iface.pos)
     m == 0 && return nothing
-    host = AllocateDataStructures(
-        [SPHGeometry{D, T}(; Particles = particle_struct_array(iface.pos, T(iface.constants.ρ₀);
-            Density = iface.rho, Velocity = iface.vel), GroupMarker = 1, Type = Fluid)];
-        position_type = TP, kernel_output = false, ghost_data = false)
-    gpu = upload_particles(host; position_type = TP, compact_ids = false, compact_group_markers = false,
-        kernel_output = false, ghost_data = false, reconstruct_fields = true,
-        pack_vel_rho = false, origin = dst_origin)
-    copyto!(gpu.ID, iface.id)
-    copyto!(gpu.Type, iface.typ)
-    copyto!(gpu.GroupMarker, iface.grp)
-    cells = CellListWorkspace{D, TP}(m; reach = 1, x_reach, partitioned)
-    rebuild_cell_list!(gpu, cells, iface.kernel.H⁻¹; kernel = iface.kernel, discard_acceleration = true)
-    return (; particles = gpu, cells, kernel = iface.kernel, constants = iface.constants, fine = iface.fine)
+    dev = CUDA.device()
+    ex = VRDirectionalExchange{D, T, TP}(dev, dev, :p2p; initial_cap = max(64, m), x_reach, partitioned)
+    recs = Vector{VRInterfaceParticle{D, T, TP}}(undef, m)
+    @inbounds for i in 1:m
+        p_dst = SVector{D, TP}(SVector{D, Float64}(iface.pos[i]) - dst_origin)
+        recs[i] = VRInterfaceParticle{D, T, TP}(p_dst, SVector{D, T}(iface.vel[i]), T(iface.rho[i]), iface.typ[i])
+    end
+    copyto!(view(ex.send_buf, 1:m), recs)
+    return _vr_transfer_and_build_shadow!(ex, m, iface.kernel, iface.constants, iface.fine, dst_origin)
 end
 
 function _dual_vr_exchange_and_transfer!(coarse::ResolutionDomain, fine::ResolutionDomain,
                                          dev0::CuDevice, dev1::CuDevice, same_device::Bool,
                                          limits, dt::Float64, ::Val{D}, ::Type{TP}, ::Type{T},
-                                         x_reach::Int, partitioned::Bool) where {D, TP, T}
-    if same_device
+                                         x_reach::Int, partitioned::Bool;
+                                         exchange_ws::Union{Nothing, DualVRExchangeWorkspace} = nothing) where {D, TP, T}
+    if same_device && exchange_ws === nothing
         return CUDA.device!(dev0) do
             created_c = transfer_particles!(coarse, fine, limits, dt)
             created_f = transfer_particles!(fine, coarse, limits, dt)
@@ -85,38 +301,43 @@ function _dual_vr_exchange_and_transfer!(coarse::ResolutionDomain, fine::Resolut
             return (created_c, created_f)
         end
     end
-    # Cross-GPU compact interface-zone exchange (works over PCIe P2P OR non-P2P!)
-    pad_c = 2.0 * Float64(coarse.kernel.H) + 2.0 * Float64(coarse.constants.dx)
-    pad_f = 2.0 * Float64(fine.kernel.H) + 2.0 * Float64(fine.constants.dx)
-    iface_c = CUDA.device!(dev0) do
-        CUDA.synchronize()
-        _vr_extract_interface_particles(coarse, limits, false, pad_c, Val(D), T)
-    end
-    iface_f = CUDA.device!(dev1) do
-        CUDA.synchronize()
-        _vr_extract_interface_particles(fine, limits, true, pad_f, Val(D), T)
-    end
-    created_c = CUDA.device!(dev0) do
-        shadow_f = _vr_build_shadow_source(iface_f, coarse.particles.origin, TP, T, x_reach, partitioned)
-        if shadow_f !== nothing
-            c = transfer_particles!(coarse, shadow_f, limits, dt)
-            exchange_buffers!(coarse, shadow_f, limits)
-            c && rebuild_domain!(coarse)
-            return c
+    # Cross-GPU device-compacted interface-zone exchange (P2P or persistent portable pinned staging + reused shadow CellListWorkspace)
+    ws = exchange_ws === nothing ?
+        DualVRExchangeWorkspace{D, T, TP}(dev0, dev1, :host_staged; x_reach, partitioned) :
+        exchange_ws
+    try
+        pad_c = 2.0 * Float64(coarse.kernel.H) + 2.0 * Float64(coarse.constants.dx)
+        pad_f = 2.0 * Float64(fine.kernel.H) + 2.0 * Float64(fine.constants.dx)
+        m_c = CUDA.device!(dev0) do
+            _vr_pack_interface_device!(ws.c2f, coarse, fine.particles.origin, limits, false, pad_c)
         end
-        return false
-    end
-    created_f = CUDA.device!(dev1) do
-        shadow_c = _vr_build_shadow_source(iface_c, fine.particles.origin, TP, T, x_reach, partitioned)
-        if shadow_c !== nothing
-            f = transfer_particles!(fine, shadow_c, limits, dt)
-            exchange_buffers!(fine, shadow_c, limits)
-            f && rebuild_domain!(fine)
-            return f
+        m_f = CUDA.device!(dev1) do
+            _vr_pack_interface_device!(ws.f2c, fine, coarse.particles.origin, limits, true, pad_f)
         end
-        return false
+        shadow_f = _vr_transfer_and_build_shadow!(ws.f2c, m_f, fine.kernel, fine.constants, fine.fine, coarse.particles.origin)
+        shadow_c = _vr_transfer_and_build_shadow!(ws.c2f, m_c, coarse.kernel, coarse.constants, coarse.fine, fine.particles.origin)
+        created_c = CUDA.device!(dev0) do
+            if shadow_f !== nothing
+                c = transfer_particles!(coarse, shadow_f, limits, dt)
+                exchange_buffers!(coarse, shadow_f, limits)
+                c && rebuild_domain!(coarse)
+                return c
+            end
+            return false
+        end
+        created_f = CUDA.device!(dev1) do
+            if shadow_c !== nothing
+                f = transfer_particles!(fine, shadow_c, limits, dt)
+                exchange_buffers!(fine, shadow_c, limits)
+                f && rebuild_domain!(fine)
+                return f
+            end
+            return false
+        end
+        return (created_c, created_f)
+    finally
+        exchange_ws === nothing && free_dual_vr_exchange!(ws)
     end
-    return (created_c, created_f)
 end
 
 function _dual_vr_step_domain!(domain::ResolutionDomain, dev::CuDevice, limits, dt::Float64, sim_time::Float64,
@@ -225,19 +446,11 @@ function SPHCellList.run_dual_variable_resolution(;
         rebuild_domain!(d)
         d
     end
-    _dual_vr_exchange_and_transfer!(coarse, fine, dev0, dev1, dev_info.same_device, limits, 0.0,
-        Val(D), Float64, T, x_reach, partitioned)
-
-    snaps = (CUDA.device!(dev0) do; solver_resolution_snapshot(coarse, config.region, limits; include_buffers = config.include_buffers, scheme = DualSPHysicsSymplectic()); end,
-             CUDA.device!(dev1) do; solver_resolution_snapshot(fine, config.region, limits; include_buffers = config.include_buffers, scheme = DualSPHysicsSymplectic()); end)
-    frame = vcat(snaps...)
-    replace_resolution_particles!(SimParticles, frame)
-    output = SetupVTKOutput(meta, frame, SimKernel, D; constants = SimConstants, damping, variable_count = true)
-    output.save_particles(1, initial_time)
-    meta.ExportGridCells && output.save_grid(1, CartesianIndex{D}[], frame, initial_time)
-    store_log && LOGGER.InitializeLogger(SimLogger, SimConstants, meta, SimKernel, SimViscosity,
-        SimDensityDiffusion, [coarse_geometry; config.fine_geometry], SimParticles)
-
+    exchange_ws = dev_info.same_device ? nothing :
+        DualVRExchangeWorkspace{D, T, Float64}(dev0, dev1, dev_info.transfer_mode;
+            initial_cap = max(256, min(length(coarse.particles), length(fine.particles)) ÷ 4),
+            x_reach, partitioned, max_cells = meta.GPUMaxCells, deterministic = meta.GPUDeterministicSort)
+    output = nothing
     sim_time = initial_time
     iterations = initial_steps
     frames = 1
@@ -245,6 +458,19 @@ function SPHCellList.run_dual_variable_resolution(;
     previous_limit = Inf
     run_status = "finished"
     try
+        _dual_vr_exchange_and_transfer!(coarse, fine, dev0, dev1, dev_info.same_device, limits, 0.0,
+            Val(D), Float64, T, x_reach, partitioned; exchange_ws)
+
+        snaps = (CUDA.device!(dev0) do; solver_resolution_snapshot(coarse, config.region, limits; include_buffers = config.include_buffers, scheme = DualSPHysicsSymplectic()); end,
+                 CUDA.device!(dev1) do; solver_resolution_snapshot(fine, config.region, limits; include_buffers = config.include_buffers, scheme = DualSPHysicsSymplectic()); end)
+        frame = vcat(snaps...)
+        replace_resolution_particles!(SimParticles, frame)
+        output = SetupVTKOutput(meta, frame, SimKernel, D; constants = SimConstants, damping, variable_count = true)
+        output.save_particles(1, initial_time)
+        meta.ExportGridCells && output.save_grid(1, CartesianIndex{D}[], frame, initial_time)
+        store_log && LOGGER.InitializeLogger(SimLogger, SimConstants, meta, SimKernel, SimViscosity,
+            SimDensityDiffusion, [coarse_geometry; config.fine_geometry], SimParticles)
+
         for deadline in deadlines
             while sim_time < deadline
                 lim_c = CUDA.device!(dev0) do
@@ -269,7 +495,7 @@ function SPHCellList.run_dual_variable_resolution(;
                 previous_limit = min(pred_c, pred_f)
 
                 _dual_vr_exchange_and_transfer!(coarse, fine, dev0, dev1, dev_info.same_device, limits, dt,
-                    Val(D), Float64, T, x_reach, partitioned)
+                    Val(D), Float64, T, x_reach, partitioned; exchange_ws)
                 sim_time = (meta.GPUClipTimeStepToOutput && dt == deadline - sim_time) ? deadline : (sim_time + dt)
                 iterations += 1
                 meta.TotalTime = sim_time
@@ -300,7 +526,8 @@ function SPHCellList.run_dual_variable_resolution(;
             rethrow()
         end
     finally
-        output.close_files()
+        output !== nothing && output.close_files()
+        free_dual_vr_exchange!(exchange_ws)
         store_log && LogFinal(SimLogger, timer)
     end
 
@@ -314,10 +541,16 @@ function SPHCellList.run_dual_variable_resolution(;
         milliseconds_per_step = steps > 0 ? 1e3 * elapsed / steps : NaN,
         mparticle_steps_per_second = elapsed > 0 && steps > 0 ? (steps * length(SimParticles) / 1e6) / elapsed : NaN,
         output_write_seconds = write_seconds, phase_timings = copy(timer), phase_timings_synchronized = meta.GPUSyncTimers)
+    vr_exchange_diag = exchange_ws === nothing ?
+        (; mode = :direct_same_device, peak_c2f = 0, peak_f2c = 0, capacity_growths = 0) :
+        (; mode = dev_info.transfer_mode, peak_c2f = exchange_ws.c2f.peak_count,
+           peak_f2c = exchange_ws.f2c.peak_count,
+           capacity_growths = exchange_ws.c2f.growths + exchange_ws.f2c.growths)
     dual_diag = (; devices = dev_info.ordinals, device_names = dev_info.names,
         same_device = dev_info.same_device, peer_access = dev_info.peer_access,
         transfer_mode = dev_info.transfer_mode, mode = :vr_coarse_fine_split,
-        domain_devices = (; coarse = dev_info.ordinals[1], fine = dev_info.ordinals[2]))
+        domain_devices = (; coarse = dev_info.ordinals[1], fine = dev_info.ordinals[2]),
+        vr_exchange = vr_exchange_diag)
     run_diagnostics = (; particle_count = length(SimParticles), output_frames = frames,
         cell_list_rebuilds = coarse.cells.nrebuilds + fine.cells.nrebuilds,
         grid_dims = Tuple(coarse.cells.grid.dims),

@@ -937,6 +937,68 @@ end
                        constants = cc, kernel = kc, fine = true)
             sh = SPHExampleGPU.VariableResolution._vr_build_shadow_source(iface, SVector(0.0, 0.0), Float64, Float32, 4, true)
             @test sh !== nothing && length(sh.particles) == 8
+
+            # Device-compacted DualVRExchangeWorkspace: growth, steady-state reuse, exact parity vs direct exchange, and cleanup
+            VRmod = SPHExampleGPU.VariableResolution
+            cf_vr, kf_vr = VRmod.fine_resolution_parameters(vrc, cc, kc)
+            lim_vr = VRmod.resolution_limits(reg, Float64(kc.h), Float64(kf_vr.h))
+            c_orig = SVector(0.05, -0.02)
+            f_orig = SVector(0.20, 0.0)
+            function _make_vr_pair()
+                dc = VRmod.make_resolution_domain(gc_vr, cc, kc, lim_vr, false, 1024;
+                    resident = false, standard = false, pairwise_timestep = false,
+                    shifting = false, boundary_mode = NoMDBC(), x_reach = 4, partitioned = true,
+                    pack_vel_rho = false, position_type = Float64, origin = c_orig, compact = false)
+                df = VRmod.make_resolution_domain(gf_vr, cf_vr, kf_vr, lim_vr, true, 1024;
+                    resident = false, standard = false, pairwise_timestep = false,
+                    shifting = false, boundary_mode = NoMDBC(), x_reach = 4, partitioned = true,
+                    pack_vel_rho = false, position_type = Float64, origin = f_orig, compact = false)
+                VRmod.retire_particles!(dc, lim_vr); VRmod.rebuild_domain!(dc)
+                VRmod.retire_particles!(df, lim_vr); VRmod.rebuild_domain!(df)
+                return dc, df
+            end
+            dc_ref, df_ref = _make_vr_pair()
+            VRmod._dual_vr_exchange_and_transfer!(dc_ref, df_ref, CUDA.device(), CUDA.device(), true,
+                lim_vr, 0.0, Val(2), Float64, Float32, 4, true)
+            pc_ref = sortperm(Array(dc_ref.particles.ID))
+            pf_ref = sortperm(Array(df_ref.particles.ID))
+            ref_c_rho = Array(dc_ref.particles.Density)[pc_ref]
+            ref_c_vel = Array(dc_ref.particles.Velocity)[pc_ref]
+            ref_f_rho = Array(df_ref.particles.Density)[pf_ref]
+            ref_f_vel = Array(df_ref.particles.Velocity)[pf_ref]
+
+            for tmode in (:host_staged, :p2p)
+                dc_s, df_s = _make_vr_pair()
+                ws_ex = VRmod.DualVRExchangeWorkspace{2, Float32, Float64}(CUDA.device(), CUDA.device(), tmode;
+                    initial_cap = 16, x_reach = 4, partitioned = true)
+                try
+                    cl_c2f = ws_ex.c2f.cells
+                    cl_f2c = ws_ex.f2c.cells
+                    VRmod._dual_vr_exchange_and_transfer!(dc_s, df_s, CUDA.device(), CUDA.device(), false,
+                        lim_vr, 0.0, Val(2), Float64, Float32, 4, true; exchange_ws = ws_ex)
+                    @test ws_ex.c2f.peak_count > 0 && ws_ex.f2c.peak_count > 0
+                    pc_s = sortperm(Array(dc_s.particles.ID))
+                    pf_s = sortperm(Array(df_s.particles.ID))
+                    @test maximum(abs.(Array(dc_s.particles.Density)[pc_s] .- ref_c_rho)) <= 1f-4
+                    @test maximum(norm.(Array(dc_s.particles.Velocity)[pc_s] .- ref_c_vel)) < 1f-5
+                    @test maximum(abs.(Array(df_s.particles.Density)[pf_s] .- ref_f_rho)) <= 1f-4
+                    @test maximum(norm.(Array(df_s.particles.Velocity)[pf_s] .- ref_f_vel)) < 1f-5
+
+                    # Steady-state reuse: second exchange must not grow buffers and must reuse the same CellListWorkspace
+                    g_before = ws_ex.c2f.growths + ws_ex.f2c.growths
+                    rb_before = cl_c2f.nrebuilds + cl_f2c.nrebuilds
+                    VRmod._dual_vr_exchange_and_transfer!(dc_s, df_s, CUDA.device(), CUDA.device(), false,
+                        lim_vr, 0.0, Val(2), Float64, Float32, 4, true; exchange_ws = ws_ex)
+                    @test ws_ex.c2f.growths + ws_ex.f2c.growths == g_before
+                    @test ws_ex.c2f.cells === cl_c2f && ws_ex.f2c.cells === cl_f2c
+                    @test cl_c2f.nrebuilds + cl_f2c.nrebuilds == rb_before + 2
+                    # Empty shadow count returns nothing cleanly
+                    @test VRmod._vr_transfer_and_build_shadow!(ws_ex.c2f, 0, kc, cc, false, f_orig) === nothing
+                finally
+                    VRmod.free_dual_vr_exchange!(ws_ex)
+                end
+                @test ws_ex.c2f.host_stage.capacity == 0 && ws_ex.f2c.host_stage.capacity == 0
+            end
         end
     end
 

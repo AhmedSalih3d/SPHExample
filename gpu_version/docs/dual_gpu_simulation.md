@@ -111,8 +111,9 @@ with zero-overhead `target_indices = nothing` hooks in [GPUKernels.jl](../src/GP
   `SimRotation`/`SimMotion`, `GPUFixedGrid`, `GPUTimestepDiagnosticsEvery`, and `SimStateSampling`.
 - [GPUDualVariableResolution.jl](../src/GPUDualVariableResolution.jl): two-GPU
   `VariableResolution` backend placing the coarse domain on GPU 0 and fine domain on GPU 1
-  for 2-domain WCSPH (with compact interface-zone exchange), and explicit single-device
-  fallback metadata for VRISPH, nested hierarchies, and body-attached VR.
+  for 2-domain WCSPH (with device-compacted interface-zone exchange over P2P or persistent
+  portable pinned host staging and reused shadow `CellListWorkspace` buffers), and explicit
+  single-device fallback metadata for VRISPH, nested hierarchies, and body-attached VR.
 
 | Solver concern | Implemented two-GPU design |
 | --- | --- |
