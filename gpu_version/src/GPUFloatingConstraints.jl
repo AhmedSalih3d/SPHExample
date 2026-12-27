@@ -87,7 +87,11 @@ end
 @inline rotate_hinge_offset(r::SVector{3,TP}, turn) where {TP} = rotate_offset(r, turn)
 
 @inline function store_constrained_rotation!(f, b, q, turn::T, ::Val{Final}, ::Val{2}) where {T,Final}
-    Final && (f.angle[b] += turn)
+    if Final
+        f.angle[b] += turn
+    else
+        f.angle_half[b] = f.angle[b] + turn
+    end
     s, c = sincos(turn)
     f.rotation[b] = SVector{2,T}(s, c)
     return nothing

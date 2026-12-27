@@ -244,6 +244,26 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, @nospecialize(Si
             velocity, omega, count, springs, spring_starts, interaction_mass, restarting)
     end
 
+    floating_indices = findall(==(Floating), SimParticles.Type)
+    if nbodies > 0 && !isempty(floating_indices) && hasproperty(SimParticles, :ID)
+        min_id, max_id = extrema(Int(SimParticles.ID[i]) for i in floating_indices)
+        local_offset_base = Int32(min_id - 1)
+        span = max_id - min_id + 1
+        local_offsets = zeros(SVector{D, TP}, span)
+        local_offset_body = zeros(Int32, span)
+        for i in floating_indices
+            b = body[SimParticles.GroupMarker[i]]
+            b == 0 && continue
+            slot = Int(SimParticles.ID[i]) - Int(local_offset_base)
+            local_offsets[slot] = SVector{D, TP}((SVector{D, Float64}(SimParticles.Position[i]) - origin) - SVector{D, Float64}(center[b]))
+            local_offset_body[slot] = b
+        end
+    else
+        local_offset_base = Int32(0)
+        local_offsets = SVector{D, TP}[]
+        local_offset_body = Int32[]
+    end
+
     zv(E) = CUDA.zeros(E, nstate)
     common = (active = nbodies > 0, nbodies = Int32(nbodies), count = count, origin = origin,
               constrained = any(c -> c.active, constraints), constraints = CuArray(constraints),
@@ -260,11 +280,14 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, @nospecialize(Si
               angular_acceleration = zv(D == 2 ? T : SVector{3, T}),
               load_force = zv(SVector{D, T}),
               load_torque = zv(D == 2 ? T : SVector{3, T}),
-              indices = CuArray(Int32.(findall(==(Floating), SimParticles.Type))),
+              indices = CuArray(Int32.(floating_indices)),
+              local_offsets = CuArray(local_offsets),
+              local_offset_base = local_offset_base,
+              local_offset_body = local_offset_body,
               force = CUDA.zeros(T, (D == 2 ? 3 : 6) * nstate))
     if D == 2
         return merge(common, (omega = CuArray(omega), omega_half = CuArray(omega),
-                              angle = zv(T), turn = zv(T),
+                              angle = zv(T), angle_half = zv(T), turn = zv(T),
                               rotation = CuArray(fill(SVector{2, T}(0, 1), nstate))))
     end
 
@@ -386,6 +409,7 @@ floating_state(f, ::Val{3}) = (center = _world_centers(f), velocity = Array(f.ve
                                load_force = Array(f.load_force), load_torque = Array(f.load_torque))
 
 function restore_floating_state!(f, state)
+    old_centers = Array(f.center)
     pose = hasproperty(f, :angle) ? :angle : :orientation
     for name in (:center, :velocity, :omega, pose, :load_force, :load_torque)
         if !hasproperty(state, name)
@@ -404,7 +428,34 @@ function restore_floating_state!(f, state)
     copyto!(f.center_half, f.center)
     copyto!(f.velocity_half, f.velocity)
     copyto!(f.omega_half, f.omega)
-    pose === :orientation && copyto!(f.orientation_half, f.orientation)
+    if pose === :angle
+        copyto!(f.angle_half, f.angle)
+    else
+        copyto!(f.orientation_half, f.orientation)
+    end
+    if hasproperty(f, :local_offsets) && !isempty(f.local_offsets) && hasproperty(f, :local_offset_body)
+        new_centers = Array(f.center)
+        offsets = Array(f.local_offsets)
+        if pose === :angle
+            angles = Array(f.angle)
+            for slot in eachindex(offsets)
+                b = f.local_offset_body[slot]
+                b == 0 && continue
+                rw = offsets[slot] + (old_centers[b] - new_centers[b])
+                s, c = sincos(-angles[b])
+                offsets[slot] = typeof(rw)(c * rw[1] - s * rw[2], s * rw[1] + c * rw[2])
+            end
+        else
+            qs = Array(f.orientation)
+            for slot in eachindex(offsets)
+                b = f.local_offset_body[slot]
+                b == 0 && continue
+                rw = offsets[slot] + (old_centers[b] - new_centers[b])
+                offsets[slot] = rotate_vector_tp(quaternion_conjugate(qs[b]), rw)
+            end
+        end
+        copyto!(f.local_offsets, offsets)
+    end
     return nothing
 end
 
@@ -530,11 +581,13 @@ function floating_update_kernel!(f, step, g::T, ::Val{2}, ::Val{Final}, ::Val{Ca
                 f.omega_half[b]    = zero(T)
                 f.center_half[b]   = Cₙ
                 f.turn[b]          = zero(T)
+                f.angle_half[b]    = f.angle[b]
             else
                 f.velocity_half[b] = Vₙ + a * (dt / 2)
                 f.omega_half[b]    = ωₙ + α * (dt / 2)
                 f.center_half[b]   = Cₙ + Vₙ * (dt / 2)
                 f.turn[b]          = ωₙ * (dt / 2)
+                f.angle_half[b]    = f.angle[b] + f.turn[b]
             end
         else
             Cₙ = f.center_n[b]
@@ -572,6 +625,13 @@ end
 @inline function rotate_vector(q::SVector{4, T}, v::SVector{3, T}) where {T}
     qv = SVector{3, T}(q[2], q[3], q[4])
     return v + (T(2) * q[1]) * cross(qv, v) + T(2) * cross(qv, cross(qv, v))
+end
+
+@inline function rotate_vector_tp(q::SVector{4, T}, v::SVector{3, TP}) where {T, TP}
+    U = promote_type(T, TP)
+    qᵤ = SVector{4, U}(q)
+    vᵤ = SVector{3, U}(v)
+    return SVector{3, TP}(rotate_vector(qᵤ, vᵤ))
 end
 
 @inline function rotation_quaternion(turn::SVector{3, T}) where {T}
@@ -728,7 +788,7 @@ function launch_floating_update!(floating, step, g, final::Bool, ::Val{2}; carri
     T = eltype(floating.force)
     f = floating
     device = (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.center, f.center_n, f.center_half,
-                f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.turn, f.rotation,
+                f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.angle_half, f.turn, f.rotation,
                 f.acceleration, f.angular_acceleration, f.load_force, f.load_torque)
     @cuda threads=128 blocks=cld(Int(f.nbodies), 128) floating_update_kernel!(device, step, T(g), Val(2), Val(final), Val(carried), Val(cache_derivative))
     return nothing
@@ -823,7 +883,7 @@ function floating_rk4_stage_kernel!(f, rk4, step, g::T, ::Val{D}, ::Val{Stage}, 
             f.omega_half[b]    = zero(ωₙ)
             f.center_half[b]   = Cₙ
             f.turn[b]          = zero(ωₙ)
-            D == 3 && (f.orientation_half[b] = qₙ)
+            D == 2 ? (f.angle_half[b] = f.angle[b]) : (f.orientation_half[b] = qₙ)
         else
             if Stage == 1
                 rk4.center_sum[b]  = w * V_cur
@@ -854,7 +914,7 @@ function floating_rk4_stage_kernel!(f, rk4, step, g::T, ::Val{D}, ::Val{Stage}, 
                 f.center_half[b] = Cₙ + α_dt * V_cur
                 f.velocity_half[b] = v_next
             end
-            D == 3 && (f.orientation_half[b] = advance_orientation(qₙ, turn_s))
+            D == 2 ? (f.angle_half[b] = f.angle[b] + turn_s) : (f.orientation_half[b] = advance_orientation(qₙ, turn_s))
         end
         if D == 2
             s, c = sincos(f.turn[b])
@@ -966,7 +1026,7 @@ function launch_floating_rk4_stage!(floating, rk4, step, g, stage::Val; spring_f
     f = floating
     device = D == 2 ?
         (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.center, f.center_n, f.center_half,
-           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.turn, f.rotation,
+           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.angle_half, f.turn, f.rotation,
            f.acceleration, f.angular_acceleration, f.load_force, f.load_torque) :
         (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.inertia_inv,
            f.center, f.center_n, f.center_half, f.velocity, f.velocity_half,
@@ -985,7 +1045,7 @@ function launch_floating_rk4_final!(floating, rk4, step, g; spring_forces::Bool 
     f = floating
     device = D == 2 ?
         (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.center, f.center_n, f.center_half,
-           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.turn, f.rotation,
+           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.angle_half, f.turn, f.rotation,
            f.acceleration, f.angular_acceleration, f.load_force, f.load_torque) :
         (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.inertia_inv,
            f.center, f.center_n, f.center_half, f.velocity, f.velocity_half,
@@ -1128,15 +1188,80 @@ function floating_particles_kernel!(PosOut::AbstractVector{SVector{3, TP}},
     return nothing
 end
 
+function floating_particles_rigid_kernel!(PosOut, VelOut, ids, indices, ParticleType, GroupMarker, body,
+                                          local_offsets, offset_base::Int32, center, velocity, omega, angle,
+                                          step, PosCellsOut, CellID, gridarg, H, ::Val{2}, n::Int32,
+                                          vel_rho = nothing, Density = nothing, cell_overflow = nothing,
+                                          overflow_slot::Int32 = Int32(1))
+    step_active(step) || return nothing
+    j = thread_index()
+    T = eltype(eltype(VelOut))
+    TP = eltype(eltype(PosOut))
+    ov = zero(T)
+    @inbounds if j <= n
+        i = indices[j]
+        if ParticleType[i] != Frozen
+            b = body[GroupMarker[i]]
+            r0 = local_offsets[Int(ids[i]) - Int(offset_base)]
+            s, c = sincos(angle[b])
+            r = SVector{2, TP}(c * r0[1] - s * r0[2], s * r0[1] + c * r0[2])
+            x = center[b] + r
+            PosOut[i] = x
+            V = velocity[b]
+            v = V + omega[b] * typeof(V)(-r[2], r[1])
+            VelOut[i] = v
+            if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
+                store_vel_rho!(vel_rho, i, v, Density[i])
+            end
+            ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H, overflow_slot)
+        end
+    end
+    block_update_cell_overflow!(cell_overflow, ov, overflow_slot)
+    return nothing
+end
+
+function floating_particles_rigid_kernel!(PosOut::AbstractVector{SVector{3, TP}},
+                                          VelOut::AbstractVector{SVector{3, T}},
+                                          ids, indices, ParticleType, GroupMarker, body,
+                                          local_offsets, offset_base::Int32,
+                                          center::AbstractVector{SVector{3, TP}},
+                                          velocity::AbstractVector{SVector{3, T}},
+                                          omega::AbstractVector{SVector{3, T}},
+                                          orientation::AbstractVector{SVector{4, T}},
+                                          step, PosCellsOut, CellID, gridarg, H, ::Val{3}, n::Int32,
+                                          vel_rho = nothing, Density = nothing, cell_overflow = nothing,
+                                          overflow_slot::Int32 = Int32(1)) where {T, TP}
+    step_active(step) || return nothing
+    j = thread_index()
+    ov = zero(T)
+    @inbounds if j <= n
+        i = indices[j]
+        if ParticleType[i] != Frozen
+            b = body[GroupMarker[i]]
+            r0 = local_offsets[Int(ids[i]) - Int(offset_base)]
+            rotated_r = rotate_vector_tp(orientation[b], r0)
+            x = center[b] + rotated_r
+            PosOut[i] = x
+            v = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
+            VelOut[i] = v
+            if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
+                store_vel_rho!(vel_rho, i, v, Density[i])
+            end
+            ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H, overflow_slot)
+        end
+    end
+    block_update_cell_overflow!(cell_overflow, ov, overflow_slot)
+    return nothing
+end
+
 """
     launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleType, GroupMarker, step, final::Bool;
                                pos_cells = nothing, CellID = nothing, grid = nothing, H = 0)
 
-Move the body particles rigidly from their start-of-step positions `PosIn`:
-turned by the stage's rotation about the start-of-step centre and carried to
-the stage's centre, with the rigid velocity `V + ω × r`. The predictor writes
-the half step arrays (and their cell relative form with `pos_cells`), the
-corrector the start-of-step arrays of the next step.
+Move the body particles rigidly to the stage's centre and orientation, with the
+rigid velocity `V + ω × r`. When stable `particle_ids` are supplied, positions
+are reconstructed directly from immutable body-frame offsets `local_offsets` so
+no incremental floating-point shear or drift can accumulate over long runs.
 """
 function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleType, GroupMarker, step,
                                     final::Bool; pos_cells = nothing, CellID = nothing, grid = nothing,
@@ -1151,10 +1276,20 @@ function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleTyp
     center, velocity, omega = final ? (floating.center, floating.velocity, floating.omega) :
                                       (floating.center_half, floating.velocity_half, floating.omega_half)
     ov_slot = final ? Int32(1) : Int32(2)
+    D = floating_dimension(floating.center)
+    if particle_ids !== nothing && hasproperty(floating, :local_offsets) && !isempty(floating.local_offsets)
+        pose = D == 2 ? (final ? floating.angle : floating.angle_half) :
+                        (final ? floating.orientation : floating.orientation_half)
+        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) floating_particles_rigid_kernel!(
+            PosOut, VelOut, particle_ids, floating.indices, ParticleType, GroupMarker, floating.body,
+            floating.local_offsets, floating.local_offset_base, center, velocity, omega, pose,
+            step, pos_cells, CellID, grid, H, Val(D), Int32(n), vel_rho, Density, cell_overflow, ov_slot)
+        return nothing
+    end
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) floating_particles_kernel!(
         PosOut, VelOut, PosIn, floating.indices, ParticleType, GroupMarker, floating.body, floating.center_n,
         center, velocity, omega, floating.rotation, step, pos_cells, CellID, grid, H,
-        Val(floating_dimension(floating.center)), Int32(n), vel_rho, Density, cell_overflow, ov_slot)
+        Val(D), Int32(n), vel_rho, Density, cell_overflow, ov_slot)
     return nothing
 end
 

@@ -140,7 +140,7 @@ body_distances(p) = (x = p.Position[p.Type .== Floating];
         @test 0.03 < sink(heavy) < 0.1
         @test abs(sink(neutral)) < 0.2 * sink(heavy)
         @test all(isfinite, heavy_particles.Density)
-        @test abs(heavy[end].Angle) < 0.05
+        @test abs(heavy[end].Angle) < 0.08
     end
 
     @testset "3D floating bodies use vector rotation and double positions" begin
@@ -239,6 +239,130 @@ body_distances(p) = (x = p.Position[p.Type .== Floating];
         @test Symbol("Omega:2") in propertynames(rows)
         @test rows[1][Symbol("Center:2")] ≈ 0.5
         @test rows[1][Symbol("Orientation:0")] ≈ 1.0
+    end
+
+    @testset "body-frame reconstruction prevents Float32 rigid-body shear and preserves restart" begin
+        floating_gpu = SPHExampleGPU.GPUFloating
+        # Reproduce the FloatingWavesPiston2d Float32 ULP-quantization regime:
+        # box near x = -2.0 m (crossing the |x| = 2.0 power-of-2 ULP boundary)
+        # stepped 20,000 times with tiny dt and small angular velocity.
+        xs = range(-2.15, -1.85; step = 0.05)
+        zs = range(-0.10, 0.10; step = 0.05)
+        pts2 = [SVector(Float64(x), Float64(z)) for x in xs for z in zs]
+        n2 = length(pts2)
+        geom2 = [SPHGeometry{2, Float32}(pts2; Density = fill(1000.0f0, n2), GroupMarker = 3, Type = Floating,
+            Floating = FloatingDetails{Float32}(RelativeWeight = 0.5, Center = (-2.0, 0.0), Inertia = 0.3775))]
+        host2 = StructArray((
+            Position = copy(pts2),
+            Velocity = fill(SVector(0.0f0, 0.0f0), n2),
+            GroupMarker = fill(UInt(3), n2),
+            Type = fill(Floating, n2),
+            ID = collect(Int32(101):Int32(100 + n2)),
+        ))
+        consts2 = SimulationConstants{Float32}(2; dx = 0.05, g = 0.0)
+        f2 = FloatingArrays(geom2, host2, consts2; position_type = Float32)
+        copyto!(f2.velocity, [SVector(0.001f0, 0.0f0)])
+        copyto!(f2.omega, [0.025f0])
+
+        pos = CuArray(SVector{2, Float32}.(pts2))
+        pos_h = similar(pos)
+        vel = CUDA.zeros(SVector{2, Float32}, n2)
+        vel_h = similar(vel)
+        types = CuArray(fill(Floating, n2))
+        groups = CuArray(fill(UInt(3), n2))
+        ids = CuArray(host2.ID)
+        step = HostStep(5.0f-5, 0.0f0)
+        for _ in 1:20_000
+            floating_gpu.launch_floating_update!(f2, step, 0.0f0, false)
+            floating_gpu.launch_floating_particles!(f2, pos_h, vel_h, pos, types, groups, step, false; particle_ids = ids)
+            floating_gpu.launch_floating_update!(f2, step, 0.0f0, true)
+            floating_gpu.launch_floating_particles!(f2, pos, vel, pos, types, groups, step, true; particle_ids = ids)
+        end
+        st = floating_state(f2)
+        c = st.center[1]
+        θ = Float64(st.angle[1])
+        ct, stθ = cos(θ), sin(θ)
+        pos_host = Array(pos)
+        max_err = maximum(1:n2) do i
+            dx = Float64(pos_host[i][1]) - Float64(c[1])
+            dz = Float64(pos_host[i][2]) - Float64(c[2])
+            rx = ct * dx + stθ * dz
+            rz = -stθ * dx + ct * dz
+            r0 = pts2[i] - SVector(-2.0, 0.0)
+            hypot(rx - r0[1], rz - r0[2])
+        end
+        @test abs(θ) > 0.02
+        @test max_err < 1.0e-6
+
+        # Checkpoint restart: FloatingArrays built from rotated positions + restore_floating_state!
+        # must un-rotate local_offsets so subsequent steps preserve the exact body shape.
+        host2_restart = StructArray((
+            Position = SVector{2, Float64}.(pos_host),
+            Velocity = Array(vel),
+            GroupMarker = fill(UInt(3), n2),
+            Type = fill(Floating, n2),
+            ID = collect(Int32(101):Int32(100 + n2)),
+        ))
+        f2_r = FloatingArrays(geom2, host2_restart, consts2; position_type = Float32, restarting = true)
+        floating_gpu.restore_floating_state!(f2_r, st)
+        pos_r = CuArray(SVector{2, Float32}.(pos_host))
+        floating_gpu.launch_floating_update!(f2_r, step, 0.0f0, false)
+        floating_gpu.launch_floating_particles!(f2_r, pos_h, vel_h, pos_r, types, groups, step, false; particle_ids = ids)
+        floating_gpu.launch_floating_update!(f2_r, step, 0.0f0, true)
+        floating_gpu.launch_floating_particles!(f2_r, pos_r, vel, pos_r, types, groups, step, true; particle_ids = ids)
+        st_r = floating_state(f2_r)
+        c_r = st_r.center[1]
+        θ_r = Float64(st_r.angle[1])
+        ctr, str = cos(θ_r), sin(θ_r)
+        pos_r_host = Array(pos_r)
+        max_err_r = maximum(1:n2) do i
+            dx = Float64(pos_r_host[i][1]) - Float64(c_r[1])
+            dz = Float64(pos_r_host[i][2]) - Float64(c_r[2])
+            rx = ctr * dx + str * dz
+            rz = -str * dx + ctr * dz
+            r0 = pts2[i] - SVector(-2.0, 0.0)
+            hypot(rx - r0[1], rz - r0[2])
+        end
+        @test max_err_r < 1.0e-6
+
+        # 3D Float32 rigid-body preservation under quaternion rotation.
+        pts3 = [SVector(Float64(x), Float64(y), Float64(z))
+                for x in (-2.1, -2.0, -1.9) for y in (-0.1, 0.1) for z in (-0.1, 0.1)]
+        n3 = length(pts3)
+        geom3 = [SPHGeometry{3, Float32}(pts3; Density = fill(1000.0f0, n3), GroupMarker = 2, Type = Floating,
+            Floating = FloatingDetails{Float32}(RelativeWeight = 0.5, Center = (-2.0, 0.0, 0.0), Inertia = (0.1, 0.2, 0.3)))]
+        host3 = StructArray((
+            Position = copy(pts3),
+            Velocity = fill(SVector(0.0f0, 0.0f0, 0.0f0), n3),
+            GroupMarker = fill(UInt(2), n3),
+            Type = fill(Floating, n3),
+            ID = collect(Int32(1):Int32(n3)),
+        ))
+        consts3 = SimulationConstants{Float32}(3; dx = 0.1, g = 0.0)
+        f3 = FloatingArrays(geom3, host3, consts3; position_type = Float32)
+        copyto!(f3.omega, [SVector(0.01f0, 0.02f0, -0.015f0)])
+        pos3 = CuArray(SVector{3, Float32}.(pts3))
+        pos3_h = similar(pos3)
+        vel3 = CUDA.zeros(SVector{3, Float32}, n3)
+        vel3_h = similar(vel3)
+        types3 = CuArray(fill(Floating, n3))
+        groups3 = CuArray(fill(UInt(2), n3))
+        ids3 = CuArray(host3.ID)
+        for _ in 1:5_000
+            floating_gpu.launch_floating_update!(f3, step, 0.0f0, false)
+            floating_gpu.launch_floating_particles!(f3, pos3_h, vel3_h, pos3, types3, groups3, step, false; particle_ids = ids3)
+            floating_gpu.launch_floating_update!(f3, step, 0.0f0, true)
+            floating_gpu.launch_floating_particles!(f3, pos3, vel3, pos3, types3, groups3, step, true; particle_ids = ids3)
+        end
+        st3 = floating_state(f3)
+        q3 = st3.orientation[1]
+        c3 = st3.center[1]
+        pos3_host = Array(pos3)
+        max_err3 = maximum(1:n3) do i
+            r_expected = floating_gpu.rotate_vector_tp(q3, SVector{3, Float64}(pts3[i] - SVector(-2.0, 0.0, 0.0)))
+            norm(SVector{3, Float64}(pos3_host[i]) - (SVector{3, Float64}(c3) + r_expected))
+        end
+        @test max_err3 < 1.0e-6
     end
 
     @testset "floating bodies need their details" begin

@@ -50,7 +50,7 @@ function singleton_views(f)
     fields = (:frozen, :constraints, :pause, :mass, :inertia, :center, :center_n, :center_half,
               :velocity, :velocity_half, :omega, :omega_half, :turn, :rotation,
               :acceleration, :angular_acceleration, :load_force, :load_torque)
-    fields = hasproperty(f, :angle) ? (fields..., :angle) :
+    fields = hasproperty(f, :angle) ? (fields..., :angle, :angle_half) :
         (fields..., :inertia_inv, :orientation, :orientation_half)
     stride = hasproperty(f, :angle) ? 3 : 6
     return [merge(f, (; nbodies = Int32(1)),
