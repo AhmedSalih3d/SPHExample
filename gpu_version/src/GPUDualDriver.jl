@@ -749,6 +749,11 @@ function SPHCellList.run_dual_gpu(;
                 ev_chunks = ntuple(_ -> CuEvent(CUDA.EVENT_DISABLE_TIMING), 4)
                 m_loc_dev = (use_zero_copy_stats && transfer_mode === :host_staged) ? mapped_device_view(mapped_bufs[r_idx]) : nothing
                 m_peer_dev = (use_zero_copy_stats && transfer_mode === :host_staged) ? mapped_device_view(mapped_bufs[3 - r_idx]) : nothing
+                cp_dot_mapped = (SimConservativePressure !== nothing && use_zero_copy_stats) ?
+                    MappedHostStats{Float64}(2) : MappedHostStats{Float64}(0)
+                cp_dot_mapped_dev = cp_dot_mapped.capacity > 0 ? mapped_device_view(cp_dot_mapped) : nothing
+                cp_dot_host = (SimConservativePressure !== nothing && cp_dot_mapped_dev === nothing) ?
+                    PortableHostBuffer{Float64}(2) : PortableHostBuffer{Float64}(0)
                 empty_ct = ContiguousTargets(Int32(0), Int32(0))
                 DualRankState{Dimensions, FloatType, PositionType, id_type, grp_type, RecT, BStateT}(
                     r_idx, dev, ctx, cstream, kstream,
@@ -757,6 +762,7 @@ function SPHCellList.run_dual_gpu(;
                     rot, nothing, flt, flt_peer, flt_host,
                     nothing, SimDivergenceCleaning,
                     nothing, SimConservativePressure, CUDA.zeros(Float64, 2),
+                    cp_dot_mapped, cp_dot_mapped_dev, cp_dot_host,
                     ob,
                     nothing, nothing, nothing, nothing, rk4_flt,
                     ds, per_plan.local_periodicity,
@@ -1564,6 +1570,8 @@ function SPHCellList.run_dual_gpu(;
                 free_portable!(r.local_stats_host)
                 free_portable!(r.host_stats_exchange)
                 free_mapped!(r.mapped_stats)
+                free_mapped!(r.cp_dot_mapped)
+                free_portable!(r.cp_dot_host)
                 free_portable!(r.host_state_stage)
                 free_portable!(r.host_wall_rho_stage)
                 free_portable!(r.host_bstate_stage)

@@ -846,6 +846,13 @@ end
                 _, p2 = _run_custom(g2, m2, c, k, Laminar(ν₀ = 1e-2), LinearDensityDiffusion(), SymplecticTimeStepping();
                     sim_dual = DualGPU(0, 0; cut = 0.3), kw_extra = (; SimConservativePressure = cp_cfg))
                 @test maximum(norm.(p1.Position .- p2.Position)) < 5f-5
+                if cp_cfg.pressure_projection > 0
+                    g3, m3 = _mkcp(mktempdir())
+                    _, p3 = _run_custom(g3, m3, c, k, Laminar(ν₀ = 1e-2), LinearDensityDiffusion(), SymplecticTimeStepping();
+                        sim_dual = DualGPU(0, 0; cut = 0.3, zero_copy_stats = false), kw_extra = (; SimConservativePressure = cp_cfg))
+                    @test maximum(norm.(p2.Position .- p3.Position)) < 1f-6
+                    @test maximum(abs.(p2.Density .- p3.Density)) < 1f-4
+                end
             end
 
             # RK4TimeStepping (SalihBC + Floating)

@@ -264,6 +264,9 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     cp::Any
     cp_cfg::Any
     cp_dot_dev::CuVector{Float64}
+    cp_dot_mapped::MappedHostStats{Float64}
+    cp_dot_mapped_dev::Union{Nothing, CuVector{Float64}}
+    cp_dot_host::PortableHostBuffer{Float64}
     open_boundary::Any
     rk4_pos_sum::Union{Nothing, CuVector{SVector{D, T}}}
     rk4_vel_sum::Union{Nothing, CuVector{SVector{D, T}}}
@@ -596,6 +599,8 @@ function _rank_host_staging_bytes(r::DualRankState)
     return portable_bytes(r.local_stats_host) +
            portable_bytes(r.host_stats_exchange) +
            mapped_bytes(r.mapped_stats) +
+           mapped_bytes(r.cp_dot_mapped) +
+           portable_bytes(r.cp_dot_host) +
            portable_bytes(r.host_state_stage) +
            portable_bytes(r.host_wall_rho_stage) +
            portable_bytes(r.host_bstate_stage) +
