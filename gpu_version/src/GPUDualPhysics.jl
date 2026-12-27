@@ -34,9 +34,7 @@ function _exchange_halo_buffered!(ranks::Tuple{DualRankState, DualRankState},
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+            CUDA.stream!(r.compute_stream) do
                 if r.n_send > 0
                     sbuf = _ensure_cuvec!(getfield(r, send_field), r.n_send)
                     setfield!(r, send_field, sbuf)
@@ -54,20 +52,18 @@ function _exchange_halo_buffered!(ranks::Tuple{DualRankState, DualRankState},
         (getfield(ranks[1], send_field), getfield(ranks[2], send_field)),
         (getfield(ranks[1], recv_field), getfield(ranks[2], recv_field)),
         (getfield(ranks[1], host_field), getfield(ranks[2], host_field)),
-        counts, transfer_mode; wait_pack_ready = false)
+        counts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     record_telemetry && (telemetry.total_halo_bytes += bytes)
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
+            CUDA.stream!(r.compute_stream) do
                 if r.n_recv > 0
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
                         get_arr(r), getfield(r, recv_field), r.recv_indices, Int32(r.n_recv), steps[r_idx])
                 end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
     _dual_refresh_box_images_field!(ranks, get_arr; steps)
@@ -100,9 +96,7 @@ function _exchange_halo_generic!(ranks::Tuple{DualRankState, DualRankState},
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+            CUDA.stream!(r.compute_stream) do
                 if r.n_send > 0
                     need_s = r.n_send * elem_bytes
                     r.send_gen_buf = _ensure_cuvec!(r.send_gen_buf, need_s)
@@ -122,21 +116,19 @@ function _exchange_halo_generic!(ranks::Tuple{DualRankState, DualRankState},
         (ranks[1].send_gen_buf, ranks[2].send_gen_buf),
         (ranks[1].recv_gen_buf, ranks[2].recv_gen_buf),
         (ranks[1].host_gen_stage, ranks[2].host_gen_stage),
-        byte_counts, transfer_mode; wait_pack_ready = false)
+        byte_counts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     record_telemetry && (telemetry.total_halo_bytes += bytes)
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
+            CUDA.stream!(r.compute_stream) do
                 if r.n_recv > 0
                     rview = unsafe_wrap(CuArray, convert(CuPtr{E}, pointer(r.recv_gen_buf)), r.n_recv; own = false)
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
                         get_arr(r), rview, r.recv_indices, Int32(r.n_recv), steps[r_idx])
                 end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
     _dual_refresh_box_images_field!(ranks, get_arr; steps)
@@ -1768,9 +1760,12 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     end
 
     # 2. Optional conservative_viscosity (tau) and velocity_filter (vel_grad) + halo sync!
+    # Match single-GPU: predictor half-steps that reuse the corrector solve also reuse vel_grad
+    # when halos are already synced (no rebuild since last corrector).
     r_g_inv = inv(min(SimKernel.H, T(2.85) * T(SimConstants.dx)))
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
-    if use_visc || use_vfilt
+    do_vfilt_now = use_vfilt && !(is_pred && cfg.predictor_iterations == 0 && halos_synced)
+    if use_visc || do_vfilt_now
         for r_idx in 1:2
             r = ranks[r_idx]
             a = _rank_cp_args(r)
@@ -1783,12 +1778,12 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     GCP._cp_launch_visc_tau!(ws.tau, ws.vel_grad, a.fs_mask, a.pos, a.rho, a.inv_d, a.vel, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                         m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step_pair[r_idx], a.per,
-                        a.part_val, a.sc, consistent_wall, Val(use_visc), Val(use_vfilt), eff_pmass)
+                        a.part_val, a.sc, consistent_wall, Val(use_visc), Val(do_vfilt_now), eff_pmass)
                 end
             end
         end
         use_visc && _exchange_halo_generic!(ranks, r -> r.cp.ws.tau, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-        use_vfilt && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        do_vfilt_now && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
     # 3. Apply strictly-central conservative force & continuity deltas + optional TVF/ALE + floating reaction!

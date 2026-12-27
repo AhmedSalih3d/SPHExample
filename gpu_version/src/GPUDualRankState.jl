@@ -632,14 +632,15 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
                                   host_stages::Tuple{PortableHostBuffer{E}, PortableHostBuffer{E}},
                                   counts::Tuple{Int, Int},
                                   transfer_mode::Symbol;
-                                  wait_pack_ready::Bool = false) where {E}
+                                  wait_pack_ready::Bool = false,
+                                  use_compute_stream::Bool = false) where {E}
     # Pipelined chunked D2H/H2D for large :host_staged transfers so H2D of chunk k overlaps D2H of chunk k+1.
     if transfer_mode === :host_staged && max(counts[1], counts[2]) * sizeof(E) > 65536
         for r_idx in 1:2
             r = ranks[r_idx]
             n = counts[r_idx]
             CUDA.device!(r.dev) do
-                s = r.copy_stream
+                s = use_compute_stream ? r.compute_stream : r.copy_stream
                 wait_pack_ready && CUDA.wait(r.pack_ready_ev, s)
                 if n > 0
                     if n > host_stages[r_idx].capacity
@@ -657,7 +658,7 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
                 r = ranks[r_idx]
                 n = counts[r_idx]
                 CUDA.device!(r.dev) do
-                    s = r.copy_stream
+                    s = use_compute_stream ? r.compute_stream : r.copy_stream
                     if n > 0
                         lo = ((c - 1) * n) ÷ nchunks + 1
                         hi = (c * n) ÷ nchunks
@@ -678,7 +679,7 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
                 p = ranks[p_idx]
                 n = counts[p_idx]
                 CUDA.device!(r.dev) do
-                    s = r.copy_stream
+                    s = use_compute_stream ? r.compute_stream : r.copy_stream
                     CUDA.wait(p.chunk_send_ev[c], s)
                     if n > 0
                         lo = ((c - 1) * n) ÷ nchunks + 1
@@ -697,14 +698,14 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
         return (counts[1] + counts[2]) * sizeof(E)
     end
 
-    # Phase 1: enqueue send from each rank on its copy_stream
+    # Phase 1: enqueue send from each rank on its active transfer stream
     for r_idx in 1:2
         r = ranks[r_idx]
         p_idx = 3 - r_idx
         p = ranks[p_idx]
         n = counts[r_idx]
         CUDA.device!(r.dev) do
-            s = r.copy_stream
+            s = use_compute_stream ? r.compute_stream : r.copy_stream
             if wait_pack_ready
                 CUDA.wait(r.pack_ready_ev, s)
             end
@@ -736,14 +737,14 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
         end
     end
 
-    # Phase 2: on each receiver's copy_stream, wait on peer's send_done_ev and complete H2D if host-staged
+    # Phase 2: on each receiver's transfer stream, wait on peer's send_done_ev and complete H2D if host-staged
     for r_idx in 1:2
         r = ranks[r_idx]
         p_idx = 3 - r_idx
         p = ranks[p_idx]
         n = counts[p_idx]
         CUDA.device!(r.dev) do
-            s = r.copy_stream
+            s = use_compute_stream ? r.compute_stream : r.copy_stream
             CUDA.wait(p.send_done_ev, s)
             if transfer_mode === :host_staged && n > 0
                 GC.@preserve host_stages dst_bufs begin

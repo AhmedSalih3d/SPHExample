@@ -161,9 +161,7 @@ function _exchange_halo_vector!(ranks::Tuple{DualRankState, DualRankState},
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-            CUDA.stream!(r.copy_stream) do
-                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+            CUDA.stream!(r.compute_stream) do
                 if r.n_send > 0
                     @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_vec_kernel!(
                         r.send_vec_buf, get_vec(r), r.send_indices, Int32(r.n_send), steps[r_idx])
@@ -176,20 +174,18 @@ function _exchange_halo_vector!(ranks::Tuple{DualRankState, DualRankState},
         (ranks[1].send_vec_buf, ranks[2].send_vec_buf),
         (ranks[1].recv_vec_buf, ranks[2].recv_vec_buf),
         (ranks[1].host_vec_stage, ranks[2].host_vec_stage),
-        counts, transfer_mode; wait_pack_ready = false)
+        counts, transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     record_telemetry && (telemetry.total_halo_bytes += bytes)
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.copy_stream) do
+            CUDA.stream!(r.compute_stream) do
                 if r.n_recv > 0
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
                         get_vec(r), r.recv_vec_buf, r.recv_indices, Int32(r.n_recv), steps[r_idx])
                 end
-                CUDA.record(r.halo_ready_ev, r.copy_stream)
-                CUDA.record(r.unpack_done_ev, r.copy_stream)
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
     _dual_refresh_box_images_field!(ranks, get_vec; steps)
