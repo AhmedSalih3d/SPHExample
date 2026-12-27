@@ -1120,6 +1120,7 @@ mutable struct CellListWorkspace{D, T, R, Rx, M <: Unsigned}
     WallCellStart::WallCellStartView{<:CuVector{Int32}, <:CuVector{CellGrid{D, R, Rx}}}
     WallRowMask::CuVector{M}         # dense partitioned per-cell wall-row bitmask (empty otherwise)
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
+    n_fluid_host::Vector{Int32}      # reusable 1-element host staging for `n_fluid_dev`
     n_fluid::Int
     cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
     ReorderScratch::CuVector{Int32}  # length 2n contiguous backing buffer for (Perm, CellIDScratch), idle between rebuilds
@@ -1238,6 +1239,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         wall_start,
         wall_mask,
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
+        zeros(Int32, 1),
         -1,
         CUDA.zeros(UInt32, (D == 3 && R >= 2) ? CELL_OVERFLOW_SLAB_LEN : 2),
         reorder_scratch,
@@ -1255,6 +1257,11 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         0,
         0,
     )
+end
+
+@inline function read_n_fluid(ws::CellListWorkspace)
+    copyto!(ws.n_fluid_host, ws.n_fluid_dev)
+    return Int(@inbounds ws.n_fluid_host[1])
 end
 
 @inline request_periodic_rebuild!(::Nothing) = nothing

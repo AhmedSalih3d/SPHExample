@@ -1202,10 +1202,11 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                     @cuda threads=256 blocks=cld(n_tot, 256) dual_count_ghosts_kernel!(
                         r.small_counts, r.owned_stage, Int32(n_own),
                         r.halo_recv_buf, Int32(n_hal), true, salih_bc)
+                    GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.small_counts), 2;
+                        stream = r.compute_stream, async = true)
                     CUDA.synchronize(r.compute_stream)
-                    gc = Array(r.small_counts)
-                    n_own_g = Int(gc[1])
-                    n_hal_w = Int(gc[2])
+                    n_own_g = Int(r.small_counts_host.arr[1])
+                    n_hal_w = Int(r.small_counts_host.arr[2])
                 end
                 r.n_owned_ghosts = n_own_g
                 r.n_halo_walls = n_hal_w

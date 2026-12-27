@@ -1705,6 +1705,27 @@ end
     return nothing
 end
 
+const _CP_DEV_COOP_CAPS = Dict{Int32, Tuple{Bool, Int}}()
+const _CP_COOP_MAX_BLOCKS = Dict{Tuple{Int32, UInt, Int}, Int}()
+
+@inline function _cp_device_coop_caps()
+    dev = CUDA.device()
+    did = Int32(CUDA.deviceid(dev))
+    return get!(_CP_DEV_COOP_CAPS, did) do
+        coop = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+        sms = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+        (coop, sms)
+    end
+end
+
+@inline function _cp_coop_max_blocks(k_fun, threads::Int, sms::Int)
+    did = Int32(CUDA.deviceid(CUDA.device()))
+    key = (did, objectid(k_fun), threads)
+    return get!(_CP_COOP_MAX_BLOCKS, key) do
+        sms * Int(CUDA.active_blocks(k_fun, threads))
+    end
+end
+
 function launch_conservative_pressure_projection!(state::ConservativePressureState{D, T},
                                                   Position, Velocity, Density, ParticleType,
                                                   CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
@@ -1790,17 +1811,17 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val,
         Val(has_fs), spherical_row_clip, Val(use_coarse), WallRowMask)
 
+    coop_ok, dev_sms = _cp_device_coop_caps()
     if use_coarse
         nc = cws.n_coarse
         cblocks = cld(Int(nc), _CP_VEC_THREADS)
         coarse_iters = 28
-        if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+        if coop_ok
             coop_threads = _CP_THREADS
             k_coop = @cuda launch=false fastmath=(T === Float32) _cp_ppe_coarse_coop_solve_kernel!(
                 cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.cnt_c, cws.off_c,
                 cws.scalars_c, ppe.scalars, cws.dims, nc, Int32(coarse_iters), proj_step, Val(T), Val(solve_neumann))
-            sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-            max_coop_blocks = sms * CUDA.active_blocks(k_coop.fun, coop_threads)
+            max_coop_blocks = _cp_coop_max_blocks(k_coop.fun, coop_threads, dev_sms)
             if max_coop_blocks >= 1
                 coop_blocks = max(1, min(max_coop_blocks, cld(Int(nc), coop_threads)))
                 k_coop(cws.dp_c, cws.r_c, cws.z_c, cws.p_c, cws.Ap_c, cws.d_c, cws.cnt_c, cws.off_c,
@@ -1842,7 +1863,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
 
     fine_iters = cfg.pressure_projection_iterations
     used_fine_coop = false
-    if CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH) == 1
+    if coop_ok
         dp_c_arg = cws === nothing ? nothing : cws.dp_c
         k_pcoop = @cuda launch=false fastmath=(T === Float32) _cp_ppe_fine_coop_solve_kernel!(
             ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
@@ -1851,8 +1872,7 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
             CellStart, CellID, grid, cell_overflow, SimKernel,
             m₀, n_active, Int32(fine_iters), proj_step, periodicity,
             part_val, spherical_row_clip, fm_val, Val(use_coarse), Val(solve_neumann), Val(pure_neumann))
-        sms = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-        max_pblocks = sms * CUDA.active_blocks(k_pcoop.fun, _CP_THREADS)
+        max_pblocks = _cp_coop_max_blocks(k_pcoop.fun, _CP_THREADS, dev_sms)
         if max_pblocks >= 1
             pblocks = max(1, min(max_pblocks, blocks))
             k_pcoop(ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,

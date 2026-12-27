@@ -180,7 +180,7 @@ end
     end
     if skip_wall_outputs && (cl.nrebuilds == 1 || froze_particles || open_boundary !== nothing)
         if open_boundary !== nothing && cl.partitioned
-            cl.n_fluid = Int(only(Array(cl.n_fluid_dev)))
+            cl.n_fluid = GPUCellGrid.read_n_fluid(cl)
         end
         if 0 <= cl.n_fluid < length(gpu)
             wall_range = (cl.n_fluid + 1):length(gpu)

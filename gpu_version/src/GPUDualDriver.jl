@@ -1269,13 +1269,26 @@ function SPHCellList.run_dual_gpu(;
                 # ONE readback per K-step batch (on Rank 1; Rank 2 has the exact canonical mirror)!
                 pending_w = 0
                 @timeit HourGlass "12 Dual-GPU Batch Readback" begin
-                    CUDA.device!(ranks[1].dev) do
-                        CUDA.stream!(ranks[1].compute_stream) do
-                            readback!(ranks[1].step_state)
-                            cumulative_d4 = Array(ranks[1].cum_d4_dev)[1]
-                            next_unclipped_dt = Array(ranks[1].next_dt_dev)[1]
+                    r1 = ranks[1]
+                    CUDA.device!(r1.dev) do
+                        CUDA.stream!(r1.compute_stream) do
+                            readback!(r1.step_state)
+                            ensure_capacity!(r1.cp_dot_host, 2)
+                            GC.@preserve r1 begin
+                                unsafe_copyto!(pointer(r1.cp_dot_host.arr, 1), pointer(r1.cum_d4_dev), 1;
+                                    stream = r1.compute_stream, async = true)
+                                unsafe_copyto!(pointer(r1.cp_dot_host.arr, 2), pointer(r1.next_dt_dev), 1;
+                                    stream = r1.compute_stream, async = true)
+                                if use_dt_accum
+                                    unsafe_copyto!(pointer(r1.small_counts_host.arr), pointer(r1.window_steps_dev), 1;
+                                        stream = r1.compute_stream, async = true)
+                                end
+                            end
+                            CUDA.synchronize(r1.compute_stream)
+                            cumulative_d4 = r1.cp_dot_host.arr[1]
+                            next_unclipped_dt = r1.cp_dot_host.arr[2]
                             if use_dt_accum
-                                pending_w = Int(Array(ranks[1].window_steps_dev)[1])
+                                pending_w = Int(r1.small_counts_host.arr[1])
                             end
                         end
                     end
@@ -1294,14 +1307,20 @@ function SPHCellList.run_dual_gpu(;
 
                 # Flush any mid-window accumulated stats when `STOP_OUTPUT` landed on a non-sync step.
                 if use_dt_accum && pending_w > 0
-                    a1 = CUDA.device!(ranks[1].dev) do
-                        CUDA.synchronize(ranks[1].compute_stream)
-                        Array(ranks[1].stats_accum_dev)
+                    for r_idx in 1:2
+                        r = ranks[r_idx]
+                        CUDA.device!(r.dev) do
+                            GC.@preserve r unsafe_copyto!(pointer(r.local_stats_host.arr), pointer(r.stats_accum_dev), 6;
+                                stream = r.compute_stream, async = true)
+                        end
                     end
-                    a2 = CUDA.device!(ranks[2].dev) do
-                        CUDA.synchronize(ranks[2].compute_stream)
-                        Array(ranks[2].stats_accum_dev)
+                    for r_idx in 1:2
+                        CUDA.device!(ranks[r_idx].dev) do
+                            CUDA.synchronize(ranks[r_idx].compute_stream)
+                        end
                     end
+                    a1 = ranks[1].local_stats_host.arr
+                    a2 = ranks[2].local_stats_host.arr
                     visc_f = max(a1[1], a2[1])
                     dt1_f = min(a1[2], a2[2])
                     maxdisp_f = max(a1[3], a2[3])

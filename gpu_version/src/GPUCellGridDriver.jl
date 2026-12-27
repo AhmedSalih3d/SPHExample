@@ -516,7 +516,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
                     ws.Perm, ws.CellStart, ws.MultiCells, ws.MultiCellCount)
             end
             if ws.newly_frozen > 0 || ws.n_fluid < 0
-                new_nf = Int(only(Array(ws.n_fluid_dev)))
+                new_nf = read_n_fluid(ws)
                 if ws.n_fluid >= 0 && new_nf != ws.n_fluid
                     ws.generation += 1
                 end
@@ -577,7 +577,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         # or when fixed-grid freezing may have moved fluid particles to Frozen.
         # Invalidate captured graphs if the fluid/wall launch split changed.
         if ws.newly_frozen > 0 || ws.n_fluid < 0
-            new_nf = Int(only(Array(ws.n_fluid_dev)))
+            new_nf = read_n_fluid(ws)
             if ws.n_fluid >= 0 && new_nf != ws.n_fluid
                 ws.generation += 1
             end
