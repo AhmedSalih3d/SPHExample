@@ -1880,11 +1880,10 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
             ppe = r.cp.ws.ppe
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    blocks = cld(Int(a.n_active), GCP._CP_THREADS)
-                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_mark_fs_kernel!(
+                    GCP._cp_launch_ppe_mark_fs!(
                         ppe.active, a.fs_mask, r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
                         r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
-                        m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc, fm_val)
+                        m₀, cfg.free_surface_threshold, a.n_active, a.proj_step, a.per, a.part_val, a.sc)
                 end
             end
         end
@@ -1899,15 +1898,13 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         ppe = r.cp.ws.ppe
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
-                blocks = cld(Int(a.n_active), GCP._CP_THREADS)
                 @cuda threads=1 blocks=1 GCP._cp_ppe_zero_scalars_kernel!(ppe.scalars, a.proj_step)
-                @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_rhs_diag_kernel!(
-                    ppe.dp, ppe.r, ppe.d, ppe.active, ppe.scalars,
+                GCP._cp_launch_ppe_rhs_diag!(ppe,
                     nothing, nothing, nothing, nothing, ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D)),
                     r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Velocity, r.gpu.Type,
                     r.cl.CellStart, a.wcs, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                     m₀, tau_fixed, inv_ell2, dt_scale, zero(T), a.n_active, a.proj_step, a.per, a.part_val,
-                    Val(has_fs), a.sc, fm_val, Val(false))
+                    Val(has_fs), a.sc, Val(false))
             end
         end
     end
@@ -1939,11 +1936,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         ppe = r.cp.ws.ppe
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
-                vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
-                @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_fine_init_kernel!(
-                    ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
-                    r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
-                    a.n_active, a.proj_step, Val(T), Val(solve_neumann), Val(false))
+                GCP._cp_launch_ppe_fine_init!(ppe, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
+                    a.n_active, a.proj_step, T, Val(solve_neumann), Val(false))
             end
         end
     end
@@ -1985,12 +1979,9 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
             ppe = r.cp.ws.ppe
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    blocks = cld(Int(a.n_active), GCP._CP_THREADS)
-                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_spmv_kernel!(
-                        ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
-                        r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
+                    GCP._cp_launch_ppe_spmv!(ppe, r.gpu.Position, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing, r.gpu.Type,
                         r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
-                        m₀, a.n_active, cur, nxt, a.proj_step, a.per, a.part_val, a.sc, fm_val)
+                        m₀, a.n_active, cur, nxt, a.proj_step, a.per, a.part_val, a.sc)
                 end
             end
         end
@@ -2003,11 +1994,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
             ppe = r.cp.ws.ppe
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
-                    @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_update_kernel!(
-                        ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
-                        r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
-                        a.n_active, cur, nxt, a.proj_step, Val(T), Val(k == fine_iters), Val(false))
+                    GCP._cp_launch_ppe_update!(ppe, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
+                        a.n_active, cur, nxt, a.proj_step, T, Val(k == fine_iters), Val(false))
                 end
             end
         end
@@ -2021,11 +2009,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 ppe = r.cp.ws.ppe
                 CUDA.device!(r.dev) do
                     CUDA.stream!(r.compute_stream) do
-                        vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
-                        @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_p_update_kernel!(
-                            ppe.p, ppe.Ap, ppe.active, ppe.scalars,
-                            r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
-                            a.n_active, cur, nxt, a.proj_step, Val(T))
+                        GCP._cp_launch_ppe_p_update!(ppe, r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
+                            a.n_active, cur, nxt, a.proj_step, T)
                     end
                 end
             end
@@ -2062,19 +2047,14 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         ppe = r.cp.ws.ppe
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
-                blocks = cld(Int(a.n_active), GCP._CP_THREADS)
-                vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                 inv_d = cache_final ? r.sup.InvDensity : nothing
                 press = cache_final ? r.sup.Pressure : nothing
                 vr = accepted_vel_rho(r.gpu)
-                @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=(T === Float32) GCP._cp_ppe_apply_kernel!(
-                    r.gpu.Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
-                    r.gpu.Position, r.gpu.Density, inv_d, r.gpu.Type,
+                GCP._cp_launch_ppe_apply!(r.gpu.Velocity, ppe, r.gpu.Position, r.gpu.Density, inv_d, r.gpu.Type,
                     r.cl.CellStart, a.wcs, r.gpu.CellID, r.sup.boundary_data, kernel_grid(r.cl), r.cl.cell_overflow, SimKernel,
                     m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, zero(T), a.n_active, a.proj_step, a.per,
-                    a.part_val, Val(pure_neumann), a.sc, fm_val, consistent_wall)
-                @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_commit_density_kernel!(
-                    r.gpu.Density, inv_d, press, vr, r.gpu.Velocity, ppe.Ap, ppe.active,
+                    a.part_val, Val(pure_neumann), a.sc, consistent_wall)
+                GCP._cp_launch_ppe_commit_density!(r.gpu.Density, inv_d, press, vr, r.gpu.Velocity, ppe,
                     c₀, ρ₀, ρ₀⁻¹, p_bg, a.n_active, a.proj_step)
             end
         end

@@ -512,7 +512,14 @@ end
     use_adami = scheme.boundary_pressure_bc === :adami
     # Wall and inlet extrapolation can change pressure before differencing.
     fuse_difference = !use_adami && !has_open
-    last_emitted = has_open ? Int(Array(open_boundary.counters)[1]) : 0
+    open_cnt_mem = has_open ? CUDA.alloc(CUDA.HostMemory, sizeof(Int32)) : nothing
+    open_cnt_host = open_cnt_mem !== nothing ? unsafe_wrap(Array, convert(Ptr{Int32}, open_cnt_mem), 1; own = false) : nothing
+    last_emitted = if has_open
+        GC.@preserve open_cnt_mem copyto!(open_cnt_host, 1, open_boundary.counters, 1, 1)
+        Int(open_cnt_host[1])
+    else
+        0
+    end
     has_dt_diag = diagnostics isa GPUPPE.ISPHTimestepDiagnostics
     implicit_visc_enabled = GPUPPE._use_implicit_viscous(scheme, viscosity)
     device_cfl = use_skin && T === Float32 && !floats && !motion.active &&
@@ -560,6 +567,7 @@ end
         GPUPPE.prepare_step_batch!(isph_state.ppe, skin_check_interval)
     end
 
+    try
     while isph_state.time < stop_deadline
         t_cur = isph_state.time
         rem = stop_deadline - t_cur
@@ -1213,7 +1221,8 @@ end
                 if has_open
                     # Inject reserve particles, convert inlet/outlet markers, and retire escaped fluid.
                     launch_open_boundary_events!(open_boundary, gpu, sup, cl, kernel, constants, step)
-                    emitted_now = Int(Array(open_boundary.counters)[1])
+                    GC.@preserve open_cnt_mem copyto!(open_cnt_host, 1, open_boundary.counters, 1, 1)
+                    emitted_now = Int(open_cnt_host[1])
                     if emitted_now != last_emitted
                         rebuild_cell_list!(
                             gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
@@ -1342,5 +1351,8 @@ end
         end
     end
 
+    finally
+        open_cnt_mem !== nothing && CUDA.free(open_cnt_mem)
+    end
     return nothing
 end

@@ -1604,6 +1604,107 @@ pressure correction in closed domains. With `salih_consistent_operators = true`,
 wall moment completes the homogeneous-Neumann pressure gradient, and the
 Helmholtz velocity gain accounts for the density feedback.
 """
+# ---------------------------------------------------------------------------
+# Shared Helmholtz PPE Kernel Launch Wrappers (Single-GPU & Dual-GPU)
+# ---------------------------------------------------------------------------
+
+@inline function _cp_launch_ppe_mark_fs!(
+        active_out, fs_mask, Position, Density, InvDensity, ParticleType,
+        CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀::T, fs_thresh::T, n_active::Int32, proj_step, periodicity,
+        part_val, sph_clip; fastmath::Bool = (T === Float32)) where {T}
+    blocks = cld(Int(n_active), _CP_THREADS)
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_ppe_mark_fs_kernel!(
+        active_out, fs_mask, Position, Density, InvDensity, ParticleType,
+        CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀, fs_thresh, n_active, proj_step, periodicity, part_val, sph_clip, Val(fastmath))
+    return nothing
+end
+
+@inline function _cp_launch_ppe_rhs_diag!(
+        ppe, r_c, d_c, cnt_c, off_c, cdims, shifts,
+        Position, Density, InvDensity, Velocity, ParticleType,
+        CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀::T, tau_fixed::T, inv_ell2::T, dt_scale::T, dt_fb::T,
+        n_active::Int32, proj_step, periodicity, part_val, has_fs, sph_clip, use_coarse,
+        WallRowMask = nothing; fastmath::Bool = (T === Float32)) where {T}
+    blocks = cld(Int(n_active), _CP_THREADS)
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_ppe_rhs_diag_kernel!(
+        ppe.dp, ppe.r, ppe.d, ppe.active, ppe.scalars,
+        r_c, d_c, cnt_c, off_c, cdims, shifts,
+        Position, Density, InvDensity, Velocity, ParticleType,
+        CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, periodicity,
+        part_val, has_fs, sph_clip, Val(fastmath), use_coarse, WallRowMask)
+    return nothing
+end
+
+@inline function _cp_launch_ppe_fine_init!(
+        ppe, Density, InvDensity, n_active::Int32, proj_step, ::Type{T},
+        solve_neumann, use_coarse) where {T}
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
+        ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, Density, InvDensity,
+        n_active, proj_step, Val(T), solve_neumann, use_coarse)
+    return nothing
+end
+
+@inline function _cp_launch_ppe_spmv!(
+        ppe, Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀::T, n_active::Int32, cur::Int32, nxt::Int32, proj_step, periodicity,
+        part_val, sph_clip; fastmath::Bool = (T === Float32)) where {T}
+    blocks = cld(Int(n_active), _CP_THREADS)
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_ppe_spmv_kernel!(
+        ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
+        Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+        m₀, n_active, cur, nxt, proj_step, periodicity, part_val, sph_clip, Val(fastmath))
+    return nothing
+end
+
+@inline function _cp_launch_ppe_update!(
+        ppe, Density, InvDensity, n_active::Int32, cur::Int32, nxt::Int32, proj_step, ::Type{T},
+        is_last, pure_neumann; fastmath::Bool = (T === Float32)) where {T}
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fastmath _cp_ppe_update_kernel!(
+        ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, Density, InvDensity,
+        n_active, cur, nxt, proj_step, Val(T), is_last, pure_neumann)
+    return nothing
+end
+
+@inline function _cp_launch_ppe_p_update!(
+        ppe, Density, InvDensity, n_active::Int32, cur::Int32, nxt::Int32, proj_step, ::Type{T};
+        fastmath::Bool = (T === Float32)) where {T}
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fastmath _cp_ppe_p_update_kernel!(
+        ppe.p, ppe.Ap, ppe.active, ppe.scalars, Density, InvDensity, n_active, cur, nxt, proj_step, Val(T))
+    return nothing
+end
+
+@inline function _cp_launch_ppe_apply!(
+        Velocity, ppe, Position, Density, InvDensity, ParticleType,
+        CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+        m₀::T, c₀::T, ρ₀::T, omega::T, tau_fixed::T, dt_scale::T, dt_fb::T,
+        n_active::Int32, proj_step, periodicity, part_val, pure_neumann, sph_clip, consistent_wall,
+        WallRowMask = nothing; fastmath::Bool = (T === Float32)) where {T}
+    blocks = cld(Int(n_active), _CP_THREADS)
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_ppe_apply_kernel!(
+        Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
+        Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, boundary_data,
+        grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb,
+        n_active, proj_step, periodicity, part_val, pure_neumann, sph_clip, Val(fastmath), consistent_wall, WallRowMask)
+    return nothing
+end
+
+@inline function _cp_launch_ppe_commit_density!(
+        Density, InvDensity, Pressure, vel_rho, Velocity, ppe,
+        c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, n_active::Int32, proj_step) where {T}
+    vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_commit_density_kernel!(
+        Density, InvDensity, Pressure, vel_rho, Velocity, ppe.Ap, ppe.active,
+        c₀, ρ₀, ρ₀⁻¹, p_bg, n_active, proj_step)
+    return nothing
+end
+
 function launch_conservative_pressure_projection!(state::ConservativePressureState{D, T},
                                                   Position, Velocity, Density, ParticleType,
                                                   CellStart, WallCellStart, grid, SimKernel, SimConstants, n_fluid;
@@ -1648,15 +1749,13 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         use_self_fs = free_surface_mask === nothing && cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
         eff_fs_mask = use_self_fs ? ws.fs_skin : free_surface_mask
         if use_self_fs
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_detect_fs_skin_kernel!(
-                ws.fs_skin, Position, Density, InvDensity, ParticleType,
+            _cp_launch_detect_fs_skin!(ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, cfg.free_surface_threshold, n_active, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
+                m₀, cfg.free_surface_threshold, n_active, proj_step, periodicity, part_val, spherical_row_clip)
         end
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_mark_fs_kernel!(
-            ppe.active, eff_fs_mask, Position, Density, InvDensity, ParticleType,
+        _cp_launch_ppe_mark_fs!(ppe.active, eff_fs_mask, Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, cfg.free_surface_threshold, n_active, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
+            m₀, cfg.free_surface_threshold, n_active, proj_step, periodicity, part_val, spherical_row_clip)
     end
 
     use_coarse = cfg.pressure_projection_coarse && periodicity === nothing && _cp_is_dense_cellgrid(grid)
@@ -1685,12 +1784,11 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         @cuda threads=1 blocks=1 _cp_ppe_zero_scalars_kernel!(ppe.scalars, proj_step)
     end
 
-    @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_rhs_diag_kernel!(
-        ppe.dp, ppe.r, ppe.d, ppe.active, ppe.scalars,
-        r_c_arg, d_c_arg, cnt_c_arg, off_c_arg, cdims_arg, shifts_arg,
+    _cp_launch_ppe_rhs_diag!(ppe, r_c_arg, d_c_arg, cnt_c_arg, off_c_arg, cdims_arg, shifts_arg,
         Position, Density, InvDensity, Velocity, ParticleType,
         CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-        m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val, Val(has_fs), spherical_row_clip, fm_val, Val(use_coarse), WallRowMask)
+        m₀, tau_fixed, inv_ell2, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val,
+        Val(has_fs), spherical_row_clip, Val(use_coarse), WallRowMask)
 
     if use_coarse
         nc = cws.n_coarse
@@ -1774,30 +1872,22 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
                 Position, Density, InvDensity, CellID, grid, SimKernel, cws.dims, cws.shifts, n_active, proj_step, Val(T), Val(solve_neumann))
             if fine_iters > 0
                 # Refresh fine residual r <- r - L (P dp_c); cur=1, nxt=0 zeroes scalars[1] before init!
-                @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_spmv_kernel!(
-                    ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
-                    Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                    m₀, n_active, Int32(1), Int32(0), proj_step, periodicity, part_val, spherical_row_clip, fm_val)
-                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
-                    ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, Density, InvDensity, n_active, proj_step, Val(T), Val(solve_neumann), Val(true))
+                _cp_launch_ppe_spmv!(ppe, Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, n_active, Int32(1), Int32(0), proj_step, periodicity, part_val, spherical_row_clip)
+                _cp_launch_ppe_fine_init!(ppe, Density, InvDensity, n_active, proj_step, T, Val(solve_neumann), Val(true))
             end
         else
-            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_fine_init_kernel!(
-                ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, Density, InvDensity, n_active, proj_step, Val(T), Val(solve_neumann), Val(false))
+            _cp_launch_ppe_fine_init!(ppe, Density, InvDensity, n_active, proj_step, T, Val(solve_neumann), Val(false))
         end
 
         for k in 1:fine_iters
             cur = Int32((k - 1) & 1)
             nxt = Int32(k & 1)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_spmv_kernel!(
-                ppe.Ap, ppe.p, ppe.d, ppe.active, ppe.scalars,
-                Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, proj_step, periodicity, part_val, spherical_row_clip, fm_val)
-            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_update_kernel!(
-                ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars, Density, InvDensity, n_active, cur, nxt, proj_step, Val(T), Val(k == fine_iters), Val(pure_neumann))
+            _cp_launch_ppe_spmv!(ppe, Position, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                m₀, n_active, cur, nxt, proj_step, periodicity, part_val, spherical_row_clip)
+            _cp_launch_ppe_update!(ppe, Density, InvDensity, n_active, cur, nxt, proj_step, T, Val(k == fine_iters), Val(pure_neumann))
             if k < fine_iters
-                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=(T === Float32) _cp_ppe_p_update_kernel!(
-                    ppe.p, ppe.Ap, ppe.active, ppe.scalars, Density, InvDensity, n_active, cur, nxt, proj_step, Val(T))
+                _cp_launch_ppe_p_update!(ppe, Density, InvDensity, n_active, cur, nxt, proj_step, T)
             end
         end
 
@@ -1807,13 +1897,12 @@ function launch_conservative_pressure_projection!(state::ConservativePressureSta
         end
     end
 
-    @cuda threads=_CP_THREADS blocks=blocks fastmath=(T === Float32) _cp_ppe_apply_kernel!(
-        Velocity, ppe.Ap, ppe.dp, ppe.active, ppe.scalars,
-        Position, Density, InvDensity, ParticleType, CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
-        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val, Val(pure_neumann), spherical_row_clip, fm_val, consistent_wall, WallRowMask)
+    _cp_launch_ppe_apply!(Velocity, ppe, Position, Density, InvDensity, ParticleType,
+        CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
+        m₀, c₀, ρ₀, omega, tau_fixed, dt_scale, dt_fb, n_active, proj_step, periodicity, part_val,
+        Val(pure_neumann), spherical_row_clip, consistent_wall, WallRowMask)
 
-    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_ppe_commit_density_kernel!(
-        Density, InvDensity, Pressure, vel_rho, Velocity, ppe.Ap, ppe.active,
+    _cp_launch_ppe_commit_density!(Density, InvDensity, Pressure, vel_rho, Velocity, ppe,
         c₀, ρ₀, ρ₀⁻¹, p_bg, n_active, proj_step)
     return nothing
 end
