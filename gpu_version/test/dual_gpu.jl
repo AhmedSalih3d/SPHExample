@@ -931,6 +931,11 @@ end
             @test maximum(abs.(p1.Kernel .- p2.Kernel)) < 5f-3
             @test hasproperty(r2.diagnostics, :pcg)
             @test isfile(joinpath(m2.SaveLocation, "ISPHDual_Timestep.csv"))
+            g3, m3 = _mkisph_p(mktempdir())
+            _, p3 = _run_custom(g3, m3, cp, kp, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_inc;
+                sim_dual = DualGPU(0, 0; split_axis = :x, zero_copy_stats = false))
+            @test maximum(norm.(p2.Position .- p3.Position)) < 1f-6
+            @test maximum(norm.(p2.Velocity .- p3.Velocity)) < 1f-5
 
             # ISPH Floating across cut
             isph_fl = ISPHTimeStepping(; free_surface = true, boundary_pressure_bc = :adami, rtol = 1e-3, maxiter = 150)

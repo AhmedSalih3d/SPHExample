@@ -18,11 +18,15 @@ mutable struct DualISPHRankState{D, T <: AbstractFloat}
     send_vec::CuVector{SVector{D, T}}
     recv_vec::CuVector{SVector{D, T}}
     host_vec::PortableHostBuffer{SVector{D, T}}
-    # Device & host reduction scratch (CUDA.allowscalar(false) safe)
+    # Device & zero-copy mapped / pinned host reduction scratch (CUDA.allowscalar(false) safe)
     red_dev::CuVector{T}
-    red_host::Vector{T}
+    red_mapped::MappedHostStats{T}
+    red_mapped_dev::Union{Nothing, CuVector{T}}
+    red_host::PortableHostBuffer{T}
     dt_dev::CuVector{Float64}
-    dt_host::Vector{Float64}
+    dt_mapped::MappedHostStats{Float64}
+    dt_mapped_dev::Union{Nothing, CuVector{Float64}}
+    dt_host::PortableHostBuffer{Float64}
     total_pcg_iters::Int
     total_ppe_solves::Int
     max_rel_res::Float64
@@ -31,6 +35,13 @@ end
 function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
     CUDA.device!(r.dev) do
         cap = max(64, r.backing.capacity)
+        use_zc = r.use_zero_copy_stats
+        red_mapped = use_zc ? MappedHostStats{T}(6) : MappedHostStats{T}(0)
+        red_mapped_dev = red_mapped.capacity > 0 ? mapped_device_view(red_mapped) : nothing
+        red_host = red_mapped_dev === nothing ? PortableHostBuffer{T}(6) : PortableHostBuffer{T}(0)
+        dt_mapped = use_zc ? MappedHostStats{Float64}(2) : MappedHostStats{Float64}(0)
+        dt_mapped_dev = dt_mapped.capacity > 0 ? mapped_device_view(dt_mapped) : nothing
+        dt_host = dt_mapped_dev === nothing ? PortableHostBuffer{Float64}(2) : PortableHostBuffer{Float64}(0)
         return DualISPHRankState{D, T}(
             GPUPPE.PPEWorkspace{T}(cap; sps = viscosity isa LaminarSPS),
             CUDA.zeros(SVector{D, T}, cap),
@@ -45,9 +56,9 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
             CuVector{SVector{D, T}}(undef, 1),
             PortableHostBuffer{SVector{D, T}}(0),
             CUDA.zeros(T, 6),
-            zeros(T, 6),
+            red_mapped, red_mapped_dev, red_host,
             CUDA.zeros(Float64, 2),
-            zeros(Float64, 2),
+            dt_mapped, dt_mapped_dev, dt_host,
             0, 0, 0.0,
         )
     end
@@ -82,6 +93,10 @@ function _free_dual_isph_rank!(is::DualISPHRankState)
     free_portable!(is.host_scalar)
     free_portable!(is.host_u8)
     free_portable!(is.host_vec)
+    free_mapped!(is.red_mapped)
+    free_portable!(is.red_host)
+    free_mapped!(is.dt_mapped)
+    free_portable!(is.dt_host)
     return nothing
 end
 
@@ -585,16 +600,37 @@ _dual_isph_exchange_u8!(ranks, istates, get_field, transfer_mode, telemetry; wai
 _dual_isph_exchange_vec!(ranks, istates, get_field, transfer_mode, telemetry; wait_on_compute = true) =
     _dual_isph_enqueue_halo_field!(ranks, istates, get_field, is -> is.send_vec, is -> is.recv_vec, is -> is.host_vec, transfer_mode, telemetry; wait_on_compute)
 
+function _dual_isph_copy_red_kernel!(dst::CuDeviceVector{E}, src::CuDeviceVector{E}, k::Int32) where {E}
+    @inbounds for j in Int32(1):k
+        dst[j] = src[j]
+    end
+    return nothing
+end
+
 function _dual_isph_read_red!(ranks, istates, k::Int)
     for r_idx in 1:2
         r = ranks[r_idx]
         is = istates[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.synchronize(r.compute_stream)
-            copyto!(is.red_host, 1, is.red_dev, 1, k)
+            CUDA.stream!(r.compute_stream) do
+                if is.red_mapped_dev !== nothing
+                    @cuda threads=1 blocks=1 _dual_isph_copy_red_kernel!(is.red_mapped_dev, is.red_dev, Int32(k))
+                else
+                    GC.@preserve is unsafe_copyto!(pointer(is.red_host.arr), pointer(is.red_dev), k;
+                        stream = r.compute_stream, async = true)
+                end
+            end
         end
     end
-    return ntuple(j -> istates[1].red_host[j] + istates[2].red_host[j], k)
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.synchronize(r.compute_stream)
+        end
+    end
+    a1 = istates[1].red_mapped_dev !== nothing ? istates[1].red_mapped.arr : istates[1].red_host.arr
+    a2 = istates[2].red_mapped_dev !== nothing ? istates[2].red_mapped.arr : istates[2].red_host.arr
+    return ntuple(j -> @inbounds(a1[j] + a2[j]), k)
 end
 
 # -----------------------------------------------------------------------------
@@ -624,6 +660,12 @@ function _dual_isph_compute_dt(
                         r.owned_indices, Int32(r.n_owned),
                     )
                 end
+                if is.dt_mapped_dev !== nothing
+                    @cuda threads=1 blocks=1 _dual_isph_copy_red_kernel!(is.dt_mapped_dev, is.dt_dev, Int32(2))
+                else
+                    GC.@preserve is unsafe_copyto!(pointer(is.dt_host.arr), pointer(is.dt_dev), 2;
+                        stream = r.compute_stream, async = true)
+                end
             end
         end
     end
@@ -634,9 +676,11 @@ function _dual_isph_compute_dt(
         is = istates[r_idx]
         CUDA.device!(r.dev) do
             CUDA.synchronize(r.compute_stream)
-            copyto!(is.dt_host, is.dt_dev)
-            v2_max = max(v2_max, is.dt_host[1])
-            a2_max = max(a2_max, is.dt_host[2])
+        end
+        arr = is.dt_mapped_dev !== nothing ? is.dt_mapped.arr : is.dt_host.arr
+        @inbounds begin
+            v2_max = max(v2_max, arr[1])
+            a2_max = max(a2_max, arr[2])
         end
     end
     u_max = sqrt(max(0.0, v2_max))

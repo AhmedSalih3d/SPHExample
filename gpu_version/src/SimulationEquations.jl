@@ -59,12 +59,22 @@ end
 @inline _root7_magic(::Type{Float64}) = 0x36cd000000000000
 @inline _root7_magic(::Type{Float32}) = 0x36680000
 
-@inline function Estimate7thRoot(x::T) where {T <: Union{Float32, Float64}}
-    U = Base.uinttype(T)
+@inline function Estimate7thRoot(x::Float32)
     # initial guess based on fast inverse sqrt trick but adjusted to compute x^(1/7)
-    t = copysign(reinterpret(T, _root7_magic(T) + reinterpret(U, abs(x)) ÷ U(7)), x)
+    t = copysign(reinterpret(Float32, _root7_magic(Float32) + reinterpret(UInt32, abs(x)) ÷ UInt32(7)), x)
     @fastmath for _ in 1:2
         # newton's method for t^3 - x/t^4 = 0
+        t2 = t*t
+        t3 = t2*t
+        t4 = t2*t2
+        xot4 = x/t4
+        t = t - t*(t3 - xot4)/(4*t3 + 3*xot4)
+    end
+    t
+end
+@inline function Estimate7thRoot(x::Float64)
+    t = copysign(reinterpret(Float64, _root7_magic(Float64) + reinterpret(UInt64, abs(x)) ÷ UInt64(7)), x)
+    for _ in 1:2
         t2 = t*t
         t3 = t2*t
         t4 = t2*t2
@@ -80,13 +90,11 @@ end
 @inline _exact_7th_root(x::Float32) = Estimate7thRoot(x)
 @inline function _exact_7th_root(x::Float64)
     t = Estimate7thRoot(x)
-    @fastmath begin
-        t2 = t * t
-        t3 = t2 * t
-        t4 = t2 * t2
-        xot4 = x / t4
-        return t - t * (t3 - xot4) / (4 * t3 + 3 * xot4)
-    end
+    t2 = t * t
+    t3 = t2 * t
+    t4 = t2 * t2
+    xot4 = x / t4
+    return t - t * (t3 - xot4) / (4 * t3 + 3 * xot4)
 end
 
 # Invert Tait γ=7 EOS P = Cb * ((ρ/ρ₀)^7 - 1) to `(ρ, P_clamped)`, guarding
