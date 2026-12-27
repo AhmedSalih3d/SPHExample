@@ -72,12 +72,13 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                                        transfer_mode::Symbol, telemetry::DualSimTelemetry;
                                        use_cell_overflow::Bool = false,
                                        steps = (nothing, nothing),
-                                       record_telemetry::Bool = true)
+                                       record_telemetry::Bool = true,
+                                       use_compute_stream::Bool = false)
     fluid_only = !half || (boundary_mode isa ClonedPressureBoundary)
     counts = fluid_only ? (ranks[1].n_send_state, ranks[2].n_send_state) : (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
 
-    use_cs = ranks[1].capturing_cp_graph
+    use_cs = use_compute_stream || ranks[1].capturing_cp_graph
     # Record pack_ready on compute_stream and pack on copy_stream (or directly on compute_stream when capturing CP graph).
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -501,7 +502,7 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
     if exchange_state
         _enqueue_halo_state_exchange!(ranks, half, SimKernel, SimConstants, boundary_mode,
             transfer_mode, telemetry; use_cell_overflow = opts.use_cell_overflow,
-            steps = step_pair, record_telemetry)
+            steps = step_pair, record_telemetry, use_compute_stream = !overlap)
     end
     if use_cp && GPUConservativePressure._cp_uses_var_mass(ranks[1].cp) && !isempty(ranks[1].cp.ws.pmass)
         T_cp = eltype(ranks[1].gpu.Density)

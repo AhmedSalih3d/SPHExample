@@ -653,16 +653,23 @@ function _dual_isph_compute_dt(
         is = istates[r_idx]
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
-                fill!(is.dt_dev, 0.0)
-                if r.n_owned > 0
-                    @cuda threads=256 blocks=1 dual_isph_dt_reduce_kernel!(
-                        is.dt_dev, r.gpu.Velocity, r.gpu.Acceleration, r.gpu.Type,
-                        r.owned_indices, Int32(r.n_owned),
-                    )
-                end
                 if is.dt_mapped_dev !== nothing
-                    @cuda threads=1 blocks=1 _dual_isph_copy_red_kernel!(is.dt_mapped_dev, is.dt_dev, Int32(2))
+                    if r.n_owned > 0
+                        @cuda threads=256 blocks=1 dual_isph_dt_reduce_kernel!(
+                            is.dt_mapped_dev::CuVector{Float64}, r.gpu.Velocity, r.gpu.Acceleration, r.gpu.Type,
+                            r.owned_indices, Int32(r.n_owned),
+                        )
+                    else
+                        fill!(is.dt_mapped_dev::CuVector{Float64}, 0.0)
+                    end
                 else
+                    fill!(is.dt_dev, 0.0)
+                    if r.n_owned > 0
+                        @cuda threads=256 blocks=1 dual_isph_dt_reduce_kernel!(
+                            is.dt_dev, r.gpu.Velocity, r.gpu.Acceleration, r.gpu.Type,
+                            r.owned_indices, Int32(r.n_owned),
+                        )
+                    end
                     GC.@preserve is unsafe_copyto!(pointer(is.dt_host.arr), pointer(is.dt_dev), 2;
                         stream = r.compute_stream, async = true)
                 end

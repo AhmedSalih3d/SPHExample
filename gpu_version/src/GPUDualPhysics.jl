@@ -496,27 +496,19 @@ function _dual_exchange_and_sum_floating_forces!(ranks::Tuple{DualRankState, Dua
     (ranks[1].floating === nothing || !ranks[1].floating.active) && return nothing
     nf = length(ranks[1].floating.force)
     nf == 0 && return nothing
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.record(r.pack_ready_ev, r.compute_stream)
-        end
-    end
     _bidirectional_transfer!(
         ranks,
         (ranks[1].floating.force, ranks[2].floating.force),
         (ranks[1].floating_force_peer, ranks[2].floating_force_peer),
         (ranks[1].floating_force_host, ranks[2].floating_force_host),
-        (nf, nf), transfer_mode; wait_pack_ready = true)
+        (nf, nf), transfer_mode; wait_pack_ready = false, use_compute_stream = true)
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
-            CUDA.record(r.halo_ready_ev, r.copy_stream)
-            CUDA.record(r.unpack_done_ev, r.copy_stream)
-            CUDA.wait(r.halo_ready_ev, r.compute_stream)
             CUDA.stream!(r.compute_stream) do
                 @cuda threads=128 blocks=cld(nf, 128) dual_add_vec_kernel!(
                     r.floating.force, r.floating_force_peer, Int32(nf), steps[r_idx])
+                CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
         end
     end

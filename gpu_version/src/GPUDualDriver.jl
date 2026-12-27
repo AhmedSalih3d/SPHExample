@@ -531,19 +531,22 @@ function SPHCellList.run_dual_gpu(;
     can_map_both = dev_info.can_map_host_memory[1] && dev_info.can_map_host_memory[2]
     use_zero_copy_stats = SimDualGPU.zero_copy_stats &&
         (transfer_mode === :same_device || (transfer_mode === :host_staged && can_map_both))
-    use_cp_graph = has_cp && transfer_mode === :same_device && SimMetaData.GPUUseGraph &&
-                   !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift &&
-                   !is_isph && !is_rk4 && !is_dual_symp && !has_rotation && !has_floating &&
-                   !has_cleaning && !has_open && !per_plan.active && !has_fixed_grid &&
-                   !has_diagnostics && SimDensityObserver === nothing && SimOutputClipTimes === nothing &&
-                   SimStateSampling === nothing && use_zero_copy_stats &&
-                   SimConservativePressure.solve_every <= 1 &&
-                   SimConservativePressure.pressure_projection_every <= 1
+    has_rigid_contacts = SimRigidBodyDynamics !== nothing && SimRigidBodyDynamics.contacts !== nothing
+    use_cp_graph = transfer_mode === :same_device && SimMetaData.GPUUseGraph &&
+                   !SimMetaData.GPUSyncTimers &&
+                   !is_isph && !is_rk4 && !is_dual_symp && !has_cleaning && !has_open &&
+                   !per_plan.active && !has_fixed_grid && !has_diagnostics &&
+                   !has_rigid_contacts && SimDensityObserver === nothing &&
+                   SimOutputClipTimes === nothing && SimStateSampling === nothing &&
+                   use_zero_copy_stats &&
+                   (has_cp || antuono || consistent_shift || has_rotation || has_floating) &&
+                   (!has_cp || (SimConservativePressure.solve_every <= 1 &&
+                                SimConservativePressure.pressure_projection_every <= 1))
     use_graph = (no_simple_extra && SimMetaData.GPUUseGraph && !SimMetaData.GPUSyncTimers && !antuono && !consistent_shift) || use_cp_graph
-    # Advanced modes with per-step host checks (periodic wrap, open events, cleaning/CP dots, rigid contacts, observer)
-    # run 1 step per readback; standard direct/graph modes (and graph-captured CP) batch up to GPUMaxStepsPerSync steps!
+    # Advanced modes with per-step host checks (periodic wrap, open events, cleaning/uncaptured CP dots, rigid contacts, observer)
+    # run 1 step per readback; standard direct/graph modes (and unified-graph modes) batch up to GPUMaxStepsPerSync steps!
     need_single_step_sync = SimMetaData.GPUSyncTimers || has_cleaning || (has_cp && !use_cp_graph) || has_open || per_plan.active ||
-                            has_fixed_grid || has_floating || SimDensityObserver !== nothing || is_rk4
+                            has_fixed_grid || (has_floating && !use_cp_graph) || SimDensityObserver !== nothing || is_rk4
     kmax = need_single_step_sync ? 1 : max(1, SimMetaData.GPUMaxStepsPerSync)
     dt_sync_every = (need_single_step_sync || use_cp_graph) ? 1 : SimDualGPU.dt_sync_every
     use_dt_accum = dt_sync_every > 1
