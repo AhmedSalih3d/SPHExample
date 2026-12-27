@@ -291,6 +291,7 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     host_gen_stage::PortableHostBuffer{UInt8}
     small_counts_host::PortableHostBuffer{Int32}
     open_emitted_prev::Int
+    cp_halo_rebuild::Int
     box_img_src::CuVector{Int32}
     box_img_dst::CuVector{Int32}
     box_img_shift::CuVector{SVector{D, TP}}

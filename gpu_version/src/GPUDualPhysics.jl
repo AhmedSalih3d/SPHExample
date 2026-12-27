@@ -1590,9 +1590,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                   part_val = Val(r.cl.partitioned && wcs !== nothing))
     end
 
-    if use_vmas
-        _exchange_halo_scalar!(ranks, r -> (half ? r.cp.ws.pmass_half : r.cp.ws.pmass), transfer_mode, telemetry; steps = step_pair, record_telemetry)
-    end
+    halos_synced = (ranks[1].cp_halo_rebuild == ranks[1].cl.nrebuilds) &&
+                   (ranks[2].cp_halo_rebuild == ranks[2].cl.nrebuilds)
 
     if use_self_fs && (eff_iters > 0 || (cfg.iterations == 0 && (use_bulk || use_visc || use_vfilt || use_advect_shift)))
         for r_idx in 1:2
@@ -1637,10 +1636,12 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         if use_bulk
             _exchange_halo_scalar!(ranks, r -> r.cp.ws.p_bulk, transfer_mode, telemetry; steps = step_pair, record_telemetry)
         end
-        # Exchange warm-start (lam, mu) so diag_init sees exact global initial residual r = b - A lam_0!
-        _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-        if apply_rho
-            _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        # Warm-start (lam, mu) halos stay valid across non-rebuild stages; only resync after a rebuild.
+        if !halos_synced
+            _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            if apply_rho
+                _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+            end
         end
 
         # 1b. Diag + initial residual/search direction on each rank
@@ -1727,10 +1728,23 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
     end
 
     # Sync final (active, lam, mu) to peer halos so apply_delta & floating_reaction see exact pair values!
-    _exchange_halo_u8!(ranks, r -> r.cp.ws.active, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-    _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
-    if apply_rho
-        _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+    # When eff_iters > 0, `active` was already synced right after rhs_mask and never changes during PCG.
+    # When eff_iters == 0 and no rebuild occurred, all three are already synced from the previous corrector.
+    if eff_iters > 0
+        _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        if apply_rho
+            _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        end
+        ranks[1].cp_halo_rebuild = ranks[1].cl.nrebuilds
+        ranks[2].cp_halo_rebuild = ranks[2].cl.nrebuilds
+    elseif !halos_synced
+        _exchange_halo_u8!(ranks, r -> r.cp.ws.active, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        _exchange_halo_vector!(ranks, r -> r.cp.ws.lambda, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        if apply_rho
+            _exchange_halo_scalar!(ranks, r -> r.cp.ws.mu, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        end
+        ranks[1].cp_halo_rebuild = ranks[1].cl.nrebuilds
+        ranks[2].cp_halo_rebuild = ranks[2].cl.nrebuilds
     end
 
     if use_bulk && eff_iters == 0
