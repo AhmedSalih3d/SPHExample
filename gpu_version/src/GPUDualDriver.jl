@@ -770,6 +770,8 @@ function SPHCellList.run_dual_gpu(;
                     CuVector{Int32}(undef, 1),
                     CuVector{FloatType}(undef, 1), CuVector{FloatType}(undef, 1), PortableHostBuffer{FloatType}(0),
                     CuVector{UInt8}(undef, 1), CuVector{UInt8}(undef, 1), PortableHostBuffer{UInt8}(0),
+                    CuVector{UInt8}(undef, 1), CuVector{UInt8}(undef, 1), PortableHostBuffer{UInt8}(0),
+                    PortableHostBuffer{Int32}(4), 0,
                     CuVector{Int32}(undef, 1), CuVector{Int32}(undef, 1), CuVector{SVector{Dimensions, PositionType}}(undef, 1),
                     0, 0,
                     st, CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1),
@@ -1580,6 +1582,8 @@ function SPHCellList.run_dual_gpu(;
                 free_portable!(r.floating_force_host)
                 free_portable!(r.host_scalar_stage)
                 free_portable!(r.host_u8_stage)
+                free_portable!(r.host_gen_stage)
+                free_portable!(r.small_counts_host)
             end
             if StoreLogOutput
                 LogFinal(SimLogger, HourGlass)

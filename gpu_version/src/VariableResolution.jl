@@ -135,6 +135,7 @@ struct ResolutionDomain{P,C,S,K,F,I,PP,POOL,B,A,M,GC}
     predictor::PP
     free_slots::CuVector{Int32}
     allocation::CuVector{Int32}
+    allocation_host::Vector{Int32}
     next_id::CuVector{Int64}
     events::CuVector{Int64}
     fine::Bool
@@ -289,7 +290,8 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
     interface = (; points = CuArray(faces.points), normals = CuArray(faces.normals),
         widths = CuArray(faces.widths), mass = CUDA.zeros(Float64, length(faces.points)), fluid_marker)
     return ResolutionDomain(gpu, cells, support, kernel, constants, interface, predictor,
-        CUDA.zeros(Int32, resident ? 0 : n), CUDA.zeros(Int32, 2), CuArray([Int64(maximum(host.ID) + id_stride)]), CUDA.zeros(Int64, 4), fine,
+        CUDA.zeros(Int32, resident ? 0 : n), CUDA.zeros(Int32, 2), zeros(Int32, 2),
+        CuArray([Int64(maximum(host.ID) + id_stride)]), CUDA.zeros(Int64, 4), fine,
         pool,boundary_mode,attachment,prescribed,Int64(id_stride),ghost_cache)
 end
 
@@ -368,9 +370,9 @@ function transfer_particles!(target, source, limits, dt)
         nothing, source_limits, target.id_stride,
         target.cells.partitioned ? wall_cell_start(target.cells) : nothing,
         c.partitioned ? wall_cell_start(c) : nothing, p.origin, s.origin)
-    allocation = Array(target.allocation)
-    allocation[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
-    return allocation[1] > 0
+    copyto!(target.allocation_host, target.allocation)
+    target.allocation_host[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
+    return target.allocation_host[1] > 0
 end
 
 function retire_particles!(domain, limits)

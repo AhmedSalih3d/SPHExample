@@ -283,6 +283,11 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     send_u8_buf::CuVector{UInt8}
     recv_u8_buf::CuVector{UInt8}
     host_u8_stage::PortableHostBuffer{UInt8}
+    send_gen_buf::CuVector{UInt8}
+    recv_gen_buf::CuVector{UInt8}
+    host_gen_stage::PortableHostBuffer{UInt8}
+    small_counts_host::PortableHostBuffer{Int32}
+    open_emitted_prev::Int
     box_img_src::CuVector{Int32}
     box_img_dst::CuVector{Int32}
     box_img_shift::CuVector{SVector{D, TP}}
@@ -608,7 +613,9 @@ function _rank_host_staging_bytes(r::DualRankState)
            portable_bytes(r.host_rec_stage) +
            portable_bytes(r.floating_force_host) +
            portable_bytes(r.host_scalar_stage) +
-           portable_bytes(r.host_u8_stage)
+           portable_bytes(r.host_u8_stage) +
+           portable_bytes(r.host_gen_stage) +
+           portable_bytes(r.small_counts_host)
 end
 
 #---------------------------------------------------------------
@@ -1257,7 +1264,8 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                             fill!(r.halo_cell_ext, r_idx == 1 ? typemax(Int32) : typemin(Int32))
                             @cuda threads=256 blocks=cld(n_hal, 256) dual_halo_axis_ext_kernel!(
                                 r.halo_cell_ext, r.halo_recv_buf, inv_ax, Int32(axis), r_idx == 1, Int32(n_hal))
-                            ext_c = Int32(Array(r.halo_cell_ext)[1])
+                            GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.halo_cell_ext), 1; async = false)
+                            ext_c = r.small_counts_host.arr[1]
                             if (r_idx == 1 && ext_c < typemax(Int32)) || (r_idx == 2 && ext_c > typemin(Int32))
                                 _, _, R_cl, Rx_cl, _ = typeof(r.cl).parameters
                                 bshift = axis == 1 ? brick_shift_x(Val(Rx_cl)) : brick_shift_yz(Val(R_cl))
@@ -1271,7 +1279,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                         elseif r.cl.sparse === nothing && D == 3 && axis == 2
                             yg = YMajorCellGrid(r.cl.grid)
                             if r.custom_grid_dev isa CuVector{typeof(yg)} && length(r.custom_grid_dev) == 1
-                                copyto!(r.custom_grid_dev, [yg])
+                                fill!(r.custom_grid_dev, yg)
                             else
                                 r.custom_grid_dev = CuArray([yg])
                             end
@@ -1284,7 +1292,8 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                             fill!(r.halo_cell_ext, r_idx == 1 ? typemax(Int32) : typemin(Int32))
                             @cuda threads=256 blocks=cld(n_hal, 256) dual_halo_axis_ext_kernel!(
                                 r.halo_cell_ext, r.halo_recv_buf, inv_ax, Int32(1), r_idx == 1, Int32(n_hal))
-                            ext_cx = Int32(Array(r.halo_cell_ext)[1])
+                            GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.halo_cell_ext), 1; async = false)
+                            ext_cx = r.small_counts_host.arr[1]
                             if (r_idx == 1 && ext_cx < typemax(Int32)) || (r_idx == 2 && ext_cx > typemin(Int32))
                                 rx = x_reach(r.cl.grid)
                                 dims1 = r.cl.grid.dims[1]
@@ -1293,7 +1302,7 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
                                 if split_lx > rx && split_lx < dims1 - rx
                                     sg = SplitXCellGrid(r.cl.grid, split_lx, r_idx == 1)
                                     if r.custom_grid_dev isa CuVector{typeof(sg)} && length(r.custom_grid_dev) == 1
-                                        copyto!(r.custom_grid_dev, [sg])
+                                        fill!(r.custom_grid_dev, sg)
                                     else
                                         r.custom_grid_dev = CuArray([sg])
                                     end

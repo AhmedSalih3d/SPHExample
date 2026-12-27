@@ -546,9 +546,9 @@ function _vr_isph_transfer_particles!(target::VRISPHDomain, source::VRISPHDomain
         td.cells.partitioned ? wall_cell_start(td.cells) : nothing,
         c.partitioned ? wall_cell_start(c) : nothing, clamp_neg_p,
     )
-    alloc = Array(td.allocation)
-    alloc[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
-    return alloc[1] > 0
+    copyto!(td.allocation_host, td.allocation)
+    td.allocation_host[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
+    return td.allocation_host[1] > 0
 end
 
 function _vr_isph_retire_particles!(vd::VRISPHDomain, limits)

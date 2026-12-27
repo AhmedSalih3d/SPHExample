@@ -88,49 +88,58 @@ function _exchange_halo_u8!(ranks::Tuple{DualRankState, DualRankState},
         transfer_mode, telemetry; steps, record_telemetry)
 end
 
-# Generic host-mediated halo exchange for rare tensor/matrix buffers (e.g. ConservativePressure tau / vel_grad)
+# Persistent P2P / portable-pinned halo exchange for arbitrary isbitstype tensor/matrix buffers
+# (e.g. ConservativePressure tau / vel_grad) with zero per-stage device or host allocations.
 function _exchange_halo_generic!(ranks::Tuple{DualRankState, DualRankState},
-                                 get_arr, telemetry::DualSimTelemetry;
-                                 record_telemetry::Bool = true)
+                                 get_arr, transfer_mode::Symbol, telemetry::DualSimTelemetry;
+                                 steps = (nothing, nothing), record_telemetry::Bool = true)
     counts = (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
-    h_sent = Vector{Any}(undef, 2)
-    bytes = 0
+    E = eltype(get_arr(ranks[1]))
+    elem_bytes = sizeof(E)
     for r_idx in 1:2
         r = ranks[r_idx]
-        n = r.n_send
-        if n > 0
-            CUDA.device!(r.dev) do
-                CUDA.stream!(r.compute_stream) do
-                    src = get_arr(r)
-                    E = eltype(src)
-                    tmp = CuVector{E}(undef, n)
-                    @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                        tmp, src, r.send_indices, Int32(n), nothing)
-                    h_sent[r_idx] = Array(tmp)
-                    bytes += n * sizeof(E)
+        CUDA.device!(r.dev) do
+            CUDA.record(r.pack_ready_ev, r.compute_stream)
+            CUDA.stream!(r.copy_stream) do
+                CUDA.wait(r.pack_ready_ev, r.copy_stream)
+                if r.n_send > 0
+                    need_s = r.n_send * elem_bytes
+                    r.send_gen_buf = _ensure_cuvec!(r.send_gen_buf, need_s)
+                    sview = unsafe_wrap(CuArray, convert(CuPtr{E}, pointer(r.send_gen_buf)), r.n_send; own = false)
+                    @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_vec_kernel!(
+                        sview, get_arr(r), r.send_indices, Int32(r.n_send), steps[r_idx])
+                end
+                if r.n_recv > 0
+                    r.recv_gen_buf = _ensure_cuvec!(r.recv_gen_buf, r.n_recv * elem_bytes)
                 end
             end
-        else
-            h_sent[r_idx] = nothing
         end
     end
+    byte_counts = (counts[1] * elem_bytes, counts[2] * elem_bytes)
+    bytes = _bidirectional_transfer!(
+        ranks,
+        (ranks[1].send_gen_buf, ranks[2].send_gen_buf),
+        (ranks[1].recv_gen_buf, ranks[2].recv_gen_buf),
+        (ranks[1].host_gen_stage, ranks[2].host_gen_stage),
+        byte_counts, transfer_mode; wait_pack_ready = false)
     record_telemetry && (telemetry.total_halo_bytes += bytes)
     for r_idx in 1:2
         r = ranks[r_idx]
-        p_idx = 3 - r_idx
-        n = r.n_recv
-        (n > 0 && h_sent[p_idx] !== nothing) || continue
         CUDA.device!(r.dev) do
-            CUDA.stream!(r.compute_stream) do
-                dst = get_arr(r)
-                tmp = CuArray(h_sent[p_idx])
-                @cuda threads=256 blocks=cld(n, 256) dual_unpack_vec_kernel!(
-                    dst, tmp, r.recv_indices, Int32(n), nothing)
+            CUDA.stream!(r.copy_stream) do
+                if r.n_recv > 0
+                    rview = unsafe_wrap(CuArray, convert(CuPtr{E}, pointer(r.recv_gen_buf)), r.n_recv; own = false)
+                    @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
+                        get_arr(r), rview, r.recv_indices, Int32(r.n_recv), steps[r_idx])
+                end
+                CUDA.record(r.halo_ready_ev, r.copy_stream)
+                CUDA.record(r.unpack_done_ev, r.copy_stream)
             end
+            CUDA.wait(r.halo_ready_ev, r.compute_stream)
         end
     end
-    _dual_refresh_box_images_field!(ranks, get_arr)
+    _dual_refresh_box_images_field!(ranks, get_arr; steps)
     return nothing
 end
 
@@ -1033,28 +1042,30 @@ function _dual_open_boundary_events!(ranks::Tuple{DualRankState, DualRankState},
                                      SimKernel, SimConstants, steps)
     ranks[1].open_boundary === nothing && return false
     step_pair = steps isa Tuple ? steps : (steps, steps)
-    prev_emitted = ntuple(2) do r_idx
-        CUDA.device!(ranks[r_idx].dev) do
-            CUDA.synchronize(ranks[r_idx].compute_stream)
-            Int(Array(view(ranks[r_idx].open_boundary.counters, 1:1))[1])
-        end
-    end
     for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 launch_open_boundary_events!(r.open_boundary, r.gpu, r.sup, r.cl,
                     SimKernel, SimConstants, step_pair[r_idx]; target_indices = r.owned_indices)
+                GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.open_boundary.counters), 1;
+                    stream = r.compute_stream, async = true)
             end
         end
     end
-    new_emitted = ntuple(2) do r_idx
-        CUDA.device!(ranks[r_idx].dev) do
-            CUDA.synchronize(ranks[r_idx].compute_stream)
-            Int(Array(view(ranks[r_idx].open_boundary.counters, 1:1))[1])
+    emitted = false
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.synchronize(r.compute_stream)
         end
+        cur = Int(r.small_counts_host.arr[1])
+        if cur > r.open_emitted_prev
+            emitted = true
+        end
+        r.open_emitted_prev = cur
     end
-    return (new_emitted[1] > prev_emitted[1]) || (new_emitted[2] > prev_emitted[2])
+    return emitted
 end
 
 function _dual_open_boundary_state(ranks::Tuple{DualRankState, DualRankState}, SimParticles)
@@ -1112,19 +1123,27 @@ end
 
 function _dual_cleaning_max_speed(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}}) where {D, T}
     ranks[1].cleaning === nothing && return 0.0
-    vals = ntuple(2) do r_idx
+    for r_idx in 1:2
         r = ranks[r_idx]
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 sig = r.cleaning.signal
                 out = _subcu(r.local_stats_dev, 1)
                 @cuda threads=256 blocks=1 dual_max_scalar_kernel!(out, sig.partial, Int32(sig.nblocks))
-                CUDA.synchronize(r.compute_stream)
-                Float64(Array(out)[1])
+                GC.@preserve r unsafe_copyto!(pointer(r.local_stats_host.arr), pointer(out), 1;
+                    stream = r.compute_stream, async = true)
             end
         end
     end
-    return max(vals[1], vals[2])
+    vmax = 0.0
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.synchronize(r.compute_stream)
+        end
+        vmax = max(vmax, Float64(r.local_stats_host.arr[1]))
+    end
+    return vmax
 end
 
 function _dual_gather_cleaning_psi(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}}, N::Int) where {D, T}
@@ -1680,8 +1699,8 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 end
             end
         end
-        use_visc && _exchange_halo_generic!(ranks, r -> r.cp.ws.tau, telemetry; record_telemetry)
-        use_vfilt && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, telemetry; record_telemetry)
+        use_visc && _exchange_halo_generic!(ranks, r -> r.cp.ws.tau, transfer_mode, telemetry; steps = step_pair, record_telemetry)
+        use_vfilt && _exchange_halo_generic!(ranks, r -> r.cp.ws.vel_grad, transfer_mode, telemetry; steps = step_pair, record_telemetry)
     end
 
     # 3. Apply strictly-central conservative force & continuity deltas + optional TVF/ALE + floating reaction!
