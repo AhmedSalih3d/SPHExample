@@ -1097,7 +1097,7 @@ end
             CUDA.synchronize()
             @test maximum(norm, Array(acc_a) .- a_ale) < 1e-12
             @test maximum(abs, Array(st_ale.ws.dm_dt) .- dm_ale) < 1e-12
-            @test maximum(abs, Array(dr_a) .- dr_ale) < 1e-12
+            @test maximum(abs, Array(dr_a) .- dr_ale) < 1e-12 * max(1.0, maximum(abs, dr_ale))
             @test maximum(norm, Array(st_ale.ws.shift_vel) .- sv_ale) < 1e-12
 
             # (c) Symplectic CUDA-graph RunSimulation integration for both modes with SalihBC

@@ -110,7 +110,7 @@ function run_wcsph_floating_waves_piston_2d(;
         ExportGridCells = true,
         OpenLogFile = open_log_file,
         GPUDoublePosition = false,
-        GPUCacheInteractionFields = false,
+        GPUCacheInteractionFields = true,
         GPUBoundaryForces = false,
         GPUFuseCorrector = true,
         GPUTensileInstabilityControl = false,
@@ -120,10 +120,10 @@ function run_wcsph_floating_waves_piston_2d(;
         WendlandC2();
         h = FloatType(2.0 * dx),
     )
-    SimViscosity = ArtificialViscosity(α = 0.01)
-    SimDensityDiffusion = LinearDensityDiffusion()
+    SimViscosity = LaminarSPS(ν = 1e-6)
+    SimDensityDiffusion = AntuonoDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
-    SimConservativePressure = nothing
+    SimConservativePressure = wcsph_free_surface_cp()
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)

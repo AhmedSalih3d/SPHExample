@@ -1192,7 +1192,7 @@ function _dual_cp_dot_force_kernel!(out::CuDeviceVector{Float64}, a, b, a_mu, b_
 end
 
 function _dual_cp_dot_ppe_kernel!(out::CuDeviceVector{Float64}, a, b, active,
-                                  owned_indices, n_owned::Int32)
+                                  owned_indices, n_owned::Int32, scale_vec = nothing)
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
@@ -1200,7 +1200,8 @@ function _dual_cp_dot_ppe_kernel!(out::CuDeviceVector{Float64}, a, b, active,
     @inbounds while idx <= n_owned
         i = owned_indices[idx]
         if active[i] != UInt8(0)
-            s1 += Float64(a[i]) * Float64(b[i])
+            s1 += scale_vec === nothing ? (Float64(a[i]) * Float64(b[i])) :
+                                          (Float64(a[i]) * Float64(b[i]) * Float64(scale_vec[i]))
         end
         idx += stride
     end
@@ -1888,12 +1889,13 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                 @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_fine_init_kernel!(
                     ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
+                    r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
                     a.n_active, a.proj_step, Val(T), Val(solve_neumann), Val(false))
             end
         end
     end
 
-    function _ppe_global_dot(get_a, get_b)
+    function _ppe_global_dot(get_a, get_b; scale_rho::Bool = false)
         vals = ntuple(2) do r_idx
             r = ranks[r_idx]
             r.n_owned == 0 && return 0.0
@@ -1902,7 +1904,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     fill!(r.cp_dot_dev, 0.0)
                     blocks = min(256, cld(r.n_owned, 256))
                     @cuda threads=256 blocks=blocks _dual_cp_dot_ppe_kernel!(
-                        r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned))
+                        r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned),
+                        scale_rho ? r.gpu.Density : nothing)
                     CUDA.synchronize(r.compute_stream)
                     Array(view(r.cp_dot_dev, 1:1))[1]
                 end
@@ -1911,7 +1914,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         return vals[1] + vals[2]
     end
 
-    rz0 = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.p)
+    # ppe.p stores inv_rho * p_unscaled so SpMV avoids an inner-loop division; unscale by Density here.
+    rz0 = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.p; scale_rho = true)
     _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, 1, rz0)
 
     # 3. Distributed Jacobi-PCG sweeps on scalar dp
@@ -1936,7 +1940,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 end
             end
         end
-        pAp = _ppe_global_dot(r -> r.cp.ws.ppe.p, r -> r.cp.ws.ppe.Ap)
+        pAp = _ppe_global_dot(r -> r.cp.ws.ppe.p, r -> r.cp.ws.ppe.Ap; scale_rho = true)
         _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, Int(3 + cur), pAp)
         for r_idx in 1:2
             r = ranks[r_idx]
@@ -1948,7 +1952,8 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                     @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_update_kernel!(
                         ppe.dp, ppe.r, ppe.p, ppe.Ap, ppe.d, ppe.active, ppe.scalars,
-                        a.n_active, cur, nxt, a.proj_step, Val(T))
+                        r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
+                        a.n_active, cur, nxt, a.proj_step, Val(T), Val(k == fine_iters), Val(false))
                 end
             end
         end
@@ -1964,7 +1969,9 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                     CUDA.stream!(r.compute_stream) do
                         vec_blocks = cld(Int(a.n_active), GCP._CP_VEC_THREADS)
                         @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks GCP._cp_ppe_p_update_kernel!(
-                            ppe.p, ppe.Ap, ppe.active, ppe.scalars, a.n_active, cur, nxt, a.proj_step, Val(T))
+                            ppe.p, ppe.Ap, ppe.active, ppe.scalars,
+                            r.gpu.Density, cache_final ? r.sup.InvDensity : nothing,
+                            a.n_active, cur, nxt, a.proj_step, Val(T))
                     end
                 end
             end

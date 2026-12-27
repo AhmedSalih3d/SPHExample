@@ -94,8 +94,8 @@ Environment overrides supported by every script:
 
 | # | Script | Dim | Physics & Improved WCSPH highlights |
 | ---: | --- | :---: | --- |
-| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, `SalihBC` + `ConservativePressure` (`:wall_tangential` + `velocity_filter = 0.10`) |
-| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SalihBC` + `ConservativePressure` (`:wall_tangential` + Helmholtz PPE) |
+| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, `SalihBC` + `ConservativePressure` (`:conservative_ale`, zero `velocity_filter`) |
+| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SalihBC` + `ConservativePressure` (`:conservative_ale` + Helmholtz PPE) |
 | 10 | [Poiseuille2d.jl](./Poiseuille2d.jl) | 2D | Periodic plane Poiseuille flow with `ExternalForce`, `SalihBC` + `ConservativePressure` |
 | 11 | [Periodicity2d.jl](./Periodicity2d.jl) | 2D | Shifted-periodic dam break (`PeriodicBoundary` with vertical seam shift), `SalihBC` + `ConservativePressure` |
 | 12 | [SloshingTank.jl](./SloshingTank.jl) | 2D | Rolling sloshing tank (`PrescribedMotion` rotation) with wall pressure probe, `SalihBC` + `ConservativePressure` |

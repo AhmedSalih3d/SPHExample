@@ -2551,32 +2551,34 @@ function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, 
             m₀, n_active, nothing, part_val)
         ws.volume_reference = sum(Array(view(ws.volume_partials, 1:nblocks)))
     end
+    fm = (T === Float32)
+    fm_val = Val(fm)
     use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
     if use_self_fs
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
             ws.fs_skin, Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, CellID, grid, nothing, SimKernel,
             m₀, cfg.free_surface_threshold, n_active, nothing, periodicity,
-            part_val, spherical_row_clip, Val(true))
+            part_val, spherical_row_clip, fm_val)
     end
     fs_in = use_self_fs ? ws.fs_skin : nothing
-    @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_init_active_kernel!(
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_init_active_kernel!(
         ws.active, fs_in, Position, Density, InvDensity, ParticleType,
         CellStart, WallCellStart, CellID, grid, SimKernel,
         m₀, cfg.free_surface_threshold, n_active, periodicity,
-        part_val, spherical_row_clip, Val(true))
+        part_val, spherical_row_clip, fm_val)
     !isempty(ws.p_bulk) && fill!(ws.p_bulk, zero(T))
     fill!(ws.lambda, zero(SVector{D, T}))
     if _cp_uses_advect_shift(cfg) && !isempty(ws.shift_vel)
         p_shift = cfg.shifting_pressure + cfg.shifting_pressure_coeff * ρ₀ * (c₀ * c₀)
         alpha_tv = T(2) * p_shift * ρ₀⁻¹ / (c₀ * c₀)
         consistent_wall = Val(cfg.salih_consistent_operators && hasproperty(boundary_data, :wall_normals))
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_compute_shift_vel_kernel!(
             ws.shift_vel, fs_in, ws.pmass,
             Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, nothing, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
-            n_active, nothing, periodicity, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas),
+            n_active, nothing, periodicity, part_val, spherical_row_clip, fm_val, consistent_wall, Val(use_vmas),
             Velocity, cfg.shifting_flow_coeff)
         if !isempty(ws.lam_shift)
             vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
@@ -5707,6 +5709,8 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    fm = (T === Float32)
+    fm_val = Val(fm)
     use_fused = (ws.fused_ready || ws.prefer_fused) && step !== nothing && eff_iters > 0 && !apply_rho &&
                 !cfg.coarse_grid && !cfg.mixed_precision && !use_visc
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
@@ -5716,7 +5720,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk, ws.p_bulk,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
@@ -5726,7 +5730,7 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             p_shift, cfg.shifting_damping, r_g_inv,
             n_active, solve_step, periodicity,
             part_val, Val(use_bulk), Val(use_vfilt), Val(use_self_fs),
-            has_directions, consistent_wall, spherical_row_clip, Val(true),
+            has_directions, consistent_wall, spherical_row_clip, fm_val,
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
@@ -5735,17 +5739,17 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         for k in 1:eff_iters
             cur = Int32((k - 1) & 1)
             nxt = Int32(k & 1)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_spmv_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_spmv_kernel!(
                 ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
-            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_update_kernel!(
                 ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
                 ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true))
             if k < eff_iters
-                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_p_update_kernel!(
                     ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true))
             end
@@ -5756,38 +5760,38 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         tol_sq = eff_tol * eff_tol
         eff_mu = cfg.mu_iterations < 0 ? (T === Float32 ? min(2, eff_iters) : eff_iters) : cfg.mu_iterations
         if use_self_fs
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, solve_step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
         lam = _run_force_pcg!(ws, Position, Density, InvDensity, Velocity, Pressure, ParticleType, CellStart, WallCellStart, boundary_data,
                               grid, cell_overflow, SimKernel,
                               m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift, cfg.shifting_damping,
                               eff_iters, eff_mu, tol_sq, n_active, eff_fs_mask, solve_step,
                               part_val, Val(true), Val(apply_rho), Val(use_bulk), Val(true), Val(true),
-                              spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
+                              spherical_row_clip, ew_val, shift_val; fastmath = fm, coarse_grid = cfg.coarse_grid,
                               mixed_precision = cfg.mixed_precision, consistent_wall, periodicity, CellID, pmass = eff_pmass)
     else
         # Reuse cached λ / μ with fresh geometry, pressure, and exact symmetric limiter (1 pass!).
         if use_self_fs && cfg.iterations == 0 && (use_bulk || use_visc || use_vfilt || use_advect_shift)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
         lam = ws.lambda
     end
     if use_bulk && (eff_iters == 0 || (step !== nothing && cfg.solve_every > 1))
         bulk_step = eff_iters == 0 ? step : _SkipSolveStep(step, Int32(cfg.solve_every))
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_bulk_pressure_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_bulk_pressure_kernel!(
             ws.p_bulk, eff_fs_mask,
             Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, WallRowMask, vel_rho, CellID, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
-            n_active, bulk_step, periodicity, part_val, spherical_row_clip, Val(true), eff_pmass)
+            n_active, bulk_step, periodicity, part_val, spherical_row_clip, fm_val, eff_pmass)
     end
     if !use_fused && (use_visc || (use_vfilt && !(is_predictor && cfg.predictor_iterations == 0)))
         # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or compact 1st-order velocity
@@ -5795,10 +5799,10 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         # Like λ/μ, predictor half-steps that reuse the corrector solve also reuse G_c.
         n_v = use_visc ? Int32(length(Position)) : n_active
         blocks_v = cld(Int(n_v), _CP_THREADS)
-        @cuda threads=_CP_THREADS blocks=blocks_v fastmath=true _cp_visc_tau_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks_v fastmath=fm _cp_visc_tau_kernel!(
             ws.tau, ws.vel_grad, eff_fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step, periodicity, part_val, spherical_row_clip, Val(true),
+            m₀, nu0_t, cfg.free_surface_threshold, r_g_inv, n_v, step, periodicity, part_val, spherical_row_clip, fm_val,
             consistent_wall, Val(use_visc), Val(use_vfilt), eff_pmass)
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
@@ -5810,28 +5814,28 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     alpha_v = use_visc ? cfg.conservative_viscosity : zero(T)
     nu_hp = use_vfilt ? (cfg.velocity_filter * c₀ * SimKernel.h) : zero(T)
     p_bulk = use_bulk ? ws.p_bulk : nothing
-    @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_solver_apply_delta_kernel!(
+    @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_solver_apply_delta_kernel!(
         Acceleration, dρdtI, lam, ws.mu, ws.tau, ws.vel_grad, ws.active,
         Position, Density, InvDensity, Velocity, Pressure, ParticleType,
         CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
         p_shift_lim, p_shift_pot,
         r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t, nu_hp, r_hp_inv,
-        n_active, step, periodicity, part_val, Val(apply_rho), spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt), eff_pmass, p_bulk)
+        n_active, step, periodicity, part_val, Val(apply_rho), spherical_row_clip, fm_val, Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, Val(use_vfilt), eff_pmass, p_bulk)
     if use_advect_shift
         if !shift_vel_fused && !(is_predictor && cfg.predictor_iterations == 0 && ws.fused_ready && cfg.iterations > 0)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_compute_shift_vel_kernel!(
                 ws.shift_vel, eff_fs_mask, eff_pmass === nothing ? ws.pmass : eff_pmass,
                 Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
                 m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
-                n_active, step, periodicity, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas),
+                n_active, step, periodicity, part_val, spherical_row_clip, fm_val, consistent_wall, Val(use_vmas),
                 Velocity, cfg.shifting_flow_coeff)
         end
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_apply_tv_ale_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_apply_tv_ale_kernel!(
             Acceleration, dρdtI, ws.dm_dt, ws.shift_vel, eff_pmass === nothing ? ws.pmass : eff_pmass,
             Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_vmas))
+            m₀, n_active, step, periodicity, part_val, spherical_row_clip, fm_val, Val(use_vmas))
     end
     if dρdtI !== nothing
         volume_rate = !constrain_volume ? nothing :
@@ -5844,13 +5848,13 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         n_fl = Int32(length(floating.indices))
         if n_fl > Int32(0)
             fl_blocks = cld(Int(n_fl), _CP_THREADS)
-            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=true _cp_solver_floating_reaction_kernel!(
+            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=fm _cp_solver_floating_reaction_kernel!(
                 Acceleration, lam, ws.tau, ws.active, Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                 GroupMarker, floating.indices, floating.interaction_mass,
                 CellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
                 p_shift_lim, p_shift_pot,
                 r0_sq, r0_inv, k_el, k_damp, alpha_v, nu0_t,
-                n_fl, step, periodicity, part_val, spherical_row_clip, Val(true), Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, eff_pmass, p_bulk)
+                n_fl, step, periodicity, part_val, spherical_row_clip, fm_val, Val(use_reg), ew_val, Val(use_pot), Val(use_visc), consistent_wall, eff_pmass, p_bulk)
         end
     end
     if use_fused
@@ -5944,6 +5948,8 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     r_hp_inv = inv(min(SimKernel.h, T(1.8) * T(SimConstants.dx)))
     blocks = cld(Int(n_active), _CP_THREADS)
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+    fm = (T === Float32)
+    fm_val = Val(fm)
     use_fused = (ws.fused_ready || ws.prefer_fused) && step !== nothing && eff_iters > 0 &&
                 !cfg.coarse_grid && !cfg.mixed_precision
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
@@ -5953,7 +5959,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_fused_rhs_diag_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk, ws.p_bulk,
             ws.active, ws.active_scratch, eff_fs_mask, ws.fs_skin_next, ws.scalars,
@@ -5963,7 +5969,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             p_shift, cfg.shifting_damping, r_g_inv,
             n_active, solve_step, periodicity,
             part_val, Val(use_bulk), Val(use_vfilt), Val(use_self_fs),
-            has_directions, consistent_wall, spherical_row_clip, Val(true),
+            has_directions, consistent_wall, spherical_row_clip, fm_val,
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
@@ -5972,19 +5978,19 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         for k in 1:eff_iters
             cur = Int32((k - 1) & 1)
             nxt = Int32(k & 1)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_spmv_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_spmv_kernel!(
                 ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
             pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
-            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_update_kernel!(
                 ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
                 ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
                 ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true),
                 pack_ls ? ws.lam_shift : nothing, pack_ls ? ws.shift_vel : nothing)
             if k < eff_iters
-                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_p_update_kernel!(
                     ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
                     ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true))
             end
@@ -5993,71 +5999,71 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         if use_self_fs
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, solve_step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
         _run_force_pcg!(ws, Position, Density, InvDensity, Velocity, Pressure, ParticleType, CellStart, WallCellStart, boundary_data,
                         grid, cell_overflow, SimKernel,
                         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity, p_shift, cfg.shifting_damping,
                         eff_iters, 0, tol_sq, n_active, eff_fs_mask, solve_step,
                         part_val, Val(true), Val(false), Val(use_bulk), Val(true), Val(true),
-                        spherical_row_clip, ew_val, shift_val; fastmath = true, coarse_grid = cfg.coarse_grid,
+                        spherical_row_clip, ew_val, shift_val; fastmath = fm, coarse_grid = cfg.coarse_grid,
                         mixed_precision = cfg.mixed_precision, consistent_wall, periodicity, CellID, pmass = eff_pmass)
         if use_vfilt
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_visc_tau_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_visc_tau_kernel!(
                 ws.tau, ws.vel_grad, eff_fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
                 CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
-                m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, solve_step, periodicity, part_val, spherical_row_clip, Val(true),
+                m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, solve_step, periodicity, part_val, spherical_row_clip, fm_val,
                 consistent_wall, Val(false), Val(true), eff_pmass)
         end
     elseif use_vfilt && cfg.iterations == 0 && !(is_predictor && cfg.predictor_iterations == 0)
         if use_self_fs
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_visc_tau_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_visc_tau_kernel!(
             ws.tau, ws.vel_grad, eff_fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
-            m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, step, periodicity, part_val, spherical_row_clip, Val(true),
+            m₀, zero(T), cfg.free_surface_threshold, r_g_inv, n_active, step, periodicity, part_val, spherical_row_clip, fm_val,
             consistent_wall, Val(false), Val(true), eff_pmass)
     end
     if use_advect_shift && !shift_vel_fused && !(is_predictor && cfg.predictor_iterations == 0 && ws.fused_ready && cfg.iterations > 0)
         if use_self_fs && cfg.iterations == 0 && !use_vfilt
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_compute_shift_vel_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_compute_shift_vel_kernel!(
             ws.shift_vel, eff_fs_mask, eff_pmass === nothing ? ws.pmass : eff_pmass,
             Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, CellID, boundary_data, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
-            n_active, step, periodicity, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas),
+            n_active, step, periodicity, part_val, spherical_row_clip, fm_val, consistent_wall, Val(use_vmas),
             Velocity, cfg.shifting_flow_coeff)
     end
     if use_bulk && (eff_iters == 0 || (step !== nothing && cfg.solve_every > 1))
         if use_self_fs && cfg.iterations == 0 && !use_vfilt && !use_advect_shift
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_detect_fs_skin_kernel!(
+            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
                 ws.fs_skin, Position, Density, InvDensity, ParticleType,
                 CellStart, WallCellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, cfg.free_surface_threshold, n_active, step, periodicity,
-                part_val, spherical_row_clip, Val(true))
+                part_val, spherical_row_clip, fm_val)
         end
         bulk_step = eff_iters == 0 ? step : _SkipSolveStep(step, Int32(cfg.solve_every))
-        @cuda threads=_CP_THREADS blocks=blocks fastmath=true _cp_bulk_pressure_kernel!(
+        @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_bulk_pressure_kernel!(
             ws.p_bulk, eff_fs_mask,
             Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, WallRowMask, vel_rho, CellID, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
-            n_active, bulk_step, periodicity, part_val, spherical_row_clip, Val(true), eff_pmass)
+            n_active, bulk_step, periodicity, part_val, spherical_row_clip, fm_val, eff_pmass)
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
     r0 = cfg.regularization_radius * T(SimConstants.dx)
@@ -6121,13 +6127,14 @@ function launch_conservative_pressure_post_interaction!(state::ConservativePress
             ρ₀⁻¹ = inv(ρ₀)
             p_bg = T(SimConstants.BackgroundPressure)
             fl_blocks = cld(Int(n_fl), _CP_THREADS)
-            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=true _cp_solver_floating_reaction_kernel!(
+            fm = (T === Float32)
+            @cuda threads=_CP_THREADS blocks=fl_blocks fastmath=fm _cp_solver_floating_reaction_kernel!(
                 Acceleration, ws.lambda, ws.tau, ws.active, Position, Density, InvDensity, Velocity, Pressure, ParticleType,
                 GroupMarker, floating.indices, floating.interaction_mass,
                 CellStart, CellID, boundary_data, grid, cell_overflow, SimKernel, m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.max_correction_ratio,
                 commit_info.p_shift_lim, commit_info.p_shift_pot,
                 commit_info.r0_sq, commit_info.r0_inv, commit_info.k_el, commit_info.k_damp, zero(T), zero(T),
-                n_fl, step, periodicity, Val(true), spherical_row_clip, Val(true), Val(commit_info.use_reg),
+                n_fl, step, periodicity, Val(true), spherical_row_clip, Val(fm), Val(commit_info.use_reg),
                 commit_info.ew_val, Val(commit_info.use_pot), Val(false), commit_info.consistent_wall, commit_info.eff_pmass,
                 commit_info.use_bulk ? ws.p_bulk : nothing)
         end
