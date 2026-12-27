@@ -266,6 +266,9 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     cp_dot_dev::CuVector{Float64}
     cp_dot_mapped::MappedHostStats{Float64}
     cp_dot_mapped_dev::Union{Nothing, CuVector{Float64}}
+    cp_dot_mapped_peer_dev::Union{Nothing, CuVector{Float64}}
+    cp_dot_ready_ev::CuEvent
+    cp_dot_free_ev::CuEvent
     cp_dot_host::PortableHostBuffer{Float64}
     open_boundary::Any
     rk4_pos_sum::Union{Nothing, CuVector{SVector{D, T}}}

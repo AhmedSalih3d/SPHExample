@@ -46,15 +46,19 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
         CUDA.device!(r.dev) do
             CUDA.synchronize(r.compute_stream)
             # Position
-            p_host = Array(view(r.out_pos, 1:n))
             dst_pos = SimParticles.Position
-            if iszero(origin)
-                @inbounds for k in 1:n
-                    dst_pos[off + k] = SVector{D, HostPosType}(p_host[k])
-                end
+            if iszero(origin) && HostPosType === eltype(eltype(r.out_pos))
+                copyto!(dst_pos, off + 1, r.out_pos, 1, n)
             else
-                @inbounds for k in 1:n
-                    dst_pos[off + k] = SVector{D, HostPosType}(SVector{D, Float64}(p_host[k]) + origin)
+                p_host = Array(view(r.out_pos, 1:n))
+                if iszero(origin)
+                    @inbounds for k in 1:n
+                        dst_pos[off + k] = SVector{D, HostPosType}(p_host[k])
+                    end
+                else
+                    @inbounds for k in 1:n
+                        dst_pos[off + k] = SVector{D, HostPosType}(SVector{D, Float64}(p_host[k]) + origin)
+                    end
                 end
             end
 
@@ -148,17 +152,21 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.KernelGradient, off + 1, r.out_vec, 1, n)
                 elseif f === :GhostPoints && !isempty(r.gpu.GhostPoints)
-                    gp_h = Array(view(r.out_gp, 1:n))
                     dst_gp = SimParticles.GhostPoints
-                    if iszero(origin)
-                        @inbounds for k in 1:n
-                            dst_gp[off + k] = SVector{D, HostPosType}(gp_h[k])
-                        end
+                    if iszero(origin) && HostPosType === eltype(eltype(r.out_gp))
+                        copyto!(dst_gp, off + 1, r.out_gp, 1, n)
                     else
-                        @inbounds for k in 1:n
-                            v = gp_h[k]
-                            dst_gp[off + k] = iszero(v) ? zero(SVector{D, HostPosType}) :
-                                SVector{D, HostPosType}(SVector{D, Float64}(v) + origin)
+                        gp_h = Array(view(r.out_gp, 1:n))
+                        if iszero(origin)
+                            @inbounds for k in 1:n
+                                dst_gp[off + k] = SVector{D, HostPosType}(gp_h[k])
+                            end
+                        else
+                            @inbounds for k in 1:n
+                                v = gp_h[k]
+                                dst_gp[off + k] = iszero(v) ? zero(SVector{D, HostPosType}) :
+                                    SVector{D, HostPosType}(SVector{D, Float64}(v) + origin)
+                            end
                         end
                     end
                 elseif f === :GhostNormals && !isempty(r.gpu.GhostNormals)
@@ -706,6 +714,14 @@ function SPHCellList.run_dual_gpu(;
         mapped_bufs = (use_zero_copy_stats && transfer_mode === :host_staged) ?
             (MappedHostStats{FloatType}(6), MappedHostStats{FloatType}(6)) :
             (MappedHostStats{FloatType}(0), MappedHostStats{FloatType}(0))
+        cp_dot_mapped_bufs = (SimConservativePressure !== nothing && use_zero_copy_stats) ?
+            (MappedHostStats{Float64}(2), MappedHostStats{Float64}(2)) :
+            (MappedHostStats{Float64}(0), MappedHostStats{Float64}(0))
+        cp_dot_evs = ntuple(2) do r_idx
+            CUDA.device!(dev_info.devs[r_idx]) do
+                (CuEvent(CUDA.EVENT_DISABLE_TIMING), CuEvent(CUDA.EVENT_DISABLE_TIMING))
+            end
+        end
 
         init_counts = (length(recs1), length(recs2))
         init_ghosts = if is_salih
@@ -757,9 +773,10 @@ function SPHCellList.run_dual_gpu(;
                 ev_chunks = ntuple(_ -> CuEvent(CUDA.EVENT_DISABLE_TIMING), 4)
                 m_loc_dev = (use_zero_copy_stats && transfer_mode === :host_staged) ? mapped_device_view(mapped_bufs[r_idx]) : nothing
                 m_peer_dev = (use_zero_copy_stats && transfer_mode === :host_staged) ? mapped_device_view(mapped_bufs[3 - r_idx]) : nothing
-                cp_dot_mapped = (SimConservativePressure !== nothing && use_zero_copy_stats) ?
-                    MappedHostStats{Float64}(2) : MappedHostStats{Float64}(0)
+                cp_dot_mapped = cp_dot_mapped_bufs[r_idx]
                 cp_dot_mapped_dev = cp_dot_mapped.capacity > 0 ? mapped_device_view(cp_dot_mapped) : nothing
+                cp_dot_mapped_peer_dev = cp_dot_mapped_bufs[3 - r_idx].capacity > 0 ? mapped_device_view(cp_dot_mapped_bufs[3 - r_idx]) : nothing
+                ev_cp_rdy, ev_cp_free = cp_dot_evs[r_idx]
                 cp_dot_host = (SimConservativePressure !== nothing && cp_dot_mapped_dev === nothing) ?
                     PortableHostBuffer{Float64}(2) : PortableHostBuffer{Float64}(0)
                 empty_ct = ContiguousTargets(Int32(0), Int32(0))
@@ -770,7 +787,7 @@ function SPHCellList.run_dual_gpu(;
                     rot, nothing, flt, flt_peer, flt_host,
                     nothing, SimDivergenceCleaning,
                     nothing, SimConservativePressure, CUDA.zeros(Float64, 2),
-                    cp_dot_mapped, cp_dot_mapped_dev, cp_dot_host,
+                    cp_dot_mapped, cp_dot_mapped_dev, cp_dot_mapped_peer_dev, ev_cp_rdy, ev_cp_free, cp_dot_host,
                     ob,
                     nothing, nothing, nothing, nothing, rk4_flt,
                     ds, per_plan.local_periodicity,

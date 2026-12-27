@@ -1322,6 +1322,92 @@ function _dual_cp_copy_dot2_kernel!(dst::CuDeviceVector{Float64}, src::CuDeviceV
     return nothing
 end
 
+function _dual_cp_zero_dot2_kernel!(dst::CuDeviceVector{Float64})
+    @inbounds begin
+        dst[1] = 0.0
+        dst[2] = 0.0
+    end
+    return nothing
+end
+
+function _dual_cp_sum_mapped_1_kernel!(sc::CuDeviceVector{Float64}, idx1::Int32,
+                                       loc::CuDeviceVector{Float64}, peer::CuDeviceVector{Float64})
+    @inbounds sc[idx1] = loc[1] + peer[1]
+    return nothing
+end
+
+function _dual_cp_sum_mapped_2_kernel!(sc::CuDeviceVector{Float64}, idx1::Int32, idx2::Int32,
+                                       loc::CuDeviceVector{Float64}, peer::CuDeviceVector{Float64})
+    @inbounds begin
+        sc[idx1] = loc[1] + peer[1]
+        sc[idx2] = loc[2] + peer[2]
+    end
+    return nothing
+end
+
+@inline _dual_cp_can_device_reduce(ranks::Tuple{DualRankState, DualRankState}) =
+    CUDA.is_capturing(ranks[1].compute_stream) &&
+    ranks[1].cp_dot_mapped_dev !== nothing && ranks[1].cp_dot_mapped_peer_dev !== nothing &&
+    ranks[2].cp_dot_mapped_dev !== nothing && ranks[2].cp_dot_mapped_peer_dev !== nothing
+
+function _dual_cp_device_sum_to_scalars!(ranks::Tuple{DualRankState, DualRankState}, get_sc,
+                                         idx1::Int, idx2::Int = 0)
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        p = ranks[3 - r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                CUDA.wait(p.cp_dot_ready_ev, r.compute_stream)
+                loc = r.cp_dot_mapped_dev::CuVector{Float64}
+                peer = r.cp_dot_mapped_peer_dev::CuVector{Float64}
+                if idx2 > 0
+                    @cuda threads=1 blocks=1 _dual_cp_sum_mapped_2_kernel!(get_sc(r), Int32(idx1), Int32(idx2), loc, peer)
+                else
+                    @cuda threads=1 blocks=1 _dual_cp_sum_mapped_1_kernel!(get_sc(r), Int32(idx1), loc, peer)
+                end
+                CUDA.record(p.cp_dot_free_ev, r.compute_stream)
+            end
+        end
+    end
+    return nothing
+end
+
+function _dual_cp_sum_pair_dots_to_scalars!(ranks::Tuple{DualRankState, DualRankState},
+                                            get_a, get_b, get_amu, get_bmu, get_act, do_mu::Bool,
+                                            get_sc, idx1::Int, idx2::Int)
+    if _dual_cp_can_device_reduce(ranks)
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
+                    if r.n_owned > 0
+                        buf = r.cp_dot_dev
+                        fill!(buf, 0.0)
+                        blocks = min(256, cld(r.n_owned, 256))
+                        @cuda threads=256 blocks=blocks _dual_cp_dot_force_kernel!(
+                            buf, get_a(r), get_b(r), get_amu(r), get_bmu(r), get_act(r),
+                            r.owned_indices, Int32(r.n_owned), Val(do_mu))
+                        @cuda threads=1 blocks=1 _dual_cp_copy_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64}, buf)
+                    else
+                        @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
+                    end
+                    CUDA.record(r.cp_dot_ready_ev, r.compute_stream)
+                end
+            end
+        end
+        _dual_cp_device_sum_to_scalars!(ranks, get_sc, idx1, do_mu ? idx2 : 0)
+        return nothing
+    end
+    v1, v2 = _dual_cp_sum_pair_dots(ranks, get_a, get_b, get_amu, get_bmu, get_act, do_mu)
+    if do_mu
+        _dual_cp_write_two_scalars!(ranks, get_sc, idx1, v1, idx2, v2)
+    else
+        _dual_cp_write_scalar!(ranks, get_sc, idx1, v1)
+    end
+    return nothing
+end
+
 function _dual_cp_set_scalar_kernel!(sc::CuDeviceVector{Float64}, idx::Int32, val::Float64)
     @inbounds sc[idx] = val
     return nothing
@@ -1576,13 +1662,9 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
         end
 
         # Global initial <r, z> strictly over owned particles (p == z after diag_init!)
-        rz0, rz_mu0 = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.p,
-            r -> r.cp.ws.r_mu, r -> r.cp.ws.p_mu, r -> r.cp.ws.active, apply_rho)
-        if apply_rho
-            _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.scalars, 1, rz0, 7, rz_mu0)
-        else
-            _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, 1, rz0)
-        end
+        _dual_cp_sum_pair_dots_to_scalars!(ranks, r -> r.cp.ws.r, r -> r.cp.ws.p,
+            r -> r.cp.ws.r_mu, r -> r.cp.ws.p_mu, r -> r.cp.ws.active, apply_rho,
+            r -> r.cp.ws.scalars, 1, 7)
 
         # 1c. Distributed Block-PCG iterations
         for k in 1:eff_iters
@@ -1608,13 +1690,9 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                     end
                 end
             end
-            pAp, pAp_mu = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.p, r -> r.cp.ws.Ap,
-                r -> r.cp.ws.p_mu, r -> r.cp.ws.Ap_mu, r -> r.cp.ws.active, solve_mu_k)
-            if solve_mu_k
-                _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.scalars, Int(4 + cur), pAp, Int(10 + cur), pAp_mu)
-            else
-                _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, Int(4 + cur), pAp)
-            end
+            _dual_cp_sum_pair_dots_to_scalars!(ranks, r -> r.cp.ws.p, r -> r.cp.ws.Ap,
+                r -> r.cp.ws.p_mu, r -> r.cp.ws.Ap_mu, r -> r.cp.ws.active, solve_mu_k,
+                r -> r.cp.ws.scalars, Int(4 + cur), Int(10 + cur))
 
             for r_idx in 1:2
                 r = ranks[r_idx]
@@ -1629,13 +1707,9 @@ function _dual_cp_delta!(ranks::Tuple{DualRankState{D, T}, DualRankState{D, T}},
                 end
             end
             if k < eff_iters
-                rz_nxt, rz_mu_nxt = _dual_cp_sum_pair_dots(ranks, r -> r.cp.ws.r, r -> r.cp.ws.Ap,
-                    r -> r.cp.ws.r_mu, r -> r.cp.ws.Ap_mu, r -> r.cp.ws.active, solve_mu_k)
-                if solve_mu_k
-                    _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.scalars, Int(1 + nxt), rz_nxt, Int(7 + nxt), rz_mu_nxt)
-                else
-                    _dual_cp_write_scalar!(ranks, r -> r.cp.ws.scalars, Int(1 + nxt), rz_nxt)
-                end
+                _dual_cp_sum_pair_dots_to_scalars!(ranks, r -> r.cp.ws.r, r -> r.cp.ws.Ap,
+                    r -> r.cp.ws.r_mu, r -> r.cp.ws.Ap_mu, r -> r.cp.ws.active, solve_mu_k,
+                    r -> r.cp.ws.scalars, Int(1 + nxt), Int(7 + nxt))
                 for r_idx in 1:2
                     r = ranks[r_idx]
                     a = _rank_cp_args(r)
@@ -1929,23 +2003,33 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
     end
     _exchange_halo_u8!(ranks, r -> r.cp.ws.ppe.active, transfer_mode, telemetry; steps = step_pair, record_telemetry)
 
+    dev_reduce = _dual_cp_can_device_reduce(ranks)
     if solve_neumann
         for r_idx in 1:2
             r = ranks[r_idx]
-            r.n_owned == 0 && continue
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    fill!(r.cp_dot_dev, 0.0)
-                    blocks = min(256, cld(r.n_owned, 256))
-                    @cuda threads=256 blocks=blocks _dual_cp_ppe_rhs_sum_owned_kernel!(
-                        r.cp_dot_dev, r.cp.ws.ppe.r, r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned))
-                    _dual_cp_enqueue_dot_readback!(r)
+                    dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
+                    if r.n_owned > 0
+                        fill!(r.cp_dot_dev, 0.0)
+                        blocks = min(256, cld(r.n_owned, 256))
+                        @cuda threads=256 blocks=blocks _dual_cp_ppe_rhs_sum_owned_kernel!(
+                            r.cp_dot_dev, r.cp.ws.ppe.r, r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned))
+                        _dual_cp_enqueue_dot_readback!(r)
+                    elseif dev_reduce
+                        @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
+                    end
+                    dev_reduce && CUDA.record(r.cp_dot_ready_ev, r.compute_stream)
                 end
             end
         end
-        rhs1 = ranks[1].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[1])
-        rhs2 = ranks[2].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[2])
-        _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 5, rhs1[1] + rhs2[1], 6, rhs1[2] + rhs2[2])
+        if dev_reduce
+            _dual_cp_device_sum_to_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 5, 6)
+        else
+            rhs1 = ranks[1].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[1])
+            rhs2 = ranks[2].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[2])
+            _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 5, rhs1[1] + rhs2[1], 6, rhs1[2] + rhs2[2])
+        end
     end
 
     for r_idx in 1:2
@@ -1961,29 +2045,38 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
         end
     end
 
-    function _ppe_global_dot(get_a, get_b; scale_rho::Bool = false)
+    function _ppe_global_dot_to_scalar!(get_a, get_b, sc_idx::Int; scale_rho::Bool = false)
         for r_idx in 1:2
             r = ranks[r_idx]
-            r.n_owned == 0 && continue
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    fill!(r.cp_dot_dev, 0.0)
-                    blocks = min(256, cld(r.n_owned, 256))
-                    @cuda threads=256 blocks=blocks _dual_cp_dot_ppe_kernel!(
-                        r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned),
-                        scale_rho ? r.gpu.Density : nothing)
-                    _dual_cp_enqueue_dot_readback!(r)
+                    dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
+                    if r.n_owned > 0
+                        fill!(r.cp_dot_dev, 0.0)
+                        blocks = min(256, cld(r.n_owned, 256))
+                        @cuda threads=256 blocks=blocks _dual_cp_dot_ppe_kernel!(
+                            r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned),
+                            scale_rho ? r.gpu.Density : nothing)
+                        _dual_cp_enqueue_dot_readback!(r)
+                    elseif dev_reduce
+                        @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
+                    end
+                    dev_reduce && CUDA.record(r.cp_dot_ready_ev, r.compute_stream)
                 end
             end
         end
-        v1 = ranks[1].n_owned == 0 ? 0.0 : _dual_cp_finish_dot_readback(ranks[1])[1]
-        v2 = ranks[2].n_owned == 0 ? 0.0 : _dual_cp_finish_dot_readback(ranks[2])[1]
-        return v1 + v2
+        if dev_reduce
+            _dual_cp_device_sum_to_scalars!(ranks, r -> r.cp.ws.ppe.scalars, sc_idx)
+        else
+            v1 = ranks[1].n_owned == 0 ? 0.0 : _dual_cp_finish_dot_readback(ranks[1])[1]
+            v2 = ranks[2].n_owned == 0 ? 0.0 : _dual_cp_finish_dot_readback(ranks[2])[1]
+            _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, sc_idx, v1 + v2)
+        end
+        return nothing
     end
 
     # ppe.p stores inv_rho * p_unscaled so SpMV avoids an inner-loop division; unscale by Density here.
-    rz0 = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.p; scale_rho = true)
-    _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, 1, rz0)
+    _ppe_global_dot_to_scalar!(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.p, 1; scale_rho = true)
 
     # 3. Distributed Jacobi-PCG sweeps on scalar dp
     fine_iters = cfg.pressure_projection_iterations
@@ -2004,8 +2097,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 end
             end
         end
-        pAp = _ppe_global_dot(r -> r.cp.ws.ppe.p, r -> r.cp.ws.ppe.Ap; scale_rho = true)
-        _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, Int(3 + cur), pAp)
+        _ppe_global_dot_to_scalar!(r -> r.cp.ws.ppe.p, r -> r.cp.ws.ppe.Ap, Int(3 + cur); scale_rho = true)
         for r_idx in 1:2
             r = ranks[r_idx]
             a = _ppe_args(r, step_pair[r_idx])
@@ -2019,8 +2111,7 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
             end
         end
         if k < fine_iters
-            rz_n = _ppe_global_dot(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.Ap)
-            _dual_cp_write_scalar!(ranks, r -> r.cp.ws.ppe.scalars, Int(1 + nxt), rz_n)
+            _ppe_global_dot_to_scalar!(r -> r.cp.ws.ppe.r, r -> r.cp.ws.ppe.Ap, Int(1 + nxt))
             for r_idx in 1:2
                 r = ranks[r_idx]
                 a = _ppe_args(r, step_pair[r_idx])
@@ -2040,22 +2131,31 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
     if pure_neumann
         for r_idx in 1:2
             r = ranks[r_idx]
-            r.n_owned == 0 && continue
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    fill!(r.cp_dot_dev, 0.0)
-                    blocks = min(256, cld(r.n_owned, 256))
-                    @cuda threads=256 blocks=blocks _dual_cp_ppe_mean_owned_kernel!(
-                        r.cp_dot_dev, r.cp.ws.ppe.dp, r.gpu.Density,
-                        cache_final ? r.sup.InvDensity : nothing, r.cp.ws.ppe.active,
-                        r.owned_indices, Int32(r.n_owned))
-                    _dual_cp_enqueue_dot_readback!(r)
+                    dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
+                    if r.n_owned > 0
+                        fill!(r.cp_dot_dev, 0.0)
+                        blocks = min(256, cld(r.n_owned, 256))
+                        @cuda threads=256 blocks=blocks _dual_cp_ppe_mean_owned_kernel!(
+                            r.cp_dot_dev, r.cp.ws.ppe.dp, r.gpu.Density,
+                            cache_final ? r.sup.InvDensity : nothing, r.cp.ws.ppe.active,
+                            r.owned_indices, Int32(r.n_owned))
+                        _dual_cp_enqueue_dot_readback!(r)
+                    elseif dev_reduce
+                        @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
+                    end
+                    dev_reduce && CUDA.record(r.cp_dot_ready_ev, r.compute_stream)
                 end
             end
         end
-        m1 = ranks[1].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[1])
-        m2 = ranks[2].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[2])
-        _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 7, m1[1] + m2[1], 8, m1[2] + m2[2])
+        if dev_reduce
+            _dual_cp_device_sum_to_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 7, 8)
+        else
+            m1 = ranks[1].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[1])
+            m2 = ranks[2].n_owned == 0 ? (0.0, 0.0) : _dual_cp_finish_dot_readback(ranks[2])
+            _dual_cp_write_two_scalars!(ranks, r -> r.cp.ws.ppe.scalars, 7, m1[1] + m2[1], 8, m1[2] + m2[2])
+        end
     end
 
     _exchange_halo_scalar!(ranks, r -> r.cp.ws.ppe.dp, transfer_mode, telemetry; steps = step_pair, record_telemetry)
