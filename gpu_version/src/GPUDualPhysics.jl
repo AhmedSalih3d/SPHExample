@@ -1164,8 +1164,11 @@ end
 # ConservativePressure distributed Block-PCG & Helmholtz PPE
 #---------------------------------------------------------------
 
+const _DUAL_CP_DIRECT_REDUCE_MAX = 32_768
+
 function _dual_cp_dot_force_kernel!(out::CuDeviceVector{Float64}, a, b, a_mu, b_mu, active,
-                                    owned_indices, n_owned::Int32, ::Val{DoMu}) where {DoMu}
+                                    owned_indices, n_owned::Int32, ::Val{DoMu},
+                                    ::Val{Direct} = Val(false)) where {DoMu, Direct}
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
@@ -1196,14 +1199,22 @@ function _dual_cp_dot_force_kernel!(out::CuDeviceVector{Float64}, a, b, a_mu, b_
         s >>= Int32(1)
     end
     if tid == Int32(1)
-        CUDA.@atomic out[1] += sh1[1]
-        DoMu && (CUDA.@atomic out[2] += sh2[1])
+        if Direct
+            @inbounds begin
+                out[1] = sh1[1]
+                out[2] = DoMu ? sh2[1] : 0.0
+            end
+        else
+            CUDA.@atomic out[1] += sh1[1]
+            DoMu && (CUDA.@atomic out[2] += sh2[1])
+        end
     end
     return nothing
 end
 
 function _dual_cp_dot_ppe_kernel!(out::CuDeviceVector{Float64}, a, b, active,
-                                  owned_indices, n_owned::Int32, scale_vec = nothing)
+                                  owned_indices, n_owned::Int32, scale_vec = nothing,
+                                  ::Val{Direct} = Val(false)) where {Direct}
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
@@ -1227,12 +1238,19 @@ function _dual_cp_dot_ppe_kernel!(out::CuDeviceVector{Float64}, a, b, active,
         sync_threads()
         s >>= Int32(1)
     end
-    tid == Int32(1) && (CUDA.@atomic out[1] += sh[1])
+    if tid == Int32(1)
+        if Direct
+            @inbounds out[1] = sh[1]
+        else
+            CUDA.@atomic out[1] += sh[1]
+        end
+    end
     return nothing
 end
 
 function _dual_cp_ppe_mean_owned_kernel!(out::CuDeviceVector{Float64}, dp, Density, InvDensity,
-                                         active, owned_indices, n_owned::Int32)
+                                         active, owned_indices, n_owned::Int32,
+                                         ::Val{Direct} = Val(false)) where {Direct}
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
@@ -1264,14 +1282,22 @@ function _dual_cp_ppe_mean_owned_kernel!(out::CuDeviceVector{Float64}, dp, Densi
         s >>= Int32(1)
     end
     if tid == Int32(1)
-        CUDA.@atomic out[1] += sh1[1]
-        CUDA.@atomic out[2] += sh2[1]
+        if Direct
+            @inbounds begin
+                out[1] = sh1[1]
+                out[2] = sh2[1]
+            end
+        else
+            CUDA.@atomic out[1] += sh1[1]
+            CUDA.@atomic out[2] += sh2[1]
+        end
     end
     return nothing
 end
 
 function _dual_cp_ppe_rhs_sum_owned_kernel!(out::CuDeviceVector{Float64}, r_vec, active,
-                                            owned_indices, n_owned::Int32)
+                                            owned_indices, n_owned::Int32,
+                                            ::Val{Direct} = Val(false)) where {Direct}
     tid = threadIdx().x
     idx = (blockIdx().x - Int32(1)) * blockDim().x + tid
     stride = blockDim().x * gridDim().x
@@ -1300,8 +1326,15 @@ function _dual_cp_ppe_rhs_sum_owned_kernel!(out::CuDeviceVector{Float64}, r_vec,
         s >>= Int32(1)
     end
     if tid == Int32(1)
-        CUDA.@atomic out[1] += sh1[1]
-        CUDA.@atomic out[2] += sh2[1]
+        if Direct
+            @inbounds begin
+                out[1] = sh1[1]
+                out[2] = sh2[1]
+            end
+        else
+            CUDA.@atomic out[1] += sh1[1]
+            CUDA.@atomic out[2] += sh2[1]
+        end
     end
     return nothing
 end
@@ -1443,13 +1476,19 @@ function _dual_cp_sum_pair_dots(ranks::Tuple{DualRankState, DualRankState},
         r.n_owned == 0 && continue
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
-                buf = r.cp_dot_dev
-                fill!(buf, 0.0)
-                blocks = min(256, cld(r.n_owned, 256))
-                @cuda threads=256 blocks=blocks _dual_cp_dot_force_kernel!(
-                    buf, get_a(r), get_b(r), get_amu(r), get_bmu(r), get_act(r),
-                    r.owned_indices, Int32(r.n_owned), Val(do_mu))
-                _dual_cp_enqueue_dot_readback!(r)
+                if r.cp_dot_mapped_dev !== nothing && r.n_owned <= _DUAL_CP_DIRECT_REDUCE_MAX
+                    @cuda threads=256 blocks=1 _dual_cp_dot_force_kernel!(
+                        r.cp_dot_mapped_dev::CuVector{Float64}, get_a(r), get_b(r), get_amu(r), get_bmu(r), get_act(r),
+                        r.owned_indices, Int32(r.n_owned), Val(do_mu), Val(true))
+                else
+                    buf = r.cp_dot_dev
+                    fill!(buf, 0.0)
+                    blocks = min(256, cld(r.n_owned, 256))
+                    @cuda threads=256 blocks=blocks _dual_cp_dot_force_kernel!(
+                        buf, get_a(r), get_b(r), get_amu(r), get_bmu(r), get_act(r),
+                        r.owned_indices, Int32(r.n_owned), Val(do_mu))
+                    _dual_cp_enqueue_dot_readback!(r)
+                end
             end
         end
     end
@@ -2020,11 +2059,17 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 CUDA.stream!(r.compute_stream) do
                     dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
                     if r.n_owned > 0
-                        fill!(r.cp_dot_dev, 0.0)
-                        blocks = min(256, cld(r.n_owned, 256))
-                        @cuda threads=256 blocks=blocks _dual_cp_ppe_rhs_sum_owned_kernel!(
-                            r.cp_dot_dev, r.cp.ws.ppe.r, r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned))
-                        _dual_cp_enqueue_dot_readback!(r)
+                        if r.cp_dot_mapped_dev !== nothing && r.n_owned <= _DUAL_CP_DIRECT_REDUCE_MAX
+                            @cuda threads=256 blocks=1 _dual_cp_ppe_rhs_sum_owned_kernel!(
+                                r.cp_dot_mapped_dev::CuVector{Float64}, r.cp.ws.ppe.r, r.cp.ws.ppe.active,
+                                r.owned_indices, Int32(r.n_owned), Val(true))
+                        else
+                            fill!(r.cp_dot_dev, 0.0)
+                            blocks = min(256, cld(r.n_owned, 256))
+                            @cuda threads=256 blocks=blocks _dual_cp_ppe_rhs_sum_owned_kernel!(
+                                r.cp_dot_dev, r.cp.ws.ppe.r, r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned))
+                            _dual_cp_enqueue_dot_readback!(r)
+                        end
                     elseif dev_reduce
                         @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
                     end
@@ -2061,12 +2106,18 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 CUDA.stream!(r.compute_stream) do
                     dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
                     if r.n_owned > 0
-                        fill!(r.cp_dot_dev, 0.0)
-                        blocks = min(256, cld(r.n_owned, 256))
-                        @cuda threads=256 blocks=blocks _dual_cp_dot_ppe_kernel!(
-                            r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned),
-                            scale_rho ? r.gpu.Density : nothing)
-                        _dual_cp_enqueue_dot_readback!(r)
+                        if r.cp_dot_mapped_dev !== nothing && r.n_owned <= _DUAL_CP_DIRECT_REDUCE_MAX
+                            @cuda threads=256 blocks=1 _dual_cp_dot_ppe_kernel!(
+                                r.cp_dot_mapped_dev::CuVector{Float64}, get_a(r), get_b(r), r.cp.ws.ppe.active,
+                                r.owned_indices, Int32(r.n_owned), scale_rho ? r.gpu.Density : nothing, Val(true))
+                        else
+                            fill!(r.cp_dot_dev, 0.0)
+                            blocks = min(256, cld(r.n_owned, 256))
+                            @cuda threads=256 blocks=blocks _dual_cp_dot_ppe_kernel!(
+                                r.cp_dot_dev, get_a(r), get_b(r), r.cp.ws.ppe.active, r.owned_indices, Int32(r.n_owned),
+                                scale_rho ? r.gpu.Density : nothing)
+                            _dual_cp_enqueue_dot_readback!(r)
+                        end
                     elseif dev_reduce
                         @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
                     end
@@ -2144,13 +2195,20 @@ function _dual_cp_projection!(ranks::Tuple{DualRankState{D, T}, DualRankState{D,
                 CUDA.stream!(r.compute_stream) do
                     dev_reduce && CUDA.wait(r.cp_dot_free_ev, r.compute_stream)
                     if r.n_owned > 0
-                        fill!(r.cp_dot_dev, 0.0)
-                        blocks = min(256, cld(r.n_owned, 256))
-                        @cuda threads=256 blocks=blocks _dual_cp_ppe_mean_owned_kernel!(
-                            r.cp_dot_dev, r.cp.ws.ppe.dp, r.gpu.Density,
-                            cache_final ? r.sup.InvDensity : nothing, r.cp.ws.ppe.active,
-                            r.owned_indices, Int32(r.n_owned))
-                        _dual_cp_enqueue_dot_readback!(r)
+                        if r.cp_dot_mapped_dev !== nothing && r.n_owned <= _DUAL_CP_DIRECT_REDUCE_MAX
+                            @cuda threads=256 blocks=1 _dual_cp_ppe_mean_owned_kernel!(
+                                r.cp_dot_mapped_dev::CuVector{Float64}, r.cp.ws.ppe.dp, r.gpu.Density,
+                                cache_final ? r.sup.InvDensity : nothing, r.cp.ws.ppe.active,
+                                r.owned_indices, Int32(r.n_owned), Val(true))
+                        else
+                            fill!(r.cp_dot_dev, 0.0)
+                            blocks = min(256, cld(r.n_owned, 256))
+                            @cuda threads=256 blocks=blocks _dual_cp_ppe_mean_owned_kernel!(
+                                r.cp_dot_dev, r.cp.ws.ppe.dp, r.gpu.Density,
+                                cache_final ? r.sup.InvDensity : nothing, r.cp.ws.ppe.active,
+                                r.owned_indices, Int32(r.n_owned))
+                            _dual_cp_enqueue_dot_readback!(r)
+                        end
                     elseif dev_reduce
                         @cuda threads=1 blocks=1 _dual_cp_zero_dot2_kernel!(r.cp_dot_mapped_dev::CuVector{Float64})
                     end
