@@ -123,7 +123,7 @@ Environment overrides supported by every script:
 | 24 | [MultipleFloatingCylinders2d.jl](./MultipleFloatingCylinders2d.jl) | 2D | Four cylinders (`RelativeWeight = 0.7, 1.0, 1.2, 1.5`) in one tank (`SalihBC` + `ConservativePressure`) |
 | 25 | [FloatingBox3d.jl](./FloatingBox3d.jl) | 3D | 3D floating box in periodic piston wave tank (`SalihBC` + `ConservativePressure`) |
 | 26 | [FloatingWavesFlap2d.jl](./FloatingWavesFlap2d.jl) | 2D | Floating box in flap-generated nonlinear waves (`SalihBC` + `ConservativePressure`) |
-| 27 | [FloatingWavesPiston2d.jl](./FloatingWavesPiston2d.jl) | 2D | Floating box in regular piston waves (`SalihBC` + `ConservativePressure`) |
+| 27 | [FloatingWavesPiston2d.jl](./FloatingWavesPiston2d.jl) | 2D | Floating box in regular piston waves (4 m spacing, 2λ `DampingZone`, 1-period ramp, Perspex-shell inertia, `SalihBC` + `ConservativePressure`) |
 | 28 | [ExternalForces.jl](./ExternalForces.jl) | 3D | Container with fixed sphere under time-varying linear & angular body forces (`SalihBC` + `ConservativePressure`) |
 | 29 | [WheelPeriodic3d.jl](./WheelPeriodic3d.jl) | 3D | Motor-driven paddle wheel in a periodic trough (`SalihBC` + `ConservativePressure`) |
 | 30 | [PointAbsorber2d.jl](./PointAbsorber2d.jl) | 2D | Heaving point absorber with `LinearSpring` / `CoulombDamper` PTO (`SalihBC` + `ConservativePressure`) |

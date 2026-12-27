@@ -1,4 +1,6 @@
-# 2D floating box in regular piston waves (DualSPHysics CaseFloatingWavesVal2)
+# 2D floating box in regular piston waves (Ren et al. 2015 benchmark; physical flume
+# geometry aligned with Domínguez et al. 2019 & Roenby et al. 2024: 4 m piston-to-box
+# spacing, flat tank with 2λ damping zone, 1-period ramp, Perspex-shell box inertia)
 # using improved GPU WCSPH (`SalihBC` + `ConservativePressure`).
 #
 # Run from the repository root with:
@@ -9,7 +11,7 @@ include(joinpath(@__DIR__, "_WCSPHCommon.jl"))
 
 function run_wcsph_floating_waves_piston_2d(;
     dx = 0.005,
-    simulation_time = wcsph_duration(13.5),
+    simulation_time = wcsph_duration(15.0),
     output_interval = 0.05,
     save_location = wcsph_save_location("floating_waves_piston_2d"),
     open_paraview::Bool = wcsph_visualize(true),
@@ -20,22 +22,22 @@ function run_wcsph_floating_waves_piston_2d(;
     FloatType = Float32
 
     water_depth = 0.4
-    piston_x = 0.205
-    beach_toe = (5.0, 0.0)
-    beach_slope = 1.8 / 7.0
-    tank_top = 0.75
-    box_corner, box_width, box_height = (1.85, 0.3), 0.3, 0.2
+    bed_start = -0.25
+    piston_x = 0.0
+    tank_length = 12.0
+    tank_top = 0.8
+    damping_start = 8.0
+    box_width, box_height = 0.3, 0.2
+    box_center = (piston_x + 4.0, water_depth)
+    box_corner = (box_center[1] - 0.5 * box_width, box_center[2] - 0.5 * box_height)
     box_relative_density = 0.5
     wave_height, wave_period = 0.1, 1.2
 
-    beach_end = (beach_toe[1] + tank_top / beach_slope, tank_top)
-    shoreline = beach_toe[1] + water_depth / beach_slope
-
     # 4 * dx thickness (5 layers) to fully contain H = 2h = 4.0 * dx.
-    tank = polyline([(0.0, 0.0), beach_toe, beach_end]; thickness = 4 * dx, side = :right)
+    tank = polyline([(bed_start, 0.0), (tank_length, 0.0), (tank_length, tank_top)]; thickness = 4 * dx, side = :right)
     piston = rectangle((piston_x - 4 * dx, dx), 4 * dx, tank_top - dx)
     box = rectangle(box_corner, box_width, box_height)
-    water = polygon([(piston_x, 0.0), beach_toe, (shoreline, water_depth), (piston_x, water_depth)])
+    water = rectangle((piston_x, 0.0), tank_length - piston_x, water_depth)
 
     regions = [
         ParticleRegion("Tank", tank, Fixed; sampling = :conforming),
@@ -52,11 +54,10 @@ function run_wcsph_floating_waves_piston_2d(;
     )
     density(particles) = hydrostatic_density(particles.positions, SimConstants; water_level)
 
-    # Match exact physical box line mass M = ρ_box * W * H and solid-block inertia I = M (W² + H²) / 12
-    # regardless of inclusive-endpoint particle count on the sampled lattice.
+    # Match exact physical box line mass M = ρ_box * W * H and Roenby et al. (2024)
+    # Perspex-shell (8 mm, 1180 kg/m³) + granular-core inertia I = 0.151 kg·m² / 0.40 m.
     exact_line_mass = box_relative_density * Float64(SimConstants.ρ₀) * box_width * box_height
-    exact_line_inertia = exact_line_mass * (box_width^2 + box_height^2) / 12.0
-    box_center = (box_corner[1] + 0.5 * box_width, box_corner[2] + 0.5 * box_height)
+    exact_line_inertia = 0.151 / 0.40
 
     Tank = SPHGeometry{Dimensions, FloatType}(TankParticles.positions; Density = density(TankParticles), GroupMarker = 1, Type = Fixed)
     Piston = SPHGeometry{Dimensions, FloatType}(PistonParticles.positions; Density = density(PistonParticles), GroupMarker = 2, Type = Moving)
@@ -69,28 +70,26 @@ function run_wcsph_floating_waves_piston_2d(;
     Water = SPHGeometry{Dimensions, FloatType}(WaterParticles.positions; Density = density(WaterParticles), GroupMarker = 4, Type = Fluid)
     SimulationGeometry = [Tank, Piston, Box, Water]
 
-    g, d, H = 9.81, water_depth, wave_height
-    ω = 2π / wave_period
-    k = ω^2 / g
-    for _ in 1:50
-        k -= (g * k * tanh(k * d) - ω^2) / (g * tanh(k * d) + g * k * d * sech(k * d)^2)
-    end
-    m₁ = 2 * sinh(k * d)^2 / (sinh(k * d) * cosh(k * d) + k * d)
-    a₁ = H / m₁ / 2
-    a₂ = H^2 / (32 * d) * (3 * cosh(k * d) / sinh(k * d)^3 - 2 / m₁)
-
-    times = range(0.0, simulation_time + wave_period; step = wave_period / 200)
+    # Second-order Madsen (1971) piston wavemaker with a 1-period smooth startup ramp.
+    piston_traj = piston_wave_trajectory(;
+        height = wave_height,
+        period = wave_period,
+        depth = water_depth,
+        duration = simulation_time + 2 * wave_period,
+        gravity = 9.81,
+        start = 0.0,
+        ramp = wave_period,
+        order = 2,
+        direction = (1.0, 0.0),
+    )
     PistonMotion = PrescribedMotion(Piston.GroupMarker;
-        translation = SampledTrajectory(
-            times,
-            [(a₁ * sin(ω * t) + a₂ * sin(2 * ω * t), 0.0) for t in times];
-            velocities = [(a₁ * ω * cos(ω * t) + 2 * a₂ * ω * cos(2 * ω * t), 0.0) for t in times],
-        ),
+        translation = piston_traj,
         center = (0.0, 0.0),
     )
+    Damping = DampingZone((damping_start, 0.0), (tank_length, 0.0); overlimit = 1.0, rate = 10.0)
 
     WaveGauges = MeasurementConfig(
-        water_column_probes = [WaterColumnProbe("WG1", (1.0, 0.0); radius = dx)],
+        water_column_probes = [WaterColumnProbe("WG1", (piston_x + 2.0, 0.0); radius = 2 * dx)],
     )
 
     SimMetaData = SimulationMetaData{
@@ -149,6 +148,7 @@ function run_wcsph_floating_waves_piston_2d(;
             SimTimeStepping = SimTimeStepping,
             SimConservativePressure = SimConservativePressure,
             SimMotion = PistonMotion,
+            SimDamping = Damping,
             SimMeasurements = WaveGauges,
             SimLiveViewer = SimLiveViewer,
         )
