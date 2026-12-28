@@ -72,14 +72,15 @@ end
 
 @inline function _cp_launch_update!(
         ws, n_active::Int32, cur::Int32, nxt::Int32, tol_sq::Float64, step, ::Type{T},
-        solve_mu, use_tol, is_last = Val(false), Density = nothing, pmass = nothing, fused_val = Val(false);
+        solve_mu, use_tol, is_last = Val(false), Density = nothing, pmass = nothing, fused_val = Val(false),
+        lam_shift = nothing, shift_vel = nothing;
         fastmath::Bool = (T === Float32)) where {T}
     vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
     @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fastmath _cp_update_kernel!(
         ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
         ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
         ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(T), solve_mu, use_tol, is_last,
-        Density, pmass, fused_val)
+        Density, pmass, fused_val, lam_shift, shift_vel)
     return nothing
 end
 
@@ -274,7 +275,7 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
             ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
             ws.active, ws.scalars,
             Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-            m₀, n_active, Int32(1), Int32(0), 0.0, step, periodicity, part_val, check_types, Val(false), sph_clip, fm_val, Val(false), ew_val, pmass)
+            m₀, n_active, Int32(1), Int32(0), 0.0, step, periodicity, part_val, check_types, Val(false), sph_clip, fm_val, Val(false), ew_val, pmass, Val(false), Val(true))
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_coarse_refresh_r_kernel!(
             ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars, n_active, step)
     end
@@ -298,15 +299,15 @@ function _run_force_pcg!(ws::ConservativePressureWorkspace{D, T, S}, Position, D
                 mx.Ap32, mx.p32, mx.dmat32, mx.Ap_mu32, mx.p_mu32, mx.d_mu32,
                 ws.active, ws.scalars,
                 mx.pos32, Position, Density, mx.inv_rho32, ParticleType, CellStart, CellID, grid, cell_overflow, kern32,
-                m₀_32, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, Val(true), use_tol, ew_val)
+                m₀_32, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu_k, sph_clip, Val(true), use_tol, ew_val, nothing, Val(false), Val(true))
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 mx.lam32, mx.r32, mx.p32, mx.Ap32, mx.dmat32,
                 mx.mu32, mx.r_mu32, mx.p_mu32, mx.Ap_mu32, mx.d_mu32,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol, Val(k == iterations))
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol, Val(k == iterations), nothing, nothing, Val(false), nothing, nothing)
             if k < iterations
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     mx.p32, mx.Ap32, mx.p_mu32, mx.Ap_mu32, ws.active,
-                    ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol)
+                    ws.scalars, n_active, cur, nxt, tol_sq, step, Val(Float32), solve_mu_k, use_tol, nothing, nothing, nothing, Val(false))
             end
         end
         @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_accum_from_f32_kernel!(
