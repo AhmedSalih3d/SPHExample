@@ -584,7 +584,7 @@ function _dual_update_owned_floating_indices!(r::DualRankState)
     return nothing
 end
 
-function dual_add_vec_kernel!(dst, peer, n::Int32, step = nothing)
+function dual_add_vec_kernel!(dst, peer, n::Int32, step)
     _dual_step_active(step) || return nothing
     i = thread_index()
     i > n && return nothing
@@ -1253,7 +1253,7 @@ function _dual_gather_cleaning_psi(ranks::Tuple{DualRankState{D, T}, DualRankSta
             r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
             CUDA.stream!(r.compute_stream) do
                 @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                    r.out_scalar, r.cleaning.psi, r.owned_indices, Int32(n))
+                    r.out_scalar, r.cleaning.psi, r.owned_indices, Int32(n), nothing)
             end
             CUDA.synchronize(r.compute_stream)
             copyto!(psi_out, off + 1, Array(view(r.out_scalar, 1:n)), 1, n)

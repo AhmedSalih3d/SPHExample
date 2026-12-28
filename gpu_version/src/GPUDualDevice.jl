@@ -918,7 +918,7 @@ function dual_unpack_halo_state_kernel!(Position, Velocity, Density, vel_rho,
     return nothing
 end
 
-function dual_pack_vec_kernel!(dst, src, indices, n::Int32, step = nothing)
+function dual_pack_vec_kernel!(dst, src, indices, n::Int32, step)
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -926,7 +926,7 @@ function dual_pack_vec_kernel!(dst, src, indices, n::Int32, step = nothing)
     return nothing
 end
 
-function dual_unpack_vec_kernel!(dst, src, indices, n::Int32, step = nothing)
+function dual_unpack_vec_kernel!(dst, src, indices, n::Int32, step)
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -934,7 +934,7 @@ function dual_unpack_vec_kernel!(dst, src, indices, n::Int32, step = nothing)
     return nothing
 end
 
-function dual_pack_wall_rho_kernel!(dst, Density, vel_rho, indices, n::Int32, step = nothing)
+function dual_pack_wall_rho_kernel!(dst, Density, vel_rho, indices, n::Int32, step)
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing

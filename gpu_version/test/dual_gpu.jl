@@ -945,6 +945,7 @@ end
             @test maximum(norm.(p1.Position .- p2.Position)) < 5f-4
             @test maximum(abs.(p1.Kernel .- p2.Kernel)) < 5f-3
             @test hasproperty(r2.diagnostics, :pcg)
+            @test r2.diagnostics.dual_gpu.graph_instantiations >= 1
             @test isfile(joinpath(m2.SaveLocation, "ISPHDual_Timestep.csv"))
             g3, m3 = _mkisph_p(mktempdir())
             _, p3 = _run_custom(g3, m3, cp, kp, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_inc;

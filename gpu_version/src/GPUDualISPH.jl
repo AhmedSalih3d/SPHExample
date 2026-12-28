@@ -22,7 +22,12 @@ mutable struct DualISPHRankState{D, T <: AbstractFloat}
     red_dev::CuVector{T}
     red_mapped::MappedHostStats{T}
     red_mapped_dev::Union{Nothing, CuVector{T}}
+    red_mapped_peer_dev::Union{Nothing, CuVector{T}}
     red_host::PortableHostBuffer{T}
+    # Device-side PCG scalar state: [1]=rz, [2]=rr, [3]=alpha, [4]=beta, [5]=active, [6]=tol2, [7]=iters_done
+    pcg_scalars::CuVector{T}
+    dot_ready_ev::CuEvent
+    pcg_chunk_cache::Vector{Pair{Any, CUDA.CuGraphExec}}
     dt_dev::CuVector{Float64}
     dt_mapped::MappedHostStats{Float64}
     dt_mapped_dev::Union{Nothing, CuVector{Float64}}
@@ -36,12 +41,14 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
     CUDA.device!(r.dev) do
         cap = max(64, r.backing.capacity)
         use_zc = r.use_zero_copy_stats
-        red_mapped = use_zc ? MappedHostStats{T}(6) : MappedHostStats{T}(0)
+        # 9 slots: 1:3 = bank 0 (dAd / setup), 4:6 = bank 1 (rr, rz), 7:9 = host convergence check (rr, active, iters)
+        red_mapped = use_zc ? MappedHostStats{T}(9) : MappedHostStats{T}(0)
         red_mapped_dev = red_mapped.capacity > 0 ? mapped_device_view(red_mapped) : nothing
         red_host = red_mapped_dev === nothing ? PortableHostBuffer{T}(6) : PortableHostBuffer{T}(0)
         dt_mapped = use_zc ? MappedHostStats{Float64}(2) : MappedHostStats{Float64}(0)
         dt_mapped_dev = dt_mapped.capacity > 0 ? mapped_device_view(dt_mapped) : nothing
         dt_host = dt_mapped_dev === nothing ? PortableHostBuffer{Float64}(2) : PortableHostBuffer{Float64}(0)
+        dot_ready_ev = CuEvent(CUDA.EVENT_DISABLE_TIMING)
         return DualISPHRankState{D, T}(
             GPUPPE.PPEWorkspace{T}(cap; sps = viscosity isa LaminarSPS),
             CUDA.zeros(SVector{D, T}, cap),
@@ -56,12 +63,28 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
             CuVector{SVector{D, T}}(undef, 1),
             PortableHostBuffer{SVector{D, T}}(0),
             CUDA.zeros(T, 6),
-            red_mapped, red_mapped_dev, red_host,
+            red_mapped, red_mapped_dev, nothing, red_host,
+            CUDA.zeros(T, 8), dot_ready_ev, Pair{Any, CUDA.CuGraphExec}[],
             CUDA.zeros(Float64, 2),
             dt_mapped, dt_mapped_dev, dt_host,
             0, 0, 0.0,
         )
     end
+end
+
+function _link_dual_isph_peers!(ranks::Tuple{DualRankState, DualRankState},
+                                istates::Tuple{DualISPHRankState, DualISPHRankState})
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        is = istates[r_idx]
+        peer_is = istates[3 - r_idx]
+        if peer_is.red_mapped.capacity > 0
+            is.red_mapped_peer_dev = CUDA.device!(r.dev) do
+                mapped_device_view(peer_is.red_mapped)
+            end
+        end
+    end
+    return nothing
 end
 
 function _ensure_dual_isph_capacity!(r::DualRankState{D, T}, is::DualISPHRankState{D, T}, viscosity) where {D, T}
@@ -341,24 +364,32 @@ function dual_isph_ppe_apply_subset_kernel!(
     has_dir::Bool,
     target_indices::CuDeviceVector{Int32},
     n_targets::Int32,
+    pcg_scalars,
     ::Val{Partitioned},
     ::Val{SphClip},
     ::Val{AccumDot},
 ) where {D, T, TP, Partitioned, SphClip, AccumDot}
+    if pcg_scalars !== nothing && (@inbounds pcg_scalars[5] == zero(T))
+        return nothing
+    end
     k = thread_index()
     contrib = zero(T)
     if k <= n_targets
         @inbounds begin
             i = target_indices[k]
-            grid = load_grid(gridarg)
-            yi = GPUPPE._ppe_apply_at(
-                i, x, free_surface, Position, ParticleType, nothing, CellStart, CellID,
-                grid, SimKernel, neg2_vol0, g_reg, has_dir, nothing, nothing,
-                Val(Partitioned), Val(SphClip),
-            )
-            y[i] = yi
-            if AccumDot
-                contrib = x[i] * yi
+            if ParticleType[i] == Fluid
+                grid = load_grid(gridarg)
+                yi = GPUPPE._ppe_apply_at(
+                    i, x, free_surface, Position, ParticleType, nothing, CellStart, CellID,
+                    grid, SimKernel, neg2_vol0, g_reg, has_dir, nothing, nothing,
+                    Val(Partitioned), Val(SphClip),
+                )
+                y[i] = yi
+                if AccumDot
+                    contrib = x[i] * yi
+                end
+            else
+                y[i] = zero(T)
             end
         end
     end
@@ -467,6 +498,162 @@ function dual_isph_pcg_update_d_kernel!(
     return nothing
 end
 
+function dual_isph_pcg_init_scalars_kernel!(
+    sc::CuDeviceVector{T},
+    red::CuDeviceVector{T},
+    rz::T,
+    rr::T,
+    tol2::T,
+) where {T}
+    @inbounds begin
+        sc[1] = rz
+        sc[2] = rr
+        sc[3] = zero(T)
+        sc[4] = zero(T)
+        sc[5] = one(T)
+        sc[6] = tol2
+        sc[7] = zero(T)
+        red[1] = zero(T)
+        red[2] = zero(T)
+    end
+    return nothing
+end
+
+function dual_isph_copy_red_and_zero_kernel!(
+    dst::CuDeviceVector{T},
+    dst_off::Int32,
+    src::CuDeviceVector{T},
+    k::Int32,
+    zero_n::Int32,
+) where {T}
+    @inbounds for j in Int32(1):k
+        dst[dst_off + j] = src[j]
+    end
+    @inbounds for j in Int32(1):zero_n
+        src[j] = zero(T)
+    end
+    return nothing
+end
+
+function dual_isph_pcg_alpha_kernel!(
+    sc::CuDeviceVector{T},
+    loc::CuDeviceVector{T},
+    peer::CuDeviceVector{T},
+) where {T}
+    @inbounds if sc[5] != zero(T)
+        dAd = loc[1] + peer[1]
+        if dAd > zero(T) && isfinite(dAd)
+            sc[3] = sc[1] / dAd
+        else
+            sc[3] = zero(T)
+            sc[5] = zero(T)
+        end
+    end
+    return nothing
+end
+
+function dual_isph_pcg_update_pr_z_dev_kernel!(
+    red::CuDeviceVector{T},
+    Pressure::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    z::CuDeviceVector{T},
+    d::CuDeviceVector{T},
+    Ad::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    sc::CuDeviceVector{T},
+    loc::CuDeviceVector{T},
+    peer::CuDeviceVector{T},
+    n_owned::Int32,
+) where {T}
+    @inbounds sc[5] == zero(T) && return nothing
+    dAd = @inbounds (loc[1] + peer[1])
+    if !(dAd > zero(T) && isfinite(dAd))
+        if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+            @inbounds begin
+                sc[3] = zero(T)
+                sc[5] = zero(T)
+            end
+        end
+        return nothing
+    end
+    alpha = @inbounds (sc[1] / dAd)
+    k = thread_index()
+    r2_c = zero(T)
+    rz_c = zero(T)
+    if k <= n_owned
+        @inbounds begin
+            i = owned_indices[k]
+            idi = inv_diag[i]
+            if idi != zero(T)
+                Pressure[i] += alpha * d[i]
+                ri = r[i] - alpha * Ad[i]
+                zi = ri * idi
+                r[i] = ri
+                z[i] = zi
+                r2_c = ri * ri
+                rz_c = ri * zi
+            end
+        end
+    end
+    s_r2, s_rz = GPUPPE._block_sum_2T(r2_c, rz_c)
+    if threadIdx().x == Int32(1)
+        s_r2 != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_r2)
+        s_rz != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_rz)
+    end
+    return nothing
+end
+
+function dual_isph_pcg_beta_kernel!(
+    sc::CuDeviceVector{T},
+    loc::CuDeviceVector{T},
+    peer::CuDeviceVector{T},
+    write_check::Bool,
+) where {T}
+    @inbounds begin
+        if sc[5] != zero(T)
+            rr = loc[4] + peer[4]
+            rz_new = loc[5] + peer[5]
+            sc[2] = rr
+            sc[7] += one(T)
+            if rr <= sc[6] || !(rz_new > zero(T) && isfinite(rz_new))
+                sc[4] = zero(T)
+                sc[5] = zero(T)
+            else
+                sc[4] = rz_new / sc[1]
+                sc[1] = rz_new
+            end
+        end
+        if write_check
+            loc[7] = sc[2]
+            loc[8] = sc[5]
+            loc[9] = sc[7]
+        end
+    end
+    return nothing
+end
+
+function dual_isph_pcg_update_d_dev_kernel!(
+    d::CuDeviceVector{T},
+    z::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    sc::CuDeviceVector{T},
+    n_owned::Int32,
+) where {T}
+    @inbounds sc[5] == zero(T) && return nothing
+    beta = @inbounds sc[4]
+    k = thread_index()
+    k <= n_owned || return nothing
+    @inbounds begin
+        i = owned_indices[k]
+        if inv_diag[i] != zero(T)
+            d[i] = z[i] + beta * d[i]
+        end
+    end
+    return nothing
+end
+
 function dual_isph_sum_owned_pressure_kernel!(
     red::CuDeviceVector{T},
     Pressure::CuDeviceVector{T},
@@ -534,6 +721,7 @@ function _dual_isph_enqueue_halo_field!(
     transfer_mode::Symbol,
     telemetry::DualSimTelemetry;
     wait_on_compute::Bool = true,
+    record_telemetry::Bool = true,
 )
     counts = (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
@@ -546,7 +734,7 @@ function _dual_isph_enqueue_halo_field!(
                 CUDA.wait(r.pack_ready_ev, r.copy_stream)
                 if r.n_send > 0
                     @cuda threads=256 blocks=cld(r.n_send, 256) dual_pack_vec_kernel!(
-                        get_send_buf(is), get_field(r, is), r.send_indices, Int32(r.n_send))
+                        get_send_buf(is), get_field(r, is), r.send_indices, Int32(r.n_send), nothing)
                 end
             end
         end
@@ -558,8 +746,10 @@ function _dual_isph_enqueue_halo_field!(
         (get_host_stage(istates[1]), get_host_stage(istates[2])),
         counts, transfer_mode; wait_pack_ready = false,
     )
-    telemetry.halo_exchanges += 1
-    telemetry.total_halo_bytes += bytes
+    if record_telemetry
+        telemetry.halo_exchanges += 1
+        telemetry.total_halo_bytes += bytes
+    end
     for r_idx in 1:2
         r = ranks[r_idx]
         is = istates[r_idx]
@@ -567,7 +757,7 @@ function _dual_isph_enqueue_halo_field!(
             CUDA.stream!(r.copy_stream) do
                 if r.n_recv > 0
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
-                        get_field(r, is), get_recv_buf(is), r.recv_indices, Int32(r.n_recv))
+                        get_field(r, is), get_recv_buf(is), r.recv_indices, Int32(r.n_recv), nothing)
                 end
                 CUDA.record(r.halo_ready_ev, r.copy_stream)
                 CUDA.record(r.unpack_done_ev, r.copy_stream)
@@ -591,8 +781,8 @@ function _dual_isph_enqueue_halo_field!(
     return nothing
 end
 
-_dual_isph_exchange_scalar!(ranks, istates, get_field, transfer_mode, telemetry; wait_on_compute = true) =
-    _dual_isph_enqueue_halo_field!(ranks, istates, get_field, is -> is.send_scalar, is -> is.recv_scalar, is -> is.host_scalar, transfer_mode, telemetry; wait_on_compute)
+_dual_isph_exchange_scalar!(ranks, istates, get_field, transfer_mode, telemetry; wait_on_compute = true, record_telemetry = true) =
+    _dual_isph_enqueue_halo_field!(ranks, istates, get_field, is -> is.send_scalar, is -> is.recv_scalar, is -> is.host_scalar, transfer_mode, telemetry; wait_on_compute, record_telemetry)
 
 _dual_isph_exchange_u8!(ranks, istates, get_field, transfer_mode, telemetry; wait_on_compute = true) =
     _dual_isph_enqueue_halo_field!(ranks, istates, get_field, is -> is.send_u8, is -> is.recv_u8, is -> is.host_u8, transfer_mode, telemetry; wait_on_compute)
@@ -779,13 +969,16 @@ function _dual_isph_apply_operator!(
     overlap::Bool,
     transfer_mode::Symbol,
     telemetry::DualSimTelemetry,
-    ::Val{AccumDot},
+    ::Val{AccumDot};
+    zero_red::Bool = true,
+    use_pcg_scalars::Bool = false,
+    record_telemetry::Bool = true,
 ) where {D, T, TP, AccumDot}
     fm = GPUPPE._use_fastmath(fastmath, T)
     has_local_per = ranks[1].local_periodicity !== nothing
     clip_val = Val(use_sph_clip && D == 3 && !has_local_per)
     # Zero local dot accumulators if requested
-    if AccumDot
+    if AccumDot && zero_red
         for r_idx in 1:2
             r = ranks[r_idx]
             is = istates[r_idx]
@@ -799,7 +992,7 @@ function _dual_isph_apply_operator!(
 
     if has_local_per || ranks[1].open_boundary !== nothing
         # Rank-local periodic axis or open boundaries: reuse GPUPPE.launch_ppe_apply! and accumulate owned dot.
-        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = true)
+        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = true, record_telemetry)
         m0_fake = -neg2_vol0 / T(2)
         for r_idx in 1:2
             r = ranks[r_idx]
@@ -833,20 +1026,21 @@ function _dual_isph_apply_operator!(
 
     if overlap && ranks[1].n_box_imgs == 0 && ranks[2].n_box_imgs == 0 && ranks[1].backing.slot_tag2 === nothing
         # Start async scalar halo exchange of `x` on copy_stream (without waiting on compute_stream yet!)
-        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = false)
+        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = false, record_telemetry)
         # Concurrently evaluate strictly interior owned fluid particles on compute_stream!
         for r_idx in 1:2
             r = ranks[r_idx]
             is = istates[r_idx]
             n_int = length(r.interior_fluid_indices)
             n_int == 0 && continue
+            sc_arg = use_pcg_scalars ? is.pcg_scalars : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
                     @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(n_int, threads) dual_isph_ppe_apply_subset_kernel!(
                         is.ppe.Ad, AccumDot ? is.red_dev : nothing, get_x(r, is), is.ppe.free_surface,
                         r.gpu.Position, r.gpu.Type, r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl),
                         SimKernel, neg2_vol0, g_reg, has_dir, r.interior_fluid_indices, Int32(n_int),
-                        Val(r.cl.partitioned), clip_val, Val(AccumDot),
+                        sc_arg, Val(r.cl.partitioned), clip_val, Val(AccumDot),
                     )
                 end
             end
@@ -855,6 +1049,7 @@ function _dual_isph_apply_operator!(
         for r_idx in 1:2
             r = ranks[r_idx]
             is = istates[r_idx]
+            sc_arg = use_pcg_scalars ? is.pcg_scalars : nothing
             CUDA.device!(r.dev) do
                 if r.n_send > 0 || r.n_recv > 0
                     CUDA.wait(r.halo_ready_ev, r.compute_stream)
@@ -866,33 +1061,238 @@ function _dual_isph_apply_operator!(
                         is.ppe.Ad, AccumDot ? is.red_dev : nothing, get_x(r, is), is.ppe.free_surface,
                         r.gpu.Position, r.gpu.Type, r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl),
                         SimKernel, neg2_vol0, g_reg, has_dir, r.interface_fluid_indices, Int32(n_ifc),
-                        Val(r.cl.partitioned), clip_val, Val(AccumDot),
+                        sc_arg, Val(r.cl.partitioned), clip_val, Val(AccumDot),
                     )
                 end
             end
         end
     else
-        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = true)
+        _dual_isph_exchange_scalar!(ranks, istates, get_x, transfer_mode, telemetry; wait_on_compute = true, record_telemetry)
         for r_idx in 1:2
             r = ranks[r_idx]
             is = istates[r_idx]
+            nt = r.n_owned
+            nt == 0 && continue
+            sc_arg = use_pcg_scalars ? is.pcg_scalars : nothing
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    for subset in (r.interior_fluid_indices, r.interface_fluid_indices)
-                        nt = length(subset)
-                        nt == 0 && continue
-                        @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(nt, threads) dual_isph_ppe_apply_subset_kernel!(
-                            is.ppe.Ad, AccumDot ? is.red_dev : nothing, get_x(r, is), is.ppe.free_surface,
-                            r.gpu.Position, r.gpu.Type, r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl),
-                            SimKernel, neg2_vol0, g_reg, has_dir, subset, Int32(nt),
-                            Val(r.cl.partitioned), clip_val, Val(AccumDot),
-                        )
-                    end
+                    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=cld(nt, threads) dual_isph_ppe_apply_subset_kernel!(
+                        is.ppe.Ad, AccumDot ? is.red_dev : nothing, get_x(r, is), is.ppe.free_surface,
+                        r.gpu.Position, r.gpu.Type, r.cl.CellStart, r.gpu.CellID, kernel_grid(r.cl),
+                        SimKernel, neg2_vol0, g_reg, has_dir, r.owned_indices, Int32(nt),
+                        sc_arg, Val(r.cl.partitioned), clip_val, Val(AccumDot),
+                    )
                 end
             end
         end
     end
     return nothing
+end
+
+function _dual_isph_enqueue_pcg_iter!(
+    ranks::Tuple{DualRankState{D, T, TP}, DualRankState{D, T, TP}},
+    istates::Tuple{DualISPHRankState{D, T}, DualISPHRankState{D, T}},
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    neg2_vol0::T,
+    g_reg::T,
+    has_dir::Bool,
+    use_sph_clip::Bool,
+    fastmath::Bool,
+    always_inline::Bool,
+    threads::Int,
+    overlap::Bool,
+    transfer_mode::Symbol,
+    telemetry::DualSimTelemetry,
+    write_check_rank1::Bool,
+    update_d::Bool;
+    record_telemetry::Bool = true,
+) where {D, T, TP}
+    single_stream = (ranks[1].compute_stream === ranks[2].compute_stream)
+    _dual_isph_apply_operator!(
+        ranks, istates, (r, is) -> is.ppe.d, SimKernel, neg2_vol0, g_reg, has_dir,
+        use_sph_clip, fastmath, always_inline, threads, single_stream ? false : overlap,
+        transfer_mode, telemetry, Val(true);
+        zero_red = false, use_pcg_scalars = true, record_telemetry,
+    )
+    # Bank 0: publish local dAd to portable mapped host memory & zero red_dev[1:2] for next reduction
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        is = istates[r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                @cuda threads=1 blocks=1 dual_isph_copy_red_and_zero_kernel!(
+                    is.red_mapped_dev::CuVector{T}, Int32(0), is.red_dev, Int32(1), Int32(2),
+                )
+                single_stream || CUDA.record(is.dot_ready_ev, r.compute_stream)
+            end
+        end
+    end
+    # Wait on peer's Bank 0 event, compute alpha + update (p, r, z) + local (rr, rz), then publish Bank 1
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        is = istates[r_idx]
+        peer_is = istates[3 - r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                single_stream || CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
+                if r.n_owned > 0
+                    @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_z_dev_kernel!(
+                        is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.z, is.ppe.d, is.ppe.Ad,
+                        is.ppe.inv_diag, r.owned_indices, is.pcg_scalars,
+                        is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T}, Int32(r.n_owned),
+                    )
+                else
+                    @cuda threads=1 blocks=1 dual_isph_pcg_alpha_kernel!(
+                        is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                    )
+                end
+                @cuda threads=1 blocks=1 dual_isph_copy_red_and_zero_kernel!(
+                    is.red_mapped_dev::CuVector{T}, Int32(3), is.red_dev, Int32(2), Int32(1),
+                )
+                single_stream || CUDA.record(is.dot_ready_ev, r.compute_stream)
+            end
+        end
+    end
+    # Wait on peer's Bank 1 event, compute beta/convergence on-device, and update d
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        is = istates[r_idx]
+        peer_is = istates[3 - r_idx]
+        CUDA.device!(r.dev) do
+            CUDA.stream!(r.compute_stream) do
+                single_stream || CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
+                @cuda threads=1 blocks=1 dual_isph_pcg_beta_kernel!(
+                    is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                    write_check_rank1 && r_idx == 1,
+                )
+                if update_d && r.n_owned > 0
+                    @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_dev_kernel!(
+                        is.ppe.d, is.ppe.z, is.ppe.inv_diag, r.owned_indices, is.pcg_scalars, Int32(r.n_owned),
+                    )
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _dual_isph_pcg_rank_sig(r::DualRankState, is::DualISPHRankState, transfer_mode::Symbol)
+    kg = kernel_grid(r.cl)
+    kg_key = kg isa CuArray ? UInt(pointer(kg)) : kg
+    return (
+        UInt(pointer(is.ppe.d)), UInt(pointer(is.ppe.Ad)), UInt(pointer(is.ppe.r)),
+        UInt(pointer(is.ppe.z)), UInt(pointer(is.ppe.inv_diag)), UInt(pointer(is.ppe.free_surface)),
+        UInt(pointer(r.sup.dρdtI)), UInt(pointer(r.gpu.Position)), UInt(pointer(r.gpu.Type)),
+        UInt(pointer(r.gpu.CellID)), UInt(pointer(r.cl.CellStart)), kg_key,
+        UInt(pointer(r.owned_indices)), r.n_owned,
+        UInt(pointer(r.send_indices)), r.n_send, UInt(pointer(r.recv_indices)), r.n_recv,
+        UInt(pointer(is.send_scalar)), UInt(pointer(is.recv_scalar)),
+        transfer_mode === :host_staged ? UInt(pointer(is.host_scalar.arr)) : UInt(0),
+        r.n_box_imgs,
+        r.n_box_imgs > 0 ? UInt(pointer(r.box_img_src)) : UInt(0),
+        r.n_box_imgs > 0 ? UInt(pointer(r.box_img_dst)) : UInt(0),
+        r.cl.partitioned, r.cl.n_fluid, r.n_total,
+    )
+end
+
+function _dual_isph_capture_pcg_chunk_graph!(
+    ranks::Tuple{DualRankState{D, T, TP}, DualRankState{D, T, TP}},
+    istates::Tuple{DualISPHRankState{D, T}, DualISPHRankState{D, T}},
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    neg2_vol0::T,
+    g_reg::T,
+    has_dir::Bool,
+    use_sph_clip::Bool,
+    fastmath::Bool,
+    always_inline::Bool,
+    threads::Int,
+    transfer_mode::Symbol,
+    telemetry::DualSimTelemetry,
+    chunk_len::Int,
+) where {D, T, TP}
+    r1, r2 = ranks[1], ranks[2]
+    is1 = istates[1]
+    if transfer_mode === :host_staged
+        for r_idx in 1:2
+            n_s = ranks[r_idx].n_send
+            n_s > istates[r_idx].host_scalar.capacity && ensure_capacity!(istates[r_idx].host_scalar, n_s)
+        end
+    end
+    sig = (
+        chunk_len, has_dir, g_reg, neg2_vol0, use_sph_clip, fastmath, always_inline, threads, transfer_mode,
+        _dual_isph_pcg_rank_sig(r1, istates[1], transfer_mode),
+        _dual_isph_pcg_rank_sig(r2, istates[2], transfer_mode),
+    )
+    cache = is1.pcg_chunk_cache
+    for entry in cache
+        entry.first == sig && return entry.second
+    end
+    s1 = r1.compute_stream
+    old_s2 = r2.compute_stream
+    old_c1 = r1.copy_stream
+    old_c2 = r2.copy_stream
+    try
+        CUDA.device!(r1.dev) do
+            CUDA.synchronize(s1)
+            CUDA.synchronize(old_s2)
+            CUDA.synchronize(old_c1)
+            CUDA.synchronize(old_c2)
+            r2.compute_stream = s1
+            r1.copy_stream = s1
+            r2.copy_stream = s1
+            graph = try
+                CUDA.stream!(s1) do
+                    CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED, throw_error = true) do
+                        CUDA.record(r1.unpack_done_ev, s1)
+                        CUDA.record(r2.unpack_done_ev, s1)
+                        CUDA.record(r1.host_buf_free_ev, s1)
+                        CUDA.record(r2.host_buf_free_ev, s1)
+                        for k in 1:chunk_len
+                            _dual_isph_enqueue_pcg_iter!(
+                                ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
+                                use_sph_clip, fastmath, always_inline, threads, false,
+                                transfer_mode, telemetry, k == chunk_len, true;
+                                record_telemetry = false,
+                            )
+                        end
+                    end
+                end
+            finally
+                r2.compute_stream = old_s2
+                r1.copy_stream = old_c1
+                r2.copy_stream = old_c2
+                CUDA.record(r1.unpack_done_ev, s1)
+                CUDA.record(r2.unpack_done_ev, old_s2)
+                CUDA.record(r1.host_buf_free_ev, s1)
+                CUDA.record(r2.host_buf_free_ev, old_s2)
+            end
+            if length(cache) >= 8
+                # Reuse the oldest slot in-place via CUDA.update when the cache is full.
+                old_exec = cache[1].second
+                if CUDA.update(old_exec, graph; throw_error = false)
+                    popfirst!(cache)
+                    push!(cache, sig => old_exec)
+                    telemetry.graph_updates += 1
+                    return old_exec
+                end
+                popfirst!(cache)
+            end
+            exec = CUDA.instantiate(graph)
+            push!(cache, sig => exec)
+            telemetry.graph_instantiations += 1
+            telemetry.total_captured_graphs = max(telemetry.total_captured_graphs, length(cache))
+            return exec
+        end
+    catch err
+        r2.compute_stream = old_s2
+        r1.copy_stream = old_c1
+        r2.copy_stream = old_c2
+        telemetry.graph_capture_failures += 1
+        if telemetry.graph_capture_error === nothing
+            telemetry.graph_capture_error = sprint(showerror, err)
+        end
+        return nothing
+    end
 end
 
 function _dual_isph_solve_ppe!(
@@ -1113,48 +1513,138 @@ function _dual_isph_solve_ppe!(
     iters_done = 0
 
     # 3d. Distributed PCG loop with scalar halo exchange of `d` + distributed 2-scalar dot products
+    use_dev_pcg = istates[1].red_mapped_dev !== nothing && istates[1].red_mapped_peer_dev !== nothing &&
+                  istates[2].red_mapped_dev !== nothing && istates[2].red_mapped_peer_dev !== nothing
     if global_rr > tol2 && global_rz > 0.0 && isfinite(global_rz)
-        for iter in 1:scheme.maxiter
-            _dual_isph_apply_operator!(
-                ranks, istates, (r, is) -> is.ppe.d, SimKernel, neg2_vol0, g_reg, has_dir,
-                use_sph_clip, fastmath, always_inline, threads, overlap, transfer_mode, telemetry, Val(true),
-            )
-            (global_dAd,) = _dual_isph_read_red!(ranks, istates, 1)
-            (global_dAd > 0.0 && isfinite(global_dAd)) || break
-            alpha = T(global_rz / global_dAd)
-
-            for r_idx in 1:2
-                r = ranks[r_idx]
-                is = istates[r_idx]
-                CUDA.device!(r.dev) do
-                    CUDA.stream!(r.compute_stream) do
-                        fill!(view(is.red_dev, 1:2), 0.0)
-                        if r.n_owned > 0
-                            @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_z_kernel!(
-                                is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.z, is.ppe.d, is.ppe.Ad,
-                                is.ppe.inv_diag, r.owned_indices, alpha, Int32(r.n_owned),
+        if use_dev_pcg
+            check_every = max(1, Int(scheme.pcg_check_every))
+            can_graph = (ranks[1].dev == ranks[2].dev) && (scheme.maxiter >= check_every) && (check_every >= 2)
+            chunk_exec = can_graph ? _dual_isph_capture_pcg_chunk_graph!(
+                ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
+                use_sph_clip, fastmath, always_inline, threads, transfer_mode, telemetry, check_every,
+            ) : nothing
+            if chunk_exec !== nothing
+                s1 = ranks[1].compute_stream
+                CUDA.device!(ranks[1].dev) do
+                    CUDA.stream!(s1) do
+                        for r_idx in 1:2
+                            is = istates[r_idx]
+                            @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
+                                is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
                             )
                         end
                     end
                 end
+                halo_bytes_per_iter = (ranks[1].n_send + ranks[2].n_send) * sizeof(T)
+                chunk_start = 1
+                while chunk_start <= scheme.maxiter
+                    if chunk_start + check_every - 1 <= scheme.maxiter
+                        CUDA.device!(ranks[1].dev) do
+                            CUDA.launch(chunk_exec, s1)
+                            CUDA.synchronize(s1)
+                        end
+                        if halo_bytes_per_iter > 0
+                            telemetry.halo_exchanges += check_every
+                            telemetry.total_halo_bytes += check_every * halo_bytes_per_iter
+                        end
+                        chk = istates[1].red_mapped.arr
+                        global_rr = Float64(@inbounds chk[7])
+                        act = @inbounds chk[8]
+                        iters_done = Int(round(Float64(@inbounds chk[9])))
+                        act == zero(T) && break
+                        chunk_start += check_every
+                    else
+                        for iter in chunk_start:scheme.maxiter
+                            is_last = (iter == scheme.maxiter)
+                            _dual_isph_enqueue_pcg_iter!(
+                                ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
+                                use_sph_clip, fastmath, always_inline, threads, overlap,
+                                transfer_mode, telemetry, is_last, !is_last,
+                            )
+                        end
+                        CUDA.device!(ranks[1].dev) do
+                            CUDA.synchronize(ranks[1].compute_stream)
+                        end
+                        chk = istates[1].red_mapped.arr
+                        global_rr = Float64(@inbounds chk[7])
+                        iters_done = Int(round(Float64(@inbounds chk[9])))
+                        break
+                    end
+                end
+            else
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    is = istates[r_idx]
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
+                                is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
+                            )
+                        end
+                    end
+                end
+                for iter in 1:scheme.maxiter
+                    is_check = (iter % check_every == 0) || (iter == scheme.maxiter)
+                    _dual_isph_enqueue_pcg_iter!(
+                        ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
+                        use_sph_clip, fastmath, always_inline, threads, overlap,
+                        transfer_mode, telemetry, is_check, iter < scheme.maxiter,
+                    )
+                    if is_check
+                        CUDA.device!(ranks[1].dev) do
+                            CUDA.synchronize(ranks[1].compute_stream)
+                        end
+                        chk = istates[1].red_mapped.arr
+                        global_rr = Float64(@inbounds chk[7])
+                        act = @inbounds chk[8]
+                        iters_done = Int(round(Float64(@inbounds chk[9])))
+                        act == zero(T) && break
+                    end
+                end
             end
-            global_rr, global_rz_new = _dual_isph_read_red!(ranks, istates, 2)
-            iters_done = iter
-            if global_rr <= tol2 || !(global_rz_new > 0.0 && isfinite(global_rz_new))
-                break
-            end
-            beta = T(global_rz_new / global_rz)
-            global_rz = global_rz_new
+        else
+            for iter in 1:scheme.maxiter
+                _dual_isph_apply_operator!(
+                    ranks, istates, (r, is) -> is.ppe.d, SimKernel, neg2_vol0, g_reg, has_dir,
+                    use_sph_clip, fastmath, always_inline, threads, overlap, transfer_mode, telemetry, Val(true),
+                )
+                (global_dAd,) = _dual_isph_read_red!(ranks, istates, 1)
+                (global_dAd > 0.0 && isfinite(global_dAd)) || break
+                alpha = T(global_rz / global_dAd)
 
-            for r_idx in 1:2
-                r = ranks[r_idx]
-                is = istates[r_idx]
-                r.n_owned == 0 && continue
-                CUDA.device!(r.dev) do
-                    CUDA.stream!(r.compute_stream) do
-                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_kernel!(
-                            is.ppe.d, is.ppe.z, is.ppe.inv_diag, r.owned_indices, beta, Int32(r.n_owned),
-                        )
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    is = istates[r_idx]
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            fill!(view(is.red_dev, 1:2), 0.0)
+                            if r.n_owned > 0
+                                @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_z_kernel!(
+                                    is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.z, is.ppe.d, is.ppe.Ad,
+                                    is.ppe.inv_diag, r.owned_indices, alpha, Int32(r.n_owned),
+                                )
+                            end
+                        end
+                    end
+                end
+                global_rr, global_rz_new = _dual_isph_read_red!(ranks, istates, 2)
+                iters_done = iter
+                if global_rr <= tol2 || !(global_rz_new > 0.0 && isfinite(global_rz_new))
+                    break
+                end
+                beta = T(global_rz_new / global_rz)
+                global_rz = global_rz_new
+
+                for r_idx in 1:2
+                    r = ranks[r_idx]
+                    is = istates[r_idx]
+                    r.n_owned == 0 && continue
+                    CUDA.device!(r.dev) do
+                        CUDA.stream!(r.compute_stream) do
+                            @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_kernel!(
+                                is.ppe.d, is.ppe.z, is.ppe.inv_diag, r.owned_indices, beta, Int32(r.n_owned),
+                            )
+                        end
                     end
                 end
             end
@@ -1253,6 +1743,7 @@ function _run_dual_gpu_isph_loop!(
 
     istates = (_alloc_dual_isph_rank(ranks[1], SimViscosity),
                _alloc_dual_isph_rank(ranks[2], SimViscosity))
+    _link_dual_isph_peers!(ranks, istates)
     for r_idx in 1:2
         _ensure_dual_isph_capacity!(ranks[r_idx], istates[r_idx], SimViscosity)
     end
@@ -1291,10 +1782,20 @@ function _run_dual_gpu_isph_loop!(
         dt0 = _dual_isph_compute_dt(ranks, istates, SimKernel, SimConstants, SimViscosity, scheme)
         dt0 = min(dt0, spring_dt_lim)
         if rigid_ctrl !== nothing
-            rdt = CUDA.device!(ranks[1].dev) do
-                tmp = CUDA.zeros(Float64, 1)
-                @cuda threads=1 blocks=1 _dual_rigid_dt_init_kernel!(tmp, rigid_ctrl, T(dt0))
-                Array(tmp)[1]
+            r1 = ranks[1]
+            is1 = istates[1]
+            rdt = CUDA.device!(r1.dev) do
+                CUDA.stream!(r1.compute_stream) do
+                    if is1.dt_mapped_dev !== nothing
+                        @cuda threads=1 blocks=1 _dual_rigid_dt_init_kernel!(is1.dt_mapped_dev::CuVector{Float64}, rigid_ctrl, T(dt0))
+                    else
+                        @cuda threads=1 blocks=1 _dual_rigid_dt_init_kernel!(is1.dt_dev, rigid_ctrl, T(dt0))
+                        GC.@preserve is1 unsafe_copyto!(pointer(is1.dt_host.arr), pointer(is1.dt_dev), 1;
+                            stream = r1.compute_stream, async = true)
+                    end
+                end
+                CUDA.synchronize(r1.compute_stream)
+                @inbounds (is1.dt_mapped_dev !== nothing ? is1.dt_mapped.arr[1] : is1.dt_host.arr[1])
             end
             (isfinite(rdt) && rdt > 0.0) && (dt0 = min(dt0, rdt))
         end

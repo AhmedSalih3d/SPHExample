@@ -23,7 +23,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
             CUDA.stream!(r.compute_stream) do
                 r.out_pos = _ensure_cuvec!(r.out_pos, n)
                 @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                    r.out_pos, r.gpu.Position, r.owned_indices, Int32(n))
+                    r.out_pos, r.gpu.Position, r.owned_indices, Int32(n), nothing)
                 if need_ghosts && !isempty(r.gpu.GhostPoints)
                     r.out_gp = _ensure_cuvec!(r.out_gp, n)
                     r.out_gn = _ensure_cuvec!(r.out_gn, n)
@@ -67,7 +67,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_vec, r.gpu.Velocity, r.owned_indices, Int32(n))
+                            r.out_vec, r.gpu.Velocity, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Velocity, off + 1, r.out_vec, 1, n)
@@ -75,7 +75,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_scalar, r.gpu.Density, r.owned_indices, Int32(n))
+                            r.out_scalar, r.gpu.Density, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Density, off + 1, r.out_scalar, 1, n)
@@ -83,7 +83,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_scalar, r.sup.dρdtI, r.owned_indices, Int32(n))
+                            r.out_scalar, r.sup.dρdtI, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Pressure, off + 1, r.out_scalar, 1, n)
@@ -91,7 +91,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_vec, r.gpu.Acceleration, r.owned_indices, Int32(n))
+                            r.out_vec, r.gpu.Acceleration, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Acceleration, off + 1, r.out_vec, 1, n)
@@ -99,7 +99,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_id = _ensure_cuvec!(r.out_id, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_id, r.gpu.ID, r.owned_indices, Int32(n))
+                            r.out_id, r.gpu.ID, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     if eltype(SimParticles.ID) === eltype(r.out_id)
@@ -115,7 +115,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_type = _ensure_cuvec!(r.out_type, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_type, r.gpu.Type, r.owned_indices, Int32(n))
+                            r.out_type, r.gpu.Type, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Type, off + 1, r.out_type, 1, n)
@@ -123,7 +123,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_grp = _ensure_cuvec!(r.out_grp, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_grp, r.gpu.GroupMarker, r.owned_indices, Int32(n))
+                            r.out_grp, r.gpu.GroupMarker, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     if eltype(SimParticles.GroupMarker) === eltype(r.out_grp)
@@ -139,7 +139,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_scalar = _ensure_cuvec!(r.out_scalar, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_scalar, r.gpu.Kernel, r.owned_indices, Int32(n))
+                            r.out_scalar, r.gpu.Kernel, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.Kernel, off + 1, r.out_scalar, 1, n)
@@ -147,7 +147,7 @@ function _dual_gather_owned_to_host!(SimParticles::StructArray,
                     r.out_vec = _ensure_cuvec!(r.out_vec, n)
                     CUDA.stream!(r.compute_stream) do
                         @cuda threads=256 blocks=cld(n, 256) dual_pack_vec_kernel!(
-                            r.out_vec, r.gpu.KernelGradient, r.owned_indices, Int32(n))
+                            r.out_vec, r.gpu.KernelGradient, r.owned_indices, Int32(n), nothing)
                     end
                     CUDA.synchronize(r.compute_stream)
                     copyto!(SimParticles.KernelGradient, off + 1, r.out_vec, 1, n)
