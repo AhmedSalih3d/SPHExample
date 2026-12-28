@@ -609,7 +609,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
     if n >= length(ws.cell_overflow)
         @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n), ws.cell_overflow)
     else
-        n > 0 && @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n))
+        n > 0 && @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n), nothing)
         fill!(ws.cell_overflow, UInt32(0))
     end
 

@@ -663,7 +663,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
         CUDA.wait(wall_dispatch.fork, s2)
         l2_win === nothing || set_stream_access_policy!(s1, l2_win)
         try
-            @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
+            @cuda always_inline=true threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
                 Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
@@ -678,7 +678,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
             spherical_row_clip, nothing, ghost_cache.dynamic_owners, Val(free_slip))
         dyn_dev_args = map(CUDA.cudaconvert, dyn_raw_args)
-        k_dyn = @cuda launch=false updated_mdbc_kernel!(dyn_dev_args...)
+        k_dyn = @cuda launch=false always_inline=true updated_mdbc_kernel!(dyn_dev_args...)
         l2_win === nothing || set_stream_access_policy!(s2, l2_win)
         try
             GC.@preserve dyn_raw_args k_dyn(dyn_dev_args...; threads = threads, blocks = cld(ndyn * K, threads), stream = s2)
@@ -692,7 +692,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
     s1 = CUDA.stream()
     l2_win === nothing || set_stream_access_policy!(s1, l2_win)
     try
-        @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
+        @cuda always_inline=true threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
             Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
             inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
@@ -700,7 +700,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             spherical_row_clip, ghost_cache, nothing, Val(free_slip))
         if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
-            @cuda threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(
+            @cuda always_inline=true threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(
                 Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, periodic_bounds,

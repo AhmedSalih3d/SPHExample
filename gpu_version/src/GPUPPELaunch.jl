@@ -1383,6 +1383,7 @@ end
         @cuda threads=thr blocks=all_blocks ppe_prepare_kernel!(
             Pressure, ws.b, ws.diag, ws.inv_diag, ws.free_surface, ParticleType, GroupMarker,
             nf_dev, open_cfg, gauge_T, ws.pcg_scalars, ws.pcg_flags,
+            nothing, nothing, nothing, nothing, nothing, zero(eltype(Pressure)), nothing,
         )
     end
 
@@ -2380,12 +2381,12 @@ function solve_ppe!(
             )
         else
             # Zero-sync closed-Neumann pressure mean removal
-            @cuda threads=1 blocks=1 ppe_zero_sum_kernel!(ws.pcg_scalars)
+            @cuda threads=1 blocks=1 ppe_zero_sum_kernel!(ws.pcg_scalars, nothing, false)
             @cuda threads=thr blocks=fblocks ppe_sum_fluid_kernel!(
-                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars,
+                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, nothing, false,
             )
             @cuda threads=thr blocks=fblocks ppe_subtract_mean_kernel!(
-                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags,
+                Pressure, ParticleType, GroupMarker, nf_dev, open_cfg, ws.pcg_scalars, ws.pcg_flags, false,
             )
         end
     end

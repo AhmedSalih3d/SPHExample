@@ -601,7 +601,7 @@ function scan_level!(ws::IntScanWorkspace, out, input, n::Int, level::Int, inclu
                                                                     Int32(n), inclusive, Val(clear_input), zero_head, zero_count)
     else
         @cuda threads=SCAN_THREADS blocks=blocks scan_block_kernel!(out, input, sums,
-                                                                    Int32(n), inclusive)
+                                                                    Int32(n), inclusive, Val(false), nothing, nothing)
     end
     if blocks > 1
         offsets = ws.offsets[level]
@@ -867,11 +867,7 @@ end
     gather_fields!(i, old, Base.tail(srcs), Base.tail(dsts))
 end
 
-"""
-Permute every array in `srcs` into the matching array of `dsts` following
-`perm` (`dst[i] = src[perm[i]]`). One launch for all fields.
-"""
-function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow = nothing)
+@inline function _gather_kernel_impl!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow)
     i = thread_index()
     if cell_overflow !== nothing && i <= Int32(length(cell_overflow))
         @inbounds cell_overflow[i] = UInt32(0)
@@ -879,6 +875,19 @@ function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow 
     i > n && return nothing
     @inbounds old = perm[i]
     gather_fields!(i, old, srcs, dsts)
+    return nothing
+end
+
+"""
+Permute every array in `srcs` into the matching array of `dsts` following
+`perm` (`dst[i] = src[perm[i]]`). One launch for all fields.
+"""
+function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow)
+    _gather_kernel_impl!(perm, srcs, dsts, n, cell_overflow)
+    return nothing
+end
+function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32)
+    _gather_kernel_impl!(perm, srcs, dsts, n, nothing)
     return nothing
 end
 
