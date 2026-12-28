@@ -24,16 +24,21 @@ function Δt(Position, Velocity, Acceleration, SimulationConstants, SPHKernel)
     (; c₀, CFL) = SimulationConstants
     (; h, η²) = SPHKernel
 
-    # Viscous timestep constraint
-    # More idiomatic and potentially faster version of max_visc
-    visc = maximum(zip(Velocity, Position)) do (v, r)
-        abs(h * dot(v, r) / (dot(r, r) + η²))
+    T = typeof(float(h))
+    visc = zero(T)
+    max_a2 = zero(T)
+    @inbounds for i in eachindex(Position, Velocity, Acceleration)
+        r = Position[i]
+        v = Velocity[i]
+        a = Acceleration[i]
+        v_term = abs(h * dot(v, r) / (dot(r, r) + η²))
+        v_term > visc && (visc = v_term)
+        a2 = dot(a, a)
+        a2 > max_a2 && (max_a2 = a2)
     end
 
     # Force-based timestep constraint
-    # Use a generator expression with `minimum` for conciseness and efficiency
-    # The norm of the acceleration is calculated for each particle.
-    dt1 = minimum(sqrt(h / norm(acc)) for acc in Acceleration; init=Inf)
+    dt1 = max_a2 > zero(T) ? sqrt(h / sqrt(max_a2)) : T(Inf)
 
     # Courant-like speed of sound condition
     dt2 = h / (c₀ + visc)

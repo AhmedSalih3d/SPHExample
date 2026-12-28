@@ -346,6 +346,64 @@ function dual_isph_prepare_kernel!(
     return nothing
 end
 
+# Fused prepare + PCG init for zero initial guess (p₀ = 0, e.g. pressure_incremental = true):
+# skips the redundant Ad = A * 0 SpMV, halo exchange, pcg_init kernel, and extra host sync.
+function dual_isph_prepare_zero_init_kernel!(
+    red::CuDeviceVector{T},
+    Pressure::CuDeviceVector{T},
+    b::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    z::CuDeviceVector{T},
+    d::CuDeviceVector{T},
+    diag::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    free_surface::CuDeviceVector{UInt8},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    is_owned_sorted::CuDeviceVector{UInt8},
+    has_dir::Bool,
+    b_mean::T,
+    g_reg::T,
+    n_total::Int32,
+    open_cfg,
+) where {T}
+    i = thread_index()
+    b2_c = zero(T)
+    rz_c = zero(T)
+    if i <= n_total
+        @inbounds begin
+            Pressure[i] = zero(T)
+            pti = Int32(ParticleType[i])
+            grpi = open_cfg === nothing ? Int32(0) : Int32(GroupMarker[i])
+            is_dir = has_dir && free_surface[i] != UInt8(0)
+            if GPUPPE._is_interior_fluid(open_cfg, pti, grpi) && !is_dir && is_owned_sorted[i] != UInt8(0)
+                bi = has_dir ? b[i] : (b[i] - b_mean)
+                idi = inv(diag[i] + g_reg)
+                zi = bi * idi
+                b[i] = bi
+                inv_diag[i] = idi
+                r[i] = bi
+                z[i] = zi
+                d[i] = zi
+                b2_c = bi * bi
+                rz_c = bi * zi
+            else
+                b[i] = zero(T)
+                inv_diag[i] = zero(T)
+                r[i] = zero(T)
+                z[i] = zero(T)
+                d[i] = zero(T)
+            end
+        end
+    end
+    s_b2, s_rz = GPUPPE._block_sum_2T(b2_c, rz_c)
+    if threadIdx().x == Int32(1)
+        s_b2 != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_b2)
+        s_rz != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_rz)
+    end
+    return nothing
+end
+
 # Matrix-free PPE SpMV over an explicit owned-fluid index subset (`interior` or `interface`),
 # optionally accumulating `<x, y>` into `red[1]` in the same kernel pass.
 function dual_isph_ppe_apply_subset_kernel!(
@@ -1424,9 +1482,6 @@ function _dual_isph_solve_ppe!(
                     accumulate_stats = false, incremental = zero_initial_guess,
                     mirror_wall_velocity = true, threads,
                 )
-                if zero_initial_guess
-                    fill!(r.sup.dρdtI, zero(T))
-                end
             end
         end
     end
@@ -1455,60 +1510,88 @@ function _dual_isph_solve_ppe!(
     b_mean = (!has_dir && global_n_act_f > 0.5) ? T(global_sum_b / global_n_act_f) : zero(T)
     g_reg = has_dir ? zero(T) : T(scheme.gauge)
 
-    # Prepare owned active RHS (mean-shift if closed Neumann), mask Pressure, compute inv_diag & global ‖b‖²
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        is = istates[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.stream!(r.compute_stream) do
-                fill!(view(is.red_dev, 1:1), 0.0)
-                if r.n_total > 0
-                    is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
-                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_prepare_kernel!(
-                        is.red_dev, r.sup.dρdtI, is.ppe.b, is.ppe.diag, is.ppe.inv_diag,
-                        is.ppe.free_surface, r.gpu.Type, r.gpu.GroupMarker, is_own, has_dir, b_mean, g_reg,
-                        Int32(r.n_total), open_cfg,
-                    )
-                end
-            end
-        end
-    end
-    (global_b2,) = _dual_isph_read_red!(ranks, istates, 1)
-    if !(global_b2 > 0.0 && isfinite(global_b2))
+    # Prepare owned active RHS (mean-shift if closed Neumann), mask Pressure, compute inv_diag & PCG init
+    if zero_initial_guess
         for r_idx in 1:2
             r = ranks[r_idx]
+            is = istates[r_idx]
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    fill!(r.sup.dρdtI, zero(T))
+                    fill!(view(is.red_dev, 1:2), 0.0)
+                    if r.n_total > 0
+                        is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
+                        @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_prepare_zero_init_kernel!(
+                            is.red_dev, r.sup.dρdtI, is.ppe.b, is.ppe.r, is.ppe.z, is.ppe.d,
+                            is.ppe.diag, is.ppe.inv_diag, is.ppe.free_surface, r.gpu.Type, r.gpu.GroupMarker,
+                            is_own, has_dir, b_mean, g_reg, Int32(r.n_total), open_cfg,
+                        )
+                    end
                 end
             end
-            istates[r_idx].total_ppe_solves += 1
         end
-        return (0, 0.0)
-    end
+        global_b2, global_rz = _dual_isph_read_red!(ranks, istates, 2)
+        if !(global_b2 > 0.0 && isfinite(global_b2))
+            for r_idx in 1:2
+                istates[r_idx].total_ppe_solves += 1
+            end
+            return (0, 0.0)
+        end
+        global_rr = global_b2
+    else
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            is = istates[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    fill!(view(is.red_dev, 1:1), 0.0)
+                    if r.n_total > 0
+                        is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
+                        @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_prepare_kernel!(
+                            is.red_dev, r.sup.dρdtI, is.ppe.b, is.ppe.diag, is.ppe.inv_diag,
+                            is.ppe.free_surface, r.gpu.Type, r.gpu.GroupMarker, is_own, has_dir, b_mean, g_reg,
+                            Int32(r.n_total), open_cfg,
+                        )
+                    end
+                end
+            end
+        end
+        (global_b2,) = _dual_isph_read_red!(ranks, istates, 1)
+        if !(global_b2 > 0.0 && isfinite(global_b2))
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                CUDA.device!(r.dev) do
+                    CUDA.stream!(r.compute_stream) do
+                        fill!(r.sup.dρdtI, zero(T))
+                    end
+                end
+                istates[r_idx].total_ppe_solves += 1
+            end
+            return (0, 0.0)
+        end
 
-    # 3c. Distributed PCG init: Ad = A * p₀, r = b - Ad, z = M⁻¹ r, d = z, global (‖r‖², ⟨r, z⟩)
-    _dual_isph_apply_operator!(
-        ranks, istates, (r, is) -> r.sup.dρdtI, SimKernel, neg2_vol0, g_reg, has_dir,
-        use_sph_clip, fastmath, always_inline, threads, overlap, transfer_mode, telemetry, Val(false),
-    )
-    for r_idx in 1:2
-        r = ranks[r_idx]
-        is = istates[r_idx]
-        CUDA.device!(r.dev) do
-            CUDA.stream!(r.compute_stream) do
-                fill!(view(is.red_dev, 1:2), 0.0)
-                if r.n_total > 0
-                    is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
-                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_pcg_init_kernel!(
-                        is.red_dev, is.ppe.b, is.ppe.Ad, is.ppe.r, is.ppe.z, is.ppe.d,
-                        is.ppe.inv_diag, is_own, Int32(r.n_total),
-                    )
+        # 3c. Distributed PCG init: Ad = A * p₀, r = b - Ad, z = M⁻¹ r, d = z, global (‖r‖², ⟨r, z⟩)
+        _dual_isph_apply_operator!(
+            ranks, istates, (r, is) -> r.sup.dρdtI, SimKernel, neg2_vol0, g_reg, has_dir,
+            use_sph_clip, fastmath, always_inline, threads, overlap, transfer_mode, telemetry, Val(false),
+        )
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            is = istates[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.stream!(r.compute_stream) do
+                    fill!(view(is.red_dev, 1:2), 0.0)
+                    if r.n_total > 0
+                        is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
+                        @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_pcg_init_kernel!(
+                            is.red_dev, is.ppe.b, is.ppe.Ad, is.ppe.r, is.ppe.z, is.ppe.d,
+                            is.ppe.inv_diag, is_own, Int32(r.n_total),
+                        )
+                    end
                 end
             end
         end
+        global_rr, global_rz = _dual_isph_read_red!(ranks, istates, 2)
     end
-    global_rr, global_rz = _dual_isph_read_red!(ranks, istates, 2)
     tol2 = Float64(scheme.rtol)^2 * global_b2
     iters_done = 0
 

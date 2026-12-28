@@ -127,8 +127,9 @@ using Bumper
                 Threads.@spawn begin
                     # Process each cell in this chunk
                     for iter in chunk_start:chunk_end
+                        tid = Threads.threadid()
                         CellIndex = UniqueCellsView[iter]
-                        SimParticles.ChunkID[iter] = Threads.threadid()   # mark which thread handles this cell
+                        SimParticles.ChunkID[iter] = tid   # mark which thread handles this cell
                         StartIndex = ParticleRanges[iter]
                         EndIndex   = ParticleRanges[iter+1] - 1
 
@@ -137,7 +138,7 @@ using Bumper
                             ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
                                                 SimConstants, SimParticles, SimThreadedArrays,
                                                 Position, Density, Pressure, Velocity,
-                                                i, j, MotionLimiter, Threads.threadid())
+                                                i, j, MotionLimiter, tid)
                         end
 
                         # (2) Interactions between this cell and each neighboring cell in the stencil
@@ -150,7 +151,7 @@ using Bumper
                                 ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
                                                     SimConstants, SimParticles, SimThreadedArrays,
                                                     Position, Density, Pressure, Velocity,
-                                                    i, j, MotionLimiter, Threads.threadid())
+                                                    i, j, MotionLimiter, tid)
                             end
                         end
                     end
@@ -235,28 +236,34 @@ using Bumper
             density_symmetric_term = dot(-vᵢⱼ, ∇ᵢWᵢⱼ)
             # Prescribed wall particles can have different velocities but do
             # not move apart. Do not let wall-wall pairs create density.
+            inv_ρᵢρⱼ = inv(ρᵢ * ρⱼ)
+            inv_ρᵢ   = ρⱼ * inv_ρᵢρⱼ
+            inv_ρⱼ   = ρᵢ * inv_ρᵢρⱼ
             wall_pair = iszero(MotionLimiter[i]) && iszero(MotionLimiter[j])
-            dρdt⁺          = wall_pair ? zero(ρᵢ) : - ρᵢ * (m₀/ρⱼ) * density_symmetric_term
-            dρdt⁻          = wall_pair ? zero(ρⱼ) : - ρⱼ * (m₀/ρᵢ) * density_symmetric_term
+            m0_dst    = m₀ * density_symmetric_term
+            dρdt⁺     = wall_pair ? zero(ρᵢ) : - (ρᵢ * inv_ρⱼ) * m0_dst
+            dρdt⁻     = wall_pair ? zero(ρⱼ) : - (ρⱼ * inv_ρᵢ) * m0_dst
 
             invdᵢⱼ²η² = one(ρᵢ) / (xᵢⱼ² + η²)
             Dᵢ, Dⱼ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants, SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², i, j, MotionLimiter, invdᵢⱼ²η²)
 
-            SimThreadedArrays.dρdtIThreaded[ichunk][i] += dρdt⁺ + Dᵢ
-            SimThreadedArrays.dρdtIThreaded[ichunk][j] += dρdt⁻ + Dⱼ
+            dρdtI_t = SimThreadedArrays.dρdtIThreaded[ichunk]
+            dρdtI_t[i] += dρdt⁺ + Dᵢ
+            dρdtI_t[j] += dρdt⁻ + Dⱼ
 
 
             Pᵢ      =  Pressure[i]
             Pⱼ      =  Pressure[j]
-            Pfac    = (Pᵢ+Pⱼ)/(ρᵢ*ρⱼ)
+            Pfac    = (Pᵢ + Pⱼ) * inv_ρᵢρⱼ
             f_ab    = tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹)
             dvdt⁺   = - m₀ * (Pfac + f_ab) *  ∇ᵢWᵢⱼ
 
             visc_term, _ = compute_viscosity(SimViscosity, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², i, j, invdᵢⱼ²η²)
 
             uₘ = dvdt⁺ + visc_term
-            SimThreadedArrays.AccelerationThreaded[ichunk][i] += uₘ
-            SimThreadedArrays.AccelerationThreaded[ichunk][j] -= uₘ 
+            acc_t = SimThreadedArrays.AccelerationThreaded[ichunk]
+            acc_t[i] += uₘ
+            acc_t[j] -= uₘ
 
             
             if FlagOutputKernelValues
@@ -320,7 +327,7 @@ using Bumper
 
                 # Filling the Aᵧ matrix is done in column-major order
                 xⱼᵢ = -xᵢⱼ
-                first_column = [VⱼWᵢⱼ; Vⱼ * ∇ᵢWᵢⱼ]
+                first_column = SVector{DimensionsPlus, FloatType}(VⱼWᵢⱼ, (Vⱼ * ∇ᵢWᵢⱼ)...)
                 AΔ = SMatrix{DimensionsPlus, DimensionsPlus, FloatType, DimensionsPlus*DimensionsPlus}(
                     first_column...,
                     ((xⱼᵢ * first_column')')...
@@ -332,64 +339,95 @@ using Bumper
         return bΔ, AΔ
     end
 
-    function reduce_sum!(target_array, arrays)
-        n = length(target_array)
-        num_threads = nthreads()
-        chunk_size = ceil(Int, n / num_threads)
-        @inbounds @threads for t in 1:num_threads
-            local start_idx = 1 + (t-1) * chunk_size
-            local end_idx = min(t * chunk_size, n)
-            for j in eachindex(arrays)
-                local array = arrays[j]  # Access array only once per thread
+    @inline function _reduce_and_zero_chunk!(target, arrays, start_idx::Int, end_idx::Int)
+        z = zero(eltype(target))
+        n_arr = length(arrays)
+        @inbounds begin
+            a1 = arrays[1]
+            @simd ivdep for i in start_idx:end_idx
+                target[i] = a1[i]
+                a1[i] = z
+            end
+            for j in 2:n_arr
+                aj = arrays[j]
                 @simd ivdep for i in start_idx:end_idx
-                    @inbounds target_array[i] += array[i]
+                    target[i] += aj[i]
+                    aj[i] = z
                 end
             end
         end
+        return nothing
+    end
+
+    function reduce_sum!(target_array, arrays)
+        n = length(target_array)
+        num_threads = nthreads()
+        chunk_size = cld(n, num_threads)
+        @threads for t in 1:num_threads
+            start_idx = 1 + (t - 1) * chunk_size
+            end_idx = min(t * chunk_size, n)
+            start_idx <= end_idx && _reduce_and_zero_chunk!(target_array, arrays, start_idx, end_idx)
+        end
+        return nothing
     end
 
     function ResetStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
-        # Threaded zeroing for main arrays
-        @threads for arr in (dρdtI, Acceleration)
-            fill!(arr, zero(eltype(arr)))
+        flag_k = SimMetaData.FlagOutputKernelValues
+        flag_s = SimMetaData.FlagShifting
+        fill!(dρdtI, zero(eltype(dρdtI)))
+        fill!(Acceleration, zero(eltype(Acceleration)))
+        if flag_k
+            fill!(Kernel, zero(eltype(Kernel)))
+            fill!(KernelGradient, zero(eltype(KernelGradient)))
         end
-
-        if SimMetaData.FlagOutputKernelValues
-            @threads for arr in (Kernel, KernelGradient)
-                fill!(arr, zero(eltype(arr)))
+        if flag_s
+            fill!(∇Cᵢ, zero(eltype(∇Cᵢ)))
+            fill!(∇◌rᵢ, zero(eltype(∇◌rᵢ)))
+        end
+        @threads for t in eachindex(SimThreadedArrays.dρdtIThreaded)
+            @inbounds begin
+                fill!(SimThreadedArrays.dρdtIThreaded[t], zero(eltype(dρdtI)))
+                fill!(SimThreadedArrays.AccelerationThreaded[t], zero(eltype(Acceleration)))
+                if flag_k
+                    fill!(SimThreadedArrays.KernelThreaded[t], zero(eltype(Kernel)))
+                    fill!(SimThreadedArrays.KernelGradientThreaded[t], zero(eltype(KernelGradient)))
+                end
+                if flag_s
+                    fill!(SimThreadedArrays.∇CᵢThreaded[t], zero(eltype(∇Cᵢ)))
+                    fill!(SimThreadedArrays.∇◌rᵢThreaded[t], zero(eltype(∇◌rᵢ)))
+                end
             end
         end
-
-        if SimMetaData.FlagShifting
-            @threads for arr in (∇Cᵢ, ∇◌rᵢ)
-                fill!(arr, zero(eltype(arr)))
-            end
-        end
-
-        # Threaded zeroing for fields in SimThreadedArrays
-        foreachfield(f -> begin
-            Threads.@threads for v in f
-                fill!(v, zero(eltype(v)))
-            end
-        end, SimThreadedArrays)
-
         return nothing
     end
 
     function ReductionStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
-        reduce_sum!(dρdtI, SimThreadedArrays.dρdtIThreaded)
-        reduce_sum!(Acceleration, SimThreadedArrays.AccelerationThreaded)
-  
-        if SimMetaData.FlagOutputKernelValues
-            reduce_sum!(Kernel, SimThreadedArrays.KernelThreaded)
-            reduce_sum!(KernelGradient, SimThreadedArrays.KernelGradientThreaded)
+        n = length(dρdtI)
+        num_threads = nthreads()
+        chunk_size = cld(n, num_threads)
+        flag_k = SimMetaData.FlagOutputKernelValues
+        flag_s = SimMetaData.FlagShifting
+        d_arrs = SimThreadedArrays.dρdtIThreaded
+        a_arrs = SimThreadedArrays.AccelerationThreaded
+        k_arrs = flag_k ? SimThreadedArrays.KernelThreaded : nothing
+        kg_arrs = flag_k ? SimThreadedArrays.KernelGradientThreaded : nothing
+        gc_arrs = flag_s ? SimThreadedArrays.∇CᵢThreaded : nothing
+        dr_arrs = flag_s ? SimThreadedArrays.∇◌rᵢThreaded : nothing
+        @threads for t in 1:num_threads
+            start_idx = 1 + (t - 1) * chunk_size
+            end_idx = min(t * chunk_size, n)
+            start_idx <= end_idx || continue
+            _reduce_and_zero_chunk!(dρdtI, d_arrs, start_idx, end_idx)
+            _reduce_and_zero_chunk!(Acceleration, a_arrs, start_idx, end_idx)
+            if flag_k
+                _reduce_and_zero_chunk!(Kernel, k_arrs, start_idx, end_idx)
+                _reduce_and_zero_chunk!(KernelGradient, kg_arrs, start_idx, end_idx)
+            end
+            if flag_s
+                _reduce_and_zero_chunk!(∇Cᵢ, gc_arrs, start_idx, end_idx)
+                _reduce_and_zero_chunk!(∇◌rᵢ, dr_arrs, start_idx, end_idx)
+            end
         end
-
-        if SimMetaData.FlagShifting
-            reduce_sum!(∇Cᵢ, SimThreadedArrays.∇CᵢThreaded)
-            reduce_sum!(∇◌rᵢ, SimThreadedArrays.∇◌rᵢThreaded)
-        end
-    
         return nothing
     end
     
@@ -588,10 +626,6 @@ using Bumper
                 @timeit SimMetaData.HourGlass "Motion"                                   ProgressMotion(Position, Velocity, ParticleType, ParticleMarker, dt₂, MotionDefinition, SimMetaData)
             
                 if !SimMetaData.FlagSingleStepTimeStepping
-                    ###=== First step of resetting arrays
-                    @timeit SimMetaData.HourGlass "ResetArrays"                          ResetStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
-                    ###===
-                
                     @timeit SimMetaData.HourGlass "03 Pressure"                          Pressure!(SimParticles.Pressure,SimParticles.Density,SimConstants)
                     if SimMetaData.FlagMDBCSimple
                         bᵧ = @alloc(SVector{DimensionsPlus, FloatType}, length(Position))
@@ -609,10 +643,6 @@ using Bumper
 
 
                 @timeit SimMetaData.HourGlass "06 Half LimitDensityAtBoundary"           LimitDensityAtBoundary!(ρₙ⁺, SimConstants.ρ₀, MotionLimiter)
-            
-                ###=== Second step of resetting arrays
-                @timeit SimMetaData.HourGlass "ResetArrays"                              ResetStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
-                ###===
 
                 @timeit SimMetaData.HourGlass "Motion"                                   ProgressMotion(Position, Velocity, ParticleType, ParticleMarker, dt₂, MotionDefinition, SimMetaData)
             
