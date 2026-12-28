@@ -769,7 +769,8 @@ end
         boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
         vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
         predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, use_salih_as,
-        cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀) where {FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk}
+        cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀,
+        ::Val{UnitRadialScale} = Val(false), ::Val{UnitMass} = Val(false)) where {FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, FuseReferenceForces, ShortRowBitWalk, UnitRadialScale, UnitMass}
     WallCellStart isa NoWallCells &&
         return dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, diffusion_blocked, pair_rate, g_wl_as, a_wl_p_as
     T = typeof(ρᵢ)
@@ -849,7 +850,7 @@ end
                                             interaction_mass, ρ₀⁻¹, cleaning,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                             owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                            Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                            Val(false), Val(UnitRadialScale), Val(UnitMass), δvᵢ, inv_W_dx,
                                             cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as, cp_dvi, cp_mi)
                                 end
                             end
@@ -941,7 +942,7 @@ end
                                             interaction_mass, ρ₀⁻¹, cleaning,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                             owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                            Val(false), Val(false), Val(false), δvᵢ, inv_W_dx,
+                                            Val(false), Val(UnitRadialScale), Val(UnitMass), δvᵢ, inv_W_dx,
                                             cp_apply, cp_act_i, cp_li, use_salih_as, g_wl_as, a_wl_p_as, cp_dvi, cp_mi)
                                 end
                             end
@@ -1024,7 +1025,14 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     tic_active = false
     tic_P = zero(T)
     tic_inv_rho = zero(T)
-    use_salih_as = salih_anti_stick_enabled(boundary_data) && !TIC
+    use_salih_as = salih_anti_stick_enabled(boundary_data)
+    hoist_alpha_grad = !FlagKernel && (FlagShift === false) && !TIC && cleaning === nothing && cp_apply === nothing &&
+        !use_salih_as && (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
+        (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
+        (SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}) &&
+        (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion})
+    hoist_m0 = (D == 2) && hoist_alpha_grad && interaction_mass === nothing &&
+        (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AntuonoDensityDiffusion}) && !TIC
     g_wl_as = zero(SVector{D, T})
     a_wl_p_as = zero(SVector{D, T})
     gw2_as = zero(T)
@@ -1226,7 +1234,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                                 pair_signal === nothing ? corrector_output : pair_signal,
                                                 vel_rho, owner_i, anchor_i, pair_order,
-                                                Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                                Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                                 cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
                                                 interaction_mass, cp_dvi, cp_mi, dm_dt)
                                     end
@@ -1303,7 +1311,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                             pair_signal === nothing ? corrector_output : pair_signal,
                                             vel_rho, owner_i, anchor_i, pair_order,
-                                            Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                            Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                             cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
                                             interaction_mass, cp_dvi, cp_mi, dm_dt)
                                 end
@@ -1338,7 +1346,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                         Val(FuseReferenceForces), Val(ShortRowBitWalk),
                         boundary_data, InvDensity, Pressure, interaction_mass, ρ₀⁻¹, cleaning, pair_signal, corrector_output,
                         vel_rho, cell_overflow, periodicity, periodic_bounds, pair_order, boundary_visc_factor,
-                        predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, false, cp_dvi, cp_mi)
+                        predictor_output, δvᵢ, inv_W_dx, cp_apply, cp_act_i, cp_li, false, cp_dvi, cp_mi,
+                        Val(hoist_alpha_grad), Val(hoist_m0))
             end
         end
     end
@@ -1401,6 +1410,11 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         end
         if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
             dρdt += inner_diffusion
+        end
+        if hoist_alpha_grad
+            scale = hoist_m0 ? (m₀ * SimKernel.αD_grad) : SimKernel.αD_grad
+            dρdt *= scale
+            acc *= scale
         end
         if _flag_bool(include_gravity)
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
