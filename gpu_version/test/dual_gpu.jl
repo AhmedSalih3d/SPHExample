@@ -918,18 +918,24 @@ end
             posp = [SVector((ix + 0.5) * dxp, (iy + 0.5) * dxp) for ix in 0:19 for iy in 0:11]
             velp = [SVector(Float32(0.4 * sin(2pi * p[2] / 0.6)), Float32(0.2 * cos(2pi * p[1] / 1.0))) for p in posp]
             per_ds = PeriodicBoundary{2}(1; min = 0.0, max = 1.0)
-            _mkds(sv) = ([SPHGeometry{2, Float32}(; Particles = particle_struct_array(posp, cp.ρ₀; Velocity = velp), GroupMarker = 1, Type = Fluid)],
+            _mkds(sv; use_graph = false) = ([SPHGeometry{2, Float32}(; Particles = particle_struct_array(posp, cp.ρ₀; Velocity = velp), GroupMarker = 1, Type = Fluid)],
                          SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
                              SimulationName = "DSDual", SaveLocation = sv, SimulationTime = 0.012, OutputTimes = 0.012,
                              VisualizeInParaview = false, OpenLogFile = false, Periodicity = per_ds,
-                             GPUDoublePosition = true, GPUBoundaryForces = false, GPULanesPerParticle = 1, GPUUseGraph = false))
+                             GPUDoublePosition = true, GPUBoundaryForces = false, GPULanesPerParticle = 1, GPUUseGraph = use_graph))
             ds_ts = DualSPHysicsSymplectic(; respect_stability_limits = true)
-            g1, m1 = _mkds(mktempdir()); g2, m2 = _mkds(mktempdir())
+            g1, m1 = _mkds(mktempdir()); g2, m2 = _mkds(mktempdir()); g2g, m2g = _mkds(mktempdir(); use_graph = true)
             _, p1 = _run_custom(g1, m1, cp, kp, ArtificialViscosity(α = 0.05), FourtakasDensityDiffusion(), ds_ts)
             r2, p2 = _run_custom(g2, m2, cp, kp, ArtificialViscosity(α = 0.05), FourtakasDensityDiffusion(), ds_ts;
                 sim_dual = DualGPU(0, 0; split_axis = :x))
+            r2g, p2g = _run_custom(g2g, m2g, cp, kp, ArtificialViscosity(α = 0.05), FourtakasDensityDiffusion(), ds_ts;
+                sim_dual = DualGPU(0, 0; split_axis = :x))
             @test maximum(norm.(p1.Position .- p2.Position)) < 5f-5
             @test hasproperty(r2.diagnostics, :timestep_criteria)
+            @test r2g.diagnostics.dual_gpu.graph_instantiations >= 1
+            @test r2g.diagnostics.step_state_readbacks < r2.diagnostics.step_state_readbacks
+            @test maximum(norm.(p2.Position .- p2g.Position)) == 0.0
+            @test maximum(abs.(p2.Density .- p2g.Density)) == 0.0
 
             # Upgraded ISPH: PeriodicBox{2} + StoreKernelOutput + pressure_incremental + diag, plus Floating
             pbox_i = PeriodicBox{2}((0.0, 0.0), (1.0, 0.6))
