@@ -852,6 +852,21 @@ end
                         sim_dual = DualGPU(0, 0; cut = 0.3, zero_copy_stats = false), kw_extra = (; SimConservativePressure = cp_cfg))
                     @test maximum(norm.(p2.Position .- p3.Position)) < 1f-6
                     @test maximum(abs.(p2.Density .- p3.Density)) < 1f-4
+
+                    # Real 2-GPU (dev0 != dev1) segmented per-rank CP+PPE CUDA Graph capture
+                    g4, m4 = _mkcp(mktempdir())
+                    SPHExampleGPU.GPUDualDevice._DUAL_FORCE_SEGMENTED_CP_GRAPH[] = true
+                    r4, p4 = try
+                        _run_custom(g4, m4, c, k, Laminar(ν₀ = 1e-2), LinearDensityDiffusion(), SymplecticTimeStepping();
+                            sim_dual = DualGPU(0, 0; cut = 0.3, zero_copy_stats = true), kw_extra = (; SimConservativePressure = cp_cfg))
+                    finally
+                        SPHExampleGPU.GPUDualDevice._DUAL_FORCE_SEGMENTED_CP_GRAPH[] = false
+                    end
+                    @test r4.configuration.execution.graph_capture_failures == 0
+                    @test r4.configuration.execution.graph_batches > 0
+                    @test r4.diagnostics.captured_graphs >= 4
+                    @test maximum(norm.(p2.Position .- p4.Position)) < 1f-6
+                    @test maximum(abs.(p2.Density .- p4.Density)) < 1f-4
                 end
             end
 

@@ -314,6 +314,9 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     n_ifc_corr_blocks::Int
     graphs::Union{Nothing, DualStepGraphs}
     cp_step_graph::Union{Nothing, CUDA.CuGraphExec}
+    cp_seg_graph::Any
+    cp_seg_recorder::Any
+    cp_dot_bank::Int
     capturing_cp_graph::Bool
     graphs_dirty::Bool
     # Custom contiguous zone grid (`YMajorCellGrid` for 3D :y, `SplitXCellGrid` for 2D/3D :x)
@@ -628,6 +631,60 @@ end
 # Unified bidirectional GPU-to-GPU async transfer engine
 #---------------------------------------------------------------
 
+struct DualCPSegment
+    exec1::CUDA.CuGraphExec
+    exec2::CUDA.CuGraphExec
+end
+
+mutable struct DualSegmentedCPGraph
+    segments::Vector{DualCPSegment}
+    barriers::Vector{Function}
+end
+
+mutable struct DualSegmentedCPRecorder
+    graphs1::Vector{CUDA.CuGraph}
+    graphs2::Vector{CUDA.CuGraph}
+    barriers::Vector{Function}
+    active::Bool
+end
+
+@inline function _dual_cp_seg_active(ranks::Tuple{DualRankState, DualRankState})
+    rec = ranks[1].cp_seg_recorder
+    return rec !== nothing && (rec::DualSegmentedCPRecorder).active
+end
+
+@inline function _dual_has_cp_graph(ranks::Tuple{DualRankState, DualRankState})
+    return ranks[1].cp_step_graph !== nothing || ranks[1].cp_seg_graph !== nothing
+end
+
+function _dual_end_stream_capture(s::CuStream)
+    handle_ref = Ref{CUDA.CUDACore.CUgraph}()
+    err = CUDA.CUDACore.unchecked_cuStreamEndCapture(s, handle_ref)
+    err == CUDA.CUDACore.CUDA_SUCCESS || CUDA.CUDACore.throw_api_error(err)
+    g = CUDA.CuGraph(0)
+    CUDA.CUDACore.cuGraphDestroy(g.handle)
+    g.handle = handle_ref[]
+    return g
+end
+
+function _dual_seg_barrier!(ranks::Tuple{DualRankState, DualRankState}, cross_op::Function)
+    rec = ranks[1].cp_seg_recorder
+    if rec !== nothing && (rec::DualSegmentedCPRecorder).active
+        r = rec::DualSegmentedCPRecorder
+        r1, r2 = ranks[1], ranks[2]
+        g1 = CUDA.device!(r1.dev) do; _dual_end_stream_capture(r1.compute_stream); end
+        g2 = CUDA.device!(r2.dev) do; _dual_end_stream_capture(r2.compute_stream); end
+        push!(r.graphs1, g1)
+        push!(r.graphs2, g2)
+        push!(r.barriers, cross_op)
+        CUDA.device!(r1.dev) do; CUDA.CUDACore.cuStreamBeginCapture_v2(r1.compute_stream, CUDA.STREAM_CAPTURE_MODE_RELAXED); end
+        CUDA.device!(r2.dev) do; CUDA.CUDACore.cuStreamBeginCapture_v2(r2.compute_stream, CUDA.STREAM_CAPTURE_MODE_RELAXED); end
+        return nothing
+    end
+    cross_op()
+    return nothing
+end
+
 function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
                                   src_bufs::Tuple{CuVector{E}, CuVector{E}},
                                   dst_bufs::Tuple{CuVector{E}, CuVector{E}},
@@ -636,6 +693,35 @@ function _bidirectional_transfer!(ranks::Tuple{DualRankState, DualRankState},
                                   transfer_mode::Symbol;
                                   wait_pack_ready::Bool = false,
                                   use_compute_stream::Bool = false) where {E}
+    if _dual_cp_seg_active(ranks)
+        if transfer_mode === :host_staged
+            for r_idx in 1:2
+                counts[r_idx] > host_stages[r_idx].capacity && ensure_capacity!(host_stages[r_idx], counts[r_idx])
+            end
+        end
+        _dual_seg_barrier!(ranks, () -> begin
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                CUDA.device!(r.dev) do; CUDA.record(r.unpack_done_ev, r.compute_stream); end
+            end
+            _bidirectional_transfer_impl!(ranks, src_bufs, dst_bufs, host_stages, counts, transfer_mode;
+                wait_pack_ready = false, use_compute_stream = true)
+            nothing
+        end)
+        return (counts[1] + counts[2]) * sizeof(E)
+    end
+    return _bidirectional_transfer_impl!(ranks, src_bufs, dst_bufs, host_stages, counts, transfer_mode;
+        wait_pack_ready, use_compute_stream)
+end
+
+function _bidirectional_transfer_impl!(ranks::Tuple{DualRankState, DualRankState},
+                                       src_bufs::Tuple{CuVector{E}, CuVector{E}},
+                                       dst_bufs::Tuple{CuVector{E}, CuVector{E}},
+                                       host_stages::Tuple{PortableHostBuffer{E}, PortableHostBuffer{E}},
+                                       counts::Tuple{Int, Int},
+                                       transfer_mode::Symbol;
+                                       wait_pack_ready::Bool = false,
+                                       use_compute_stream::Bool = false) where {E}
     # Pipelined chunked D2H/H2D for large :host_staged transfers so H2D of chunk k overlaps D2H of chunk k+1.
     if transfer_mode === :host_staged && max(counts[1], counts[2]) * sizeof(E) > 65536
         for r_idx in 1:2

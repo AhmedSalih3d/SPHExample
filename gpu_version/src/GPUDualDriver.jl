@@ -531,14 +531,16 @@ function SPHCellList.run_dual_gpu(;
     can_map_both = dev_info.can_map_host_memory[1] && dev_info.can_map_host_memory[2]
     use_zero_copy_stats = SimDualGPU.zero_copy_stats &&
         (transfer_mode === :same_device || (transfer_mode === :host_staged && can_map_both))
+    can_map_cp_dots = SimDualGPU.zero_copy_stats &&
+        (transfer_mode === :same_device || can_map_both)
     has_rigid_contacts = SimRigidBodyDynamics !== nothing && SimRigidBodyDynamics.contacts !== nothing
-    use_cp_graph = transfer_mode === :same_device && SimMetaData.GPUUseGraph &&
+    use_cp_graph = SimMetaData.GPUUseGraph &&
                    !SimMetaData.GPUSyncTimers &&
                    !is_isph && !is_rk4 && !is_dual_symp && !has_cleaning && !has_open &&
                    !per_plan.active && !has_fixed_grid && !has_diagnostics &&
                    !has_rigid_contacts && SimDensityObserver === nothing &&
                    SimOutputClipTimes === nothing && SimStateSampling === nothing &&
-                   use_zero_copy_stats &&
+                   (!has_cp || can_map_cp_dots) &&
                    (has_cp || antuono || consistent_shift || has_rotation || has_floating) &&
                    (!has_cp || (SimConservativePressure.solve_every <= 1 &&
                                 SimConservativePressure.pressure_projection_every <= 1))
@@ -725,8 +727,8 @@ function SPHCellList.run_dual_gpu(;
         mapped_bufs = (use_zero_copy_stats && transfer_mode === :host_staged) ?
             (MappedHostStats{FloatType}(6), MappedHostStats{FloatType}(6)) :
             (MappedHostStats{FloatType}(0), MappedHostStats{FloatType}(0))
-        cp_dot_mapped_bufs = (SimConservativePressure !== nothing && use_zero_copy_stats) ?
-            (MappedHostStats{Float64}(2), MappedHostStats{Float64}(2)) :
+        cp_dot_mapped_bufs = (SimConservativePressure !== nothing && can_map_cp_dots) ?
+            (MappedHostStats{Float64}(4), MappedHostStats{Float64}(4)) :
             (MappedHostStats{Float64}(0), MappedHostStats{Float64}(0))
         cp_dot_evs = ntuple(2) do r_idx
             CUDA.device!(dev_info.devs[r_idx]) do
@@ -816,7 +818,7 @@ function SPHCellList.run_dual_gpu(;
                     CuArray(FloatType[zero(FloatType), FloatType(Inf), zero(FloatType), zero(FloatType), zero(FloatType), zero(FloatType)]),
                     CUDA.zeros(Int32, 1), use_zero_copy_stats,
                     CUDA.zeros(SVector{4, FloatType}, fuse_corrector ? max(1, cld(est_n * eff.lanes_per_particle, SimMetaData.GPUInteractionThreads) + 4) : 1),
-                    0, 0, nothing, nothing, false, true,
+                    0, 0, nothing, nothing, nothing, nothing, 0, false, true,
                     nothing, nothing, false,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     CuVector{Int32}(undef, 0), CuVector{Int32}(undef, 0), CuVector{Int32}(undef, 0),
@@ -1229,7 +1231,7 @@ function SPHCellList.run_dual_gpu(;
 
                     if K > 1
                         if use_cp_graph
-                            if ranks[1].cp_step_graph === nothing || ranks[1].graphs_dirty
+                            if !_dual_has_cp_graph(ranks) || ranks[1].graphs_dirty
                                 @timeit HourGlass "03a Dual-GPU Capture CP Graph" _dual_capture_cp_step_graph!(
                                     ranks, () -> _dual_enqueue_one_step_direct!(
                                         ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
@@ -1241,9 +1243,9 @@ function SPHCellList.run_dual_gpu(;
                                         nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
                                         SimParticles, origin, sync_stats = true,
                                         use_accum = false, dt_margin = 1.0),
-                                    telemetry)
+                                    telemetry; transfer_mode)
                             end
-                            if ranks[1].cp_step_graph !== nothing && !ranks[1].graphs_dirty
+                            if _dual_has_cp_graph(ranks) && !ranks[1].graphs_dirty
                                 @timeit HourGlass "03b Dual-GPU CP Graph Batch" begin
                                     for _ in 2:K
                                         _dual_launch_cp_step_graph!(ranks)
@@ -1306,7 +1308,7 @@ function SPHCellList.run_dual_gpu(;
                         end
                     end
                 elseif use_cp_graph
-                    if ranks[1].cp_step_graph === nothing || ranks[1].graphs_dirty
+                    if !_dual_has_cp_graph(ranks) || ranks[1].graphs_dirty
                         @timeit HourGlass "03a Dual-GPU Capture CP Graph" _dual_capture_cp_step_graph!(
                             ranks, () -> _dual_enqueue_one_step_direct!(
                                 ranks, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
@@ -1318,9 +1320,9 @@ function SPHCellList.run_dual_gpu(;
                                 nu0 = nu0_val, per_plan, density_observer = SimDensityObserver,
                                 SimParticles, origin, sync_stats = true,
                                 use_accum = false, dt_margin = 1.0),
-                            telemetry)
+                            telemetry; transfer_mode)
                     end
-                    if ranks[1].cp_step_graph !== nothing && !ranks[1].graphs_dirty
+                    if _dual_has_cp_graph(ranks) && !ranks[1].graphs_dirty
                         @timeit HourGlass "03b Dual-GPU CP Graph Batch" begin
                             for _ in 1:K
                                 _dual_launch_cp_step_graph!(ranks)

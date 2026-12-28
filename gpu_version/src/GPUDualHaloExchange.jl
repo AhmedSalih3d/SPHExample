@@ -78,7 +78,7 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
     counts = fluid_only ? (ranks[1].n_send_state, ranks[2].n_send_state) : (ranks[1].n_send, ranks[2].n_send)
     (counts[1] == 0 && counts[2] == 0) && return nothing
 
-    use_cs = use_compute_stream || ranks[1].capturing_cp_graph
+    use_cs = use_compute_stream || ranks[1].capturing_cp_graph || _dual_cp_seg_active(ranks)
     # Record pack_ready on compute_stream and pack on copy_stream (or directly on compute_stream when capturing CP graph).
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -141,16 +141,20 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                         SimConstants, boundary_mode,
                         r.recv_state_buf, r_idx_buf, Int32(n_r), steps[r_idx])
                 end
-                CUDA.record(r.halo_ready_ev, s)
-                CUDA.record(r.unpack_done_ev, s)
+                if !_dual_cp_seg_active(ranks)
+                    CUDA.record(r.halo_ready_ev, s)
+                    CUDA.record(r.unpack_done_ev, s)
+                end
             end
         end
     end
     if ranks[1].n_box_imgs > 0 || ranks[2].n_box_imgs > 0
-        for r_idx in 1:2
-            r = ranks[r_idx]
-            CUDA.device!(r.dev) do
-                CUDA.wait(r.halo_ready_ev, r.compute_stream)
+        if !_dual_cp_seg_active(ranks)
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                CUDA.device!(r.dev) do
+                    CUDA.wait(r.halo_ready_ev, r.compute_stream)
+                end
             end
         end
         _dual_refresh_box_images_state!(ranks, half, SimKernel, SimConstants, boundary_mode;
@@ -190,7 +194,7 @@ function _exchange_halo_vector!(ranks::Tuple{DualRankState, DualRankState},
                     @cuda threads=256 blocks=cld(r.n_recv, 256) dual_unpack_vec_kernel!(
                         get_vec(r), r.recv_vec_buf, r.recv_indices, Int32(r.n_recv), steps[r_idx])
                 end
-                CUDA.record(r.unpack_done_ev, r.compute_stream)
+                _dual_cp_seg_active(ranks) || CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
         end
     end
@@ -345,7 +349,7 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                             r.recv_wall_rho, r.recv_wall_indices, Int32(r.n_recv_walls), step_pair[r_idx])
                     end
                 end
-                CUDA.record(r.unpack_done_ev, r.compute_stream)
+                _dual_cp_seg_active(ranks) || CUDA.record(r.unpack_done_ev, r.compute_stream)
             end
         end
     end
@@ -563,7 +567,7 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
             r = ranks[r_idx]
             CUDA.device!(r.dev) do
                 CUDA.stream!(r.compute_stream) do
-                    if exchange_state && (ranks[1].n_send > 0 || ranks[2].n_send > 0)
+                    if exchange_state && (ranks[1].n_send > 0 || ranks[2].n_send > 0) && !_dual_cp_seg_active(ranks)
                         CUDA.wait(r.halo_ready_ev, r.compute_stream)
                     end
                     _launch_rank_interaction_subset!(r, r.interface_fluid_targets, r.interface_wall_targets,
@@ -576,7 +580,7 @@ function _dual_evaluate_forces!(ranks::Tuple{DualRankState, DualRankState},
         end
     else
         # Wait for incoming halo state on compute_stream (non-blocking GPU event wait).
-        if exchange_state && (ranks[1].n_send > 0 || ranks[2].n_send > 0)
+        if exchange_state && (ranks[1].n_send > 0 || ranks[2].n_send > 0) && !_dual_cp_seg_active(ranks)
             for r_idx in 1:2
                 r = ranks[r_idx]
                 CUDA.device!(r.dev) do
@@ -750,9 +754,10 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
         clean_dt = Float64(cm.courant) * Float64(SimKernel.h) / max(Float64(SimConstants.c₀), clean_spd)
         dt_lim = min(dt_lim, clean_dt)
     end
+    seg = _dual_cp_seg_active(ranks)
     zero_copy_host = ranks[1].use_zero_copy_stats && transfer_mode === :host_staged &&
                      ranks[1].mapped_stats_local_dev !== nothing && ranks[2].mapped_stats_local_dev !== nothing
-    zero_copy_same = ranks[1].use_zero_copy_stats && transfer_mode === :same_device
+    zero_copy_same = ranks[1].use_zero_copy_stats && transfer_mode === :same_device && !seg && !_DUAL_FORCE_SEGMENTED_CP_GRAPH[]
 
     # 1. Local 1-block stats reduction + publish/send on each rank's compute_stream.
     for r_idx in 1:2
@@ -767,7 +772,7 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                 wsteps_arg = use_accum ? r.window_steps_dev : nothing
                 if zero_copy_host
                     # Wait for peer to finish reading previous mapped slot, then write directly over PCIe!
-                    CUDA.wait(r.stats_free_ev, s)
+                    seg || CUDA.wait(r.stats_free_ev, s)
                     out_buf = r.mapped_stats_local_dev::CuVector{T}
                     if fuse_corrector
                         nblk = Int32(r.n_int_corr_blocks + r.n_ifc_corr_blocks)
@@ -780,7 +785,7 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                             accum_arg, wsteps_arg, r.next_dt_dev, Val(true), Val(true))
                     end
                 elseif zero_copy_same
-                    CUDA.wait(r.stats_free_ev, s)
+                    seg || CUDA.wait(r.stats_free_ev, s)
                     if fuse_corrector
                         nblk = Int32(r.n_int_corr_blocks + r.n_ifc_corr_blocks)
                         @cuda threads=GPUReductions.REDUCE_THREADS blocks=1 dual_local_stats_squared_kernel!(
@@ -802,19 +807,57 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                             r.local_stats_dev, r.red.partial, Int32(r.red.nblocks), r.pair_signal, cell_ov, r.step_state,
                             accum_arg, wsteps_arg, r.next_dt_dev, Val(true), Val(false))
                     end
-                    CUDA.wait(r.stats_free_ev, s)
-                    nbytes = 6 * sizeof(T)
-                    if transfer_mode === :same_device
-                        GC.@preserve r p CUDA.CUDACore.cuMemcpyDtoDAsync_v2(pointer(p.peer_stats_dev), pointer(r.local_stats_dev), nbytes, s)
-                    elseif transfer_mode === :p2p
-                        GC.@preserve r p CUDA.CUDACore.cuMemcpyPeerAsync(pointer(p.peer_stats_dev), p.ctx, pointer(r.local_stats_dev), r.ctx, nbytes, s)
-                    else
-                        GC.@preserve r unsafe_copyto!(pointer(r.host_stats_exchange.arr), pointer(r.local_stats_dev), 6; stream = s, async = true)
+                    if !seg
+                        CUDA.wait(r.stats_free_ev, s)
+                        nbytes = 6 * sizeof(T)
+                        if transfer_mode === :same_device
+                            GC.@preserve r p CUDA.CUDACore.cuMemcpyDtoDAsync_v2(pointer(p.peer_stats_dev), pointer(r.local_stats_dev), nbytes, s)
+                        elseif transfer_mode === :p2p
+                            GC.@preserve r p CUDA.CUDACore.cuMemcpyPeerAsync(pointer(p.peer_stats_dev), p.ctx, pointer(r.local_stats_dev), r.ctx, nbytes, s)
+                        else
+                            GC.@preserve r unsafe_copyto!(pointer(r.host_stats_exchange.arr), pointer(r.local_stats_dev), 6; stream = s, async = true)
+                        end
                     end
                 end
-                CUDA.record(r.stats_sent_ev, s)
+                seg || CUDA.record(r.stats_sent_ev, s)
             end
         end
+    end
+
+    if seg
+        _dual_seg_barrier!(ranks, () -> begin
+            nbytes = 6 * sizeof(T)
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                p = ranks[3 - r_idx]
+                CUDA.device!(r.dev) do
+                    s = r.compute_stream
+                    if !zero_copy_host && !zero_copy_same
+                        CUDA.wait(r.stats_free_ev, s)
+                        if transfer_mode === :same_device
+                            GC.@preserve r p CUDA.CUDACore.cuMemcpyDtoDAsync_v2(pointer(p.peer_stats_dev), pointer(r.local_stats_dev), nbytes, s)
+                        elseif transfer_mode === :p2p
+                            GC.@preserve r p CUDA.CUDACore.cuMemcpyPeerAsync(pointer(p.peer_stats_dev), p.ctx, pointer(r.local_stats_dev), r.ctx, nbytes, s)
+                        else
+                            GC.@preserve r unsafe_copyto!(pointer(r.host_stats_exchange.arr), pointer(r.local_stats_dev), 6; stream = s, async = true)
+                        end
+                    end
+                    CUDA.record(r.stats_sent_ev, s)
+                end
+            end
+            for r_idx in 1:2
+                r = ranks[r_idx]
+                p = ranks[3 - r_idx]
+                CUDA.device!(r.dev) do
+                    s = r.compute_stream
+                    CUDA.wait(p.stats_sent_ev, s)
+                    if !zero_copy_host && !zero_copy_same && transfer_mode === :host_staged
+                        GC.@preserve r p unsafe_copyto!(pointer(r.peer_stats_dev), pointer(p.host_stats_exchange.arr), 6; stream = s, async = true)
+                    end
+                end
+            end
+            nothing
+        end)
     end
 
     # 2. Receive peer's 24-byte stats and run 1-thread canonical global finish on BOTH GPUs!
@@ -824,14 +867,14 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
         p = ranks[p_idx]
         CUDA.device!(r.dev) do
             s = r.compute_stream
-            CUDA.wait(p.stats_sent_ev, s)
+            seg || CUDA.wait(p.stats_sent_ev, s)
             CUDA.stream!(s) do
                 s_loc, s_peer = if zero_copy_host
                     (r.mapped_stats_local_dev::CuVector{T}, r.mapped_stats_peer_dev::CuVector{T})
                 elseif zero_copy_same
                     (r.local_stats_dev, p.local_stats_dev)
                 else
-                    if transfer_mode === :host_staged
+                    if !seg && transfer_mode === :host_staged
                         GC.@preserve r p unsafe_copyto!(pointer(r.peer_stats_dev), pointer(p.host_stats_exchange.arr), 6; stream = s, async = true)
                     end
                     (r.local_stats_dev, r.peer_stats_dev)
@@ -846,7 +889,7 @@ function _dual_enqueue_stats_and_finish!(ranks::Tuple{DualRankState{D, T}, DualR
                     rebuild_limit, rebuild_skin, halo_skin_trigger,
                     Val(legacy_timestep), Val(use_net_disp_rebuild), Val(use_cell_overflow),
                     dt_lim, rctrl, force_rebuild, wsteps_arg, dt_margin)
-                CUDA.record(p.stats_free_ev, s)
+                seg || CUDA.record(p.stats_free_ev, s)
             end
         end
     end
@@ -924,9 +967,11 @@ function _dual_enqueue_one_step_direct!(ranks::Tuple{DualRankState{D, T}, DualRa
                 _enqueue_halo_state_exchange!(ranks, false, SimKernel, SimConstants, boundary_mode,
                     transfer_mode, telemetry; use_cell_overflow = opts.use_cell_overflow,
                     steps, record_telemetry = false)
-                for r_idx in 1:2
-                    CUDA.device!(ranks[r_idx].dev) do
-                        CUDA.wait(ranks[r_idx].halo_ready_ev, ranks[r_idx].compute_stream)
+                if !_dual_cp_seg_active(ranks)
+                    for r_idx in 1:2
+                        CUDA.device!(ranks[r_idx].dev) do
+                            CUDA.wait(ranks[r_idx].halo_ready_ev, ranks[r_idx].compute_stream)
+                        end
                     end
                 end
             end
@@ -1595,8 +1640,123 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
     end
 end
 
+function _dual_capture_cp_segmented_graph!(ranks::Tuple{DualRankState, DualRankState},
+                                           fn, telemetry::DualSimTelemetry)
+    r1, r2 = ranks[1], ranks[2]
+    old_seg = r1.cp_seg_graph
+    rec = DualSegmentedCPRecorder(CUDA.CuGraph[], CUDA.CuGraph[], Function[], true)
+    gc_state = GC.enable(false)
+    try
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            CUDA.device!(r.dev) do
+                CUDA.synchronize(r.compute_stream)
+                CUDA.synchronize(r.copy_stream)
+            end
+        end
+        r1.cp_dot_bank = 0
+        r1.cp_seg_recorder = rec
+        CUDA.device!(r1.dev) do; CUDA.CUDACore.cuStreamBeginCapture_v2(r1.compute_stream, CUDA.STREAM_CAPTURE_MODE_RELAXED); end
+        CUDA.device!(r2.dev) do; CUDA.CUDACore.cuStreamBeginCapture_v2(r2.compute_stream, CUDA.STREAM_CAPTURE_MODE_RELAXED); end
+        try
+            fn()
+        finally
+            rec.active = false
+            r1.cp_seg_recorder = nothing
+        end
+        g1_last = CUDA.device!(r1.dev) do; _dual_end_stream_capture(r1.compute_stream); end
+        g2_last = CUDA.device!(r2.dev) do; _dual_end_stream_capture(r2.compute_stream); end
+        push!(rec.graphs1, g1_last)
+        push!(rec.graphs2, g2_last)
+        GC.enable(gc_state)
+
+        nseg = length(rec.graphs1)
+        if old_seg !== nothing && length(old_seg.segments) == nseg
+            all_updated = true
+            for i in 1:nseg
+                ok1 = CUDA.device!(r1.dev) do; CUDA.update(old_seg.segments[i].exec1, rec.graphs1[i]; throw_error = false); end
+                ok2 = ok1 && (CUDA.device!(r2.dev) do; CUDA.update(old_seg.segments[i].exec2, rec.graphs2[i]; throw_error = false); end)
+                if !ok2
+                    all_updated = false
+                    break
+                end
+            end
+            if all_updated
+                old_seg.barriers = rec.barriers
+                telemetry.graph_updates += nseg
+                r1.graphs_dirty = false
+                r2.graphs_dirty = false
+                return true
+            end
+        end
+
+        segs = Vector{DualCPSegment}(undef, nseg)
+        for i in 1:nseg
+            e1 = CUDA.device!(r1.dev) do; CUDA.instantiate(rec.graphs1[i]); end
+            e2 = CUDA.device!(r2.dev) do; CUDA.instantiate(rec.graphs2[i]); end
+            segs[i] = DualCPSegment(e1, e2)
+        end
+        r1.cp_seg_graph = DualSegmentedCPGraph(segs, rec.barriers)
+        r1.cp_step_graph = nothing
+        telemetry.graph_instantiations += nseg
+        r1.graphs_dirty = false
+        r2.graphs_dirty = false
+        telemetry.total_captured_graphs = max(telemetry.total_captured_graphs, 2 * nseg)
+        return true
+    catch err
+        rec.active = false
+        r1.cp_seg_recorder = nothing
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            try
+                CUDA.device!(r.dev) do
+                    href = Ref{CUDA.CUDACore.CUgraph}()
+                    CUDA.CUDACore.unchecked_cuStreamEndCapture(r.compute_stream, href)
+                end
+            catch
+            end
+        end
+        GC.enable(gc_state)
+        telemetry.graph_capture_failures += 1
+        if telemetry.graph_capture_error === nothing
+            telemetry.graph_capture_error = sprint(showerror, err)
+        end
+        r1.cp_seg_graph = nothing
+        r1.graphs_dirty = true
+        r2.graphs_dirty = true
+        return false
+    end
+end
+
+function _dual_launch_cp_segmented_graph!(ranks::Tuple{DualRankState, DualRankState})
+    r1, r2 = ranks[1], ranks[2]
+    sg = r1.cp_seg_graph::DualSegmentedCPGraph
+    segs = sg.segments
+    bars = sg.barriers
+    nseg = length(segs)
+    @inbounds for i in 1:nseg
+        seg = segs[i]
+        CUDA.device!(r1.dev) do; CUDA.launch(seg.exec1, r1.compute_stream); end
+        CUDA.device!(r2.dev) do; CUDA.launch(seg.exec2, r2.compute_stream); end
+        if i < nseg
+            bars[i]()
+        end
+    end
+    # Mark both ranks' stats buffers free after final global finish completes.
+    CUDA.device!(r1.dev) do; CUDA.record(r2.stats_free_ev, r1.compute_stream); end
+    CUDA.device!(r2.dev) do; CUDA.record(r1.stats_free_ev, r2.compute_stream); end
+    return nothing
+end
+
+const _DUAL_FORCE_SEGMENTED_CP_GRAPH = Ref(false)
+
 function _dual_capture_cp_step_graph!(ranks::Tuple{DualRankState, DualRankState},
-                                      fn, telemetry::DualSimTelemetry)
+                                      fn, telemetry::DualSimTelemetry;
+                                      transfer_mode::Symbol = :same_device,
+                                      force_segmented::Bool = _DUAL_FORCE_SEGMENTED_CP_GRAPH[])
+    if transfer_mode !== :same_device || force_segmented
+        return _dual_capture_cp_segmented_graph!(ranks, fn, telemetry)
+    end
     r1, r2 = ranks[1], ranks[2]
     s1 = r1.compute_stream
     old_s2 = r2.compute_stream
@@ -1632,6 +1792,7 @@ function _dual_capture_cp_step_graph!(ranks::Tuple{DualRankState, DualRankState}
                 end
             end
             r1.cp_step_graph = CUDA.instantiate(graph)
+            r1.cp_seg_graph = nothing
             telemetry.graph_instantiations += 1
             r1.graphs_dirty = false
             r2.graphs_dirty = false
@@ -1658,6 +1819,9 @@ end
 
 function _dual_launch_cp_step_graph!(ranks::Tuple{DualRankState, DualRankState})
     r1 = ranks[1]
+    if r1.cp_seg_graph !== nothing
+        return _dual_launch_cp_segmented_graph!(ranks)
+    end
     exec = r1.cp_step_graph::CUDA.CuGraphExec
     CUDA.device!(r1.dev) do
         CUDA.launch(exec, r1.compute_stream)
