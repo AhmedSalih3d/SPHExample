@@ -178,6 +178,7 @@ end
             expected = n * (2 * sizeof(eltype(full.GhostPoints)) + 2 * sizeof(eltype(full.GhostNormals)) +
                 sizeof(T) + sizeof(SVector{D, T}) + sizeof(T) + sizeof(SVector{D, T}) +
                 2 * (sizeof(Int) - sizeof(Int32)) + 2 * (sizeof(UInt) - sizeof(UInt8)) +
+                sizeof(Int32) + sizeof(ParticleType) + sizeof(UInt8) +
                 sizeof(SVector{D, T}) +
                 (uses_pos_cells(support) ? sizeof(Int32) : 0) -
                 (vel_rho_active ? sizeof(T) : 0)) - pair_signal_bytes
@@ -688,6 +689,84 @@ end
             @test maximum(norm, cmp.vel .- ref.vel) < 1f-4
             @test maximum(abs, cmp.rho .- ref.rho) < 1f-2
         end
+    end
+
+    @testset "ISPH PPEWorkspace scratch aliasing and simulation parity" begin
+        for D in (2, 3)
+            dx = 0.05f0
+            pts = D == 2 ?
+                [SVector{2, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx) for j in 0:9 for i in 0:9] :
+                [SVector{3, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx, (k + 0.5f0) * dx) for k in 0:4 for j in 0:4 for i in 0:4]
+            n = length(pts)
+            geom = [SPHGeometry{D, Float32}(pts; Density = 1000, GroupMarker = 1, Type = Fluid)]
+            scheme = ISPHTimeStepping(; rtol = 1e-4, maxiter = 80, shifting_strength = 0.5, max_shift_fraction = 0.05)
+            meta_full = SimulationMetaData{D, Float32}(SimulationName = "ISPHFull", SaveLocation = tempdir(),
+                GPUCompactBuffers = false, GPUDoublePosition = false, TimeSteppingMode = scheme)
+            meta_comp = SimulationMetaData{D, Float32}(SimulationName = "ISPHComp", SaveLocation = tempdir(),
+                GPUCompactBuffers = true, GPUDoublePosition = false, TimeSteppingMode = scheme)
+            g_f = upload_particles(AllocateDataStructures(geom, meta_full), meta_full)
+            g_c = upload_particles(AllocateDataStructures(geom, meta_comp), meta_comp)
+            cl_f = SPHExampleGPU.GPUCellGrid.CellListWorkspace{D, Float32}(n)
+            cl_c = SPHExampleGPU.GPUCellGrid.CellListWorkspace{D, Float32}(n;
+                multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(g_c.CellID))
+            st_f = SPHExampleGPU.SPHCellList.allocate_isph_state(g_f, ArtificialViscosity();
+                shifting = true, reorder_scratch = cl_f.ReorderScratch, compact = false)
+            st_c = SPHExampleGPU.SPHCellList.allocate_isph_state(g_c, ArtificialViscosity();
+                shifting = true, reorder_scratch = cl_c.ReorderScratch, compact = true)
+            # Trigger lazy_pcg allocation on full workspace for fair comparison
+            isempty(st_f.ppe.z) && (st_f.ppe.z = CUDA.zeros(Float32, n))
+            isempty(st_f.ppe.d_alt) && (st_f.ppe.d_alt = CUDA.zeros(Float32, n))
+            @test length(st_c.ppe.Ad) == n
+            @test UInt(pointer(st_c.ppe.Ad)) == UInt(pointer(st_c.acc_proj))
+            b_f = GPUMemoryBenchmark.device_buffer_bytes((g_f, cl_f, st_f))
+            b_c = GPUMemoryBenchmark.device_buffer_bytes((g_c, cl_c, st_c))
+            aliased_vecs = D == 3 ? 8 : 6
+            @test b_f - b_c >= n * (aliased_vecs * sizeof(Float32) + sizeof(Int32) + sizeof(ParticleType) + sizeof(UInt8))
+        end
+
+        # End-to-end 2D ISPH simulation parity between GPUCompactBuffers=false and true
+        dx = 0.05f0
+        fpts = [SVector{2, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx) for j in 0:7 for i in 0:7]
+        wpts = SVector{2, Float32}[]
+        for layer in 1:2
+            for i in -2:9; push!(wpts, SVector{2, Float32}((i + 0.5f0) * dx, (0.5f0 - layer) * dx)); end
+            for j in 0:9
+                push!(wpts, SVector{2, Float32}((0.5f0 - layer) * dx, (j + 0.5f0) * dx))
+                push!(wpts, SVector{2, Float32}((7.5f0 + layer) * dx, (j + 0.5f0) * dx))
+            end
+        end
+        c = SimulationConstants{Float32}(; dx = dx, ρ₀ = 1000f0, c₀ = 20f0, g = 9.81f0, CFL = 0.2f0)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); dx = c.dx)
+        scheme = ISPHTimeStepping(; rtol = 1e-5, maxiter = 100, fixed_dt = 0.0005, shifting_strength = 0.5, max_shift_fraction = 0.05)
+        geom = [
+            SPHGeometry{2, Float32}(wpts; Density = c.ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(fpts; Density = c.ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+        function run_isph(compact::Bool)
+            sv = mktempdir()
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(;
+                SimulationName = "ISPHMemParity", SaveLocation = sv,
+                SimulationTime = 0.003, OutputTimes = 0.003,
+                VisualizeInParaview = false, OpenLogFile = false,
+                GPUCompactBuffers = compact, GPUDoublePosition = false,
+            )
+            p = AllocateDataStructures(geom, meta)
+            l = SimulationLogger(sv)
+            try
+                res = RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                    SimLogger = l, SimParticles = p, SimViscosity = Laminar(ν₀ = 1e-2),
+                    SimDensityDiffusion = ZeroDensityDiffusion(), SimTimeStepping = scheme)
+                fp = res.final_state.particles; ord = sortperm(fp.ID)
+                return (steps = res.performance.steps, pos = copy(fp.Position[ord]), vel = copy(fp.Velocity[ord]))
+            finally
+                isopen(l.LoggerIo) && close(l.LoggerIo)
+            end
+        end
+        r_full = run_isph(false)
+        r_comp = run_isph(true)
+        @test r_comp.steps == r_full.steps && r_comp.steps == 6
+        @test maximum(norm, r_comp.pos .- r_full.pos) < 1f-6
+        @test maximum(norm, r_comp.vel .- r_full.vel) < 1f-5
     end
 end
 

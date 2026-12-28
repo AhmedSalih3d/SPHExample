@@ -122,6 +122,9 @@ module SimulationLoggerConfiguration
         data = getfield(x, :data)
         if hasproperty(data, :rc)
             rc = getfield(data, :rc)
+            if hasproperty(rc, :finalizer) && getfield(rc, :finalizer) isa Base.Returns{Nothing}
+                return nothing, 0
+            end
             if hasproperty(rc, :obj)
                 obj = getfield(rc, :obj)
                 return obj, Int(sizeof(obj))

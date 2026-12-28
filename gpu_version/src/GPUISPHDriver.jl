@@ -74,9 +74,14 @@ function allocate_isph_state(
     @nospecialize(viscosity);
     @nospecialize(initial_pressure = nothing),
     shifting::Bool = true,
+    reorder_scratch = nothing,
+    compact::Bool = true,
 ) where {D, T}
     n = length(gpu)
-    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS, lazy_pcg = true)
+    acc_proj = CUDA.zeros(SVector{D, T}, n)
+    shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
+    pools = compact ? (acc_proj, shift, reorder_scratch) : ()
+    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS, lazy_pcg = true, scratch_pools = pools)
     pressure = if initial_pressure === nothing
         CUDA.zeros(T, n)
     else
@@ -92,9 +97,7 @@ function allocate_isph_state(
     pressure_history = CuVector{T}(undef, 0)
     pressure_history_tags = CuVector{history_tag_type}(undef, 0)
     pressure_history_tags_scratch = CuVector{history_tag_type}(undef, 0)
-    acc_proj = CUDA.zeros(SVector{D, T}, n)
     visc_rhs = CuVector{SVector{D, T}}(undef, 0)
-    shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
     dt_device = CUDA.zeros(Float64, 1)
     dt_host = Vector{Float64}(undef, 1)
     CUDA.pin(dt_host)

@@ -373,6 +373,8 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
                           reconstruct_density::Bool = false,
+                          reconstruct_metadata::Bool = false,
+                          reconstruct_boundary_slot::Bool = false,
                           boundary_only::Bool = false, salih_bc::Bool = false,
                           partitioned_salih::Bool = false,
                           pack_vel_rho::Bool = false,
@@ -478,12 +480,12 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         Velocity      = scratch_velocity,
         Density       = scratch_density,
         VelRho        = vel_rho_scratch,
-        ID            = CuVector{I}(undef, n),
-        Type          = CuVector{ParticleType}(undef, n),
-        GroupMarker   = CuVector{G}(undef, n),
+        ID            = CuVector{I}(undef, reconstruct_metadata ? 0 : n),
+        Type          = CuVector{ParticleType}(undef, reconstruct_metadata ? 0 : n),
+        GroupMarker   = CuVector{G}(undef, reconstruct_metadata ? 0 : n),
         GhostPoints   = similar(GhostPoints, compact_ghosts ? 0 : length(GhostPoints)),
         GhostNormals  = similar(GhostNormals, compact_ghosts ? 0 : length(GhostNormals)),
-        BoundarySlot  = CuVector{Int32}(undef, compact_ghosts ? n : 0),
+        BoundarySlot  = CuVector{Int32}(undef, (compact_ghosts && !reconstruct_boundary_slot) ? n : 0),
         Acceleration  = scratch_acceleration,
         AccRate       = acc_rate_scratch,
     )
@@ -535,6 +537,8 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = (!compact && B !== SalihBC) || (B !== NoMDBC && B !== SalihBC), reconstruct_fields = compact,
         reconstruct_density = is_isph,
+        reconstruct_metadata = compact,
+        reconstruct_boundary_slot = compact && meta.VariableResolution === nothing,
         boundary_only = compact,
         salih_bc = B === SalihBC,
         partitioned_salih = partitioned_salih && B === SalihBC,
@@ -1810,21 +1814,25 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
     reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
+    reconstruct_id = isempty(s.ID) && !isempty(gpu.ID)
+    reconstruct_type = isempty(s.Type) && !isempty(gpu.Type)
+    reconstruct_gm = isempty(s.GroupMarker) && !isempty(gpu.GroupMarker)
     canonical_pos4 = has_canonical_pos4(gpu)
     canonical_vr = has_canonical_vel_rho(gpu)
     canonical_ar = has_canonical_acc_rate(gpu) && !reconstruct
     fields = filter(f -> (!canonical_pos4 || f !== :Position) && (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
+    reconstruct_bslot = compact_ghosts && isempty(s.BoundarySlot)
     srcs = (map(f -> getproperty(gpu, f), fields)...,
         (canonical_pos4 ? (gpu.Pos4,) : ())...,
         (canonical_vr ? (gpu.VelRho,) : ())...,
         (canonical_ar ? (gpu.AccRate,) : ())...,
-        (compact_ghosts ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
+        (compact_ghosts && !reconstruct_bslot ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
     dsts = (map(f -> getproperty(s, f), fields)...,
         (canonical_pos4 ? (s.Pos4,) : ())...,
         (canonical_vr ? (s.VelRho,) : ())...,
         (canonical_ar ? (s.AccRate,) : ())...,
-        (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
+        (compact_ghosts && !reconstruct_bslot ? (s.BoundarySlot,) : ())..., gpu.CellID)
 
     grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type,
         grid_override, brick_zone_split)
@@ -1835,8 +1843,9 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         Pos4 = canonical_pos4 ? gpu.Pos4 : s.Pos4,
         Velocity = gpu.Velocity, Density = reconstruct_density ? s.Density : gpu.Density,
         VelRho = canonical_vr ? gpu.VelRho : s.VelRho,
-        ID = gpu.ID, Type = gpu.Type,
-        GroupMarker = gpu.GroupMarker,
+        ID = reconstruct_id ? s.ID : gpu.ID,
+        Type = reconstruct_type ? s.Type : gpu.Type,
+        GroupMarker = reconstruct_gm ? s.GroupMarker : gpu.GroupMarker,
         GhostPoints = compact_ghosts ? s.GhostPoints : gpu.GhostPoints,
         GhostNormals = compact_ghosts ? s.GhostNormals : gpu.GhostNormals,
         BoundarySlot = s.BoundarySlot,
@@ -1863,9 +1872,53 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     if canonical_ar
         gpu.AccRate = s.AccRate
     end
-    gpu.ID            = s.ID
-    gpu.Type          = s.Type
-    gpu.GroupMarker   = s.GroupMarker
+    if reconstruct_id || reconstruct_type || reconstruct_gm
+        n_meta = Int32(length(gpu))
+        pos_raw = canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position
+        raw_u8 = reinterpret(UInt8, pos_raw)
+        id_bytes = reconstruct_id ? Int(n_meta) * sizeof(eltype(gpu.ID)) : 0
+        gm_bytes = reconstruct_gm ? Int(n_meta) * sizeof(eltype(gpu.GroupMarker)) : 0
+        tp_bytes = reconstruct_type ? Int(n_meta) * sizeof(ParticleType) : 0
+        if reconstruct_id && reconstruct_type && reconstruct_gm && id_bytes + gm_bytes + tp_bytes <= length(raw_u8)
+            tmp_id = reinterpret(eltype(gpu.ID), view(raw_u8, 1:id_bytes))
+            tmp_gm = reinterpret(eltype(gpu.GroupMarker), view(raw_u8, (id_bytes + 1):(id_bytes + gm_bytes)))
+            tmp_tp = reinterpret(ParticleType, view(raw_u8, (id_bytes + gm_bytes + 1):(id_bytes + gm_bytes + tp_bytes)))
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_meta, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (gpu.ID, gpu.GroupMarker, gpu.Type), (tmp_id, tmp_gm, tmp_tp), n_meta)
+            copyto!(gpu.ID, tmp_id)
+            copyto!(gpu.GroupMarker, tmp_gm)
+            copyto!(gpu.Type, tmp_tp)
+        else
+            if reconstruct_id
+                tmp_id = reinterpret(eltype(gpu.ID), view(raw_u8, 1:id_bytes))
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_meta, ELEMENTWISE_THREADS) gather_kernel!(
+                    cl.Perm, (gpu.ID,), (tmp_id,), n_meta)
+                copyto!(gpu.ID, tmp_id)
+            else
+                gpu.ID = s.ID
+            end
+            if reconstruct_type
+                tmp_tp = reinterpret(ParticleType, view(raw_u8, 1:tp_bytes))
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_meta, ELEMENTWISE_THREADS) gather_kernel!(
+                    cl.Perm, (gpu.Type,), (tmp_tp,), n_meta)
+                copyto!(gpu.Type, tmp_tp)
+            else
+                gpu.Type = s.Type
+            end
+            if reconstruct_gm
+                tmp_gm = reinterpret(eltype(gpu.GroupMarker), view(raw_u8, 1:gm_bytes))
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_meta, ELEMENTWISE_THREADS) gather_kernel!(
+                    cl.Perm, (gpu.GroupMarker,), (tmp_gm,), n_meta)
+                copyto!(gpu.GroupMarker, tmp_gm)
+            else
+                gpu.GroupMarker = s.GroupMarker
+            end
+        end
+    else
+        gpu.ID          = s.ID
+        gpu.Type        = s.Type
+        gpu.GroupMarker = s.GroupMarker
+    end
     if !compact_ghosts
         gpu.GhostPoints = s.GhostPoints
         gpu.GhostNormals = s.GhostNormals
@@ -1909,7 +1962,19 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     # order. Their number never changes, so the list keeps its length and
     # device pointer, and captured graphs stay valid.
     compact_ghosts || isempty(gpu.GhostIndex) || compact_nonzero!(cl, gpu.GhostPoints, gpu.GhostIndex)
-    launch_rebuild_epilogue!(gpu, cl, support, kernel, compact_ghosts ? s.BoundarySlot : nothing; grid_override)
+    sorted_slots = if compact_ghosts
+        if reconstruct_bslot
+            n_bs = Int32(length(gpu))
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_bs, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (gpu.BoundarySlot,), (cl.CellIDScratch,), n_bs)
+            cl.CellIDScratch
+        else
+            s.BoundarySlot
+        end
+    else
+        nothing
+    end
+    launch_rebuild_epilogue!(gpu, cl, support, kernel, sorted_slots; grid_override)
 
     return grid
 end

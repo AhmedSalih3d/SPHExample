@@ -431,7 +431,8 @@ end
     if SimMetaData.TimeSteppingMode isa ISPHTimeStepping
         scheme = SimMetaData.TimeSteppingMode
         do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
-        st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity; shifting = do_shift) : isph_state
+        st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity; shifting = do_shift,
+            reorder_scratch = cl.ReorderScratch, compact = SimMetaData.GPUCompactBuffers) : isph_state
         return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
             gpu, cl, sup, motion, rotation, floating, external_forces, damping,
             state, st; open_boundary, logger, diagnostics, sample_deadline)

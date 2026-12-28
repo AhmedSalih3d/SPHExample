@@ -469,7 +469,39 @@ function _upload_step_params!(ws::PPEWorkspace, rtol2::Float64, dt::Float64, sta
     return nothing
 end
 
-function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) where {T<:AbstractFloat}
+function _carve_ppe_scratch_vectors(::Type{T}, n::Int, scratch_pools::Tuple, lazy_pcg::Bool) where {T<:AbstractFloat}
+    # Priority order: Ad first (so Ad aliases acc_proj, never cl.ReorderScratch, keeping
+    # _reorder_isph_pressure!(..., cl.Perm) safe while reading Perm).
+    slots = Vector{Union{Nothing, CuVector{T}}}(nothing, 8)
+    if n > 0 && !isempty(scratch_pools)
+        need_bytes = n * sizeof(T)
+        idx = 1
+        for pool in scratch_pools
+            idx > 8 && break
+            pool isa CuArray || continue
+            pool_bytes = length(pool) * sizeof(eltype(pool))
+            off = 0
+            base_ptr = UInt(pointer(pool))
+            while idx <= 8 && off + need_bytes <= pool_bytes
+                slots[idx] = unsafe_wrap(CuArray, CuPtr{T}(base_ptr + UInt(off)), n; own = false)
+                off += need_bytes
+                idx += 1
+            end
+        end
+    end
+    alloc_or(s, len) = s !== nothing ? s : CUDA.zeros(T, len)
+    Ad_v       = alloc_or(slots[1], n)
+    b_v        = alloc_or(slots[2], n)
+    diag_v     = alloc_or(slots[3], n)
+    inv_diag_v = alloc_or(slots[4], n)
+    r_v        = alloc_or(slots[5], n)
+    d_v        = alloc_or(slots[6], n)
+    z_v        = alloc_or(slots[7], lazy_pcg ? 0 : n)
+    d_alt_v    = alloc_or(slots[8], lazy_pcg ? 0 : n)
+    return (b_v, diag_v, inv_diag_v, r_v, z_v, d_v, d_alt_v, Ad_v)
+end
+
+function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false, scratch_pools::Tuple = ()) where {T<:AbstractFloat}
     n_int = Int(n)
     raw_host = zeros(UInt8, PCG_RAW_BYTES)
     try
@@ -491,15 +523,16 @@ function PPEWorkspace{T}(n::Integer; sps::Bool = false, lazy_pcg::Bool = false) 
     pcg_flags = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
     pcg_scalars_host = unsafe_wrap(Vector{T}, Ptr{T}(pointer(raw_host)), PCG_NUM_SCALARS; own = false)
     pcg_flags_host = unsafe_wrap(Vector{Int32}, Ptr{Int32}(pointer(raw_host, PCG_SCALAR_BYTES + 1)), PCG_NUM_FLAGS; own = false)
+    b_v, diag_v, inv_diag_v, r_v, z_v, d_v, d_alt_v, Ad_v = _carve_ppe_scratch_vectors(T, n_int, scratch_pools, lazy_pcg)
     return PPEWorkspace{T}(
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, lazy_pcg ? 0 : n_int),
-        CUDA.zeros(T, n_int),
-        CUDA.zeros(T, lazy_pcg ? 0 : n_int),
-        CUDA.zeros(T, n_int),
+        b_v,
+        diag_v,
+        inv_diag_v,
+        r_v,
+        z_v,
+        d_v,
+        d_alt_v,
+        Ad_v,
         CuVector{T}(undef, 0),
         CUDA.zeros(UInt8, n_int),
         CuVector{T}(undef, 0),

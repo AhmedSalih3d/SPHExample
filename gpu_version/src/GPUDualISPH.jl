@@ -62,10 +62,12 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
         dt_mapped_dev = dt_mapped.capacity > 0 ? mapped_device_view(dt_mapped) : nothing
         dt_host = dt_mapped_dev === nothing ? PortableHostBuffer{Float64}(2) : PortableHostBuffer{Float64}(0)
         dot_ready_ev = CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        acc_proj = CUDA.zeros(SVector{D, T}, cap)
+        shift = CUDA.zeros(SVector{D, T}, cap)
         return DualISPHRankState{D, T}(
-            GPUPPE.PPEWorkspace{T}(cap; sps = viscosity isa LaminarSPS),
-            CUDA.zeros(SVector{D, T}, cap),
-            CUDA.zeros(SVector{D, T}, cap),
+            GPUPPE.PPEWorkspace{T}(cap; sps = viscosity isa LaminarSPS, scratch_pools = (acc_proj, shift)),
+            acc_proj,
+            shift,
             CuVector{T}(undef, 1),
             CuVector{T}(undef, 1),
             PortableHostBuffer{T}(0),
@@ -105,9 +107,9 @@ function _ensure_dual_isph_capacity!(r::DualRankState{D, T}, is::DualISPHRankSta
     if length(is.ppe.b) < need
         CUDA.device!(r.dev) do
             new_cap = max(need, r.backing.capacity)
-            is.ppe = GPUPPE.PPEWorkspace{T}(new_cap; sps = viscosity isa LaminarSPS)
             is.acc_proj = CUDA.zeros(SVector{D, T}, new_cap)
             is.shift = CUDA.zeros(SVector{D, T}, new_cap)
+            is.ppe = GPUPPE.PPEWorkspace{T}(new_cap; sps = viscosity isa LaminarSPS, scratch_pools = (is.acc_proj, is.shift))
         end
     end
     CUDA.device!(r.dev) do

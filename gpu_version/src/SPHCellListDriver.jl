@@ -1137,7 +1137,9 @@ end
     isph_state = if SimTimeStepping isa ISPHTimeStepping
         allocate_isph_state(gpu, SimViscosity;
             initial_pressure = hasproperty(SimParticles, :Pressure) ? SimParticles.Pressure : nothing,
-            shifting = SimTimeStepping.shifting_strength > 0.0 && SimTimeStepping.max_shift_fraction > 0.0)
+            shifting = SimTimeStepping.shifting_strength > 0.0 && SimTimeStepping.max_shift_fraction > 0.0,
+            reorder_scratch = cl.ReorderScratch,
+            compact = SimMetaData.GPUCompactBuffers)
     else
         nothing
     end
