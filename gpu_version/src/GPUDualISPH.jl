@@ -46,6 +46,8 @@ mutable struct DualISPHRankState{D, T <: AbstractFloat}
     total_pcg_iters::Int
     total_ppe_solves::Int
     max_rel_res::Float64
+    mg_assemble_step::Int
+    mg_assemble_key::Any
 end
 
 function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
@@ -78,7 +80,7 @@ function _alloc_dual_isph_rank(r::DualRankState{D, T}, viscosity) where {D, T}
             CUDA.zeros(T, 8), dot_ready_ev, Pair{Any, CUDA.CuGraphExec}[], Pair{Any, DualISPHSegmentedPCG}[],
             CUDA.zeros(Float64, 2),
             dt_mapped, dt_mapped_dev, dt_host,
-            0, 0, 0.0,
+            0, 0, 0.0, -1, nothing,
         )
     end
 end
@@ -580,6 +582,29 @@ function dual_isph_pcg_init_scalars_kernel!(
         sc[3] = zero(T)
         sc[4] = zero(T)
         sc[5] = one(T)
+        sc[6] = tol2
+        sc[7] = zero(T)
+        red[1] = zero(T)
+        red[2] = zero(T)
+    end
+    return nothing
+end
+
+function dual_isph_pcg_init_scalars_mg_kernel!(
+    sc::CuDeviceVector{T},
+    red::CuDeviceVector{T},
+    loc::CuDeviceVector{T},
+    peer::CuDeviceVector{T},
+    rr::T,
+    tol2::T,
+) where {T}
+    @inbounds begin
+        rz = loc[1] + peer[1]
+        sc[1] = rz
+        sc[2] = rr
+        sc[3] = zero(T)
+        sc[4] = zero(T)
+        sc[5] = (rz > zero(T) && isfinite(rz)) ? one(T) : zero(T)
         sc[6] = tol2
         sc[7] = zero(T)
         red[1] = zero(T)
@@ -2125,6 +2150,9 @@ function _dual_isph_solve_ppe!(
                 if need_meta
                     mg.meta = cmeta
                 end
+                akey = (cmeta, mg.generation, has_dir, g_reg, neg2_vol0)
+                need_assemble = need_meta || is.mg_assemble_key != akey ||
+                                is.mg_assemble_step < 0 || (is.total_ppe_solves - is.mg_assemble_step) >= 4
                 single_block = ncoarse <= 512
                 mg_blocks = single_block ? 1 : cld(mg.capacity, 128)
                 c_init_blocks = cld(mg.capacity, 128)
@@ -2137,22 +2165,32 @@ function _dual_isph_solve_ppe!(
                         @cuda threads=1 blocks=1 GPUPPE._store_mg_meta_kernel!(mg.meta_dev, cmeta)
                         mg.meta_loaded = true
                     end
-                    @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_matrix_kernel!(
-                        mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity), nothing, nothing,
-                    )
+                    if need_assemble
+                        @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_matrix_kernel!(
+                            mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity), nothing, nothing,
+                        )
+                    else
+                        @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_rc_kernel!(
+                            mg.r_c, mg.meta_dev, is.ppe.pcg_flags, nothing,
+                        )
+                    end
                     @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_mg_assign_ids_kernel!(
                         mg.coarse_id, is.ppe.inv_diag, is_own, r.gpu.CellID, kernel_grid(r.cl),
                         mg.meta_dev, is.ppe.pcg_scalars, is.ppe.pcg_flags, g_reg, has_dir, Int32(r.n_total),
                     )
-                    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=fblocks GPUPPE.ppe_coarse_assemble_kernel!(
-                        mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
-                        is.ppe.free_surface, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
-                        r.cl.CellStart, r.gpu.CellID, nf_dev, kernel_grid(r.cl), SimKernel, neg2_vol0,
-                        nothing, nothing, is.ppe.pcg_scalars, is.ppe.pcg_flags, Val(r.cl.partitioned), clip_val,
-                    )
-                    @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_coarse_finalize_kernel!(
-                        mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
-                    )
+                    if need_assemble
+                        @cuda always_inline=always_inline fastmath=fm threads=threads blocks=fblocks GPUPPE.ppe_coarse_assemble_kernel!(
+                            mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
+                            is.ppe.free_surface, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                            r.cl.CellStart, r.gpu.CellID, nf_dev, kernel_grid(r.cl), SimKernel, neg2_vol0,
+                            nothing, nothing, is.ppe.pcg_scalars, is.ppe.pcg_flags, Val(r.cl.partitioned), clip_val,
+                        )
+                        @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_coarse_finalize_kernel!(
+                            mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
+                        )
+                        is.mg_assemble_step = is.total_ppe_solves
+                        is.mg_assemble_key = akey
+                    end
                     # Apply M⁻¹ = D⁻¹ + P A_c⁻¹ Pᵀ to initial residual r₀ -> z₀, d₀
                     if r.n_owned > 0
                         @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_mg_restrict_init_kernel!(
@@ -2169,11 +2207,15 @@ function _dual_isph_solve_ppe!(
                             mg.coarse_id, mg.u_c, r.owned_indices, Int32(r.n_owned),
                         )
                     end
+                    # Publish local rz (red_dev[2]) to Bank 0 slot 1 for device-side init without host sync
+                    @cuda threads=1 blocks=1 dual_isph_copy_red_and_zero_kernel!(
+                        is.red_mapped_dev::CuVector{T}, Int32(0), view(is.red_dev, 2:2), Int32(1), Int32(1),
+                    )
+                    CUDA.record(is.dot_ready_ev, r.compute_stream)
                 end
                 (; mg, single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta)
             end
         end
-        global_rr, global_rz = _dual_isph_read_red!(ranks, istates, 2)
     end
     if global_rr > tol2 && global_rz > 0.0 && isfinite(global_rz)
         if use_dev_pcg
@@ -2195,11 +2237,22 @@ function _dual_isph_solve_ppe!(
                 s1 = ranks[1].compute_stream
                 CUDA.device!(ranks[1].dev) do
                     CUDA.stream!(s1) do
-                        for r_idx in 1:2
-                            is = istates[r_idx]
-                            @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
-                                is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
-                            )
+                        if mg_cfg !== nothing
+                            CUDA.wait(istates[2].dot_ready_ev, s1)
+                            for r_idx in 1:2
+                                is = istates[r_idx]
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_mg_kernel!(
+                                    is.pcg_scalars, is.red_dev, is.red_mapped_dev::CuVector{T},
+                                    is.red_mapped_peer_dev::CuVector{T}, T(global_rr), T(tol2),
+                                )
+                            end
+                        else
+                            for r_idx in 1:2
+                                is = istates[r_idx]
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
+                                    is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
+                                )
+                            end
                         end
                     end
                 end
@@ -2241,12 +2294,20 @@ function _dual_isph_solve_ppe!(
                 end
             elseif seg_exec !== nothing
                 for r_idx in 1:2
-                    r = ranks[r_idx]; is = istates[r_idx]
+                    r = ranks[r_idx]; is = istates[r_idx]; peer_is = istates[3 - r_idx]
                     CUDA.device!(r.dev) do
                         CUDA.stream!(r.compute_stream) do
-                            @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
-                                is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
-                            )
+                            if mg_cfg !== nothing
+                                CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_mg_kernel!(
+                                    is.pcg_scalars, is.red_dev, is.red_mapped_dev::CuVector{T},
+                                    is.red_mapped_peer_dev::CuVector{T}, T(global_rr), T(tol2),
+                                )
+                            else
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
+                                    is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
+                                )
+                            end
                         end
                     end
                 end
@@ -2283,13 +2344,20 @@ function _dual_isph_solve_ppe!(
                 end
             else
                 for r_idx in 1:2
-                    r = ranks[r_idx]
-                    is = istates[r_idx]
+                    r = ranks[r_idx]; is = istates[r_idx]; peer_is = istates[3 - r_idx]
                     CUDA.device!(r.dev) do
                         CUDA.stream!(r.compute_stream) do
-                            @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
-                                is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
-                            )
+                            if mg_cfg !== nothing
+                                CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_mg_kernel!(
+                                    is.pcg_scalars, is.red_dev, is.red_mapped_dev::CuVector{T},
+                                    is.red_mapped_peer_dev::CuVector{T}, T(global_rr), T(tol2),
+                                )
+                            else
+                                @cuda threads=1 blocks=1 dual_isph_pcg_init_scalars_kernel!(
+                                    is.pcg_scalars, is.red_dev, T(global_rz), T(global_rr), T(tol2),
+                                )
+                            end
                         end
                     end
                 end
