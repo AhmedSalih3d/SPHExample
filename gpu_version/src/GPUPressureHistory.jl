@@ -16,7 +16,7 @@ function ppe_apply_batch_kernel!(
 ) where {K, T, D, SphClip}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    i <= _target_fluid_count(n_fluid_dev, Int32(length(Position))) || return nothing
+    i <= _target_fluid_count(n_fluid_dev, length(Position) % Int32) || return nothing
     use_dir = @inbounds flags[FL_N_DIR] > Int32(0)
     g_reg = T(@inbounds scalars[SC_GAUGE])
     q = _ppe_apply_at(

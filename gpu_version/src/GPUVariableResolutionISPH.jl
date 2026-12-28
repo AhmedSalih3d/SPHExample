@@ -296,7 +296,7 @@ function vr_isph_dirichlet_rhs_kernel!(
     ::Val{Partitioned},
 ) where {D, T, TP, Partitioned}
     i = thread_index()
-    n_tot = Int32(length(position))
+    n_tot = length(position) % Int32
     n_lim = Partitioned ? (@inbounds n_fluid_dev[1]) : n_tot
     b_contrib = zero(T)
     ndir_contrib = Int32(0)

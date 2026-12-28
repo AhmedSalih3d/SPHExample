@@ -163,7 +163,7 @@ end
 end
 
 @inline function prescribed_wall_acceleration(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, position, zero_acc)
-    offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
+    offset = (Int32(coefficient_slot) - Int32(1)) * (length(motion.nodes) % Int32)
     return group_node_acceleration(motion.nodes, motion.poses, offset, Int32(1), Int32(group), position, zero_acc)
 end
 @inline prescribed_wall_acceleration(::Tuple{}, group, coefficient_slot, position, zero_acc) = zero_acc
@@ -181,7 +181,7 @@ end
 end
 
 @inline function prescribed_ghost_offset(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, normal0)
-    offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
+    offset = (Int32(coefficient_slot) - Int32(1)) * (length(motion.nodes) % Int32)
     return group_node_ghost_offset(motion.nodes, motion.poses, offset, Int32(1), Int32(group), normal0)
 end
 @inline prescribed_ghost_offset(::Tuple{}, group, coefficient_slot, normal0) = normal0
@@ -200,7 +200,7 @@ end
 end
 
 @inline function prescribed_surface_velocity(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, normal0, velocity)
-    offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
+    offset = (Int32(coefficient_slot) - Int32(1)) * (length(motion.nodes) % Int32)
     return group_node_surface_velocity(motion.nodes, motion.poses, offset, Int32(1), Int32(group), normal0, velocity)
 end
 @inline prescribed_surface_velocity(::Tuple{}, group, coefficient_slot, normal0, velocity) = velocity

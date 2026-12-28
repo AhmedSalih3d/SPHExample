@@ -156,7 +156,7 @@ function ppe_rhs_kernel!(
                                 if row_masks !== nothing
                                     bits |= one(bits) << (j - jlo)
                                 end
-                                dij = sqrt(d2)
+                                dij = CUDA.sqrt(d2)
                                 q = dij * SimKernel.h⁻¹
                                 if need_w
                                     w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -264,7 +264,7 @@ function ppe_rhs_kernel!(
                                     if wall_stamp !== nothing && wall_stamp[j] != sv
                                         wall_stamp[j] = sv
                                     end
-                                    dij = sqrt(d2)
+                                    dij = CUDA.sqrt(d2)
                                     q = dij * SimKernel.h⁻¹
                                     if need_w
                                         w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -325,7 +325,7 @@ function ppe_rhs_kernel!(
                                         if wall_stamp !== nothing && wall_stamp[j] != sv
                                             wall_stamp[j] = sv
                                         end
-                                        dij = sqrt(d2)
+                                        dij = CUDA.sqrt(d2)
                                         q = dij * SimKernel.h⁻¹
                                         if need_w
                                             w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -411,7 +411,7 @@ function ppe_rhs_kernel!(
                                 ndir_contrib = Int32(1)
                                 nfs_contrib = Int32(1)
                             else
-                                n_hat = n_raw * inv(sqrt(n2))
+                                n_hat = n_raw * inv(CUDA.sqrt(n2))
                                 _ppe_store_normal!(fs_normal, i, n_hat)
                                 free_surface[i] = UInt8(3) # candidate finalized by Step 2 cone-umbrella scan
                                 b[i] = rhs

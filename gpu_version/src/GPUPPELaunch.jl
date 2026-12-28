@@ -194,7 +194,7 @@ function isph_implicit_viscous_rhs_kernel!(
     open_cfg,
 ) where {D, T}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Velocity)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Velocity) % Int32))
     i <= n_lim || return nothing
     @inbounds begin
         if n_fluid_dev === nothing || open_cfg !== nothing
@@ -234,7 +234,7 @@ function isph_implicit_viscous_jacobi_kernel!(
     ::Val{SphClip},
 ) where {D, T, TP, Partitioned, SphClip}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
     @inbounds begin
         if !Partitioned
@@ -375,7 +375,7 @@ function isph_implicit_viscous_finalize_kernel!(
     per,
 ) where {D, T, TP}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
     @inbounds begin
         if n_fluid_dev === nothing || open_cfg !== nothing

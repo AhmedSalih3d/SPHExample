@@ -1000,7 +1000,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     end
     i    = (t - Int32(1)) ÷ Int32(K) + Int32(1)
     lane = (t - Int32(1)) % Int32(K)
-    nf   = (InplaceTargets && target_indices !== nothing) ? Int32(length(target_indices)) : (@inbounds n_fluid_dev[1])
+    nf   = (InplaceTargets && target_indices !== nothing) ? (length(target_indices) % Int32) : (@inbounds n_fluid_dev[1])
     valid = i <= nf
 
     (; m₀, c₀, ρ₀, BackgroundPressure) = SimConstants
@@ -1482,7 +1482,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
     lane = (t - Int32(1)) % Int32(K)
     if InplaceTargets && target_indices !== nothing
         i = w
-        valid = w <= Int32(length(target_indices))
+        valid = w <= (length(target_indices) % Int32)
     else
         n    = step_particle_count(step, n)
         nf   = @inbounds n_fluid_dev[1]
@@ -1932,7 +1932,7 @@ function unified_partitioned_interaction_kernel!(
             i = idx
             valid = i <= nf
         else
-            valid = idx <= Int32(length(fluid_targets))
+            valid = idx <= (length(fluid_targets) % Int32)
             i = valid ? (@inbounds fluid_targets[idx]) : Int32(1)
         end
 
@@ -2404,7 +2404,7 @@ function unified_partitioned_interaction_kernel!(
             i = nf + w
             valid = i <= n_cur
         else
-            valid = w <= Int32(length(wall_targets))
+            valid = w <= (length(wall_targets) % Int32)
             i = valid ? (@inbounds wall_targets[w]) : Int32(1)
         end
         wall_radial_wendland = (Radial || FuseReferenceForces) && SimKernel isa SPHKernelInstance{<:WendlandC2}

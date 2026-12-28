@@ -56,7 +56,7 @@ end
 function clear_pair_signal_partials_kernel!(values, first_slot::Int32, step)
     step_active(step) || return nothing
     i = first_slot + (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
-    i <= Int32(length(values)) && (@inbounds values[i] = zero(eltype(values)))
+    i <= (length(values) % Int32) && (@inbounds values[i] = zero(eltype(values)))
     return nothing
 end
 

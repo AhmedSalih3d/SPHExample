@@ -1352,7 +1352,7 @@ function isph_sps_strain_kernel!(
 ) where {D, T, TP}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
     @inbounds begin
         pti = (Partitioned && open_cfg === nothing) ? Int32(Fluid) : Int32(ParticleType[i])
@@ -1483,7 +1483,7 @@ function isph_viscous_kernel!(
 ) where {D, T, TP, TargetMode, SphClip}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_tot = Int32(length(Position))
+    n_tot = (length(Position) % Int32)
     i = if TargetMode == 1
         nf = _target_fluid_count(n_fluid_dev, n_tot)
         tid <= nf || return nothing
@@ -1695,7 +1695,7 @@ function isph_predictor_update_kernel!(
     trapezoidal::Bool,
 ) where {D, T, TP}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
     dt_step = dt
     if device_dt !== nothing
@@ -1739,7 +1739,7 @@ function isph_corrector_update_kernel!(
     per,
 ) where {D, T, TP}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
     dt_step = dt
     if device_dt !== nothing
@@ -1916,7 +1916,7 @@ function ppe_geometric_fs_step1_kernel!(
 ) where {D, T, TP, SphClip}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     i <= n_lim || return nothing
 
     @inbounds begin
@@ -2071,7 +2071,7 @@ function ppe_geometric_fs_step2_kernel!(
 ) where {D, T, TP, SphClip}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, (length(Position) % Int32))
     finalize_rhs = b !== nothing
     if !finalize_rhs
         i <= n_lim || return nothing

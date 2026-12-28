@@ -993,7 +993,7 @@ function isph_open_inlet_pressure_kernel!(
                         delta = SVector{D, T}(xj - ghost)
                         d2 = sum(abs2, delta)
                         if d2 <= SimKernel.H²
-                            w = Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹)
+                            w = Wᵢⱼ(SimKernel, CUDA.sqrt(d2) * SimKernel.h⁻¹)
                             p_ext = flow isa OpenChannel ? (Pressure[j] + rho0 * dot(grav, SVector{D, T}(xi - xj))) : Pressure[j]
                             num += p_ext * w
                             den += w
@@ -1076,7 +1076,7 @@ function isph_open_boundary_values_kernel!(
                         delta = SVector{D, T}(Position[j] - ghost)
                         d2 = sum(abs2, delta)
                         if d2 <= SimKernel.H²
-                            w = Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹)
+                            w = Wᵢⱼ(SimKernel, CUDA.sqrt(d2) * SimKernel.h⁻¹)
                             v_num += w * Velocity[j]
                             den += w
                         end
@@ -1224,7 +1224,7 @@ function adami_wall_pressure_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
-                    q = sqrt(d2) * SimKernel.h⁻¹
+                    q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                     w = Wᵢⱼ(SimKernel, q)
                     # Adami et al. (2012) Eq. 27 (wall acceleration hoisted out of pair loop):
                     # p_w = (∑ p_f W_wf + ρ₀ ((g - a_w) ⋅ ∑ x_wf W_wf)) / ∑ W_wf
@@ -1387,7 +1387,7 @@ function ppe_project_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     scan && !(zero(T) < d2 < SimKernel.H²) && continue
-                    dij = sqrt(d2)
+                    dij = CUDA.sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     if do_fs_shepard
                         w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -1441,7 +1441,7 @@ function ppe_project_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        dij = sqrt(d2)
+                        dij = CUDA.sqrt(d2)
                         q = dij * SimKernel.h⁻¹
                         if do_fs_shepard
                             w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -1482,7 +1482,7 @@ function ppe_project_kernel!(
                             xij = SVector{D, T}(xq - Position[j])
                             d2 = sum(abs2, xij)
                             (zero(T) < d2 < SimKernel.H²) || continue
-                            dij = sqrt(d2)
+                            dij = CUDA.sqrt(d2)
                             q = dij * SimKernel.h⁻¹
                             if do_fs_shepard
                                 w_sum += vol0 * Wᵢⱼ(SimKernel, q)
@@ -1862,7 +1862,7 @@ function isph_shift_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        dij = sqrt(d2)
+                        dij = CUDA.sqrt(d2)
                         q = dij * SimKernel.h⁻¹
                         if has_radial_gradient(SimKernel)
                             w_g = vol0 * radial_gradient_factor(SimKernel, q, dij)
@@ -1921,7 +1921,7 @@ function isph_shift_kernel!(
                             xij = SVector{D, T}(xq - Position[j])
                             d2 = sum(abs2, xij)
                             (zero(T) < d2 < SimKernel.H²) || continue
-                            dij = sqrt(d2)
+                            dij = CUDA.sqrt(d2)
                             q = dij * SimKernel.h⁻¹
                             if has_radial_gradient(SimKernel)
                                 w_g = vol0 * radial_gradient_factor(SimKernel, q, dij)
@@ -2480,7 +2480,7 @@ function isph_kernel_output_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
-                    dij = sqrt(d2)
+                    dij = CUDA.sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
                     wsum += w
@@ -2504,7 +2504,7 @@ function isph_kernel_output_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        dij = sqrt(d2)
+                        dij = CUDA.sqrt(d2)
                         q = dij * SimKernel.h⁻¹
                         w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
                         wsum += w
