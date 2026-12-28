@@ -935,7 +935,7 @@ end
 end
 
 @inline function _coarse_div(a::Int32, step::Int32, sh::Int32)
-    return sh >= Int32(0) ? (a >> sh) : (a ÷ step)
+    return sh >= Int32(0) ? (a >> sh) : reinterpret(Int32, Base.udiv_int(reinterpret(UInt32, a), reinterpret(UInt32, step)))
 end
 
 @inline function _coarse_coords_and_id(

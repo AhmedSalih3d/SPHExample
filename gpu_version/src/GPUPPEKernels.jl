@@ -1401,7 +1401,7 @@ function ppe_prepare_kernel!(
     coarse_diag_sum = nothing,
 ) where {T}
     i = _thread_id()
-    n = Int32(length(Pressure))
+    n = length(Pressure) % Int32
     nf = _target_fluid_count(n_fluid_dev, n)
     @inbounds begin
         has_dir = flags[FL_N_DIR] > Int32(0)
@@ -1915,8 +1915,8 @@ function ppe_sum_fluid_kernel!(
     n_fluid_dev,
     open_cfg,
     scalars::CuDeviceVector{T},
-    flags = nothing,
-    guarded::Bool = false,
+    flags,
+    guarded::Bool,
 ) where {T}
     if guarded
         flags === nothing && return nothing
@@ -1926,7 +1926,7 @@ function ppe_sum_fluid_kernel!(
         # Note: SC_SUM was zeroed before launch by caller or ppe_zero_sum_kernel!
     end
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     contrib = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -1946,8 +1946,8 @@ end
 
 function ppe_zero_sum_kernel!(
     scalars::CuDeviceVector{T},
-    flags = nothing,
-    guarded::Bool = false,
+    flags,
+    guarded::Bool,
 ) where {T<:Union{Float32, Float64}}
     if guarded
         flags === nothing && return nothing
@@ -1965,7 +1965,7 @@ function ppe_subtract_mean_kernel!(
     open_cfg,
     scalars::CuDeviceVector{T},
     flags::CuDeviceVector{Int32},
-    guarded::Bool = false,
+    guarded::Bool,
 ) where {T}
     if guarded
         _ppe_pipeline_needs_mean_shift(flags) || return nothing
@@ -1974,7 +1974,7 @@ function ppe_subtract_mean_kernel!(
     nfl > Int32(0) || return nothing
     @inbounds p_mean = T(scalars[SC_SUM] / T(nfl))
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
