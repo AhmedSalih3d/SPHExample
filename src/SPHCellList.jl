@@ -108,17 +108,40 @@ using Bumper
     end
 
 
+    function build_neighbor_table!(NeighborCells::Matrix{Int}, NeighborCounts::Vector{Int},
+                                   UniqueCells, CellDict, Stencil, IndexCounter::Int)
+        @inbounds begin
+            NeighborCounts[1] = 0
+            for iter in 2:IndexCounter
+                CellIndex = UniqueCells[iter]
+                cnt = 0
+                for S in Stencil
+                    NeighborIdx = get(CellDict, CellIndex + S, 1)
+                    if NeighborIdx != 1
+                        cnt += 1
+                        NeighborCells[cnt, iter] = NeighborIdx
+                    end
+                end
+                NeighborCounts[iter] = cnt
+            end
+        end
+        return nothing
+    end
+
 # Neither Polyester.@batch per core or thread is faster
 ###=== Function to process each cell and its neighbors
     function NeighborLoop!(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                            SimMetaData, SimConstants, SimParticles,
                            SimThreadedArrays, ParticleRanges, CellDict, Stencil,
                            Position, Density, Pressure, Velocity, MotionLimiter,
-                           UniqueCellsView) where {SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
+                           UniqueCellsView,
+                           NeighborCells::Union{Nothing, Matrix{Int}} = nothing,
+                           NeighborCounts::Union{Nothing, Vector{Int}} = nothing) where {SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
 
         # ceil(length(CellDict)/nthreads()) then bump to even:
         base = (length(CellDict) + nthreads() - 1) ÷ nthreads()
         chunk_size = base + (base & 1)    # add 1 if base is odd
+        use_table = NeighborCells !== nothing && NeighborCounts !== nothing
         Threads.@sync begin
             # Iterate over UniqueCells in increments of `chunk_size`
             for chunk_start in 1:chunk_size:length(UniqueCellsView)
@@ -128,7 +151,6 @@ using Bumper
                     # Process each cell in this chunk
                     for iter in chunk_start:chunk_end
                         tid = Threads.threadid()
-                        CellIndex = UniqueCellsView[iter]
                         SimParticles.ChunkID[iter] = tid   # mark which thread handles this cell
                         StartIndex = ParticleRanges[iter]
                         EndIndex   = ParticleRanges[iter+1] - 1
@@ -142,16 +164,32 @@ using Bumper
                         end
 
                         # (2) Interactions between this cell and each neighboring cell in the stencil
-                        @inbounds for S in Stencil
-                            SCellIndex   = CellIndex + S
-                            NeighborIdx  = get(CellDict, SCellIndex, 1)            # lookup neighbor cell index (or 1 if not present)
-                            StartIndex_  = ParticleRanges[NeighborIdx]
-                            EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
-                            for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
-                                ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
-                                                    SimConstants, SimParticles, SimThreadedArrays,
-                                                    Position, Density, Pressure, Velocity,
-                                                    i, j, MotionLimiter, tid)
+                        if use_table
+                            nc = @inbounds NeighborCounts[iter]
+                            @inbounds for n_k = 1:nc
+                                NeighborIdx  = NeighborCells[n_k, iter]
+                                StartIndex_  = ParticleRanges[NeighborIdx]
+                                EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
+                                for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
+                                    ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
+                                                        SimConstants, SimParticles, SimThreadedArrays,
+                                                        Position, Density, Pressure, Velocity,
+                                                        i, j, MotionLimiter, tid)
+                                end
+                            end
+                        else
+                            CellIndex = UniqueCellsView[iter]
+                            @inbounds for S in Stencil
+                                SCellIndex   = CellIndex + S
+                                NeighborIdx  = get(CellDict, SCellIndex, 1)            # lookup neighbor cell index (or 1 if not present)
+                                StartIndex_  = ParticleRanges[NeighborIdx]
+                                EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
+                                for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
+                                    ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
+                                                        SimConstants, SimParticles, SimThreadedArrays,
+                                                        Position, Density, Pressure, Velocity,
+                                                        i, j, MotionLimiter, tid)
+                                end
                             end
                         end
                     end
@@ -556,21 +594,18 @@ using Bumper
     @inline function update_delta_x!(Δx::T,
                                     posₙ⁺::AbstractVector{SVector{D, T}},
                                     pos   ::AbstractVector{SVector{D, T}}) where {D, T<:Real}
-        maxd = zero(T)
+        maxd2 = zero(T)
         @inbounds for i in eachindex(posₙ⁺, pos)
-            # compute squared norm manually
             sumsq = zero(T)
             @inbounds for j in 1:D
                 d = posₙ⁺[i][j] - pos[i][j]
                 sumsq += d*d
             end
-            # sqrt/T is allocation-free on scalars
-            nrm = sqrt(sumsq)
-            if nrm > maxd
-                maxd = nrm
+            if sumsq > maxd2
+                maxd2 = sumsq
             end
         end
-        return Δx + 4*maxd
+        return Δx + 4 * sqrt(maxd2)
     end
 
     
@@ -580,7 +615,8 @@ using Bumper
                                       ParticleRanges, UniqueCells, CellDict,
                                       SortingScratchSpace, SimThreadedArrays,
                                       dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺,
-                                      ∇Cᵢ, ∇◌rᵢ, MotionDefinition) where {Dimensions, FloatType, SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
+                                      ∇Cᵢ, ∇◌rᵢ, MotionDefinition,
+                                      NeighborCells::Matrix{Int}, NeighborCounts::Vector{Int}) where {Dimensions, FloatType, SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
         Position       = SimParticles.Position
         Density        = SimParticles.Density
         Pressure       = SimParticles.Pressure
@@ -617,7 +653,10 @@ using Bumper
                     # Remove if statement logic if you want to update each iteration
                     # if mod(SimMetaData.Iteration, ceil(Int, SimKernel.H / (SimConstants.c₀ * dt * (1/SimConstants.CFL)) )) == 0 || SimMetaData.Iteration == 1
                     if Δx >= SimKernel.h
-                        @timeit SimMetaData.HourGlass "02a Actual Calculate IndexCounter" SimMetaData.IndexCounter = UpdateNeighbors!(SimParticles, SimKernel.H⁻¹, SortingScratchSpace,  ParticleRanges, UniqueCells, CellDict)
+                        @timeit SimMetaData.HourGlass "02a Actual Calculate IndexCounter" begin
+                            SimMetaData.IndexCounter = UpdateNeighbors!(SimParticles, SimKernel.H⁻¹, SortingScratchSpace,  ParticleRanges, UniqueCells, CellDict)
+                            build_neighbor_table!(NeighborCells, NeighborCounts, UniqueCells, CellDict, Stencil, SimMetaData.IndexCounter)
+                        end
                         Δx = zero(eltype(Density))
                         UniqueCellsView   = view(UniqueCells, 1:SimMetaData.IndexCounter)
                     end
@@ -634,7 +673,7 @@ using Bumper
                         @timeit SimMetaData.HourGlass "04b Apply MDBC before Half TimeStep"  ApplyMDBCCorrection(SimConstants, SimParticles, bᵧ, Aᵧ)
                     end
 
-                    @timeit SimMetaData.HourGlass "04 First NeighborLoop"                NeighborLoop!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, ParticleRanges, CellDict, Stencil, Position, Density, Pressure, Velocity, MotionLimiter, UniqueCellsView)
+                    @timeit SimMetaData.HourGlass "04 First NeighborLoop"                NeighborLoop!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, ParticleRanges, CellDict, Stencil, Position, Density, Pressure, Velocity, MotionLimiter, UniqueCellsView, NeighborCells, NeighborCounts)
                     @timeit SimMetaData.HourGlass "Reduction"                            ReductionStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
                 end
 
@@ -647,7 +686,7 @@ using Bumper
                 @timeit SimMetaData.HourGlass "Motion"                                   ProgressMotion(Position, Velocity, ParticleType, ParticleMarker, dt₂, MotionDefinition, SimMetaData)
             
                 @timeit SimMetaData.HourGlass "03 Pressure"                              Pressure!(SimParticles.Pressure, ρₙ⁺,SimConstants)
-                @timeit SimMetaData.HourGlass "08 Second NeighborLoop"                   NeighborLoop!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, ParticleRanges, CellDict, Stencil, Positionₙ⁺, ρₙ⁺, Pressure, Velocityₙ⁺, MotionLimiter, UniqueCellsView)
+                @timeit SimMetaData.HourGlass "08 Second NeighborLoop"                   NeighborLoop!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, ParticleRanges, CellDict, Stencil, Positionₙ⁺, ρₙ⁺, Pressure, Velocityₙ⁺, MotionLimiter, UniqueCellsView, NeighborCells, NeighborCounts)
                 @timeit SimMetaData.HourGlass "Reduction"                                ReductionStep!(SimMetaData, SimThreadedArrays, dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ)
 
             
@@ -733,6 +772,8 @@ using Bumper
         UniqueCells            = zeros(CartesianIndex{Dimensions}, NumberOfPoints)
         CellDict               = Dict{CartesianIndex{Dimensions}, Int}()
         Stencil                = ConstructStencil(Val(Dimensions))
+        NeighborCells          = Matrix{Int}(undef, length(Stencil), NumberOfPoints + 1)
+        NeighborCounts         = zeros(Int, NumberOfPoints + 1)
         _, SortingScratchSpace = Base.Sort.make_scratch(nothing, eltype(SimParticles), NumberOfPoints)
 
         output = SetupVTKOutput(
@@ -779,7 +820,7 @@ using Bumper
 
         @inbounds while true
 
-            @timeit SimMetaData.HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, Stencil, ParticleRanges, UniqueCells, CellDict, SortingScratchSpace, SimThreadedArrays, dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺, ∇Cᵢ, ∇◌rᵢ, MotionDefinition)
+            @timeit SimMetaData.HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, Stencil, ParticleRanges, UniqueCells, CellDict, SortingScratchSpace, SimThreadedArrays, dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺, ∇Cᵢ, ∇◌rᵢ, MotionDefinition, NeighborCells, NeighborCounts)
             push!(TimeSteps, SimMetaData.CurrentTimeStep)
 
             if SimMetaData.FlagLog

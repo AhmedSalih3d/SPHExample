@@ -952,6 +952,21 @@ end
                 sim_dual = DualGPU(0, 0; split_axis = :x, zero_copy_stats = false))
             @test maximum(norm.(p2.Position .- p3.Position)) < 1f-6
             @test maximum(norm.(p2.Velocity .- p3.Velocity)) < 1f-5
+            # Segmented per-rank CUDA Graph PCG (real 2-GPU dev0 != dev1 path forced on 1 GPU)
+            g4, m4 = _mkisph_p(mktempdir())
+            r4, p4 = begin
+                SPHExampleGPU.GPUDualDevice._DUAL_ISPH_FORCE_SEGMENTED_GRAPH[] = true
+                try
+                    _run_custom(g4, m4, cp, kp, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_inc;
+                        sim_dual = DualGPU(0, 0; split_axis = :x, transfer_mode = :host_staged))
+                finally
+                    SPHExampleGPU.GPUDualDevice._DUAL_ISPH_FORCE_SEGMENTED_GRAPH[] = false
+                end
+            end
+            @test maximum(norm.(p2.Position .- p4.Position)) < 1f-6
+            @test maximum(norm.(p2.Velocity .- p4.Velocity)) < 1f-5
+            @test r4.diagnostics.dual_gpu.graph_instantiations >= 1
+            @test r4.diagnostics.captured_graphs >= 1
 
             # ISPH Floating across cut
             isph_fl = ISPHTimeStepping(; free_surface = true, boundary_pressure_bc = :adami, rtol = 1e-3, maxiter = 150)
