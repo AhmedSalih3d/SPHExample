@@ -372,6 +372,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           compact_group_markers::Bool = compact_metadata,
                           kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
+                          reconstruct_velocity::Bool = false,
                           reconstruct_density::Bool = false,
                           reconstruct_metadata::Bool = false,
                           reconstruct_boundary_slot::Bool = false,
@@ -432,7 +433,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
         Velocity = CuArray(SimParticles.Velocity)
         Density = CuArray(SimParticles.Density)
-        scratch_velocity = CuVector{SVector{D, T}}(undef, n)
+        scratch_velocity = CuVector{SVector{D, T}}(undef, reconstruct_velocity ? 0 : n)
         scratch_density = CuVector{T}(undef, reconstruct_density ? 0 : n)
         acc_rate_dev = nothing
         acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
@@ -536,6 +537,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = (!compact && B !== SalihBC) || (B !== NoMDBC && B !== SalihBC), reconstruct_fields = compact,
+        reconstruct_velocity = is_isph && compact,
         reconstruct_density = is_isph,
         reconstruct_metadata = compact,
         reconstruct_boundary_slot = compact && meta.VariableResolution === nothing,
@@ -1749,7 +1751,7 @@ end
 function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, support, kernel, sorted_slots; grid_override = nothing)
     n = length(gpu)
     n == 0 && return nothing
-    reuse_predictors = support !== nothing && support.ReusePredictors
+    reuse_predictors = support !== nothing && support.ReusePredictors && !isempty(gpu.scratch.Velocity)
     position_half, velocity_half = reuse_predictors ? predictor_arrays(support, gpu) : (nothing, nothing)
     vel_rho_half = reuse_predictors ? predictor_vel_rho(support, gpu) : nothing
     pos_cells = support !== nothing && uses_pos_cells(support) ? support.PosCells : nothing
@@ -1813,6 +1815,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
+    reconstruct_velocity = isempty(s.Velocity) && !isempty(gpu.Velocity)
     reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
     reconstruct_id = isempty(s.ID) && !isempty(gpu.ID)
     reconstruct_type = isempty(s.Type) && !isempty(gpu.Type)
@@ -1841,7 +1844,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     gpu.scratch = (
         Position = gpu.Position,
         Pos4 = canonical_pos4 ? gpu.Pos4 : s.Pos4,
-        Velocity = gpu.Velocity, Density = reconstruct_density ? s.Density : gpu.Density,
+        Velocity = reconstruct_velocity ? s.Velocity : gpu.Velocity,
+        Density = reconstruct_density ? s.Density : gpu.Density,
         VelRho = canonical_vr ? gpu.VelRho : s.VelRho,
         ID = reconstruct_id ? s.ID : gpu.ID,
         Type = reconstruct_type ? s.Type : gpu.Type,
@@ -1856,13 +1860,28 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     if canonical_pos4
         gpu.Pos4 = s.Pos4
     end
-    gpu.Velocity      = s.Velocity
+    pos_raw = canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position
+    if reconstruct_velocity
+        n_vel = Int32(length(gpu))
+        tmp_vel = eltype(pos_raw) === eltype(gpu.Velocity) ? pos_raw :
+            unsafe_wrap(CuArray, CuPtr{eltype(gpu.Velocity)}(pointer(pos_raw)), Int(n_vel); own = false)
+        GC.@preserve pos_raw begin
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_vel, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (gpu.Velocity,), (tmp_vel,), n_vel)
+            copyto!(gpu.Velocity, tmp_vel)
+        end
+    else
+        gpu.Velocity = s.Velocity
+    end
     if reconstruct_density
         n_rho = Int32(length(gpu))
-        tmp_rho = view(reinterpret(eltype(gpu.Density), gpu.scratch.Velocity), 1:Int(n_rho))
-        @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_rho, ELEMENTWISE_THREADS) gather_kernel!(
-            cl.Perm, (gpu.Density,), (tmp_rho,), n_rho)
-        copyto!(gpu.Density, tmp_rho)
+        rho_backing = reconstruct_velocity ? pos_raw : gpu.scratch.Velocity
+        tmp_rho = unsafe_wrap(CuArray, CuPtr{eltype(gpu.Density)}(pointer(rho_backing)), Int(n_rho); own = false)
+        GC.@preserve rho_backing begin
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_rho, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (gpu.Density,), (tmp_rho,), n_rho)
+            copyto!(gpu.Density, tmp_rho)
+        end
     else
         gpu.Density = s.Density
     end
@@ -1874,7 +1893,6 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
     if reconstruct_id || reconstruct_type || reconstruct_gm
         n_meta = Int32(length(gpu))
-        pos_raw = canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position
         raw_u8 = reinterpret(UInt8, pos_raw)
         id_bytes = reconstruct_id ? Int(n_meta) * sizeof(eltype(gpu.ID)) : 0
         gm_bytes = reconstruct_gm ? Int(n_meta) * sizeof(eltype(gpu.GroupMarker)) : 0
@@ -1924,12 +1942,20 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         gpu.GhostNormals = s.GhostNormals
     end
     if reconstruct
-        # The old velocity buffer is idle until fixed predictors are initialized.
+        # The old velocity (or position when velocity scratch is omitted) buffer is idle until fixed predictors are initialized.
         if !discard_acceleration
             n = Int32(length(gpu))
-            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
-                cl.Perm, (gpu.Acceleration,), (gpu.scratch.Velocity,), n)
-            copyto!(gpu.Acceleration, gpu.scratch.Velocity)
+            tmp_acc = if reconstruct_velocity
+                eltype(pos_raw) === eltype(gpu.Acceleration) ? pos_raw :
+                    unsafe_wrap(CuArray, CuPtr{eltype(gpu.Acceleration)}(pointer(pos_raw)), Int(n); own = false)
+            else
+                gpu.scratch.Velocity
+            end
+            GC.@preserve pos_raw begin
+                @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
+                    cl.Perm, (gpu.Acceleration,), (tmp_acc,), n)
+                copyto!(gpu.Acceleration, tmp_acc)
+            end
         end
     else
         gpu.Acceleration = s.Acceleration

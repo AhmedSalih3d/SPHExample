@@ -721,7 +721,8 @@ end
             b_f = GPUMemoryBenchmark.device_buffer_bytes((g_f, cl_f, st_f))
             b_c = GPUMemoryBenchmark.device_buffer_bytes((g_c, cl_c, st_c))
             aliased_vecs = D == 3 ? 8 : 6
-            @test b_f - b_c >= n * (aliased_vecs * sizeof(Float32) + sizeof(Int32) + sizeof(ParticleType) + sizeof(UInt8))
+            @test isempty(g_c.scratch.Velocity)
+            @test b_f - b_c >= n * (aliased_vecs * sizeof(Float32) + sizeof(SVector{D, Float32}) + sizeof(Int32) + sizeof(ParticleType) + sizeof(UInt8))
         end
 
         # End-to-end 2D ISPH simulation parity between GPUCompactBuffers=false and true
