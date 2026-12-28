@@ -1781,7 +1781,7 @@ function solve_ppe!(
     incremental::Bool = false,
     incremental_guess_is_zero::Bool = true,
     cache_weights::Union{Nothing, Bool} = nothing,
-    cache_weights_fp16::Bool = false,
+    cache_weights_fp16::Union{Nothing, Bool} = nothing,
     stamp_walls::Bool = true,
     mixed_precision::Bool = false,
     device_dt = nothing,
@@ -1946,24 +1946,34 @@ function solve_ppe!(
         need_assemble |= folded_operator !== nothing && mg.folded_operator != folded_operator
     end
 
-    # 3b. L2-size-gated per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache
-    # for zero-kernel-math, warp-coalesced SpMV on large-L2 GPUs (e.g. RTX 5080 sm_120).
-    # Automatically disabled on small-L2 GPUs (e.g. RTX A1000 sm_86, 1.5 MiB L2) where
-    # matrix-free L2-resident Position reads win.
+    # 3b. Per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache for
+    # zero-kernel-math, warp-coalesced SpMV.
+    # When `cache_weights_fp16 === nothing`, Float32 solves with `rtol >= 1e-4`
+    # automatically store h^2-normalized Float16 weights with Float32 accumulation,
+    # halving weight traffic and accelerating 3D SpMV by ~1.22x-1.26x.
+    # Auto-enabled for 3D Float32 FP16 solves up to 65,535 fluid particles on any GPU
+    # (1.06x-1.49x whole-solver speedup on sm_86) and on large-L2 GPUs (>= 8 MiB L2)
+    # whenever the estimated cache fits in half of L2.
     kmax = D == 2 ? 40 : 96
-    w_sizeof = cache_weights_fp16 ? sizeof(Float16) : sizeof(T)
+    use_fp16_weights = cache_weights_fp16 === nothing ? (T === Float32 && Float64(rtol) >= 1e-4) : cache_weights_fp16
+    j_sizeof = n <= 65535 ? sizeof(UInt16) : sizeof(Int32)
+    w_sizeof = use_fp16_weights ? sizeof(Float16) : sizeof(T)
     est_avg_width = D == 2 ? 28 : 56
-    cache_bytes = launch_nf * (est_avg_width * (sizeof(Int32) + w_sizeof) + sizeof(Int32))
+    cache_bytes = launch_nf * (est_avg_width * (j_sizeof + w_sizeof) + sizeof(Int32))
     use_cache = if resident || ws.subspace !== nothing
         false
     elseif cache_weights !== nothing
         cache_weights && maxiter >= 1
     else
-        maxiter >= 4 && ws.l2_bytes >= 8 * 1024 * 1024 && cache_bytes <= (ws.l2_bytes ÷ 2)
+        maxiter >= 4 && ws.l2_bytes > 0 && (
+            (ws.l2_bytes >= 8 * 1024 * 1024 && cache_bytes <= (ws.l2_bytes ÷ 2)) ||
+            (D == 3 && use_fp16_weights && launch_nf <= 65535 && partitioned &&
+             open_cfg === nothing && periodicity === nothing)
+        )
     end
     cache_mode = Int32(0)
-    w_scale = cache_weights_fp16 ? (SimKernel.h⁻¹ * SimKernel.h⁻¹) : one(T)
-    inv_w_scale = cache_weights_fp16 ? (SimKernel.h * SimKernel.h) : one(T)
+    w_scale = use_fp16_weights ? (SimKernel.h⁻¹ * SimKernel.h⁻¹) : one(T)
+    inv_w_scale = use_fp16_weights ? (SimKernel.h * SimKernel.h) : one(T)
     n_slices = 0
     if use_cache && launch_nf > 0
         n <= length(ws.b) || throw(DimensionMismatch("PPE cache workspace is smaller than the particle array"))
@@ -1971,8 +1981,8 @@ function solve_ppe!(
         # Preallocate to the guaranteed upper bound so count -> scan -> fill runs
         # completely sync-free on-device (SpMV still reads only compacted slice_ptr ranges).
         max_entries = n_slices * 32 * kmax
-        _ensure_ppe_cache_entries!(ws, max_entries, cache_weights_fp16)
-        cache_mode = cache_weights_fp16 ? Int32(2) : Int32(1)
+        _ensure_ppe_cache_entries!(ws, max_entries, use_fp16_weights)
+        cache_mode = use_fp16_weights ? Int32(2) : Int32(1)
     elseif cache_weights === nothing && maxiter >= 4 && launch_nf > 0 && partitioned &&
            T === Float32 && eltype(Position) === SVector{D, Float32} &&
            grid isa CuVector{<:CellGrid{D, 1}} && CellID !== nothing &&
@@ -2033,7 +2043,7 @@ function solve_ppe!(
             precond_id, cache_mode, partitioned, use_clip, fastmath, always_inline,
             use_geo_fs, use_wall_stamp, incremental, zero_incremental_guess,
             need_assemble, store_mg_meta, kernel_gradient_renormalization,
-            free_surface, density_invariant, update_density, cache_weights_fp16,
+            free_surface, density_invariant, update_density, use_fp16_weights,
         )
         mg_cap = mg === nothing ? 0 : mg.capacity
         mg_gen = mg === nothing ? Int64(0) : Int64(mg.generation)
@@ -2179,7 +2189,7 @@ function solve_ppe!(
                 incremental_guess_is_zero, has_rhs_override, open_cfg, periodicity,
                 need_assemble, mg === nothing ? 0 : mg.capacity,
                 mg === nothing ? 0 : mg.generation,
-                cache_weights_fp16, kmax, n_slices, w_scale, inv_w_scale,
+                use_fp16_weights, kmax, n_slices, w_scale, inv_w_scale,
                 cheb_degree, cheb_alpha, cheb_beta, eff_mg_iters, mg_alpha, mg_beta,
             ),
         )

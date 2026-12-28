@@ -966,6 +966,8 @@ end
                 check_every = scheme.pcg_check_every,
                 incremental = scheme.pressure_incremental,
                 incremental_guess_is_zero = inc_guess_is_zero,
+                cache_weights = scheme.cache_weights,
+                cache_weights_fp16 = scheme.cache_weights_fp16,
                 stamp_walls = use_adami,
                 mixed_precision = scheme.mixed_precision,
                 device_dt = device_dt_step ? dt_device : nothing,

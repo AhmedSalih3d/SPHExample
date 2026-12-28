@@ -461,6 +461,8 @@ Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     implicit_viscous::Bool = false
     implicit_viscous_theta::Float64 = 0.5
     implicit_viscous_iters::Int = 4
+    cache_weights::Union{Nothing, Bool} = nothing
+    cache_weights_fp16::Union{Nothing, Bool} = nothing
 end
 
 """
