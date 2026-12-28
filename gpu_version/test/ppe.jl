@@ -4202,7 +4202,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
             @test norm(h_f16 .- h_ref) / max(norm(h_ref), eps(T)) < 5e-2
 
             if D == 3
-                # Auto-selection: 3D Float32 with rtol >= 1e-4 auto-enables SELL-32 FP16
+                # Default auto-selection: 3D Float32 with rtol >= 1e-4 activates SELL-32 FP16
                 scheme_default = ISPHTimeStepping()
                 @test scheme_default.cache_weights === nothing
                 @test scheme_default.cache_weights_fp16 === nothing
@@ -4218,7 +4218,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                 @test !ws_auto.row_masks_active
                 @test norm(Array(p_auto)[1:nf] .- h_ref) / max(norm(h_ref), eps(T)) < 5e-2
 
-                # Strict tolerance (< 1e-4) keeps non-FP16 path when cache_weights_fp16 === nothing
+                # Strict tolerance (< 1e-4) skips automatic FP16 weights to preserve precision
                 ws_strict = PPEWorkspace{T}(n)
                 p_strict = CUDA.zeros(T, n)
                 solve_ppe!(p_strict, ws_strict, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,
@@ -4228,7 +4228,7 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
                     preconditioner = :multigrid, rtol = 1e-5, maxiter = 200, use_graph = true)
                 @test isempty(ws_strict.nbr_w16)
 
-                # Explicit cache_weights_fp16 = false disables FP16 auto-selection
+                # Explicit opt-out: cache_weights_fp16 = false disables FP16 even at rtol >= 1e-4
                 ws_nofp16 = PPEWorkspace{T}(n)
                 p_nofp16 = CUDA.zeros(T, n)
                 solve_ppe!(p_nofp16, ws_nofp16, d_pos, d_vel, d_pt, cl.CellStart, cl.grid_dev,

@@ -1724,8 +1724,13 @@ coarse sweeps (`mg_coarse_iters = 0` selects 16). It is not selected automatical
 With `use_graph = true`, the adaptive first PCG batch reuses six-iteration
 cycles after setup, with pressure finalization only at the readback boundary.
 Later PCG batches use cached graphs until convergence is read back.
-Automatic caching can store neighbour masks instead of pair weights;
-`cache_weights = false` disables both caches for direct comparisons.
+Automatic caching (`cache_weights = nothing`) selects either the fluid-only
+SELL-32 pair-weight cache or neighbor row masks; `cache_weights = false`
+disables both caches for direct comparisons. When `cache_weights_fp16 = nothing`,
+`Float32` solves with `rtol >= 1e-4` store `h²`-normalized `Float16` weights
+with `Float32` accumulation (auto-enabled in 3D up to `65,535` fluid particles
+and on large-L2 GPUs when the cache fits in half of L2); set `false` for exact
+`Float32` weights.
 For incremental solves, `incremental_guess_is_zero = false` applies the PPE
 operator to a supplied nonzero initial increment; the default preserves the
 zero-increment fast path.
@@ -1946,14 +1951,15 @@ function solve_ppe!(
         need_assemble |= folded_operator !== nothing && mg.folded_operator != folded_operator
     end
 
-    # 3b. Per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache for
-    # zero-kernel-math, warp-coalesced SpMV.
-    # When `cache_weights_fp16 === nothing`, Float32 solves with `rtol >= 1e-4`
-    # automatically store h^2-normalized Float16 weights with Float32 accumulation,
-    # halving weight traffic and accelerating 3D SpMV by ~1.22x-1.26x.
-    # Auto-enabled for 3D Float32 FP16 solves up to 65,535 fluid particles on any GPU
-    # (1.06x-1.49x whole-solver speedup on sm_86) and on large-L2 GPUs (>= 8 MiB L2)
-    # whenever the estimated cache fits in half of L2.
+    # 3b. Per-step fluid-only Sliced-ELLPACK (SELL-32) pair-weight cache vs.
+    # neighbor row masks (`cache_mode`: 0 = matrix-free, 1 = SELL-32 T weights,
+    # 2 = SELL-32 h^2-normalized Float16 weights + Float32 accumulation, 3 = row masks).
+    # - `cache_weights_fp16 === nothing` enables Float16 weights only for Float32
+    #   solves with `rtol >= 1e-4` (matching Float16's ~1e-4 matrix rounding).
+    # - `cache_weights === nothing` auto-enables SELL-32 on large-L2 GPUs (>= 8 MiB)
+    #   when the cache fits in half of L2, and on any GPU (`ws.l2_bytes > 0`) for
+    #   partitioned 3D Float32 FP16 solves up to 65,535 fluid particles where
+    #   packed UInt16 indices + Float16 weights (4 B/edge) beat row masks.
     kmax = D == 2 ? 40 : 96
     use_fp16_weights = cache_weights_fp16 === nothing ? (T === Float32 && Float64(rtol) >= 1e-4) : cache_weights_fp16
     j_sizeof = n <= 65535 ? sizeof(UInt16) : sizeof(Int32)

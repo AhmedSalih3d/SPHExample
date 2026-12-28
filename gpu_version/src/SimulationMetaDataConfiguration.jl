@@ -426,6 +426,15 @@ PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
   `implicit_viscous_iters` Jacobi sweeps before advancing fluid positions to
   `x* = xⁿ + Δt v*`. For `θ >= 0.5`, skips the explicit `cfl_viscous` timestep
   limit; for `0 < θ < 0.5`, scales the explicit viscous limit by `1 - 2θ`.
+- `cache_weights = nothing`, `cache_weights_fp16 = nothing`: Control the
+  per-step fluid-only SELL-32 PPE pair-weight cache. `cache_weights = nothing`
+  (auto) enables SELL-32 for partitioned 3D `Float32` nonperiodic solves with
+  `rtol >= 1e-4` up to `65,535` fluid particles (and on large-L2 GPUs with
+  `L2 >= 8 MiB` when the cache fits in half of L2), falling back to neighbor
+  row masks otherwise; `cache_weights = false` disables both caches.
+  `cache_weights_fp16 = nothing` (auto) stores `h²`-normalized `Float16`
+  weights with `Float32` accumulation when `T === Float32` and `rtol >= 1e-4`;
+  set `false` to keep `Float32` weights or `true` to force `Float16` weights.
 """
 Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
     rtol::Float64 = 1e-3
