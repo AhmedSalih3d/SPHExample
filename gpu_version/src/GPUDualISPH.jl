@@ -678,6 +678,7 @@ function dual_isph_pcg_beta_kernel!(
     loc::CuDeviceVector{T},
     peer::CuDeviceVector{T},
     write_check::Bool,
+    ppe_flags,
 ) where {T}
     @inbounds begin
         if sc[5] != zero(T)
@@ -688,6 +689,9 @@ function dual_isph_pcg_beta_kernel!(
             if rr <= sc[6] || !(rz_new > zero(T) && isfinite(rz_new))
                 sc[4] = zero(T)
                 sc[5] = zero(T)
+                if ppe_flags !== nothing
+                    ppe_flags[GPUPPE.FL_STATUS] = Int32(1)
+                end
             else
                 sc[4] = rz_new / sc[1]
                 sc[1] = rz_new
@@ -698,6 +702,186 @@ function dual_isph_pcg_beta_kernel!(
             loc[8] = sc[5]
             loc[9] = sc[7]
         end
+    end
+    return nothing
+end
+
+function dual_isph_mg_assign_ids_kernel!(
+    coarse_id::CuDeviceVector{Int32},
+    inv_diag::CuDeviceVector{T},
+    is_owned_sorted::CuDeviceVector{UInt8},
+    CellID::CuDeviceVector{Int32},
+    gridarg,
+    meta_dev,
+    ppe_scalars::CuDeviceVector{T},
+    ppe_flags::CuDeviceVector{Int32},
+    g_reg::T,
+    has_dir::Bool,
+    n_total::Int32,
+) where {T}
+    i = thread_index()
+    if i == Int32(1)
+        @inbounds begin
+            ppe_scalars[GPUPPE.SC_GAUGE] = g_reg
+            ppe_flags[GPUPPE.FL_STATUS] = Int32(0)
+            ppe_flags[GPUPPE.FL_N_DIR] = has_dir ? Int32(1) : Int32(0)
+        end
+    end
+    i <= n_total || return nothing
+    @inbounds begin
+        if is_owned_sorted[i] != UInt8(0) && inv_diag[i] != zero(T)
+            grid = load_grid(gridarg)
+            meta = meta_dev[1]
+            _, cc = GPUPPE._coarse_coords_and_id(grid, meta, CellID[i])
+            coarse_id[i] = cc
+        else
+            coarse_id[i] = Int32(0)
+        end
+    end
+    return nothing
+end
+
+function dual_isph_mg_restrict_init_kernel!(
+    r_c::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    owned_indices::CuDeviceVector{Int32},
+    n_owned::Int32,
+) where {T}
+    k = thread_index()
+    k <= n_owned || return nothing
+    @inbounds begin
+        i = owned_indices[k]
+        ci = coarse_id[i]
+        if ci != Int32(0)
+            ri = r[i]
+            ri != zero(T) && GPUPPE._mg_atomic_add!(r_c, ci, ri)
+        end
+    end
+    return nothing
+end
+
+function dual_isph_mg_prolong_init_kernel!(
+    red::CuDeviceVector{T},
+    z::CuDeviceVector{T},
+    d::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    u_c::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    n_owned::Int32,
+) where {T}
+    k = thread_index()
+    r2_c = zero(T)
+    rz_c = zero(T)
+    if k <= n_owned
+        @inbounds begin
+            i = owned_indices[k]
+            idi = inv_diag[i]
+            if idi != zero(T)
+                ri = r[i]
+                ci = coarse_id[i]
+                zi = ri * idi + (ci != Int32(0) ? u_c[ci] : zero(T))
+                z[i] = zi
+                d[i] = zi
+                r2_c = ri * ri
+                rz_c = ri * zi
+            end
+        end
+    end
+    s_r2, s_rz = GPUPPE._block_sum_2T(r2_c, rz_c)
+    if threadIdx().x == Int32(1)
+        s_r2 != zero(T) && GPUPPE._red_add_pcg!(red, Int32(1), s_r2)
+        s_rz != zero(T) && GPUPPE._red_add_pcg!(red, Int32(2), s_rz)
+    end
+    return nothing
+end
+
+function dual_isph_pcg_update_pr_mg_restrict_dev_kernel!(
+    red::CuDeviceVector{T},
+    Pressure::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    d::CuDeviceVector{T},
+    Ad::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    r_c::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    sc::CuDeviceVector{T},
+    loc::CuDeviceVector{T},
+    peer::CuDeviceVector{T},
+    ppe_flags::CuDeviceVector{Int32},
+    n_owned::Int32,
+) where {T}
+    @inbounds sc[5] == zero(T) && return nothing
+    dAd = @inbounds (loc[1] + peer[1])
+    if !(dAd > zero(T) && isfinite(dAd))
+        if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
+            @inbounds begin
+                sc[3] = zero(T)
+                sc[5] = zero(T)
+                ppe_flags[GPUPPE.FL_STATUS] = Int32(1)
+            end
+        end
+        return nothing
+    end
+    alpha = @inbounds (sc[1] / dAd)
+    k = thread_index()
+    r2_c = zero(T)
+    if k <= n_owned
+        @inbounds begin
+            i = owned_indices[k]
+            idi = inv_diag[i]
+            if idi != zero(T)
+                Pressure[i] += alpha * d[i]
+                ri = r[i] - alpha * Ad[i]
+                r[i] = ri
+                r2_c = ri * ri
+                ci = coarse_id[i]
+                if ci != Int32(0) && ri != zero(T)
+                    GPUPPE._mg_atomic_add!(r_c, ci, ri)
+                end
+            end
+        end
+    end
+    blk_r2 = GPUPPE._block_sum_T(r2_c)
+    if threadIdx().x == Int32(1) && blk_r2 != zero(T)
+        GPUPPE._red_add_pcg!(red, Int32(1), blk_r2)
+    end
+    return nothing
+end
+
+function dual_isph_pcg_mg_prolong_dot_dev_kernel!(
+    red::CuDeviceVector{T},
+    z::CuDeviceVector{T},
+    r::CuDeviceVector{T},
+    inv_diag::CuDeviceVector{T},
+    coarse_id::CuDeviceVector{Int32},
+    u_c::CuDeviceVector{T},
+    owned_indices::CuDeviceVector{Int32},
+    sc::CuDeviceVector{T},
+    n_owned::Int32,
+) where {T}
+    @inbounds sc[5] == zero(T) && return nothing
+    k = thread_index()
+    rz_c = zero(T)
+    if k <= n_owned
+        @inbounds begin
+            i = owned_indices[k]
+            idi = inv_diag[i]
+            if idi != zero(T)
+                ri = r[i]
+                ci = coarse_id[i]
+                zi = ri * idi + (ci != Int32(0) ? u_c[ci] : zero(T))
+                z[i] = zi
+                rz_c = ri * zi
+            end
+        end
+    end
+    blk_rz = GPUPPE._block_sum_T(rz_c)
+    if threadIdx().x == Int32(1) && blk_rz != zero(T)
+        GPUPPE._red_add_pcg!(red, Int32(2), blk_rz)
     end
     return nothing
 end
@@ -1175,6 +1359,7 @@ function _dual_isph_enqueue_pcg_iter!(
     write_check_rank1::Bool,
     update_d::Bool;
     record_telemetry::Bool = true,
+    mg_cfg = nothing,
 ) where {D, T, TP}
     single_stream = (ranks[1].compute_stream === ranks[2].compute_stream)
     _dual_isph_apply_operator!(
@@ -1204,7 +1389,35 @@ function _dual_isph_enqueue_pcg_iter!(
         CUDA.device!(r.dev) do
             CUDA.stream!(r.compute_stream) do
                 single_stream || CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
-                if r.n_owned > 0
+                if mg_cfg !== nothing
+                    mc = mg_cfg[r_idx]
+                    mg = mc.mg
+                    if !mc.single_block
+                        @cuda threads=128 blocks=mc.mg_blocks GPUPPE.mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, is.ppe.pcg_flags, nothing)
+                    end
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_mg_restrict_dev_kernel!(
+                            is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.d, is.ppe.Ad,
+                            is.ppe.inv_diag, mg.coarse_id, mg.r_c, r.owned_indices, is.pcg_scalars,
+                            is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                            is.ppe.pcg_flags, Int32(r.n_owned),
+                        )
+                    else
+                        @cuda threads=1 blocks=1 dual_isph_pcg_alpha_kernel!(
+                            is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                        )
+                    end
+                    GPUPPE._enqueue_mg_coarse_solve!(
+                        mg, is.ppe.pcg_flags, mc.single_block, mc.mg_blocks,
+                        mc.eff_mg_iters, mc.mg_alpha, mc.mg_beta, fastmath,
+                    )
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_mg_prolong_dot_dev_kernel!(
+                            is.red_dev, is.ppe.z, is.ppe.r, is.ppe.inv_diag,
+                            mg.coarse_id, mg.u_c, r.owned_indices, is.pcg_scalars, Int32(r.n_owned),
+                        )
+                    end
+                elseif r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_z_dev_kernel!(
                         is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.z, is.ppe.d, is.ppe.Ad,
                         is.ppe.inv_diag, r.owned_indices, is.pcg_scalars,
@@ -1232,7 +1445,7 @@ function _dual_isph_enqueue_pcg_iter!(
                 single_stream || CUDA.wait(peer_is.dot_ready_ev, r.compute_stream)
                 @cuda threads=1 blocks=1 dual_isph_pcg_beta_kernel!(
                     is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
-                    write_check_rank1 && r_idx == 1,
+                    write_check_rank1 && r_idx == 1, mg_cfg !== nothing ? is.ppe.pcg_flags : nothing,
                 )
                 if update_d && r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_dev_kernel!(
@@ -1264,6 +1477,16 @@ end
     )
 end
 
+@inline function _dual_isph_mg_rank_sig(mc)
+    mc === nothing && return nothing
+    mg = mc.mg
+    return (
+        mg.capacity, mc.single_block, mc.mg_blocks, mc.eff_mg_iters,
+        UInt(pointer(mg.u_c)), UInt(pointer(mg.r_c)), UInt(pointer(mg.coarse_id)),
+        UInt(pointer(mg.diag)), UInt(pointer(mg.off)), UInt(pointer(mg.meta_dev)),
+    )
+end
+
 function _dual_isph_capture_pcg_chunk_graph!(
     ranks::Tuple{DualRankState{D, T, TP}, DualRankState{D, T, TP}},
     istates::Tuple{DualISPHRankState{D, T}, DualISPHRankState{D, T}},
@@ -1277,7 +1500,8 @@ function _dual_isph_capture_pcg_chunk_graph!(
     threads::Int,
     transfer_mode::Symbol,
     telemetry::DualSimTelemetry,
-    chunk_len::Int,
+    chunk_len::Int;
+    mg_cfg = nothing,
 ) where {D, T, TP}
     r1, r2 = ranks[1], ranks[2]
     is1 = istates[1]
@@ -1291,6 +1515,7 @@ function _dual_isph_capture_pcg_chunk_graph!(
         chunk_len, has_dir, g_reg, neg2_vol0, use_sph_clip, fastmath, always_inline, threads, transfer_mode,
         _dual_isph_pcg_rank_sig(r1, istates[1], transfer_mode),
         _dual_isph_pcg_rank_sig(r2, istates[2], transfer_mode),
+        mg_cfg === nothing ? nothing : (_dual_isph_mg_rank_sig(mg_cfg[1]), _dual_isph_mg_rank_sig(mg_cfg[2])),
     )
     cache = is1.pcg_chunk_cache
     for entry in cache
@@ -1321,7 +1546,7 @@ function _dual_isph_capture_pcg_chunk_graph!(
                                 ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
                                 use_sph_clip, fastmath, always_inline, threads, false,
                                 transfer_mode, telemetry, k == chunk_len, true;
-                                record_telemetry = false,
+                                record_telemetry = false, mg_cfg,
                             )
                         end
                     end
@@ -1388,7 +1613,8 @@ function _dual_isph_capture_pcg_seg_graph!(
     threads::Int,
     transfer_mode::Symbol,
     telemetry::DualSimTelemetry,
-    chunk_len::Int,
+    chunk_len::Int;
+    mg_cfg = nothing,
 ) where {D, T, TP}
     r1, r2 = ranks[1], ranks[2]
     is1 = istates[1]
@@ -1402,6 +1628,7 @@ function _dual_isph_capture_pcg_seg_graph!(
         :seg, chunk_len, has_dir, g_reg, neg2_vol0, use_sph_clip, fastmath, always_inline, threads, transfer_mode,
         _dual_isph_pcg_rank_sig(r1, istates[1], transfer_mode),
         _dual_isph_pcg_rank_sig(r2, istates[2], transfer_mode),
+        mg_cfg === nothing ? nothing : (_dual_isph_mg_rank_sig(mg_cfg[1]), _dual_isph_mg_rank_sig(mg_cfg[2])),
     )
     cache = is1.pcg_seg_cache
     for entry in cache
@@ -1475,7 +1702,35 @@ function _dual_isph_capture_pcg_seg_graph!(
         prz_t = ntuple(2) do r_idx
             r = ranks[r_idx]; is = istates[r_idx]
             _dual_isph_capture_rank_graph(r.dev, r.compute_stream, () -> begin
-                if r.n_owned > 0
+                if mg_cfg !== nothing
+                    mc = mg_cfg[r_idx]
+                    mg = mc.mg
+                    if !mc.single_block
+                        @cuda threads=128 blocks=mc.mg_blocks GPUPPE.mg_zero_rc_kernel!(mg.r_c, mg.meta_dev, is.ppe.pcg_flags, nothing)
+                    end
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_mg_restrict_dev_kernel!(
+                            is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.d, is.ppe.Ad,
+                            is.ppe.inv_diag, mg.coarse_id, mg.r_c, r.owned_indices, is.pcg_scalars,
+                            is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                            is.ppe.pcg_flags, Int32(r.n_owned),
+                        )
+                    else
+                        @cuda threads=1 blocks=1 dual_isph_pcg_alpha_kernel!(
+                            is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T},
+                        )
+                    end
+                    GPUPPE._enqueue_mg_coarse_solve!(
+                        mg, is.ppe.pcg_flags, mc.single_block, mc.mg_blocks,
+                        mc.eff_mg_iters, mc.mg_alpha, mc.mg_beta, fastmath,
+                    )
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_mg_prolong_dot_dev_kernel!(
+                            is.red_dev, is.ppe.z, is.ppe.r, is.ppe.inv_diag,
+                            mg.coarse_id, mg.u_c, r.owned_indices, is.pcg_scalars, Int32(r.n_owned),
+                        )
+                    end
+                elseif r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_pr_z_dev_kernel!(
                         is.red_dev, r.sup.dρdtI, is.ppe.r, is.ppe.z, is.ppe.d, is.ppe.Ad,
                         is.ppe.inv_diag, r.owned_indices, is.pcg_scalars,
@@ -1496,6 +1751,7 @@ function _dual_isph_capture_pcg_seg_graph!(
             _dual_isph_capture_rank_graph(r.dev, r.compute_stream, () -> begin
                 @cuda threads=1 blocks=1 dual_isph_pcg_beta_kernel!(
                     is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T}, false,
+                    mg_cfg !== nothing ? is.ppe.pcg_flags : nothing,
                 )
                 if r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_dev_kernel!(
@@ -1513,6 +1769,7 @@ function _dual_isph_capture_pcg_seg_graph!(
             _dual_isph_capture_rank_graph(r.dev, r.compute_stream, () -> begin
                 @cuda threads=1 blocks=1 dual_isph_pcg_beta_kernel!(
                     is.pcg_scalars, is.red_mapped_dev::CuVector{T}, is.red_mapped_peer_dev::CuVector{T}, r_idx == 1,
+                    mg_cfg !== nothing ? is.ppe.pcg_flags : nothing,
                 )
                 if r.n_owned > 0
                     @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_pcg_update_d_dev_kernel!(
@@ -1845,6 +2102,79 @@ function _dual_isph_solve_ppe!(
     # 3d. Distributed PCG loop with scalar halo exchange of `d` + distributed 2-scalar dot products
     use_dev_pcg = istates[1].red_mapped_dev !== nothing && istates[1].red_mapped_peer_dev !== nothing &&
                   istates[2].red_mapped_dev !== nothing && istates[2].red_mapped_peer_dev !== nothing
+    use_mg = use_dev_pcg &&
+             (scheme.preconditioner in (:auto, :multigrid, :multigrid_additive)) &&
+             open_cfg === nothing && !has_local_per &&
+             ranks[1].n_total > 0 && ranks[2].n_total > 0 &&
+             ranks[1].n_box_imgs == 0 && ranks[2].n_box_imgs == 0
+    mg_cfg = nothing
+    if use_mg && global_rr > tol2 && global_rz > 0.0 && isfinite(global_rz)
+        fm = GPUPPE._use_fastmath(fastmath, T)
+        clip_val = Val(use_sph_clip && D == 3)
+        eff_mg_iters = D == 2 ? 16 : 10
+        mg_alpha = D == 2 ? T(0.02) : T(0.04)
+        mg_beta = T(2.0)
+        mg_cfg = ntuple(2) do r_idx
+            r = ranks[r_idx]
+            is = istates[r_idx]
+            CUDA.device!(r.dev) do
+                cmeta = GPUPPE._compute_coarse_meta(r.cl.grid, T, 2, nothing, SimKernel.H)
+                ncoarse = Int(cmeta.ncoarse)
+                mg = GPUPPE._ensure_mg_workspace!(is.ppe, Val(D), r.n_total, ncoarse)
+                need_meta = !mg.meta_loaded || mg.meta != cmeta
+                if need_meta
+                    mg.meta = cmeta
+                end
+                single_block = ncoarse <= 512
+                mg_blocks = single_block ? 1 : cld(mg.capacity, 128)
+                c_init_blocks = cld(mg.capacity, 128)
+                nf_dev = r.cl.partitioned ? r.cl.n_fluid_dev : nothing
+                launch_nf = (r.cl.partitioned && 0 <= r.cl.n_fluid <= r.n_total) ? r.cl.n_fluid : r.n_total
+                fblocks = max(1, cld(launch_nf, threads))
+                is_own = _subcu(r.backing.is_owned_sorted, r.n_total)
+                CUDA.stream!(r.compute_stream) do
+                    if need_meta
+                        @cuda threads=1 blocks=1 GPUPPE._store_mg_meta_kernel!(mg.meta_dev, cmeta)
+                        mg.meta_loaded = true
+                    end
+                    @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_zero_matrix_kernel!(
+                        mg.diag, mg.off, mg.r_c, mg.meta_dev, Int32(mg.capacity), nothing, nothing,
+                    )
+                    @cuda threads=threads blocks=cld(r.n_total, threads) dual_isph_mg_assign_ids_kernel!(
+                        mg.coarse_id, is.ppe.inv_diag, is_own, r.gpu.CellID, kernel_grid(r.cl),
+                        mg.meta_dev, is.ppe.pcg_scalars, is.ppe.pcg_flags, g_reg, has_dir, Int32(r.n_total),
+                    )
+                    @cuda always_inline=always_inline fastmath=fm threads=threads blocks=fblocks GPUPPE.ppe_coarse_assemble_kernel!(
+                        mg.coarse_id, mg.diag, mg.off, mg.meta_dev, Int32(mg.capacity),
+                        is.ppe.free_surface, r.gpu.Position, r.gpu.Type, r.gpu.GroupMarker,
+                        r.cl.CellStart, r.gpu.CellID, nf_dev, kernel_grid(r.cl), SimKernel, neg2_vol0,
+                        nothing, nothing, is.ppe.pcg_scalars, is.ppe.pcg_flags, Val(r.cl.partitioned), clip_val,
+                    )
+                    @cuda threads=128 blocks=c_init_blocks GPUPPE.mg_coarse_finalize_kernel!(
+                        mg.inv_diag, mg.r_c, mg.u_c, mg.diag, mg.meta_dev,
+                    )
+                    # Apply M⁻¹ = D⁻¹ + P A_c⁻¹ Pᵀ to initial residual r₀ -> z₀, d₀
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_mg_restrict_init_kernel!(
+                            mg.r_c, is.ppe.r, mg.coarse_id, r.owned_indices, Int32(r.n_owned),
+                        )
+                    end
+                    GPUPPE._enqueue_mg_coarse_solve!(
+                        mg, is.ppe.pcg_flags, single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta, fastmath,
+                    )
+                    fill!(view(is.red_dev, 1:2), 0.0)
+                    if r.n_owned > 0
+                        @cuda threads=threads blocks=cld(r.n_owned, threads) dual_isph_mg_prolong_init_kernel!(
+                            is.red_dev, is.ppe.z, is.ppe.d, is.ppe.r, is.ppe.inv_diag,
+                            mg.coarse_id, mg.u_c, r.owned_indices, Int32(r.n_owned),
+                        )
+                    end
+                end
+                (; mg, single_block, mg_blocks, eff_mg_iters, mg_alpha, mg_beta)
+            end
+        end
+        global_rr, global_rz = _dual_isph_read_red!(ranks, istates, 2)
+    end
     if global_rr > tol2 && global_rz > 0.0 && isfinite(global_rz)
         if use_dev_pcg
             check_every = max(1, Int(scheme.pcg_check_every))
@@ -1853,11 +2183,13 @@ function _dual_isph_solve_ppe!(
             use_seg_graph = !use_unified_graph && (scheme.maxiter >= check_every) && (check_every >= 2)
             chunk_exec = use_unified_graph ? _dual_isph_capture_pcg_chunk_graph!(
                 ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
-                use_sph_clip, fastmath, always_inline, threads, transfer_mode, telemetry, check_every,
+                use_sph_clip, fastmath, always_inline, threads, transfer_mode, telemetry, check_every;
+                mg_cfg,
             ) : nothing
             seg_exec = (chunk_exec === nothing && use_seg_graph) ? _dual_isph_capture_pcg_seg_graph!(
                 ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
-                use_sph_clip, fastmath, always_inline, threads, transfer_mode, telemetry, check_every,
+                use_sph_clip, fastmath, always_inline, threads, transfer_mode, telemetry, check_every;
+                mg_cfg,
             ) : nothing
             if chunk_exec !== nothing
                 s1 = ranks[1].compute_stream
@@ -1895,7 +2227,7 @@ function _dual_isph_solve_ppe!(
                             _dual_isph_enqueue_pcg_iter!(
                                 ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
                                 use_sph_clip, fastmath, always_inline, threads, overlap,
-                                transfer_mode, telemetry, is_last, !is_last,
+                                transfer_mode, telemetry, is_last, !is_last; mg_cfg,
                             )
                         end
                         CUDA.device!(ranks[1].dev) do
@@ -1937,7 +2269,7 @@ function _dual_isph_solve_ppe!(
                             _dual_isph_enqueue_pcg_iter!(
                                 ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
                                 use_sph_clip, fastmath, always_inline, threads, overlap,
-                                transfer_mode, telemetry, is_last, !is_last,
+                                transfer_mode, telemetry, is_last, !is_last; mg_cfg,
                             )
                         end
                         CUDA.device!(ranks[1].dev) do
@@ -1966,7 +2298,7 @@ function _dual_isph_solve_ppe!(
                     _dual_isph_enqueue_pcg_iter!(
                         ranks, istates, SimKernel, neg2_vol0, g_reg, has_dir,
                         use_sph_clip, fastmath, always_inline, threads, overlap,
-                        transfer_mode, telemetry, is_check, iter < scheme.maxiter,
+                        transfer_mode, telemetry, is_check, iter < scheme.maxiter; mg_cfg,
                     )
                     if is_check
                         CUDA.device!(ranks[1].dev) do

@@ -968,12 +968,18 @@ end
             @test r4.diagnostics.dual_gpu.graph_instantiations >= 1
             @test r4.diagnostics.captured_graphs >= 1
 
-            # ISPH Floating across cut
+            # ISPH Floating across cut (default :auto exercises rank-local 2-level MG + CUDA Graph PCG)
             isph_fl = ISPHTimeStepping(; free_surface = true, boundary_pressure_bc = :adami, rtol = 1e-3, maxiter = 150)
             g1, m1 = _mkrk(mktempdir(); BMode = NoMDBC); g2, m2 = _mkrk(mktempdir(); BMode = NoMDBC)
             r1, _ = _run_custom(g1, m1, cf, kf, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_fl)
-            r2, _ = _run_custom(g2, m2, cf, kf, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_fl; sim_dual = DualGPU(0, 0; cut = 0.48))
+            r2, p2_fl = _run_custom(g2, m2, cf, kf, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_fl; sim_dual = DualGPU(0, 0; cut = 0.48))
             @test norm(r1.final_state.floating.center[1] - r2.final_state.floating.center[1]) < 2e-3
+            @test r2.diagnostics.dual_gpu.graph_instantiations >= 1
+            isph_fl_j = ISPHTimeStepping(; free_surface = true, boundary_pressure_bc = :adami, preconditioner = :jacobi, rtol = 1e-3, maxiter = 150)
+            g3, m3 = _mkrk(mktempdir(); BMode = NoMDBC)
+            r3_fl, p3_fl = _run_custom(g3, m3, cf, kf, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_fl_j; sim_dual = DualGPU(0, 0; cut = 0.48))
+            @test maximum(norm.(p2_fl.Position .- p3_fl.Position)) < 5f-4
+            @test r2.diagnostics.pcg.total_iterations <= r3_fl.diagnostics.pcg.total_iterations
 
             # VariableResolution on DualGPU (:vr_coarse_fine_split + cross-GPU shadow builder)
             dx_c = 0.04; dx_f = 0.02
