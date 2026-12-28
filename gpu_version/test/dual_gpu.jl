@@ -981,6 +981,22 @@ end
             @test maximum(norm.(p2_fl.Position .- p3_fl.Position)) < 5f-4
             @test r2.diagnostics.pcg.total_iterations <= r3_fl.diagnostics.pcg.total_iterations
 
+            # Exact-hit fixed_dt regression: SimulationTime == N * fixed_dt with GPUClipTimeStepToOutput = false
+            # must terminate cleanly after N steps and 2 output frames (no infinite duplicate-frame loop).
+            dt_exact = 0.00125
+            t_exact = 5 * dt_exact
+            isph_exact = ISPHTimeStepping(; free_surface = true, boundary_pressure_bc = :adami,
+                fixed_dt = dt_exact, rtol = 1e-3, maxiter = 50, shifting_strength = 0.0)
+            for sd in (nothing, DualGPU(0, 0; cut = 0.48))
+                ge, me = _mkrk(mktempdir(); BMode = NoMDBC)
+                me.SimulationTime = t_exact
+                me.OutputTimes = t_exact
+                me.GPUClipTimeStepToOutput = false
+                re, _ = _run_custom(ge, me, cf, kf, Laminar(ν₀ = 1e-2), ZeroDensityDiffusion(), isph_exact; sim_dual = sd)
+                @test re.performance.steps == 5
+                @test re.diagnostics.output_frames == 2
+            end
+
             # VariableResolution on DualGPU (:vr_coarse_fine_split + cross-GPU shadow builder)
             dx_c = 0.04; dx_f = 0.02
             cc = SimulationConstants{Float32}(dx = dx_c, c₀ = 35.0, δᵩ = 0.1, CFL = 0.2)

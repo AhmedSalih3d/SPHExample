@@ -1418,7 +1418,10 @@ end
                 end
             end
 
-            if GPUStepState.output_time_reached(SimMetaData.TotalTime, SimMetaData.SimulationTime, SimMetaData.GPUClipTimeStepToOutput)
+            if GPUStepState.output_time_reached(
+                SimMetaData.TotalTime, SimMetaData.SimulationTime,
+                SimMetaData.GPUClipTimeStepToOutput || (SimTimeStepping isa DualSPHysicsSymplectic) || (SimTimeStepping isa ISPHTimeStepping),
+            )
                 break
             end
         end

@@ -2585,7 +2585,7 @@ function _run_dual_gpu_isph_loop!(
     halo_fresh = true
 
     try
-        while !GPUStepState.output_time_reached(sim_time, Float64(SimMetaData.SimulationTime), SimMetaData.GPUClipTimeStepToOutput)
+        while sim_time < Float64(SimMetaData.SimulationTime)
             if (builder_cancel !== nothing && builder_cancel[]) ||
                (SimLiveViewer !== nothing && !wait_for_live_step!(SimLiveViewer))
                 run_status = "cancelled"
