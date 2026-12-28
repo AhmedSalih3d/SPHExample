@@ -40,6 +40,7 @@ mutable struct VRDirectionalExchange{D, T, TP, CL}
     has_pressure::Bool
     # Sender-side device buffers (on `src_dev`)
     count_dev::CuVector{Int32}
+    count_host::_DualDev.PortableHostBuffer{Int32}
     send_buf::CuVector{VRInterfaceParticle{D, T, TP}}
     # Persistent portable pinned host staging (used only when `transfer_mode === :host_staged`)
     host_stage::_DualDev.PortableHostBuffer{VRInterfaceParticle{D, T, TP}}
@@ -74,6 +75,7 @@ function VRDirectionalExchange{D, T, TP}(src_dev::CuDevice, dst_dev::CuDevice, t
     count_dev, send_buf = CUDA.device!(src_dev) do
         (CUDA.zeros(Int32, 1), CuVector{Rec}(undef, cap))
     end
+    count_host = _DualDev.PortableHostBuffer{Int32}(1)
     host_stage = transfer_mode === :host_staged ?
         _DualDev.PortableHostBuffer{Rec}(cap) :
         _DualDev.PortableHostBuffer{Rec}(0)
@@ -91,7 +93,7 @@ function VRDirectionalExchange{D, T, TP}(src_dev::CuDevice, dst_dev::CuDevice, t
         end
     return VRDirectionalExchange{D, T, TP, typeof(cells)}(
         src_dev, dst_dev, transfer_mode, deterministic, has_pressure,
-        count_dev, send_buf, host_stage,
+        count_dev, count_host, send_buf, host_stage,
         recv_buf, pos_in, pos_out, vel_in, vel_out, rho_in, rho_out, p_in, p_out, typ_in, typ_out,
         cl_reorder, cl_multi, cells, cap,
         0, 0, 0)
@@ -114,6 +116,7 @@ function DualVRExchangeWorkspace{D, T, TP}(dev0::CuDevice, dev1::CuDevice, trans
 end
 
 function free_dual_vr_exchange!(ex::VRDirectionalExchange)
+    _DualDev.free_portable!(ex.count_host)
     _DualDev.free_portable!(ex.host_stage)
     return nothing
 end
@@ -210,7 +213,8 @@ function _vr_pack_interface_device!(ex::VRDirectionalExchange{D, T, TP},
             ex.send_buf, ex.count_dev, p.Position, p.Velocity, p.Density, src_pressure, p.Type,
             src_origin, dst_origin, lo, hi, n, Int32(length(ex.send_buf)))
     end
-    m = Int(Array(ex.count_dev)[1])
+    GC.@preserve ex unsafe_copyto!(pointer(ex.count_host.arr), pointer(ex.count_dev), 1; async = false)
+    m = Int(ex.count_host.arr[1])
     if m > length(ex.send_buf)
         new_cap = max(m, ceil(Int, 1.35 * m), 256)
         ex.send_buf = CuVector{VRInterfaceParticle{D, T, TP}}(undef, new_cap)

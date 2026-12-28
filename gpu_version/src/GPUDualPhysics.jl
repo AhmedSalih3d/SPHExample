@@ -315,14 +315,34 @@ function _dual_apply_fixed_grid_freeze!(ranks::Tuple{DualRankState, DualRankStat
                 end
             end
         end
-        f1 = CUDA.device!(ranks[1].dev) do; CUDA.synchronize(ranks[1].compute_stream); Array(ranks[1].floating.frozen); end
-        f2 = CUDA.device!(ranks[2].dev) do; CUDA.synchronize(ranks[2].compute_stream); Array(ranks[2].floating.frozen); end
-        f_any = Int32.(max.(f1, f2))
-        if any(!=(0), f_any)
+        nb = length(ranks[1].floating.frozen)
+        for r_idx in 1:2
+            r = ranks[r_idx]
+            ensure_capacity!(r.small_counts_host, nb)
+            CUDA.device!(r.dev) do
+                GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.floating.frozen), nb;
+                    stream = r.compute_stream, async = true)
+            end
+        end
+        for r_idx in 1:2
+            CUDA.device!(ranks[r_idx].dev) do
+                CUDA.synchronize(ranks[r_idx].compute_stream)
+            end
+        end
+        any_frozen = false
+        h1 = ranks[1].small_counts_host.arr
+        h2 = ranks[2].small_counts_host.arr
+        @inbounds for b in 1:nb
+            v = max(h1[b], h2[b])
+            h1[b] = v
+            h2[b] = v
+            any_frozen |= (v != Int32(0))
+        end
+        if any_frozen
             for r_idx in 1:2
                 r = ranks[r_idx]
                 CUDA.device!(r.dev) do
-                    copyto!(r.floating.frozen, f_any)
+                    GC.@preserve r unsafe_copyto!(pointer(r.floating.frozen), pointer(r.small_counts_host.arr), nb; async = false)
                     freeze_body_state!(r.floating)
                 end
             end
@@ -344,8 +364,10 @@ function _dual_apply_fixed_grid_freeze!(ranks::Tuple{DualRankState, DualRankStat
                     r.gpu.Position, r.gpu.Velocity, r.gpu.Acceleration, accepted_vel_rho(r.gpu),
                     r.gpu.Type, r.gpu.GroupMarker, fbody, ffrz, r.owned_indices,
                     ev_buf, r.small_counts, grid, inv_cell, exp_flags, Int32(r.n_owned))
+                GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.small_counts), 1;
+                    stream = r.compute_stream, async = true)
                 CUDA.synchronize(r.compute_stream)
-                Int(Array(view(r.small_counts, 1:1))[1])
+                Int(r.small_counts_host.arr[1])
             end
         end
         if n_frz > 0
@@ -981,8 +1003,10 @@ function _dual_wrap_periodic_owned!(ranks::Tuple{DualRankState{D, T, TP}, DualRa
                 @cuda threads=256 blocks=cld(r.n_owned, 256) dual_wrap_owned_periodic_kernel!(
                     r.gpu.Position, r.gpu.GhostPoints, r.gpu.BoundarySlot, r.gpu.Type,
                     r.owned_indices, r.small_counts, per_tp, Int32(r.n_owned))
+                GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.small_counts), 1;
+                    stream = r.compute_stream, async = true)
                 CUDA.synchronize(r.compute_stream)
-                Array(view(r.small_counts, 1:1))[1] != Int32(0)
+                r.small_counts_host.arr[1] != Int32(0)
             end
         end
         any_wrapped |= w
@@ -1133,8 +1157,14 @@ end
 
 function _dual_open_boundary_state(ranks::Tuple{DualRankState, DualRankState}, SimParticles)
     ranks[1].open_boundary === nothing && return nothing
-    c1 = CUDA.device!(ranks[1].dev) do; Array(ranks[1].open_boundary.counters); end
-    c2 = CUDA.device!(ranks[2].dev) do; Array(ranks[2].open_boundary.counters); end
+    for r_idx in 1:2
+        r = ranks[r_idx]
+        CUDA.device!(r.dev) do
+            GC.@preserve r unsafe_copyto!(pointer(r.small_counts_host.arr), pointer(r.open_boundary.counters), 2; async = false)
+        end
+    end
+    c1 = ranks[1].small_counts_host.arr
+    c2 = ranks[2].small_counts_host.arr
     st = ranks[1].open_boundary
     return (;
         emitted_particles = Int32(c1[1] + c2[1]),
@@ -2583,7 +2613,7 @@ function _dual_refresh_box_state_kernel!(Position, Velocity, Density, vel_rho,
     return nothing
 end
 
-function _dual_refresh_box_field_kernel!(arr, img_src, img_dst, n_img::Int32, step = nothing)
+function _dual_refresh_box_field_kernel!(arr, img_src, img_dst, n_img::Int32, step)
     _dual_step_active(step) || return nothing
     k = thread_index()
     k > n_img && return nothing
