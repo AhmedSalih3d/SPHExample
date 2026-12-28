@@ -869,7 +869,7 @@ end
 
 @inline function _gather_kernel_impl!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow)
     i = thread_index()
-    if cell_overflow !== nothing && i <= Int32(length(cell_overflow))
+    if cell_overflow !== nothing && i <= (length(cell_overflow) % Int32)
         @inbounds cell_overflow[i] = UInt32(0)
     end
     i > n && return nothing

@@ -199,7 +199,7 @@ function _persistent_pcg_kernel!(pressure, r, z, d, Ad, inv_diag, fs, pos, pt, s
         # Only the owning thread accesses these entries. Directions still
         # need to be visible to neighbours in other blocks.
         if Stage > 0
-            width = cld(Int32(length(pressure)), stride) * blockDim().x
+            width = cld(length(pressure) % Int32, stride) * blockDim().x
             local_r = CUDA.CuDynamicSharedArray(Float32, width)
             local_Ad = Stage >= 2 ? CUDA.CuDynamicSharedArray(Float32, width, Int32(4) * width) : Ad
             local_p = Stage == 3 ? CUDA.CuDynamicSharedArray(Float32, width, Int32(8) * width) : pressure

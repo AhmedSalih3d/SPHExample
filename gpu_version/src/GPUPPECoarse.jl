@@ -66,7 +66,7 @@ function mg_assign_coarse_id_kernel!(
     ::Val{Partitioned},
 ) where {D, TP, Partitioned}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         use_dir = flags[FL_N_DIR] > Int32(0)
@@ -757,7 +757,7 @@ function mg_vcycle_restrict_kernel!(
 ) where {T}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(r)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(r) % Int32)
     res = zero(T)
     ci_val = Int32(0)
     if i <= n_lim
@@ -782,7 +782,7 @@ function mg_vcycle_prolong_kernel!(
 ) where {T}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(z) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         ci = coarse_id[i]
@@ -810,7 +810,7 @@ function mg_vcycle_postsmooth_dot_kernel!(
 ) where {T, TargetBank, InitD}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(z) % Int32)
     rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -847,7 +847,7 @@ function pcg_mg_prolong_dot_kernel!(
 ) where {T, TargetBank, InitD}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(r)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(r) % Int32)
     rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -911,7 +911,7 @@ function ppe_set_dirichlet_pressure_kernel!(
         end
     end
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
@@ -947,7 +947,7 @@ function isph_open_inlet_pressure_kernel!(
     ::Val{Partitioned} = Val(false),
 ) where {D, T, TP, Partitioned}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         pti = Int32(ParticleType[i])
@@ -1150,7 +1150,7 @@ function adami_wall_pressure_kernel!(
     stamp_val::Int32 = Int32(0),
 ) where {D, T, TP, Partitioned, SphClip}
     tid = _thread_id()
-    n_tot = Int32(length(Position))
+    n_tot = length(Position) % Int32
     i = if Partitioned && n_fluid_dev !== nothing
         idx = (@inbounds n_fluid_dev[1]) + tid
         idx <= n_tot || return nothing
@@ -1286,7 +1286,7 @@ function ppe_project_kernel!(
 ) where {D, T, TP, TargetMode, SphClip, Renorm}
     tid = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_tot = Int32(length(Position))
+    n_tot = length(Position) % Int32
     i = if Partitioned && TargetMode == 1
         nf = _target_fluid_count(n_fluid_dev, n_tot)
         tid <= nf || return nothing
@@ -2036,7 +2036,7 @@ function isph_apply_shift_kernel!(
     overflow = nothing,
 ) where {D, T, TP}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     @inbounds if i <= n_lim
         pti = n_fluid_dev === nothing ? Int32(ParticleType[i]) : Int32(Fluid)
         if _is_interior_fluid(open_cfg, pti, _group_at(GroupMarker, i))

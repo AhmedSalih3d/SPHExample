@@ -2926,7 +2926,7 @@ function _cp_visc_tau_kernel!(tau_out, vel_grad_out, free_surface_mask, Position
     if pti == Int32(Frozen)
         @inbounds begin
             UseVisc && (tau_out[i] = zero(SMatrix{D, D, T, L}))
-            UseVelFilter && i <= Int32(length(vel_grad_out)) && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
+            UseVelFilter && i <= (length(vel_grad_out) % Int32) && (vel_grad_out[i] = zero(SMatrix{D, D, T, L}))
         end
         return nothing
     end

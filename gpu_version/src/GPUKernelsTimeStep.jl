@@ -318,7 +318,7 @@ function copy_cloned_wall_predictor_kernel!(out, n_fluid_dev, step, SimConstants
     step_active(step) || return nothing
     t = thread_index()
     if wall_targets !== nothing
-        t > Int32(length(wall_targets)) && return nothing
+        t > (length(wall_targets) % Int32) && return nothing
         i = @inbounds wall_targets[t]
     else
         n_cur = step_particle_count(step, n)
@@ -669,7 +669,7 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
     step_active(step) || return nothing
     t = thread_index()
     T = eltype(out.density)
-    n_part = Int32(length(out.partials))
+    n_part = length(out.partials) % Int32
     stride = blockDim().x * gridDim().x
     clear_base = HasMoving ? (fluid_blocks + gridDim().x) : fluid_blocks
     s_idx = clear_base + t
@@ -680,7 +680,7 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
     active = false
     i = Int32(0)
     if wall_targets !== nothing
-        if t <= Int32(length(wall_targets))
+        if t <= (length(wall_targets) % Int32)
             i = @inbounds wall_targets[t]
             active = true
         end

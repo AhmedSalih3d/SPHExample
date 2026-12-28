@@ -56,7 +56,7 @@ function ppe_rhs_kernel!(
 ) where {D, T, TP, SphClip, Renorm, GeoFS}
     i = _thread_id()
     Partitioned = WallCellStart !== nothing
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     b_contrib = zero(T)
     ndir_contrib = Int32(0)
     nfl_contrib = Int32(0)
@@ -486,7 +486,7 @@ end
 
 function ppe_build_row_masks_kernel!(rows, Position, CellStart, CellID, nf_dev, gridarg, kernel::SPHKernelInstance{<:Any, D}) where {D}
     i = _thread_id()
-    i <= _target_fluid_count(nf_dev, Int32(length(Position))) || return nothing
+    i <= _target_fluid_count(nf_dev, length(Position) % Int32) || return nothing
     grid = load_grid(gridarg)
     @inbounds begin
         xi = Position[i]
@@ -695,7 +695,7 @@ function ppe_apply_kernel!(
         @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     end
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     i <= n_lim || return nothing
     use_dir = flags !== nothing ? (@inbounds flags[FL_N_DIR] > Int32(0)) : use_dirichlet
     g_reg = scalars !== nothing ? T(@inbounds scalars[SC_GAUGE]) : gauge
@@ -782,7 +782,7 @@ function ppe_apply_dot_kernel!(
         end
     end
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     contrib = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -925,7 +925,7 @@ function ppe_count_sell32_kernel!(
     i = _thread_id()
     s_idx = ((i - Int32(1)) >> Int32(5)) + Int32(1)
     lane = (i - Int32(1)) & Int32(31)
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     slot_cnt = Int32(0)
     if i <= n_lim
         @inbounds begin
@@ -1058,7 +1058,7 @@ function ppe_fill_sell32_kernel!(
     ::Val{SphClip},
 ) where {D, T, TP, TW, Partitioned, SphClip}
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         cnt_expected = nbr_count[i]
@@ -1166,7 +1166,7 @@ function ppe_apply_cached_kernel!(
 ) where {D, T, TP, TW, Partitioned, SphClip}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         cnt = nbr_count[i]
@@ -1283,7 +1283,7 @@ function ppe_apply_dot_cached_kernel!(
         end
     end
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Position)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Position) % Int32)
     contrib = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -1475,7 +1475,7 @@ function ppe_load_rhs_override_kernel!(
     flags::CuDeviceVector{Int32},
 ) where {T<:Union{Float32, Float64}, TR<:Union{Float32, Float64}, TD<:Union{Float32, Float64}}
     i = _thread_id()
-    n = Int32(length(b))
+    n = length(b) % Int32
     if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
         @inbounds begin
             flags[FL_N_DIR] = flags_src[FL_N_DIR]
@@ -1506,7 +1506,7 @@ function ppe_add_correction_kernel!(
     n_fluid_dev,
 )
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     i <= n_lim || return nothing
     @inbounds Pressure[i] += Float64(correction[i])
     return nothing
@@ -1526,7 +1526,7 @@ function ppe_true_residual_dot_kernel!(
     scalars::CuDeviceVector{T},
 ) where {T<:Union{Float32, Float64}}
     i = _thread_id()
-    n = Int32(length(r))
+    n = length(r) % Int32
     n_lim = _target_fluid_count(n_fluid_dev, n)
     contrib = zero(T)
     if i <= n_lim
@@ -1562,13 +1562,13 @@ function pcg_init_rz_kernel!(
 ) where {T, ZeroAd}
     @inbounds b2 = scalars[SC_B2]
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     if !(b2 > zero(T) && _pcg_finite(b2))
         if i <= n_lim
             @inbounds Pressure[i] = zero(T)
         end
         if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-            flags[FL_STATUS] = Int32(3)
+            @inbounds flags[FL_STATUS] = Int32(3)
         end
         return nothing
     end
@@ -1614,13 +1614,13 @@ function pcg_init_r_kernel!(
 ) where {T, Mode, ZeroAd}
     @inbounds b2 = scalars[SC_B2]
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     if !(b2 > zero(T) && _pcg_finite(b2))
         if i <= n_lim
             @inbounds Pressure[i] = zero(T)
         end
         if blockIdx().x == Int32(1) && threadIdx().x == Int32(1)
-            flags[FL_STATUS] = Int32(3)
+            @inbounds flags[FL_STATUS] = Int32(3)
         end
         return nothing
     end
@@ -1684,7 +1684,7 @@ function pcg_update_pr_z_kernel!(
     end
     α = T(rz_old / dAd)
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     r2_c = zero(T)
     rz_c = zero(T)
     if i <= n_lim
@@ -1742,7 +1742,7 @@ function pcg_update_pr_only_kernel!(
     end
     α = T(rz_old / dAd)
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(Pressure)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(Pressure) % Int32)
     r2_c = zero(T)
     rn_val = zero(T)
     ci_val = Int32(0)
@@ -1802,7 +1802,7 @@ function cheb_step_kernel!(
 ) where {T}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(z) % Int32)
     i <= n_lim || return nothing
     @inbounds begin
         pk = γ * cheb_aux[i] + ω * inv_diag[i] * (r[i] - Az[i])
@@ -1829,7 +1829,7 @@ function cheb_step_final_dot_kernel!(
 ) where {T, TargetBank, InitD}
     @inbounds flags[FL_STATUS] != Int32(0) && return nothing
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(z)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(z) % Int32)
     rz_c = zero(T)
     if i <= n_lim
         @inbounds begin
@@ -1887,7 +1887,7 @@ function pcg_update_d_kernel!(
     end
     β = T(rz_new / rz_old)
     i = _thread_id()
-    n_lim = _target_fluid_count(n_fluid_dev, Int32(length(d)))
+    n_lim = _target_fluid_count(n_fluid_dev, length(d) % Int32)
     i <= n_lim || return nothing
     @inbounds d[i] = z[i] + β * d[i]
     return nothing
