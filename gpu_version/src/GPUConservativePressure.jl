@@ -39,7 +39,7 @@ using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cel
                      resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds,
                      load_cell_overflow, load_slab_overflow, _rel_finite,
                      load_vel_rho, store_vel_rho!, store_vel_rho_p!, VelRhoP,
-                     VecF16, VecF16View, SymMatF16, SymMatF16View,
+                     VecF16, VecF16View, SymMatF16, SymMatF16_2D, SymMatF16View,
                      pos_cell, cell_overflow_distance, CELL_OVERFLOW_SLAB_LEN,
                      update_slab_overflow!, cell_local_z, block_update_cell_overflow!
 
@@ -655,7 +655,12 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     use_q16_dmat = quantized && T === Float32 && !velocity_filter && n_i > 0
     d_scale = Float32(dmat_scale)
     d_scale = (isfinite(d_scale) && d_scale > 0.0f0) ? d_scale : 1.0f0
-    dmat_vec = use_q16_dmat ? SymMatF16View(CUDA.zeros(SymMatF16{S}, n_i), d_scale, inv(d_scale)) : CUDA.zeros(SVector{S, T}, n_i)
+    dmat_vec = if use_q16_dmat
+        S == 3 ? SymMatF16View{3, CuVector{SymMatF16_2D}}(CUDA.zeros(SymMatF16_2D, n_i), d_scale, inv(d_scale)) :
+                 SymMatF16View{S, CuVector{SymMatF16{S}}}(CUDA.zeros(SymMatF16{S}, n_i), d_scale, inv(d_scale))
+    else
+        CUDA.zeros(SVector{S, T}, n_i)
+    end
     shift_vel_vec = (quantized && T === Float32 && n_sv > 0) ? VecF16View(CUDA.zeros(VecF16{D}, n_sv)) : CUDA.zeros(SVector{D, T}, n_sv)
     return ConservativePressureWorkspace{D, T, S, L, typeof(dmat_vec), typeof(shift_vel_vec)}(
         CUDA.zeros(SVector{D, T}, n_i),

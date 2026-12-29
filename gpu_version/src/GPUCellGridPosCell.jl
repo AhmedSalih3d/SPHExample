@@ -1634,17 +1634,24 @@ Base.copyto!(dst::ConstScalarVector, src::AbstractVector) = dst
 """
     SymMatF16{S} / SymMatF16View{S}(data, scale, inv_scale)
 
-Scaled 16-bit symmetric matrix storage (`6 B` for 2D `S=3`, `12 B` for 3D `S=6`)
-for the ConservativePressure block-diagonal Jacobi preconditioner `dmat` under
-`GPUQuantizedStorage = true` (halving `dmat` VRAM with zero effect on the physics
-operator).
+Scaled 16-bit symmetric matrix storage (`8 B` aligned `UInt64` for 2D `S=3`,
+`12 B` aligned `3×UInt32` for 3D `S=6`) for the ConservativePressure
+block-diagonal Jacobi preconditioner `dmat` under `GPUQuantizedStorage = true`.
+Vectorized `<2 x half> ↔ <2 x float>` PTX loads/stores keep inner PCG kernels at
+full throughput while cutting `dmat` VRAM by 33% (2D) to 50% (3D).
 """
 struct SymMatF16{S}
     val::SVector{S, Float16}
 end
 Base.zero(::Type{SymMatF16{S}}) where {S} = SymMatF16{S}(zero(SVector{S, Float16}))
 
-struct SymMatF16View{S, A <: AbstractVector{SymMatF16{S}}} <: AbstractVector{SVector{S, Float32}}
+struct SymMatF16_2D
+    w0::UInt32
+    w1::UInt32
+end
+Base.zero(::Type{SymMatF16_2D}) = SymMatF16_2D(UInt32(0), UInt32(0))
+
+struct SymMatF16View{S, A <: AbstractVector} <: AbstractVector{SVector{S, Float32}}
     data::A
     scale::Float32
     inv_scale::Float32
@@ -1655,6 +1662,45 @@ Base.size(v::SymMatF16View) = size(v.data)
 Base.IndexStyle(::Type{<:SymMatF16View}) = IndexLinear()
 Base.similar(v::SymMatF16View{S, <:CuArray}, ::Type{E}, dims::Dims) where {S, E} = CuArray{E}(undef, dims)
 
+Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{3, <:CuDeviceArray{SymMatF16_2D, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    u = unsafe_load(reinterpret(Core.LLVMPtr{UInt64, AS}, pointer(v.data, i)), 1, Val(8))
+    w0 = (u & UInt64(0xffffffff)) % UInt32
+    w1 = (u >> 32) % UInt32
+    a, b = _unpack_u32_f16x2(w0)
+    c, _ = _unpack_u32_f16x2(w1)
+    s = v.scale
+    return SVector{3, Float32}(a * s, b * s, c * s)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{3, <:CuDeviceArray{SymMatF16_2D, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    is = v.inv_scale
+    w0 = _pack_f16x2_u32(sv[1] * is, sv[2] * is)
+    w1 = _pack_f16x2_u32(sv[3] * is, 0.0f0)
+    u = UInt64(w0) | (UInt64(w1) << 32)
+    unsafe_store!(reinterpret(Core.LLVMPtr{UInt64, AS}, pointer(v.data, i)), u, 1, Val(8))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{6, <:CuDeviceArray{SymMatF16{6}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i))
+    a, b = _unpack_u32_f16x2(unsafe_load(ptr, 1, Val(4)))
+    c, d = _unpack_u32_f16x2(unsafe_load(ptr, 2, Val(4)))
+    e, f = _unpack_u32_f16x2(unsafe_load(ptr, 3, Val(4)))
+    s = v.scale
+    return SVector{6, Float32}(a * s, b * s, c * s, d * s, e * s, f * s)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{6, <:CuDeviceArray{SymMatF16{6}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{6, Float32}(val)
+    is = v.inv_scale
+    ptr = reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _pack_f16x2_u32(sv[1] * is, sv[2] * is), 1, Val(4))
+    unsafe_store!(ptr, _pack_f16x2_u32(sv[3] * is, sv[4] * is), 2, Val(4))
+    unsafe_store!(ptr, _pack_f16x2_u32(sv[5] * is, sv[6] * is), 3, Val(4))
+    return v
+end
 Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{S, <:CuDeviceArray{SymMatF16{S}, N, AS}}, i::Int) where {S, N, AS}
     @boundscheck checkbounds(v.data, i)
     ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
@@ -1667,6 +1713,20 @@ Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{S, <:C
     is = v.inv_scale
     ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
     ntuple(k -> unsafe_store!(ptr, _f32_to_f16_hw(sv[k] * is), k, Val(2)), Val(S))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{3, <:AbstractVector{SymMatF16_2D}}, i::Int)
+    e = v.data[i]
+    h0 = reinterpret(Float16, (e.w0 & UInt32(0xffff)) % UInt16)
+    h1 = reinterpret(Float16, (e.w0 >> 16) % UInt16)
+    h2 = reinterpret(Float16, (e.w1 & UInt32(0xffff)) % UInt16)
+    return SVector{3, Float32}(Float32(h0), Float32(h1), Float32(h2)) * v.scale
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{3, <:AbstractVector{SymMatF16_2D}}, val, i::Int)
+    sv = SVector{3, Float32}(val) * v.inv_scale
+    w0 = UInt32(reinterpret(UInt16, Float16(sv[1]))) | (UInt32(reinterpret(UInt16, Float16(sv[2]))) << 16)
+    w1 = UInt32(reinterpret(UInt16, Float16(sv[3])))
+    v.data[i] = SymMatF16_2D(w0, w1)
     return v
 end
 Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{S}, i::Int) where {S}
@@ -1935,7 +1995,8 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
                                  periodicity::Union{Nothing, AbstractPeriodicBoundary{D}} = nothing,
                                  partitioned::Bool = false,
                                  sparse::Bool = false,
-                                 multi_cells::Union{Nothing, CuVector{Int32}} = nothing) where {D, T}
+                                 multi_cells::Union{Nothing, CuVector{Int32}} = nothing,
+                                 reorder_scratch::Union{Nothing, CuVector{Int32}} = nothing) where {D, T}
     reach >= 1 || throw(ArgumentError("the cell list reach must be at least 1, got $reach"))
     reach <= typemax(Int32) || throw(ArgumentError("the cell list reach is too large: $reach"))
     x_reach >= 1 || throw(ArgumentError("the cell list x_reach must be at least 1, got $x_reach"))
@@ -1967,9 +2028,15 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     else
         CuVector{Int32}(undef, max(1, cld(n, 2)))
     end
-    reorder_scratch = CuVector{Int32}(undef, 2 * n)
-    perm_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch, 1:n)
-    cid_scratch_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch, (n + 1):(2 * n))
+    reorder_scratch_buf = if reorder_scratch !== nothing
+        n == 0 || length(reorder_scratch) >= 2 * n ||
+            throw(ArgumentError("reorder_scratch alias has length $(length(reorder_scratch)), need at least $(2 * n)"))
+        reorder_scratch
+    else
+        CuVector{Int32}(undef, 2 * n)
+    end
+    perm_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch_buf, 1:n)
+    cid_scratch_view = n == 0 ? CuVector{Int32}(undef, 0) : view(reorder_scratch_buf, (n + 1):(2 * n))
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx, M}(
         grid,
@@ -1995,7 +2062,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         zeros(Int32, 1),
         -1,
         CUDA.zeros(UInt32, (D == 3 && R >= 2) ? CELL_OVERFLOW_SLAB_LEN : 2),
-        reorder_scratch,
+        reorder_scratch_buf,
         perm_view,
         cid_scratch_view,
         multi_cells_buf,

@@ -772,6 +772,56 @@ end
         @test maximum(norm, r_comp.vel .- r_full.vel) < 1f-5
     end
 
+    @testset "WCSPH ReorderScratch aliasing & vectorized SymMatF16View" begin
+        pts3 = [SVector{3, Float32}(0.02f0 * i, 0.02f0 * j, 0.02f0 * k) for i in 0:3, j in 0:3, k in 0:3] |> vec
+        geom3 = [SPHGeometry{3, Float32}(pts3; Density = 1000, GroupMarker = 1, Type = Fluid)]
+        m3 = SimulationMetaData{3, Float32}(SimulationName = "Alias3D", SaveLocation = tempdir(),
+            GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = true)
+        g3 = upload_particles(AllocateDataStructures(geom3, m3), m3; rho0 = 1000f0)
+        n3 = length(g3)
+        alias = SPHExampleGPU.SPHCellList.acceleration_reorder_scratch_alias(g3)
+        @test alias !== nothing && length(alias) == 2 * n3
+        cl_own = SPHExampleGPU.GPUCellGrid.CellListWorkspace{3, Float32}(n3;
+            multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(g3.CellID))
+        cl_aliased = SPHExampleGPU.GPUCellGrid.CellListWorkspace{3, Float32}(n3;
+            multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(g3.CellID),
+            reorder_scratch = alias)
+        @test GPUMemoryBenchmark.device_buffer_bytes((g3, cl_own)) - GPUMemoryBenchmark.device_buffer_bytes((g3, cl_aliased)) == 2 * n3 * sizeof(Int32)
+
+        # Verify aligned UInt64 (2D) and 3×UInt32 (3D) SymMatF16View GPU round-trip
+        s2_ref = [SVector{3, Float32}(1.25f-4 * i, -0.75f-4 * i, 2.5f-4 * i) for i in 1:16]
+        v2 = SPHExampleGPU.GPUCellGrid.SymMatF16View{3, CuVector{SPHExampleGPU.GPUCellGrid.SymMatF16_2D}}(
+            CUDA.zeros(SPHExampleGPU.GPUCellGrid.SymMatF16_2D, 16), 1.0f-3, 1.0f3)
+        @cuda threads=16 blocks=1 ((dst, src) -> begin
+            i = threadIdx().x
+            @inbounds dst[i] = src[i]
+            return nothing
+        end)(v2, CuArray(s2_ref))
+        out2 = CUDA.zeros(SVector{3, Float32}, 16)
+        @cuda threads=16 blocks=1 ((dst, src) -> begin
+            i = threadIdx().x
+            @inbounds dst[i] = src[i]
+            return nothing
+        end)(out2, v2)
+        @test maximum(norm, Array(out2) .- s2_ref) < 2f-6
+
+        s3_ref = [SVector{6, Float32}(1f-4*i, -2f-4*i, 3f-4*i, -4f-4*i, 5f-4*i, 6f-4*i) for i in 1:16]
+        v3 = SPHExampleGPU.GPUCellGrid.SymMatF16View{6, CuVector{SPHExampleGPU.GPUCellGrid.SymMatF16{6}}}(
+            CUDA.zeros(SPHExampleGPU.GPUCellGrid.SymMatF16{6}, 16), 1.0f-3, 1.0f3)
+        @cuda threads=16 blocks=1 ((dst, src) -> begin
+            i = threadIdx().x
+            @inbounds dst[i] = src[i]
+            return nothing
+        end)(v3, CuArray(s3_ref))
+        out3 = CUDA.zeros(SVector{6, Float32}, 16)
+        @cuda threads=16 blocks=1 ((dst, src) -> begin
+            i = threadIdx().x
+            @inbounds dst[i] = src[i]
+            return nothing
+        end)(out3, v3)
+        @test maximum(norm, Array(out3) .- s3_ref) < 5f-6
+    end
+
     @testset "GPUQuantizedStorage 3D VelRho16 + AccRate16 savings and accuracy" begin
         dx = 0.03f0
         fpts = [SVector{3, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx, (k + 0.5f0) * dx)

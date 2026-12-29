@@ -199,6 +199,16 @@ end
 @inline cell_id_multi_cells_alias(cid::CuVector{Int32}) = cid
 @inline cell_id_multi_cells_alias(cid::CuPosCellIDView) = reinterpret(Int32, parent(cid))
 
+function acceleration_reorder_scratch_alias(gpu::GPUParticles)
+    n = length(gpu)
+    n == 0 && return nothing
+    raw = gpu.AccRate !== nothing ? gpu.AccRate :
+          gpu.Acceleration isa VecF16View ? parent(gpu.Acceleration) : gpu.Acceleration
+    raw isa CuArray || return nothing
+    sizeof(eltype(raw)) * n >= 2 * n * sizeof(Int32) || return nothing
+    return unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw)), 2 * n; own = false)
+end
+
 canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackPosition && D == 3 && position_float_type(meta) === Float32 && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)

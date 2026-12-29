@@ -871,6 +871,12 @@ end
         sparse = SimMetaData.GPUSparseGrid && Dimensions == 3 && SimMetaData.VariableResolution === nothing &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) && !(SimTimeStepping isa ISPHTimeStepping) && SimMetaData.Periodicity === nothing &&
             SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
+        can_alias_reorder_acc = SimMetaData.GPUCompactBuffers &&
+            !(SimTimeStepping isa ISPHTimeStepping) &&
+            SimConservativePressure === nothing &&
+            !has_floating_geom && SimRigidBodyDynamics === nothing &&
+            SimOpenBoundaries === nothing &&
+            (SimMetaData.OutputVariables === nothing || !(:Acceleration in SimMetaData.OutputVariables))
         cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                      reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
                      max_cells = SimMetaData.GPUMaxCells,
@@ -878,7 +884,8 @@ end
                      periodicity = device_periodicity,
                      deterministic = SimMetaData.GPUDeterministicSort,
                      partitioned, sparse,
-                     multi_cells = cell_id_multi_cells_alias(gpu.CellID))
+                     multi_cells = cell_id_multi_cells_alias(gpu.CellID),
+                     reorder_scratch = can_alias_reorder_acc ? acceleration_reorder_scratch_alias(gpu) : nothing)
         if partitioned
             cl.n_fluid = n_fluid_initial
         end

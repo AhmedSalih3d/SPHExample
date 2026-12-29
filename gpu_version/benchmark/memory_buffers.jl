@@ -148,7 +148,9 @@ function main()
             mq = SimulationMetaData{D, Float32}(SimulationName = "MQ", SaveLocation = tempdir(),
                 GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = quant, TimeSteppingMode = ts)
             gq = upload_particles(AllocateDataStructures(geom_q, mq), mq; rho0 = cq.ρ₀)
-            clq = CellListWorkspace{D, Float32}(n; multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(gq.CellID))
+            clq = CellListWorkspace{D, Float32}(n;
+                multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(gq.CellID),
+                reorder_scratch = isph ? nothing : SPHExampleGPU.SPHCellList.acceleration_reorder_scratch_alias(gq))
             sq = GPUSupportArrays{D, Float32}(gq, mq)
             if isph
                 stq = SPHExampleGPU.SPHCellList.allocate_isph_state(gq, ArtificialViscosity();
