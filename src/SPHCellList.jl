@@ -102,7 +102,7 @@ using Bumper
                 CellDict[Cells[i]]           = IndexCounter
             end
         end
-        ParticleRanges[IndexCounter + 1]  = length(ParticleRanges)
+        ParticleRanges[IndexCounter + 1]  = length(Particles) + 1
 
         return IndexCounter 
     end
@@ -128,6 +128,33 @@ using Bumper
         return nothing
     end
 
+    function build_ghost_neighbor_table!(GhostIndices::Vector{Int},
+                                         GhostNeighborCells::Matrix{Int},
+                                         GhostNeighborCounts::Vector{Int},
+                                         GhostPoints, CellDict, SimKernel,
+                                         ::Val{Dimensions}) where {Dimensions}
+        FullStencil = CartesianIndices(ntuple(_ -> -1:1, Val(Dimensions)))
+        empty!(GhostIndices)
+        @inbounds for i in eachindex(GhostPoints)
+            gp = GhostPoints[i]
+            if !iszero(gp)
+                push!(GhostIndices, i)
+                k = length(GhostIndices)
+                gc = CartesianIndex(map(x -> map_floor(x, SimKernel.H⁻¹), Tuple(gp)))
+                cnt = 0
+                for S in FullStencil
+                    NeighborIdx = get(CellDict, gc + S, 1)
+                    if NeighborIdx != 1
+                        cnt += 1
+                        GhostNeighborCells[cnt, k] = NeighborIdx
+                    end
+                end
+                GhostNeighborCounts[k] = cnt
+            end
+        end
+        return nothing
+    end
+
 # Neither Polyester.@batch per core or thread is faster
 ###=== Function to process each cell and its neighbors
     function NeighborLoop!(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
@@ -138,65 +165,60 @@ using Bumper
                            NeighborCells::Union{Nothing, Matrix{Int}} = nothing,
                            NeighborCounts::Union{Nothing, Vector{Int}} = nothing) where {SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
 
-        # ceil(length(CellDict)/nthreads()) then bump to even:
-        base = (length(CellDict) + nthreads() - 1) ÷ nthreads()
-        chunk_size = base + (base & 1)    # add 1 if base is odd
+        num_threads = nthreads()
+        n_cells = length(UniqueCellsView)
+        base = cld(n_cells, num_threads)
+        chunk_size = base + (base & 1)
         use_table = NeighborCells !== nothing && NeighborCounts !== nothing
-        Threads.@sync begin
-            # Iterate over UniqueCells in increments of `chunk_size`
-            for chunk_start in 1:chunk_size:length(UniqueCellsView)
-                # Define the range of cell indices for this chunk
-                chunk_end = min(chunk_start + chunk_size - 1, length(UniqueCellsView))
-                Threads.@spawn begin
-                    # Process each cell in this chunk
-                    for iter in chunk_start:chunk_end
-                        tid = Threads.threadid()
-                        SimParticles.ChunkID[iter] = tid   # mark which thread handles this cell
-                        StartIndex = ParticleRanges[iter]
-                        EndIndex   = ParticleRanges[iter+1] - 1
+        @threads :static for tid in 1:num_threads
+            chunk_start = 1 + (tid - 1) * chunk_size
+            chunk_end = min(tid * chunk_size, n_cells)
+            chunk_start <= chunk_end || continue
+            for iter in chunk_start:chunk_end
+                SimParticles.ChunkID[iter] = tid
+                StartIndex = ParticleRanges[iter]
+                EndIndex   = ParticleRanges[iter+1] - 1
 
-                        # (1) Interactions among particles within the same cell `iter`
-                        @inbounds for i = StartIndex:EndIndex, j = (i+1):EndIndex
+                # (1) Interactions among particles within the same cell `iter`
+                @inbounds for i = StartIndex:EndIndex, j = (i+1):EndIndex
+                    ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
+                                        SimConstants, SimParticles, SimThreadedArrays,
+                                        Position, Density, Pressure, Velocity,
+                                        i, j, MotionLimiter, tid)
+                end
+
+                # (2) Interactions between this cell and each neighboring cell in the stencil
+                if use_table
+                    nc = @inbounds NeighborCounts[iter]
+                    @inbounds for n_k = 1:nc
+                        NeighborIdx  = NeighborCells[n_k, iter]
+                        StartIndex_  = ParticleRanges[NeighborIdx]
+                        EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
+                        for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
                             ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
                                                 SimConstants, SimParticles, SimThreadedArrays,
                                                 Position, Density, Pressure, Velocity,
                                                 i, j, MotionLimiter, tid)
                         end
-
-                        # (2) Interactions between this cell and each neighboring cell in the stencil
-                        if use_table
-                            nc = @inbounds NeighborCounts[iter]
-                            @inbounds for n_k = 1:nc
-                                NeighborIdx  = NeighborCells[n_k, iter]
-                                StartIndex_  = ParticleRanges[NeighborIdx]
-                                EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
-                                for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
-                                    ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
-                                                        SimConstants, SimParticles, SimThreadedArrays,
-                                                        Position, Density, Pressure, Velocity,
-                                                        i, j, MotionLimiter, tid)
-                                end
-                            end
-                        else
-                            CellIndex = UniqueCellsView[iter]
-                            @inbounds for S in Stencil
-                                SCellIndex   = CellIndex + S
-                                NeighborIdx  = get(CellDict, SCellIndex, 1)            # lookup neighbor cell index (or 1 if not present)
-                                StartIndex_  = ParticleRanges[NeighborIdx]
-                                EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
-                                for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
-                                    ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
-                                                        SimConstants, SimParticles, SimThreadedArrays,
-                                                        Position, Density, Pressure, Velocity,
-                                                        i, j, MotionLimiter, tid)
-                                end
-                            end
+                    end
+                else
+                    CellIndex = UniqueCellsView[iter]
+                    @inbounds for S in Stencil
+                        SCellIndex   = CellIndex + S
+                        NeighborIdx  = get(CellDict, SCellIndex, 1)
+                        StartIndex_  = ParticleRanges[NeighborIdx]
+                        EndIndex_    = ParticleRanges[NeighborIdx + 1] - 1
+                        for i = StartIndex:EndIndex, j = StartIndex_:EndIndex_
+                            ComputeInteractions!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
+                                                SimConstants, SimParticles, SimThreadedArrays,
+                                                Position, Density, Pressure, Velocity,
+                                                i, j, MotionLimiter, tid)
                         end
                     end
-                end  # end @spawn
+                end
             end
-        end  # end @sync
-                
+        end
+
         return nothing
     end
 
@@ -205,33 +227,22 @@ using Bumper
                                SimMetaData::SimulationMetaData{Dimensions, _},
                                SimConstants, ParticleRanges, CellDict, Position,
                                Density, GhostPoints, GhostNormals, ParticleType,
-                               bᵧ, Aᵧ) where {Dimensions, _}
-        
-        FullStencil = CartesianIndices(ntuple(_->-1:1, Dimensions))
-
-        @inbounds @threads for iter in eachindex(GhostPoints)
-            GhostPoint = GhostPoints[iter]
-
-            if !iszero(GhostPoint)
-                # zero‐initialize per‐ghost accumulators
-                b_acc = zero(bᵧ[iter])            # an SVector{D+1,FloatType}
-                A_acc = zero(Aᵧ[iter])            # an SMatrix{D+1,D+1,FloatType}
-            
-                # compute and accumulate into the locals
-                GhostCellIndex = f(SimKernel, GhostPoints[iter])
-                @inbounds for S ∈ FullStencil
-                    SCellIndex = GhostCellIndex + S
-
-                    # Returns a range, x>:x for exact match and x=:x for no match
-                    # utilizes that it is a sorted array and requires no isequal constructor,
-                    # so I prefer this for now
-                    NeighborIdx = get(CellDict, SCellIndex, 1)
-
-                    StartIndex_       = ParticleRanges[NeighborIdx] 
-                    EndIndex_         = ParticleRanges[NeighborIdx + 1] - 1
-
+                               bᵧ, Aᵧ,
+                               GhostIndices::Union{Nothing, Vector{Int}} = nothing,
+                               GhostNeighborCells::Union{Nothing, Matrix{Int}} = nothing,
+                               GhostNeighborCounts::Union{Nothing, Vector{Int}} = nothing) where {Dimensions, _}
+        if GhostIndices !== nothing && GhostNeighborCells !== nothing && GhostNeighborCounts !== nothing
+            n_ghost = length(GhostIndices)
+            @inbounds @threads :static for k in 1:n_ghost
+                iter = GhostIndices[k]
+                b_acc = zero(bᵧ[iter])
+                A_acc = zero(Aᵧ[iter])
+                nc = GhostNeighborCounts[k]
+                for n_k in 1:nc
+                    NeighborIdx = GhostNeighborCells[n_k, k]
+                    StartIndex_ = ParticleRanges[NeighborIdx]
+                    EndIndex_   = ParticleRanges[NeighborIdx + 1] - 1
                     for j in StartIndex_:EndIndex_
-                        # change ComputeInteractions to take & return contributions, e.g.:
                         bΔ, AΔ = ComputeInteractionsMDBC!(SimKernel, SimMetaData, SimConstants,
                                                         Position, Density, ParticleType,
                                                         GhostPoints, iter, j)
@@ -239,11 +250,37 @@ using Bumper
                         A_acc += AΔ
                     end
                 end
-            
-                # write out once
                 bᵧ[iter] = b_acc
                 Aᵧ[iter] = A_acc
-            end    
+            end
+            return nothing
+        end
+
+        FullStencil = CartesianIndices(ntuple(_->-1:1, Dimensions))
+
+        @inbounds @threads :static for iter in eachindex(GhostPoints)
+            GhostPoint = GhostPoints[iter]
+
+            if !iszero(GhostPoint)
+                b_acc = zero(bᵧ[iter])
+                A_acc = zero(Aᵧ[iter])
+                GhostCellIndex = f(SimKernel, GhostPoint)
+                @inbounds for S ∈ FullStencil
+                    SCellIndex = GhostCellIndex + S
+                    NeighborIdx = get(CellDict, SCellIndex, 1)
+                    StartIndex_       = ParticleRanges[NeighborIdx]
+                    EndIndex_         = ParticleRanges[NeighborIdx + 1] - 1
+                    for j in StartIndex_:EndIndex_
+                        bΔ, AΔ = ComputeInteractionsMDBC!(SimKernel, SimMetaData, SimConstants,
+                                                        Position, Density, ParticleType,
+                                                        GhostPoints, iter, j)
+                        b_acc += bΔ
+                        A_acc += AΔ
+                    end
+                end
+                bᵧ[iter] = b_acc
+                Aᵧ[iter] = A_acc
+            end
         end
 
         return nothing
@@ -493,14 +530,31 @@ using Bumper
         return nothing
     end
 
-    function ApplyMDBCCorrection(SimConstants, SimParticles, bᵧ, Aᵧ)
-
+    function ApplyMDBCCorrection(SimConstants, SimParticles, bᵧ, Aᵧ,
+                                 GhostIndices::Union{Nothing, Vector{Int}} = nothing)
         Position    = SimParticles.Position
         Density     = SimParticles.Density
         GhostPoints = SimParticles.GhostPoints
 
         ρ₀ = SimConstants.ρ₀
         #https://github.com/DualSPHysics/DualSPHysics/blob/f4fa76ad5083873fa1c6dd3b26cdce89c55a9aeb/src/source/JSphCpu_mdbc.cpp#L347
+        if GhostIndices !== nothing
+            n_ghost = length(GhostIndices)
+            @inbounds for k in 1:n_ghost
+                i = GhostIndices[k]
+                A = Aᵧ[i]
+                if abs(det(A)) >= 1e-3
+                    GhostPointDensity = A \ bᵧ[i]
+                    diff = Position[i] - GhostPoints[i]
+                    v1   = first(GhostPointDensity) + sum(GhostPointDensity[j+1] * diff[j] for j in eachindex(diff))
+                    Density[i] = isnan(v1) ? ρ₀ : v1
+                elseif first(A) > 0.0
+                    v = first(bᵧ[i]) / first(A)
+                    Density[i] = isnan(v) ? ρ₀ : v
+                end
+            end
+            return nothing
+        end
         @inbounds @simd ivdep for i in eachindex(Position)
             A = Aᵧ[i]
 
@@ -517,6 +571,7 @@ using Bumper
                 end
             end
         end
+        return nothing
     end
     
     function HalfTimeStep(::SimulationMetaData{Dimensions, FloatType}, SimConstants, SimParticles, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, dρdtI, dt₂) where {Dimensions, FloatType}
@@ -616,7 +671,8 @@ using Bumper
                                       SortingScratchSpace, SimThreadedArrays,
                                       dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺,
                                       ∇Cᵢ, ∇◌rᵢ, MotionDefinition,
-                                      NeighborCells::Matrix{Int}, NeighborCounts::Vector{Int}) where {Dimensions, FloatType, SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
+                                      NeighborCells::Matrix{Int}, NeighborCounts::Vector{Int},
+                                      GhostIndices::Vector{Int}, GhostNeighborCells::Matrix{Int}, GhostNeighborCounts::Vector{Int}) where {Dimensions, FloatType, SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
         Position       = SimParticles.Position
         Density        = SimParticles.Density
         Pressure       = SimParticles.Pressure
@@ -656,6 +712,9 @@ using Bumper
                         @timeit SimMetaData.HourGlass "02a Actual Calculate IndexCounter" begin
                             SimMetaData.IndexCounter = UpdateNeighbors!(SimParticles, SimKernel.H⁻¹, SortingScratchSpace,  ParticleRanges, UniqueCells, CellDict)
                             build_neighbor_table!(NeighborCells, NeighborCounts, UniqueCells, CellDict, Stencil, SimMetaData.IndexCounter)
+                            if SimMetaData.FlagMDBCSimple
+                                build_ghost_neighbor_table!(GhostIndices, GhostNeighborCells, GhostNeighborCounts, GhostPoints, CellDict, SimKernel, Val(Dimensions))
+                            end
                         end
                         Δx = zero(eltype(Density))
                         UniqueCellsView   = view(UniqueCells, 1:SimMetaData.IndexCounter)
@@ -669,8 +728,8 @@ using Bumper
                     if SimMetaData.FlagMDBCSimple
                         bᵧ = @alloc(SVector{DimensionsPlus, FloatType}, length(Position))
                         Aᵧ = @alloc(SMatrix{DimensionsPlus, DimensionsPlus, FloatType, DimensionsPlus * DimensionsPlus}, length(Position))
-                        @timeit SimMetaData.HourGlass "04a First NeighborLoopMDBC"           NeighborLoopMDBC!(SimKernel, SimMetaData, SimConstants, ParticleRanges, CellDict, Position, Density, GhostPoints, GhostNormals, ParticleType, bᵧ, Aᵧ)
-                        @timeit SimMetaData.HourGlass "04b Apply MDBC before Half TimeStep"  ApplyMDBCCorrection(SimConstants, SimParticles, bᵧ, Aᵧ)
+                        @timeit SimMetaData.HourGlass "04a First NeighborLoopMDBC"           NeighborLoopMDBC!(SimKernel, SimMetaData, SimConstants, ParticleRanges, CellDict, Position, Density, GhostPoints, GhostNormals, ParticleType, bᵧ, Aᵧ, GhostIndices, GhostNeighborCells, GhostNeighborCounts)
+                        @timeit SimMetaData.HourGlass "04b Apply MDBC before Half TimeStep"  ApplyMDBCCorrection(SimConstants, SimParticles, bᵧ, Aᵧ, GhostIndices)
                     end
 
                     @timeit SimMetaData.HourGlass "04 First NeighborLoop"                NeighborLoop!(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, ParticleRanges, CellDict, Stencil, Position, Density, Pressure, Velocity, MotionLimiter, UniqueCellsView, NeighborCells, NeighborCounts)
@@ -774,6 +833,10 @@ using Bumper
         Stencil                = ConstructStencil(Val(Dimensions))
         NeighborCells          = Matrix{Int}(undef, length(Stencil), NumberOfPoints + 1)
         NeighborCounts         = zeros(Int, NumberOfPoints + 1)
+        GhostIndices           = Int[]
+        sizehint!(GhostIndices, NumberOfPoints)
+        GhostNeighborCells     = Matrix{Int}(undef, SimMetaData.FlagMDBCSimple ? 3^Dimensions : 0, SimMetaData.FlagMDBCSimple ? NumberOfPoints : 0)
+        GhostNeighborCounts    = zeros(Int, SimMetaData.FlagMDBCSimple ? NumberOfPoints : 0)
         _, SortingScratchSpace = Base.Sort.make_scratch(nothing, eltype(SimParticles), NumberOfPoints)
 
         output = SetupVTKOutput(
@@ -820,7 +883,7 @@ using Bumper
 
         @inbounds while true
 
-            @timeit SimMetaData.HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, Stencil, ParticleRanges, UniqueCells, CellDict, SortingScratchSpace, SimThreadedArrays, dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺, ∇Cᵢ, ∇◌rᵢ, MotionDefinition, NeighborCells, NeighborCounts)
+            @timeit SimMetaData.HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, SimParticles, Stencil, ParticleRanges, UniqueCells, CellDict, SortingScratchSpace, SimThreadedArrays, dρdtI, Velocityₙ⁺, Positionₙ⁺, ρₙ⁺, ∇Cᵢ, ∇◌rᵢ, MotionDefinition, NeighborCells, NeighborCounts, GhostIndices, GhostNeighborCells, GhostNeighborCounts)
             push!(TimeSteps, SimMetaData.CurrentTimeStep)
 
             if SimMetaData.FlagLog
