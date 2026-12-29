@@ -136,7 +136,9 @@ function dual_corrector_kernel!(x,v,rho,xp,rp,acceleration,rate,types,dt,constan
                 x[i] += planar_shifting_displacement(gradient[i], predictor_velocity[i], dt, h, constants.dx, fraction)
                 # The finish pass also needs the predictor excursion when the shift
                 # cancels some of the accepted displacement.
-                travel = max(norm(predicted - xp[i]), norm(x[i] - predicted))
+                d1 = predicted - xp[i]
+                d2 = x[i] - predicted
+                travel = CUDA.sqrt(max(dot(d1, d1), dot(d2, d2)))
                 predictor_velocity[i] = setindex(zero(velocity), T(travel), 1)
             end
             v[i] = velocity
@@ -170,7 +172,7 @@ function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt
             # Measure the continuous accepted displacement before wrapping.
             # A seam crossing must not count as a full-period grid excursion.
             displacement = x[i] - previous[i]
-            travel = norm(displacement)
+            travel = CUDA.sqrt(dot(displacement, displacement))
             if predictor_travel !== nothing && types[i] == Fluid
                 travel = max(travel, predictor_travel[i][1])
             end

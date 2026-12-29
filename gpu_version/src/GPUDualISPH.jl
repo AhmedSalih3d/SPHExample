@@ -3106,7 +3106,8 @@ function _run_dual_gpu_isph_loop!(
                         r = ranks[r_idx]
                         r.n_owned == 0 && continue
                         n_fs_now += CUDA.device!(r.dev) do
-                            count(==(UInt8(1)), Array(istates[r_idx].ppe.free_surface[r.owned_indices]))
+                            fs = istates[r_idx].ppe.free_surface
+                            Int(mapreduce(idx -> Int(@inbounds(fs[idx]) == UInt8(1)), +, r.owned_indices; init = 0))
                         end
                     end
                 end

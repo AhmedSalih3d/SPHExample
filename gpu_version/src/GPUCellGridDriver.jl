@@ -447,12 +447,11 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         dir_view = view(sp.dir, 1:n_dir)
         ranks_view = view(sp.dir_ranks, 1:n_dir)
         fill!(dir_view, Int32(0))
+        fill!(ranks_view, Int32(0))
         mark_types = ws.partitioned ? particle_types : nothing
         @cuda threads=threads blocks=blocks mark_bricks_kernel!(
-            sp.dir, ws.Perm, ws.CellIDScratch, Position, types, mark_types, inv_cell,
+            sp.dir, sp.dir_ranks, ws.Perm, ws.CellIDScratch, Position, types, mark_types, inv_cell,
             brick_origin, brick_dims, Val(R), Val(Rx), Int32(n))
-        @cuda threads=threads blocks=cld(n_dir, threads) dir_occupied_flags_kernel!(
-            sp.dir_ranks, sp.dir, Int32(n_dir))
         scan_int32!(ws.scan_ws, ranks_view, ranks_view; inclusive = true)
         copyto!(sp.active_bricks_host, 1, sp.dir_ranks, n_dir, 1)
         n_bricks = Int(sp.active_bricks_host[1])

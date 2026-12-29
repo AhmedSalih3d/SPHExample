@@ -499,7 +499,7 @@ end
         bdims = (Int32(8), Int32(8), Int32(8))
         borig = (Int32(0), Int32(0), Int32(0))
         for k in (
-            @cuda(launch=false, CG.compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks, bdims, Int32(n))),
+            @cuda(launch=false, CG.compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks, bdims, Int32(n), (Int32(0), Int32(0), Int32(0)), nothing)),
             @cuda(launch=false, CG.assign_bricks_kernel!(dir, coords, vals_out, borig, bdims, Int32(64))),
             @cuda(launch=false, CG.radix_hist_kernel!(bh, keys_out, Int32(0), Int32(n), Int32(1))),
         )

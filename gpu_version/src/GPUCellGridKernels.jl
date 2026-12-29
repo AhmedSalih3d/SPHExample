@@ -1034,7 +1034,7 @@ function morton_radix_sort!(keys_a::CuVector{UInt64}, vals_a::CuVector{Int32},
     return ka, va
 end
 
-function mark_bricks_kernel!(dir, Perm, CellIDScratch, Position, types, particle_types, inv_cell,
+function mark_bricks_kernel!(dir, dir_ranks, Perm, CellIDScratch, Position, types, particle_types, inv_cell,
                              borig::NTuple{3, Int32}, bdims::NTuple{3, Int32},
                              ::Val{R}, ::Val{Rx}, n::Int32) where {R, Rx}
     i = thread_index()
@@ -1062,28 +1062,23 @@ function mark_bricks_kernel!(dir, Perm, CellIDScratch, Position, types, particle
         if particle_types === nothing
             if dir[d_idx] == Int32(0)
                 dir[d_idx] = Int32(3)
+                dir_ranks[d_idx] = Int32(1)
             end
         else
             bit = particle_types[i] == Fluid ? Int32(1) : Int32(2)
             if (dir[d_idx] & bit) == Int32(0)
                 CUDA.atomic_or!(pointer(dir, d_idx), bit)
+                dir_ranks[d_idx] = Int32(1)
             end
         end
     end
     return nothing
 end
 
-function dir_occupied_flags_kernel!(dir_ranks, dir, n_dir::Int32)
-    d_idx = thread_index()
-    d_idx > n_dir && return nothing
-    @inbounds dir_ranks[d_idx] = Int32(dir[d_idx] != Int32(0))
-    return nothing
-end
-
 function compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks,
                                        bdims::NTuple{3, Int32}, n_dir::Int32,
-                                       borig::NTuple{3, Int32} = (Int32(0), Int32(0), Int32(0)),
-                                       zone_split = nothing)
+                                       borig::NTuple{3, Int32},
+                                       zone_split)
     d_idx = thread_index()
     d_idx > n_dir && return nothing
     @inbounds begin

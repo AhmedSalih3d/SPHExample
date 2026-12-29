@@ -539,7 +539,9 @@ function dual_symp_corrector_dev_kernel!(
             x[i] += (old_velocity + SVector{length(v[i]), Float64}(velocity)) * (dt / 2)
             if gradient !== nothing
                 x[i] += GPUKernels.planar_shifting_displacement(gradient[i], predictor_velocity[i], dt, h, constants.dx, fraction)
-                travel = max(norm(predicted - xp[i]), norm(x[i] - predicted))
+                d1 = predicted - xp[i]
+                d2 = x[i] - predicted
+                travel = CUDA.sqrt(max(dot(d1, d1), dot(d2, d2)))
                 predictor_velocity[i] = setindex(zero(velocity), T(travel), 1)
             end
             v[i] = velocity
@@ -567,7 +569,7 @@ function dual_symp_motion_finish_dev_kernel!(
             exclusions[i] = 0
         else
             displacement = x[i] - previous[i]
-            travel = norm(displacement)
+            travel = CUDA.sqrt(dot(displacement, displacement))
             if predictor_travel !== nothing && types[i] == Fluid
                 travel = max(travel, predictor_travel[i][1])
             end
