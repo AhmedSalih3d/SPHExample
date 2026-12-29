@@ -254,13 +254,24 @@ function launch_fluid_wall_normals!(data, Position, ParticleType, CellID, wall_s
     return nothing
 end
 
+@inline _salih_external_body_accel(::Tuple{}, pos, vel, time, g) = zero(vel)
+@inline function _salih_external_body_accel(forces::Tuple, pos, vel, time, g)
+    acc = zero(vel)
+    for item in forces
+        force = hasproperty(item, :history) ? item.history : item
+        acc += external_acceleration(force, pos, vel, time, g)
+    end
+    return acc
+end
+
 function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVector{D, TP}},
                           Velocity, GhostIndex, ParticleType, CellStart, gridarg, step,
                           SimKernel, SimConstants, data, motion, groups,
                           prescribed_motion, coefficient_slot::Int32,
                           InvDensity, Pressure, ::Val{PressureReady}, nghost::Int32, periodicity, periodic_bounds,
                           floating_state, ::Val{FluidOnly}, vel_rho,
-                          cell_overflow, ::Val{SphClip}, ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K, PressureReady}
+                          cell_overflow, ::Val{SphClip}, external_forces, time_fraction::Float64,
+                          ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K, PressureReady}
     step_active(step) || return nothing
     t = thread_index()
     owner = (t - Int32(1)) ÷ Int32(K) + Int32(1)
@@ -323,6 +334,10 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         if active
             inv_w = inv(wsum)
             vf_avg = vnum * inv_w
+            if !(external_forces isa Tuple{})
+                t_eval = step_time(step) + time_fraction * step_dt(step)
+                gravity += _salih_external_body_accel(external_forces, xi, vf_avg, t_eval, g)
+            end
             rbf = rnum * inv_w
             rbf2 = dot(rbf, rbf)
             if isfinite(rbf2) && rbf2 > T(1e-24)
@@ -343,7 +358,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
                 v_visc = surface_velocity - beta * dv_t
             end
             # Impermeability constrains only the normal wall acceleration (a_b . n_hat) n_hat;
-            # full gravity g acts on the fluid in all directions (exact hydrostatics).
+            # full body acceleration g acts on the fluid in all directions (exact hydrostatics).
             g_eff = SVector{D, T}(gravity - dot(acceleration, n_hat) * n_hat)
             p_raw = (pnum + dot(g_eff, mnum)) * inv_w
             # Above a free surface (fluid below the wall particle so g · (x_b - x_j) < 0),
@@ -383,7 +398,8 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
                           pressure_ready::Val = Val(false),
                           periodicity = nothing, periodic_bounds = nothing,
                           floating_state = nothing, fluid_only::Val = Val(false),
-                          vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false))
+                          vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
+                          external_forces = ())
     n = length(GhostIndex)
     n == 0 && return nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
@@ -402,6 +418,7 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
         SimKernel, SimConstants, data, motion, groups,
         prescribed_motion, Int32(coefficient_slot),
         inverse_density, pressure, pressure_ready, Int32(n), periodicity, periodic_bounds,
-        floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, lanes)
+        floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip,
+        external_forces, Float64(fraction), lanes)
     return nothing
 end

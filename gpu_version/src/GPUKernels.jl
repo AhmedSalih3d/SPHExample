@@ -71,6 +71,7 @@ using ..GPUCellGrid
 using ..GPUReductions
 using ..GPUStepState
 using ..DampingZones: damped_velocity
+using ..ExternalForces: external_acceleration
 using ..GPUPairwiseTimesteps: reset_pair_signal!, store_pair_signal!, acoustic_denominator, clear_pair_signal_partials!, DisjointPairOffset
 using ..GPUPairwiseTimesteps: PairSignalPartials, pair_signal_accumulator, reduced_pair_signal
 using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!

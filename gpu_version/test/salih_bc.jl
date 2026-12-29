@@ -863,3 +863,53 @@ end
     acc_av2 = Array(gpu_av.Acceleration)
     @test acc_av1 == acc_av2
 end
+
+@testset "SalihBC directed normal contact & ExternalForce hydrostatic balance" begin
+    cell_list = SPHExampleGPU.SPHCellList
+    kernels = SPHExampleGPU.GPUKernels
+    dx = 0.01
+    c0 = 20.0
+    n_x = SVector(1.0, 0.0)
+    n_corner = SVector(1.0 / sqrt(2.0), 1.0 / sqrt(2.0))
+    # Zero at equilibrium lattice spacing (1.0 dx), including 45-degree convex corners
+    @test iszero(kernels.salih_normal_contact_rate(n_x, SVector(dx, 0.0), SVector(-1.0, 0.0), dx, c0))
+    @test iszero(kernels.salih_normal_contact_rate(n_corner, SVector(0.0, dx), SVector(-1.0, 0.0), dx, c0))
+    # Positive directed +n_hat damping & elastic repulsion for penetrating particles (< 0.85 dx)
+    f_damp = kernels.salih_normal_contact_rate(n_x, SVector(0.6 * dx, 0.0), SVector(-1.0, 0.0), dx, c0)
+    @test f_damp[1] > 0.0 && f_damp[2] == 0.0
+    f_spring = kernels.salih_normal_contact_rate(n_x, SVector(0.4 * dx, 0.0), SVector(0.0, 0.0), dx, c0)
+    @test f_spring[1] > 0.0 && f_spring[2] == 0.0
+
+    # SalihBC must include ExternalForce(global_gravity = false) lateral acceleration in wall pressure
+    h = 1.5 * dx
+    rho0 = 1000.0
+    consts = SimulationConstants{Float64}(2; dx, ρ₀ = rho0, c₀ = c0, g = 9.81, δᵩ = 0.0, CFL = 0.2)
+    kern = SPHKernelInstance{2, Float64}(WendlandC2(); h)
+    # Wall particle at x = -dx/2, fluid at x = +dx/2; lateral body force (-5.0, 0.0) pushes fluid into left wall
+    geom_ef = [
+        SPHGeometry{2, Float64}([SVector(-0.5 * dx, 0.0)]; Density = rho0, GroupMarker = 1, Type = Fixed),
+        SPHGeometry{2, Float64}([SVector(+0.5 * dx, 0.0)]; Density = rho0, GroupMarker = 2, Type = Fluid),
+    ]
+    meta_ef = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+        SimulationName = "SalihBC_ExtForce", SaveLocation = mktempdir(),
+        VisualizeInParaview = false, OpenLogFile = false, GPUCacheInteractionFields = true)
+    parts_ef = AllocateDataStructures(geom_ef, meta_ef)
+    ext = ExternalForce{2, Float64}(2; times = [0.0, 1.0],
+        linear_acceleration = [SVector(-5.0, 0.0), SVector(-5.0, 0.0)],
+        global_gravity = false)
+    ext_dev = SPHExampleGPU.ExternalForces.prepare_external_forces(ext, parts_ef, Val(2), Float64)
+    gpu_ef = cell_list.upload_particles(parts_ef, meta_ef)
+    cl_ef = cell_list.CellListWorkspace{2, Float64}(length(parts_ef))
+    sup_ef = cell_list.GPUSupportArrays{2, Float64}(gpu_ef, meta_ef; kernel = kern)
+    cell_list.rebuild_cell_list!(gpu_ef, cl_ef, kern.H⁻¹; boundary_mode = SalihBC(), support = sup_ef, kernel = kern)
+    step = SPHExampleGPU.GPUStepState.StepState{Float64}()
+    kernels.launch_salih_bc!(gpu_ef.Density, gpu_ef.Position, gpu_ef.Velocity, gpu_ef.GhostIndex, gpu_ef.Type, cl_ef.CellStart,
+        cell_list.kernel_grid(cl_ef), step, kern, consts, sup_ef.boundary_data;
+        inverse_density = sup_ef.InvDensity, pressure = sup_ef.Pressure, external_forces = ext_dev)
+    CUDA.synchronize()
+    prs_ef = Array(sup_ef.Pressure)
+    w_idx = only(Array(gpu_ef.GhostIndex))
+    # Hydrostatic boost on left wall: p_wall = 0 + rho0 * (-5.0) * (-dx) = +50.0 Pa
+    @test isapprox(prs_ef[w_idx], rho0 * 5.0 * dx; rtol = 1e-4)
+end
+

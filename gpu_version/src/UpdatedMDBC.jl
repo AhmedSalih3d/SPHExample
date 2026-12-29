@@ -117,8 +117,28 @@ end
     return -(alpha * (pull / gw2)) * g_wall
 end
 
-@inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets : nothing
+@inline contact_offsets(data) = hasproperty(data, :contact_offsets) ? data.contact_offsets :
+    (hasproperty(data, :wall_normals) ? data.wall_normals : nothing)
+@inline salih_contact_enabled(data) = hasproperty(data, :wall_normals) && !hasproperty(data, :contact_offsets)
 @inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
+
+# Geometry-free SalihBC directed normal contact using unit outward `wall_normals` (`n_hat`).
+# Identically zero at normal clearance (`dot(x_f - x_w, n_hat) >= 0.75 dx`), so hydrostatic,
+# submerged laminar, and floating-roll benchmarks remain undisturbed.
+@inline function salih_normal_contact_rate(normal::SVector{D,T}, separation, relative_velocity, dx, sound_speed) where {D,T}
+    distance_squared = dot(separation, separation)
+    n2 = dot(normal, normal)
+    if !(n2 > T(0.25) && distance_squared < (T(0.85) * dx)^2)
+        return zero(normal)
+    end
+    inv_dx = inv(dx)
+    depth = dot(separation, normal) * inv_dx
+    depth < T(0.75) || return zero(normal)
+    ramp = clamp(T(3) - T(4) * depth, zero(T), one(T))
+    inward_speed = max(zero(T), -dot(relative_velocity, normal))
+    overlap = clamp(T(0.5) - depth, zero(T), T(0.25))
+    return (sound_speed * inv_dx * ramp * (inward_speed + sound_speed * overlap)) * normal
+end
 
 # The physical surface is halfway between a boundary particle and its ghost.
 # Return a normal acceleration per unit neighbor volume. The caller weights
@@ -142,6 +162,9 @@ end
 end
 
 @inline function normal_contact_rate(data, offset::SVector{D,T}, separation, relative_velocity, dx, sound_speed) where {D,T}
+    if salih_contact_enabled(data)
+        return salih_normal_contact_rate(offset, separation, relative_velocity, dx, sound_speed)
+    end
     if !free_slip_contact_enabled(data)
         return normal_contact_rate(offset, separation, relative_velocity, dx, sound_speed)
     end

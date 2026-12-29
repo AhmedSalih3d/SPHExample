@@ -789,7 +789,8 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             pressure_ready = Val(pressure_cache !== nothing && (!half || stage_override === nothing)),
             periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             floating_state = floating_mdbc_state(ctx, half; fraction),
-            fluid_only, vel_rho, cell_overflow, spherical_row_clip)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip,
+            external_forces = get(ctx, :external_forces, ()))
     elseif boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
