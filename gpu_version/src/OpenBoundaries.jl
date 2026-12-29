@@ -180,7 +180,7 @@ end
                         delta = SVector{D,T}(positions[j]-ghost)
                         distance2 = dot(delta,delta)
                         if distance2 <= kernel.H²
-                            w = SPHKernels.Wᵢⱼ(kernel,sqrt(distance2)*kernel.h⁻¹)*constants.m₀
+                            w = SPHKernels.Wᵢⱼ(kernel,CUDA.sqrt(distance2)*kernel.h⁻¹)*constants.m₀
                             volume_weight = w/density[j]
                             weight += volume_weight
                             background = flow.hydrostatic_correction ? channel_background_density(positions[j][D],flow,constants) : constants.ρ₀
