@@ -542,7 +542,7 @@ end
 # Rigid body update (one thread per body)
 #---------------------------------------------------------------
 
-function floating_update_kernel!(f, step, g::T, ::Val{2}, ::Val{Final}, ::Val{Carried}, ::Val{CacheDerivative} = Val(false)) where {T, Final, Carried, CacheDerivative}
+function floating_update_kernel!(f, step, g::T, ::Val{2}, ::Val{Final}, ::Val{Carried}, ::Val{CacheDerivative}) where {T, Final, Carried, CacheDerivative}
     step_active(step) || return nothing
     b = thread_index()
     b > f.nbodies && return nothing
@@ -690,7 +690,7 @@ end
     return rotate_vector(q, alpha_body)
 end
 
-function floating_update_kernel!(f, step, g::T, ::Val{3}, ::Val{Final}, ::Val{Carried}, ::Val{CacheDerivative} = Val(false)) where {T, Final, Carried, CacheDerivative}
+function floating_update_kernel!(f, step, g::T, ::Val{3}, ::Val{Final}, ::Val{Carried}, ::Val{CacheDerivative}) where {T, Final, Carried, CacheDerivative}
     step_active(step) || return nothing
     b = thread_index()
     b > f.nbodies && return nothing

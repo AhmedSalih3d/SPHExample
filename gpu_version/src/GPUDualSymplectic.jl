@@ -32,7 +32,7 @@ end
     return iszero(constants.BackgroundPressure) ? p : p + constants.BackgroundPressure
 end
 
-function dual_criteria_kernel!(partial, velocity, acceleration, types, viscous, n, invalid, target_indices = nothing)
+function dual_criteria_kernel!(partial, velocity, acceleration, types, viscous, n, invalid, target_indices)
     value = zero(eltype(partial))
     if invalid !== nothing
         @inbounds value = setindex(value,eltype(value)(invalid[1]),4)
@@ -68,7 +68,7 @@ end
     return outside
 end
 
-function dual_predictor_kernel!(xp, vp, rp, x, v, rho, acceleration, rate, types, dt, constants, exclusions, periodicity, scheme, n, target_indices = nothing)
+function dual_predictor_kernel!(xp, vp, rp, x, v, rho, acceleration, rate, types, dt, constants, exclusions, periodicity, scheme, n, target_indices)
     idx = thread_index()
     idx > n && return nothing
     T = eltype(rho)
@@ -113,7 +113,7 @@ function launch_dual_predictor!(xp,vp,rp,x,v,rho,acceleration,rate,types,dt,cons
 end
 
 function dual_corrector_kernel!(x,v,rho,xp,rp,acceleration,rate,types,dt,constants,n,
-        gradient=nothing,predictor_velocity=nothing,h=zero(dt),fraction=Inf,target_indices=nothing)
+        gradient,predictor_velocity,h,fraction,target_indices)
     idx = thread_index()
     idx > n && return nothing
     T = eltype(rho)
@@ -156,7 +156,7 @@ end
 
 @inline dual_finish_merge(a,b) = SVector(a[1]+b[1],a[2]+b[2],max(a[3],b[3]),max(a[4],b[4]))
 
-function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt,periodicity,domain_min,domain_max,rho_min,rho_max,n,predictor_travel=nothing,target_indices=nothing)
+function dual_motion_finish_kernel!(partial,x,v,rho,previous,types,exclusions,dt,periodicity,domain_min,domain_max,rho_min,rho_max,n,predictor_travel,target_indices)
     value = zero(eltype(partial))
     T = eltype(eltype(v))
     idx = thread_index()

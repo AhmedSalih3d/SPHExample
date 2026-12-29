@@ -186,7 +186,7 @@ function resolution_partitioned_scatter_kernel!(perm, counts, starts, ids, types
 end
 function resolution_sort_kernel!(perm, starts, grid, step)
     GPUStepState.step_active(step) || return nothing
-    GPUCellGrid.cell_sort_kernel!(perm,starts,grid)
+    GPUCellGrid.cell_sort_kernel!(perm,starts,grid,Int32(1))
     return nothing
 end
 function resolution_partitioned_sort_kernel!(perm, starts, gridarg, step)
@@ -364,7 +364,7 @@ end
 function resolution_criteria_kernel!(partial, velocity, acceleration, types, viscous, step, n)
     GPUStepState.step_active(step) || return nothing
     GPUKernels.dual_criteria_kernel!(partial,velocity,acceleration,types,viscous,
-        GPUStepState.step_particle_count(step,n),nothing)
+        GPUStepState.step_particle_count(step,n),nothing,nothing)
     return nothing
 end
 function resident_force_stage!(domain, step; density_diffusion=LinearDensityDiffusion(),viscosity=ArtificialViscosity(),scheme=DualSPHysicsSymplectic(),
@@ -534,7 +534,7 @@ end
 function resolution_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,step,constants,n)
     GPUStepState.step_active(step) || return nothing
     GPUKernels.dual_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,GPUStepState.step_dt(step),constants,
-        nothing,nothing,DualSPHysicsSymplectic(),GPUStepState.step_particle_count(step,n))
+        nothing,nothing,DualSPHysicsSymplectic(),GPUStepState.step_particle_count(step,n),nothing)
     return nothing
 end
 function resolution_predictor_metadata_kernel!(types,ids,groups,ghosts,normals,owners,predictor_count,
@@ -584,8 +584,9 @@ function resolution_scatter_predictor_kernel!(a,rate,rho,position,velocity,qa,qr
 end
 function resolution_corrector_kernel!(x,v,rho,xp,rp,a,rate,types,step,constants,n)
     GPUStepState.step_active(step) || return nothing
-    GPUKernels.dual_corrector_kernel!(x,v,rho,xp,rp,a,rate,types,GPUStepState.step_dt(step),constants,
-        GPUStepState.step_particle_count(step,n))
+    dt_val = GPUStepState.step_dt(step)
+    GPUKernels.dual_corrector_kernel!(x,v,rho,xp,rp,a,rate,types,dt_val,constants,
+        GPUStepState.step_particle_count(step,n),nothing,nothing,zero(dt_val),Inf,nothing)
     return nothing
 end
 function resolution_retire_kernel!(x,v,rho,types,events,limits,fine,reference,step,n)

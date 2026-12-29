@@ -820,7 +820,7 @@ end
 
 # Insertion sort of the particle indices inside every cell. Retained for
 # external callers (`GPUVariableResolutionDriver`).
-function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1))
+function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32)
     grid = load_grid(gridarg)
     c = thread_index()
     (c < first_cell || c > grid.ncells) && return nothing
