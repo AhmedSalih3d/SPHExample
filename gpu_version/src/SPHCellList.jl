@@ -425,7 +425,11 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         pos4_dev = nothing
         pos4_scratch = CuVector{Pos4{D, TP}}(undef, 0)
         Position = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
-        scratch_position = CuVector{SVector{D, TP}}(undef, reconstruct_position ? 0 : n)
+        scratch_position = if quantized_storage && !quantized_isph && (D == 2 || D == 3) && TP === Float32 && T === Float32 && !reconstruct_position
+            PosDelta16View(Position, CUDA.zeros(VecF16{D}, n))
+        else
+            CuVector{SVector{D, TP}}(undef, reconstruct_position ? 0 : n)
+        end
     end
     use_quantized_isph = quantized_isph && (D == 2 || D == 3) && T === Float32
     use_quantized = !use_quantized_isph && quantized_storage && (D == 2 || D == 3) && T === Float32
@@ -1899,7 +1903,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
-    reconstruct_position = isempty(s.Position) && !isempty(gpu.Position)
+    pos_delta16 = s.Position isa PosDelta16View
+    reconstruct_position = (isempty(s.Position) || pos_delta16) && !isempty(gpu.Position)
     reconstruct_velocity = isempty(s.Velocity) && !isempty(gpu.Velocity)
     reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
     reconstruct_id = isempty(s.ID) && !isempty(gpu.ID)
@@ -1908,11 +1913,20 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     canonical_pos4 = has_canonical_pos4(gpu)
     canonical_vr = has_canonical_vel_rho(gpu)
     canonical_ar = has_canonical_acc_rate(gpu) && !reconstruct
-    fields = filter(f -> (!canonical_pos4 || f !== :Position) && (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
+    fields = filter(f -> (!canonical_pos4 || f !== :Position) && (!pos_delta16 || f !== :Position) && (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
     reconstruct_bslot = compact_ghosts && isempty(s.BoundarySlot)
-    pos_ext = reconstruct_position ? (position_scratch !== nothing && length(position_scratch) == length(gpu) && eltype(position_scratch) === eltype(gpu.Position) ?
-        position_scratch : similar(gpu.Position)) : nothing
+    pos_ext_owned = false
+    pos_ext = if reconstruct_position
+        if position_scratch !== nothing && length(position_scratch) == length(gpu) && eltype(position_scratch) === eltype(gpu.Position)
+            position_scratch
+        else
+            pos_ext_owned = true
+            similar(gpu.Position)
+        end
+    else
+        nothing
+    end
     srcs = (map(f -> getproperty(gpu, f), fields)...,
         (reconstruct_position ? (gpu.Position,) : ())...,
         (canonical_pos4 ? (gpu.Pos4,) : ())...,
@@ -2097,6 +2111,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         nothing
     end
     launch_rebuild_epilogue!(gpu, cl, support, kernel, sorted_slots; grid_override)
+    pos_ext_owned && CUDA.unsafe_free!(pos_ext)
 
     return grid
 end

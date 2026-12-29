@@ -958,7 +958,7 @@ end
             cp_reorder_scratch = (SimMetaData.GPUCompactBuffers && open_boundary === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
                 cl.ReorderScratch : nothing
             cp_p_scratch = (SimMetaData.GPUCompactBuffers && cp_fluid_only && open_boundary === nothing &&
-                !isempty(gpu.scratch.Position) && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
+                !isempty(gpu.scratch.Position) && !(gpu.scratch.Position isa PosDelta16View) && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
                 (has_canonical_pos4(gpu) ? gpu.scratch.Pos4 : gpu.scratch.Position) : nothing
             ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, n_cp;
                 n_tau = NumberOfPoints, n_total = NumberOfPoints,

@@ -798,10 +798,11 @@ end
         g_q = upload_particles(AllocateDataStructures(geom, m_q), m_q; rho0 = c.ρ₀)
         @test g_q.VelRho isa SPHExampleGPU.GPUCellGrid.VelRho16Array{3, Float32}
         @test g_q.AccRate isa CuVector{SPHExampleGPU.GPUCellGrid.AccRate16{3, Float32}}
+        @test g_q.scratch.Position isa SPHExampleGPU.GPUCellGrid.PosDelta16View{3}
         s_c = GPUSupportArrays{3, Float32}(g_c, m_c)
         s_q = GPUSupportArrays{3, Float32}(g_q, m_q)
         @test GPUMemoryBenchmark.device_buffer_bytes((g_c, s_c)) -
-              GPUMemoryBenchmark.device_buffer_bytes((g_q, s_q)) == 24 * n
+              GPUMemoryBenchmark.device_buffer_bytes((g_q, s_q)) == 30 * n
 
         # End-to-end 3D simulation accuracy vs Float32
         function run_q3d(quant::Bool)
@@ -842,10 +843,11 @@ end
         g2_q = upload_particles(AllocateDataStructures(geom2, m2_q), m2_q; rho0 = 1000f0)
         @test g2_q.VelRho isa SPHExampleGPU.GPUCellGrid.VelRho16Array{2, Float32}
         @test g2_q.AccRate isa CuVector{SPHExampleGPU.GPUCellGrid.AccRate16{2, Float32}}
+        @test g2_q.scratch.Position isa SPHExampleGPU.GPUCellGrid.PosDelta16View{2}
         s2_c = GPUSupportArrays{2, Float32}(g2_c, m2_c)
         s2_q = GPUSupportArrays{2, Float32}(g2_q, m2_q)
         @test GPUMemoryBenchmark.device_buffer_bytes((g2_c, s2_c)) -
-              GPUMemoryBenchmark.device_buffer_bytes((g2_q, s2_q)) == 18 * length(pts2)
+              GPUMemoryBenchmark.device_buffer_bytes((g2_q, s2_q)) == 22 * length(pts2)
 
         # ISPH GPUQuantizedStorage exact -8 B/p (2D) / -12 B/p (3D) savings via VecF16View
         for D in (2, 3)

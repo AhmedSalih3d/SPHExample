@@ -1448,6 +1448,7 @@ LLVM `fpext`/`fptrunc` (used by `GPUQuantizedStorage = true` in ISPH).
 struct VecF16{D}
     val::SVector{D, Float16}
 end
+Base.zero(::Type{VecF16{D}}) where {D} = VecF16{D}(zero(SVector{D, Float16}))
 
 struct VecF16View{D, A <: AbstractVector{VecF16{D}}} <: AbstractVector{SVector{D, Float32}}
     data::A
@@ -1530,8 +1531,71 @@ end
 Base.copyto!(dst::CuVecF16View, bc::Base.Broadcast.Broadcasted) =
     copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 
+"""
+    PosDelta16View{D}(base, delta)
+
+Predictor position view storing `δx = Positionₙ⁺ - Position` in `VecF16{D}`
+(`6 B/p` in 3D, `4 B/p` in 2D) relative to accepted `base::CuVector{SVector{D, Float32}}`.
+Because `|δx| = |0.5 * v * dt| <= 0.05 * dx`, 10-bit `Float16` mantissa preserves
+`~5e-5 dx` predictor accuracy for any domain size with zero CellGrid dependency.
+"""
+struct PosDelta16View{D, B <: AbstractVector{SVector{D, Float32}}, A <: AbstractVector{VecF16{D}}} <: AbstractVector{SVector{D, Float32}}
+    base::B
+    data::A
+end
+
+Adapt.adapt_structure(to, v::PosDelta16View{D}) where {D} = PosDelta16View(Adapt.adapt(to, v.base), Adapt.adapt(to, v.data))
+Base.parent(v::PosDelta16View) = v.data
+Base.size(v::PosDelta16View) = size(v.data)
+Base.IndexStyle(::Type{<:PosDelta16View}) = IndexLinear()
+Base.similar(v::PosDelta16View{D, <:Any, <:CuArray}, ::Type{E}, dims::Dims) where {D, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::PosDelta16View{2, <:CuDeviceArray, <:CuDeviceArray{VecF16{2}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    w = unsafe_load(reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i)), 1, Val(4))
+    dx, dy = _unpack_u32_f16x2(w)
+    return v.base[i] + SVector{2, Float32}(dx, dy)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::PosDelta16View{2, <:CuDeviceArray, <:CuDeviceArray{VecF16{2}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    d = SVector{2, Float32}(val) - v.base[i]
+    unsafe_store!(reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i)), _pack_f16x2_u32(d[1], d[2]), 1, Val(4))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::PosDelta16View{3, <:CuDeviceArray, <:CuDeviceArray{VecF16{3}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    d = SVector{3, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                            _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))),
+                            _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2))))
+    return v.base[i] + d
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::PosDelta16View{3, <:CuDeviceArray, <:CuDeviceArray{VecF16{3}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    d = SVector{3, Float32}(val) - v.base[i]
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(d[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(d[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(d[3]), 3, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::PosDelta16View{D}, i::Int) where {D}
+    return v.base[i] + SVector{D, Float32}(v.data[i].val)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::PosDelta16View{D}, val, i::Int) where {D}
+    v.data[i] = VecF16{D}(SVector{D, Float16}(SVector{D, Float32}(val) - v.base[i]))
+    return v
+end
+function Base.Array(v::PosDelta16View{D, <:CuVector, <:CuVector}) where {D}
+    b = Array(v.base); raw = Array(v.data)
+    out = Vector{SVector{D, Float32}}(undef, length(raw))
+    @inbounds for i in eachindex(raw); out[i] = b[i] + SVector{D, Float32}(raw[i].val); end
+    return out
+end
+Base.collect(v::PosDelta16View{D, <:CuVector, <:CuVector}) where {D} = Array(v)
+
 const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView,
-                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView, VecF16View}
+                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView, VecF16View, PosDelta16View}
 Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
 Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
 Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)

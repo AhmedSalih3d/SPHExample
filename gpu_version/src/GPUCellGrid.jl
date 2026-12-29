@@ -62,7 +62,7 @@ export AbstractCellGrid, CellGrid, YMajorCellGrid, SplitXCellGrid, BrickGridMeta
        morton3d_u64, morton_radix_sort!,
        PosCell, PosCellIDView, CuPosCellIDView, Pos4, Pos4PosView, load_pos4, store_pos4!,
        AbstractVelRho, VelRho, VelRhoP, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
-       VelRho16, VelRho16Array, VelRho16VelView, VelRho16RhoView, VecF16, VecF16View,
+       VelRho16, VelRho16Array, VelRho16VelView, VelRho16RhoView, VecF16, VecF16View, PosDelta16View,
        AccRate, AccRateAccView, AccRateRateView, AccRate16, AccRate16AccView, AccRate16RateView,
        load_acc_rate, store_acc_rate!, store_acc!,
        load_vec, store_vec!, SCAN_OFFSET_THREADS,
