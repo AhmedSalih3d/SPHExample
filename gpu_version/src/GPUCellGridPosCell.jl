@@ -933,7 +933,374 @@ function Base.copyto!(dst::Union{CuVelRhoVelView, CuVelRhoRhoView},
     return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 end
 
-const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView}
+#---------------------------------------------------------------
+# On-GPU 16-bit quantized VelRho16 & AccRate16 (GPUQuantizedStorage)
+#---------------------------------------------------------------
+
+"""
+    VelRho16{3, Float32}
+
+8-byte quantized `(vx, vy, vz, ρ - ρ₀)` in `Float16`, enabling a single 64-bit
+`LDG.E.64` / `STG.E.64` transaction per particle and cutting `VelRho` + predictor
+VRAM and global memory bandwidth in half (`16 B -> 8 B`).
+"""
+struct VelRho16{D, T} <: AbstractVelRho{D, T}
+    vel::SVector{D, Float16}
+    drho::Float16
+end
+
+struct VelRho16Array{D, T, A <: AbstractVector{VelRho16{D, T}}} <: AbstractVector{VelRho{D, T}}
+    data::A
+    rho0::T
+end
+
+struct VelRho16VelView{D, T, A <: AbstractVector{VelRho16{D, T}}} <: AbstractVector{SVector{D, T}}
+    data::A
+end
+
+struct VelRho16RhoView{D, T, A <: AbstractVector{VelRho16{D, T}}} <: AbstractVector{T}
+    data::A
+    rho0::T
+end
+
+Adapt.adapt_structure(to, a::VelRho16Array{D, T}) where {D, T} = VelRho16Array(Adapt.adapt(to, a.data), a.rho0)
+Adapt.adapt_structure(to, v::VelRho16VelView{D, T}) where {D, T} = VelRho16VelView(Adapt.adapt(to, v.data))
+Adapt.adapt_structure(to, v::VelRho16RhoView{D, T}) where {D, T} = VelRho16RhoView(Adapt.adapt(to, v.data), v.rho0)
+
+Base.parent(a::VelRho16Array) = a.data
+Base.parent(v::VelRho16VelView) = v.data
+Base.parent(v::VelRho16RhoView) = v.data
+Base.size(a::VelRho16Array) = size(a.data)
+Base.size(v::VelRho16VelView) = size(v.data)
+Base.size(v::VelRho16RhoView) = size(v.data)
+Base.IndexStyle(::Type{<:VelRho16Array}) = IndexLinear()
+Base.IndexStyle(::Type{<:VelRho16VelView}) = IndexLinear()
+Base.IndexStyle(::Type{<:VelRho16RhoView}) = IndexLinear()
+Base.similar(a::VelRho16Array{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+Base.similar(v::VelRho16VelView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+Base.similar(v::VelRho16RhoView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+@inline function _f16_to_f32_hw(u::UInt16)::Float32
+    return Base.llvmcall("""
+        %h = bitcast i16 %0 to half
+        %f = fpext half %h to float
+        ret float %f
+    """, Float32, Tuple{UInt16}, u)
+end
+@inline function _f32_to_f16_hw(f::Float32)::UInt16
+    return Base.llvmcall("""
+        %h = fptrunc float %0 to half
+        %u = bitcast half %h to i16
+        ret i16 %u
+    """, UInt16, Tuple{Float32}, f)
+end
+
+@inline function _unpack_u32_f16x2(w::UInt32)
+    return (_f16_to_f32_hw((w & 0x0000ffff) % UInt16), _f16_to_f32_hw((w >> 16) % UInt16))
+end
+@inline function _pack_f16x2_u32(a::Float32, b::Float32)
+    return UInt32(_f32_to_f16_hw(a)) | (UInt32(_f32_to_f16_hw(b)) << 16)
+end
+
+@inline function load_vel_rho(vr::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, j::Integer) where {N, AS}
+    V = NTuple{2, VecElement{UInt32}}
+    p = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr.data)), j, Val(8))
+    vx, vy = _unpack_u32_f16x2(p[1].value)
+    vz, dr = _unpack_u32_f16x2(p[2].value)
+    return VelRho{3, Float32}(SVector{3, Float32}(vx, vy, vz), vr.rho0 + dr)
+end
+@inline function store_vel_rho!(vr::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, i::Integer, v, ρ) where {N, AS}
+    sv = SVector{3, Float32}(v)
+    V = NTuple{2, VecElement{UInt32}}
+    packed = (VecElement(_pack_f16x2_u32(sv[1], sv[2])), VecElement(_pack_f16x2_u32(sv[3], Float32(ρ) - vr.rho0)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr.data)), packed, i, Val(8))
+    return nothing
+end
+
+Base.@propagate_inbounds @inline function Base.getindex(a::VelRho16Array{D, T}, i::Int) where {D, T}
+    el = a.data[i]
+    return VelRho{D, T}(SVector{D, T}(el.vel), a.rho0 + T(el.drho))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(a::VelRho16Array{D, T}, val::VelRho{D, T}, i::Int) where {D, T}
+    a.data[i] = VelRho16{D, T}(SVector{D, Float16}(val.vel), Float16(val.rho - a.rho0))
+    return a
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16VelView{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return SVector{3, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2))))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16VelView{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[3]), 3, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16RhoView{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return v.rho0 + _f16_to_f32_hw(unsafe_load(ptr, 4, Val(2)))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16RhoView{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(val) - v.rho0), 4, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16VelView{D, T}, i::Int) where {D, T}
+    return SVector{D, T}(v.data[i].vel)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16VelView{D, T}, val, i::Int) where {D, T}
+    sv = SVector{D, Float16}(val)
+    old = v.data[i]
+    v.data[i] = VelRho16{D, T}(sv, old.drho)
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16RhoView{D, T}, i::Int) where {D, T}
+    return v.rho0 + T(v.data[i].drho)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16RhoView{D, T}, val, i::Int) where {D, T}
+    old = v.data[i]
+    v.data[i] = VelRho16{D, T}(old.vel, Float16(T(val) - v.rho0))
+    return v
+end
+
+const CuVelRho16Array{D, T} = VelRho16Array{D, T, <:CuVector}
+const CuVelRho16VelView{D, T} = VelRho16VelView{D, T, <:CuVector}
+const CuVelRho16RhoView{D, T} = VelRho16RhoView{D, T, <:CuVector}
+
+function Base.Array(a::CuVelRho16Array{D, T}) where {D, T}
+    raw = Array(a.data)
+    out = Vector{VelRho{D, T}}(undef, length(raw))
+    r0 = a.rho0
+    @inbounds for i in eachindex(raw)
+        out[i] = VelRho{D, T}(SVector{D, T}(raw[i].vel), r0 + T(raw[i].drho))
+    end
+    return out
+end
+function Base.Array(v::CuVelRho16VelView{D, T}) where {D, T}
+    raw = Array(v.data)
+    out = Vector{SVector{D, T}}(undef, length(raw))
+    @inbounds for i in eachindex(raw); out[i] = SVector{D, T}(raw[i].vel); end
+    return out
+end
+function Base.Array(v::CuVelRho16RhoView{D, T}) where {D, T}
+    raw = Array(v.data)
+    out = Vector{T}(undef, length(raw))
+    r0 = v.rho0
+    @inbounds for i in eachindex(raw); out[i] = r0 + T(raw[i].drho); end
+    return out
+end
+Base.collect(v::CuVelRho16VelView) = Array(v)
+Base.collect(v::CuVelRho16RhoView) = Array(v)
+
+function Base.fill!(v::CuVelRho16VelView{D, T}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::CuVelRho16RhoView{D, T}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+function Base.copyto!(dst::Vector{SVector{D, T}}, src::CuVelRho16VelView{D, T}) where {D, T}
+    raw = Array(src.data)
+    @inbounds for i in eachindex(raw); dst[i] = SVector{D, T}(raw[i].vel); end
+    return dst
+end
+function Base.copyto!(dst::Vector{T}, src::CuVelRho16RhoView{D, T}) where {D, T}
+    raw = Array(src.data); r0 = src.rho0
+    @inbounds for i in eachindex(raw); dst[i] = r0 + T(raw[i].drho); end
+    return dst
+end
+function Base.copyto!(dst::CuVelRho16VelView{D, T}, src::AbstractVector) where {D, T}
+    n = length(dst); n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoVelView, CuAccRateAccView, CuVelRho16VelView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::CuVelRho16RhoView{D, T}, src::AbstractVector) where {D, T}
+    n = length(dst); n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoRhoView, CuAccRateRateView, CuVelRho16RhoView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+Base.Broadcast.BroadcastStyle(::Type{VelRho16VelView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+Base.Broadcast.BroadcastStyle(::Type{VelRho16RhoView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+function Base.copyto!(dst::Union{CuVelRho16VelView, CuVelRho16RhoView}, bc::Base.Broadcast.Broadcasted{Nothing})
+    axes(dst) == axes(bc) || Base.Broadcast.throwdm(axes(dst), axes(bc))
+    n = length(dst); n == 0 && return dst
+    bc′ = Base.Broadcast.preprocess(dst, bc)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _broadcast_vel_rho_view_kernel!(dst, bc′, Int32(n))
+    return dst
+end
+Base.copyto!(dst::Union{CuVelRho16VelView, CuVelRho16RhoView}, bc::Base.Broadcast.Broadcasted) =
+    copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
+
+"""
+    AccRate16{3, Float32}
+
+8-byte quantized `(ax, ay, az, (dρ/dt) / ρ₀)` in `Float16`, enabling a single
+64-bit `LDG.E.64` / `STG.E.64` per particle and halving `AccRate` VRAM (`16 B -> 8 B`).
+"""
+struct AccRate16{D, T}
+    acc::SVector{D, Float16}
+    rate_scaled::Float16
+end
+
+struct AccRate16AccView{D, T, A <: AbstractVector{AccRate16{D, T}}} <: AbstractVector{SVector{D, T}}
+    data::A
+end
+
+struct AccRate16RateView{D, T, A <: AbstractVector{AccRate16{D, T}}} <: AbstractVector{T}
+    data::A
+    rho0::T
+    inv_rho0::T
+end
+
+Adapt.adapt_structure(to, v::AccRate16AccView{D, T}) where {D, T} = AccRate16AccView(Adapt.adapt(to, v.data))
+Adapt.adapt_structure(to, v::AccRate16RateView{D, T}) where {D, T} = AccRate16RateView(Adapt.adapt(to, v.data), v.rho0, v.inv_rho0)
+
+Base.parent(v::AccRate16AccView) = v.data
+Base.parent(v::AccRate16RateView) = v.data
+Base.size(v::AccRate16AccView) = size(v.data)
+Base.size(v::AccRate16RateView) = size(v.data)
+Base.IndexStyle(::Type{<:AccRate16AccView}) = IndexLinear()
+Base.IndexStyle(::Type{<:AccRate16RateView}) = IndexLinear()
+Base.similar(v::AccRate16AccView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+Base.similar(v::AccRate16RateView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16AccView{3, Float32, <:CuDeviceArray{AccRate16{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return SVector{3, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2))))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16AccView{3, Float32, <:CuDeviceArray{AccRate16{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[3]), 3, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16RateView{3, Float32, <:CuDeviceArray{AccRate16{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return _f16_to_f32_hw(unsafe_load(ptr, 4, Val(2))) * v.rho0
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16RateView{3, Float32, <:CuDeviceArray{AccRate16{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(val) * v.inv_rho0), 4, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16AccView{D, T}, i::Int) where {D, T}
+    return SVector{D, T}(v.data[i].acc)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16AccView{D, T}, val, i::Int) where {D, T}
+    old = v.data[i]
+    v.data[i] = AccRate16{D, T}(SVector{D, Float16}(val), old.rate_scaled)
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16RateView{D, T}, i::Int) where {D, T}
+    return T(v.data[i].rate_scaled) * v.rho0
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16RateView{D, T}, val, i::Int) where {D, T}
+    old = v.data[i]
+    v.data[i] = AccRate16{D, T}(old.acc, Float16(T(val) * v.inv_rho0))
+    return v
+end
+
+const CuAccRate16AccView{D, T} = AccRate16AccView{D, T, <:CuVector}
+const CuAccRate16RateView{D, T} = AccRate16RateView{D, T, <:CuVector}
+
+function Base.Array(v::CuAccRate16AccView{D, T}) where {D, T}
+    raw = Array(v.data)
+    out = Vector{SVector{D, T}}(undef, length(raw))
+    @inbounds for i in eachindex(raw); out[i] = SVector{D, T}(raw[i].acc); end
+    return out
+end
+function Base.Array(v::CuAccRate16RateView{D, T}) where {D, T}
+    raw = Array(v.data); r0 = v.rho0
+    out = Vector{T}(undef, length(raw))
+    @inbounds for i in eachindex(raw); out[i] = T(raw[i].rate_scaled) * r0; end
+    return out
+end
+Base.collect(v::CuAccRate16AccView) = Array(v)
+Base.collect(v::CuAccRate16RateView) = Array(v)
+
+function Base.fill!(v::CuAccRate16AccView{D, T}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::CuAccRate16RateView{D, T}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+function Base.copyto!(dst::Vector{SVector{D, T}}, src::CuAccRate16AccView{D, T}) where {D, T}
+    raw = Array(src.data)
+    @inbounds for i in eachindex(raw); dst[i] = SVector{D, T}(raw[i].acc); end
+    return dst
+end
+function Base.copyto!(dst::Vector{T}, src::CuAccRate16RateView{D, T}) where {D, T}
+    raw = Array(src.data); r0 = src.rho0
+    @inbounds for i in eachindex(raw); dst[i] = T(raw[i].rate_scaled) * r0; end
+    return dst
+end
+function Base.copyto!(dst::CuAccRate16AccView{D, T}, src::AbstractVector) where {D, T}
+    n = length(dst); n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoVelView, CuAccRateAccView, CuVelRho16VelView, CuAccRate16AccView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::CuAccRate16RateView{D, T}, src::AbstractVector) where {D, T}
+    n = length(dst); n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoRhoView, CuAccRateRateView, CuVelRho16RhoView, CuAccRate16RateView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+
+@inline function load_acc_rate(Acceleration::AccRate16AccView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                               dρdtI::AccRate16RateView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                               i::Integer) where {N, AS}
+    V = NTuple{2, VecElement{UInt32}}
+    p = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(Acceleration.data)), i, Val(8))
+    ax, ay = _unpack_u32_f16x2(p[1].value)
+    az, rs = _unpack_u32_f16x2(p[2].value)
+    return SVector{3, Float32}(ax, ay, az), rs * dρdtI.rho0
+end
+@inline function store_acc_rate!(Acceleration::AccRate16AccView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                                 dρdtI::AccRate16RateView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                                 i::Integer, a, r) where {N, AS}
+    sv = SVector{3, Float32}(a)
+    V = NTuple{2, VecElement{UInt32}}
+    packed = (VecElement(_pack_f16x2_u32(sv[1], sv[2])), VecElement(_pack_f16x2_u32(sv[3], Float32(r) * dρdtI.inv_rho0)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(Acceleration.data)), packed, i, Val(8))
+    return nothing
+end
+@inline function store_acc!(Acceleration::AccRate16AccView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                            dρdtI::AccRate16RateView{3, Float32, CuDeviceArray{AccRate16{3, Float32}, N, AS}},
+                            i::Integer, a) where {N, AS}
+    sv = SVector{3, Float32}(a)
+    V = NTuple{2, VecElement{UInt32}}
+    packed = (VecElement(_pack_f16x2_u32(sv[1], sv[2])), VecElement(_pack_f16x2_u32(sv[3], 0.0f0)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(Acceleration.data)), packed, i, Val(8))
+    return nothing
+end
+
+const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView,
+                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView}
 Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
 Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
 Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)
@@ -946,17 +1313,20 @@ views over the same `VelRho` buffer, or `nothing` otherwise.
 """
 @inline vel_rho_pair(Velocity::VelRhoVelView, Density::VelRhoRhoView) =
     Velocity.data === Density.data ? Velocity.data : nothing
+@inline vel_rho_pair(Velocity::VelRho16VelView, Density::VelRho16RhoView) =
+    Velocity.data === Density.data ? VelRho16Array(Velocity.data, Density.rho0) : nothing
 @inline vel_rho_pair(Velocity, Density) = nothing
 
 """
     is_canonical_vel_rho(vel_rho, Velocity, Density) -> Bool
 
 Compile-time predicate indicating that `Velocity` and `Density` are canonical
-views backed by `vel_rho`, so a single 128-bit `store_vel_rho!` updates both
+views backed by `vel_rho`, so a single vectorized `store_vel_rho!` updates both
 without separate `Velocity`/`Density` stores.
 """
 @inline is_canonical_vel_rho(::Nothing, Velocity, Density) = false
 @inline is_canonical_vel_rho(::AbstractVector{<:AbstractVelRho}, ::VelRhoVelView, ::VelRhoRhoView) = true
+@inline is_canonical_vel_rho(::VelRho16Array, ::VelRho16VelView, ::VelRho16RhoView) = true
 @inline is_canonical_vel_rho(vr, Velocity, Density) = false
 
 @inline function pair_vector(PosCells::AbstractVector{PosCell{D, T}}, pᵢ::PosCell{D, T}, j::Int32,

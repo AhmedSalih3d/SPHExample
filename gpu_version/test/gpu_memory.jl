@@ -769,6 +769,67 @@ end
         @test maximum(norm, r_comp.pos .- r_full.pos) < 1f-6
         @test maximum(norm, r_comp.vel .- r_full.vel) < 1f-5
     end
+
+    @testset "GPUQuantizedStorage 3D VelRho16 + AccRate16 savings and accuracy" begin
+        dx = 0.03f0
+        fpts = [SVector{3, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx, (k + 0.5f0) * dx)
+                for k in 0:5 for j in 0:5 for i in 0:7]
+        wpts = SVector{3, Float32}[]
+        for k in -2:7, j in -2:7, i in -2:9
+            if (k < 0) || (i < 0) || (i > 7) || (j < 0) || (j > 5)
+                push!(wpts, SVector{3, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx, (k + 0.5f0) * dx))
+            end
+        end
+        c = SimulationConstants{Float32}(; dx = dx, ρ₀ = 1000f0, m₀ = 1000f0 * dx^3, c₀ = 35f0, δᵩ = 0.1f0, CFL = 0.2f0, g = 9.81f0)
+        k = SPHKernelInstance{3, Float32}(WendlandC2(); dx = c.dx)
+        geom = [
+            SPHGeometry{3, Float32}(wpts; Density = c.ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{3, Float32}(fpts; Density = c.ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+        n = length(fpts) + length(wpts)
+
+        # Exact -24 B/particle savings (VelRho 16->8, scratch.VelRho 16->8, AccRate 16->8)
+        m_c = SimulationMetaData{3, Float32}(SimulationName = "QC", SaveLocation = tempdir(),
+            GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = false)
+        m_q = SimulationMetaData{3, Float32}(SimulationName = "QQ", SaveLocation = tempdir(),
+            GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = true)
+        g_c = upload_particles(AllocateDataStructures(geom, m_c), m_c; rho0 = c.ρ₀)
+        g_q = upload_particles(AllocateDataStructures(geom, m_q), m_q; rho0 = c.ρ₀)
+        @test g_q.VelRho isa SPHExampleGPU.GPUCellGrid.VelRho16Array{3, Float32}
+        @test g_q.AccRate isa CuVector{SPHExampleGPU.GPUCellGrid.AccRate16{3, Float32}}
+        s_c = GPUSupportArrays{3, Float32}(g_c, m_c)
+        s_q = GPUSupportArrays{3, Float32}(g_q, m_q)
+        @test GPUMemoryBenchmark.device_buffer_bytes((g_c, s_c)) -
+              GPUMemoryBenchmark.device_buffer_bytes((g_q, s_q)) == 24 * n
+
+        # End-to-end 3D simulation accuracy vs Float32
+        function run_q3d(quant::Bool)
+            sv = mktempdir()
+            meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(;
+                SimulationName = "Q3DTest", SaveLocation = sv,
+                SimulationTime = 0.015, OutputTimes = 0.015,
+                VisualizeInParaview = false, OpenLogFile = false,
+                GPUCompactBuffers = true, GPUDoublePosition = false,
+                GPUQuantizedStorage = quant, GPUFuseCorrector = true,
+            )
+            p = AllocateDataStructures(geom, meta); l = SimulationLogger(sv)
+            try
+                res = RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                    SimLogger = l, SimParticles = p, SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
+                fp = res.final_state.particles; ord = sortperm(fp.ID)
+                return (steps = res.performance.steps, pos = copy(fp.Position[ord]),
+                        vel = copy(fp.Velocity[ord]), rho = copy(fp.Density[ord]))
+            finally
+                isopen(l.LoggerIo) && close(l.LoggerIo)
+            end
+        end
+        r32 = run_q3d(false)
+        r16 = run_q3d(true)
+        @test r16.steps == r32.steps && r16.steps > 10
+        @test maximum(norm, r16.pos .- r32.pos) < 1f-3 * dx
+        @test maximum(abs, r16.rho .- r32.rho) < 0.2f0
+    end
 end
 
 end

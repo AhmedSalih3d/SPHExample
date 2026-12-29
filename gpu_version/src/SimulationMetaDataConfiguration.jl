@@ -868,6 +868,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUFusePredictor::Bool       # fuse stationary DBC prediction into the first symplectic gather
     GPUFuseCorrector::Bool       # fuse stationary final integration and squared-norm reduction into the corrector gather
     GPUCompactBuffers::Bool      # omit unused buffers and narrow GPU-only metadata when lossless
+    GPUQuantizedStorage::Bool    # opt-in 16-bit on-GPU VelRho16 + AccRate16 storage for 3D Float32 WCSPH (-24 B/p)
     GPUOutputQueueBytes::Int     # reusable host frames between collector and disk writer
     GPUOutputBufferBytes::Int    # host memory that holds output frames before they are written to the file
     GPUTimestepDiagnosticsEvery::Int # record the timestep limiter every N output intervals (0 disables)
@@ -1049,6 +1050,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUFusePredictor::Bool                  = true,
         GPUFuseCorrector::Bool                  = false,
         GPUCompactBuffers::Bool                 = true,
+        GPUQuantizedStorage::Bool               = false,
         GPUOutputQueueBytes::Int                = 256 * 2^20,
         GPUOutputBufferBytes::Int               = 256 * 2^20,
         GPUTimestepDiagnosticsEvery::Int        = 0,
@@ -1083,7 +1085,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
         GPUPackVelRho, GPUPackVelRhoP, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
-        GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUFuseCorrector, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
+        GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUFuseCorrector, GPUCompactBuffers, GPUQuantizedStorage, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery, GPUDualGPU,
     )
 end

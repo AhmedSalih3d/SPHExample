@@ -853,7 +853,7 @@ end
         n_fluid_initial = partitioned ? count(==(Fluid), SimParticles.Type) : NumberOfPoints
         partitioned_salih = BMode === SalihBC && partitioned && !SimMetaData.GPUFixedGrid &&
             SimOpenBoundaries === nothing && SimMetaData.GPUCompactBuffers
-        gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin, partitioned_salih)
+        gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin, partitioned_salih, rho0 = SimConstants.ρ₀)
         red    = SimTimeStepping isa ISPHTimeStepping ? nothing : ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
         divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
         diagnostics = if SimMetaData.GPUTimestepDiagnosticsEvery == 0

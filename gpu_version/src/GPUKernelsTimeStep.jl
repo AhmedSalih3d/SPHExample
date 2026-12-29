@@ -388,7 +388,7 @@ end
     SVector{5, T}(max(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]), max(a[4], b[4]), max(a[5], b[5]))
 
 @inline function store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, ::Val{StoreRate}) where {StoreRate}
-    if StoreRate || Acceleration isa AccRateAccView
+    if StoreRate || Acceleration isa Union{AccRateAccView, AccRate16AccView}
         store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
     else
         store_vec!(Acceleration, i, acc)
@@ -1159,7 +1159,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         packed_n3l = acc_source isa CuDeviceArray{AccRate{3, Float32}}
         stored_rate = (acc_source !== nothing && ClearRate && !packed_n3l) ? zero(rate_in) : rate_in
         store_acc!(Acceleration, dρdtI, i, acc, stored_rate)
-        if acc_source !== nothing && ClearRate && !packed_n3l && !(Acceleration isa AccRateAccView)
+        if acc_source !== nothing && ClearRate && !packed_n3l && !(Acceleration isa Union{AccRateAccView, AccRate16AccView})
             dρdtI[i] = zero(rate_in)
         end
 
