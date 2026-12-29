@@ -800,6 +800,12 @@ struct HaloStateRecord{D, T, TP}
     rho::T
 end
 
+struct HaloStateRecord16{D, TP}
+    pos::SVector{D, TP}
+    vel::SVector{D, Float16}
+    drho::Float16
+end
+
 struct HaloBoundaryState{D, T, CO, WN}
     rho::T
     velocity::SVector{D, T}
@@ -910,6 +916,70 @@ function dual_unpack_halo_state_kernel!(Position, Velocity, Density, vel_rho,
             store_inverse_density!(InvDensity, s, rec.rho)
             if Pressure !== nothing
                 store_pressure!(Pressure, s, particle_pressure(rec.rho, ParticleType[s], c₀, ρ₀, boundary_mode, ρ₀⁻¹, BackgroundPressure))
+            end
+            ov = store_pos_cell_overflow!(PosCells, cell_overflow, s, rec.pos, CellID, gridarg, H, ov_slot)
+        end
+    end
+    block_update_cell_overflow!(cell_overflow, ov, ov_slot)
+    return nothing
+end
+
+function dual_pack_halo_state16_kernel!(dst::CuDeviceVector{HaloStateRecord16{D, TP}},
+                                        Position, Velocity, Density, vel_rho,
+                                        send_indices, n::Int32, rho0::Float32, step,
+                                        send_shifts) where {D, TP}
+    _dual_step_active(step) || return nothing
+    idx = thread_index()
+    idx > n && return nothing
+    @inbounds begin
+        s = send_indices[idx]
+        x = load_vec(Position, s)
+        if send_shifts !== nothing
+            x = x + send_shifts[idx]
+        end
+        v, ρ = if vel_rho !== nothing
+            vr = load_vel_rho(vel_rho, s)
+            vr.vel, vr.rho
+        else
+            load_vec(Velocity, s), Density[s]
+        end
+        v16 = SVector{D, Float16}(ntuple(d -> reinterpret(Float16, GPUCellGrid._f32_to_f16_hw(Float32(v[d]))), Val(D)))
+        dr16 = reinterpret(Float16, GPUCellGrid._f32_to_f16_hw(Float32(ρ) - rho0))
+        dst[idx] = HaloStateRecord16{D, TP}(x, v16, dr16)
+    end
+    return nothing
+end
+
+function dual_unpack_halo_state16_kernel!(Position, Velocity, Density, vel_rho,
+                                          PosCells, InvDensity, Pressure,
+                                          ParticleType, CellID, gridarg, H,
+                                          cell_overflow, ov_slot::Int32,
+                                          SimConstants, boundary_mode,
+                                          src::CuDeviceVector{HaloStateRecord16{D, TP}},
+                                          recv_indices, n::Int32, step) where {D, TP}
+    _dual_step_active(step) || return nothing
+    idx = thread_index()
+    ov = 0.0f0
+    if idx <= n
+        (; c₀, ρ₀, BackgroundPressure) = SimConstants
+        ρ₀⁻¹ = inv(ρ₀)
+        canonical_vr = is_canonical_vel_rho(vel_rho, Velocity, Density)
+        @inbounds begin
+            s = recv_indices[idx]
+            rec = src[idx]
+            v = SVector{D, Float32}(ntuple(d -> GPUCellGrid._f16_to_f32_hw(reinterpret(UInt16, rec.vel[d])), Val(D)))
+            ρ = ρ₀ + GPUCellGrid._f16_to_f32_hw(reinterpret(UInt16, rec.drho))
+            store_vec!(Position, s, rec.pos)
+            if canonical_vr
+                store_vel_rho_state!(vel_rho, s, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+            else
+                store_vec!(Velocity, s, v)
+                Density[s] = ρ
+                store_vel_rho_state!(vel_rho, s, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+            end
+            store_inverse_density!(InvDensity, s, ρ)
+            if Pressure !== nothing
+                store_pressure!(Pressure, s, particle_pressure(ρ, ParticleType[s], c₀, ρ₀, boundary_mode, ρ₀⁻¹, BackgroundPressure))
             end
             ov = store_pos_cell_overflow!(PosCells, cell_overflow, s, rec.pos, CellID, gridarg, H, ov_slot)
         end

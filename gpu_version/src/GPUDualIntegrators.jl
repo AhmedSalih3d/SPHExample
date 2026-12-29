@@ -1049,7 +1049,9 @@ function _run_dual_gpu_dualsphysics_loop!(
                         SimMetaData.TotalTime = sim_time
                         SimMetaData.Iteration = iteration
                         SimMetaData.CurrentTimeStep = T(dt_cur)
-                        elem_bytes = sizeof(eltype(ranks[1].send_state_buf))
+                        elem_bytes = ranks[1].quantized_halo ?
+                            sizeof(HaloStateRecord16{D, TP}) :
+                            sizeof(eltype(ranks[1].send_state_buf))
                         pred_bytes = (ranks[1].n_send_state + ranks[2].n_send_state) * elem_bytes
                         corr_bytes = (ranks[1].n_send + ranks[2].n_send) * elem_bytes
                         if pred_bytes > 0

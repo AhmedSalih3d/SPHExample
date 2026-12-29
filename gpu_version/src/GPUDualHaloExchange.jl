@@ -67,6 +67,11 @@ function _dual_corrector_output(r::DualRankState, boundary_mode, FlagShift, Sing
         flag_shift = FlagShift)
 end
 
+@inline function _state16_view(buf::CuVector{HaloStateRecord{D, Float32, TP}}, n::Int) where {D, TP}
+    n == 0 && return CuVector{HaloStateRecord16{D, TP}}(undef, 0)
+    return unsafe_wrap(CuArray, CuPtr{HaloStateRecord16{D, TP}}(pointer(buf)), n; own = false)
+end
+
 function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState},
                                        half::Bool, SimKernel, SimConstants, boundary_mode,
                                        transfer_mode::Symbol, telemetry::DualSimTelemetry;
@@ -79,6 +84,7 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
     (counts[1] == 0 && counts[2] == 0) && return nothing
 
     use_cs = use_compute_stream || ranks[1].capturing_cp_graph || _dual_cp_seg_active(ranks)
+    use_q16 = ranks[1].quantized_halo
     # Record pack_ready on compute_stream and pack on copy_stream (or directly on compute_stream when capturing CP graph).
     for r_idx in 1:2
         r = ranks[r_idx]
@@ -99,19 +105,35 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                         (r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu))
                     end
                     shifts_arg = (r.backing.slot_tag2 !== nothing && length(r.send_shifts) >= n_s) ? r.send_shifts : nothing
-                    @cuda threads=256 blocks=cld(n_s, 256) dual_pack_halo_state_kernel!(
-                        r.send_state_buf, pos, vel, rho, vr, s_idx, Int32(n_s), steps[r_idx], shifts_arg)
+                    if use_q16
+                        dst16 = _state16_view(r.send_state_buf, n_s)
+                        GC.@preserve r @cuda threads=256 blocks=cld(n_s, 256) dual_pack_halo_state16_kernel!(
+                            dst16, pos, vel, rho, vr, s_idx, Int32(n_s), Float32(SimConstants.ρ₀), steps[r_idx], shifts_arg)
+                    else
+                        @cuda threads=256 blocks=cld(n_s, 256) dual_pack_halo_state_kernel!(
+                            r.send_state_buf, pos, vel, rho, vr, s_idx, Int32(n_s), steps[r_idx], shifts_arg)
+                    end
                 end
             end
         end
     end
 
-    bytes = _bidirectional_transfer!(
-        ranks,
-        (ranks[1].send_state_buf, ranks[2].send_state_buf),
-        (ranks[1].recv_state_buf, ranks[2].recv_state_buf),
-        (ranks[1].host_state_stage, ranks[2].host_state_stage),
-        counts, transfer_mode; wait_pack_ready = false, use_compute_stream = use_cs)
+    bytes = if use_q16
+        r1, r2 = ranks[1], ranks[2]
+        GC.@preserve r1 r2 _bidirectional_transfer!(
+            ranks,
+            (_state16_view(r1.send_state_buf, counts[1]), _state16_view(r2.send_state_buf, counts[2])),
+            (_state16_view(r1.recv_state_buf, counts[2]), _state16_view(r2.recv_state_buf, counts[1])),
+            (r1.host_state16_stage, r2.host_state16_stage),
+            counts, transfer_mode; wait_pack_ready = false, use_compute_stream = use_cs)
+    else
+        _bidirectional_transfer!(
+            ranks,
+            (ranks[1].send_state_buf, ranks[2].send_state_buf),
+            (ranks[1].recv_state_buf, ranks[2].recv_state_buf),
+            (ranks[1].host_state_stage, ranks[2].host_state_stage),
+            counts, transfer_mode; wait_pack_ready = false, use_compute_stream = use_cs)
+    end
     if record_telemetry
         telemetry.halo_exchanges += 1
         telemetry.total_halo_bytes += bytes
@@ -134,12 +156,22 @@ function _enqueue_halo_state_exchange!(ranks::Tuple{DualRankState, DualRankState
                         (r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu),
                          r.sup.PosCells, r.sup.InvDensity, r.sup.Pressure)
                     end
-                    @cuda threads=256 blocks=cld(n_r, 256) dual_unpack_halo_state_kernel!(
-                        pos, vel, rho, vr, pc, inv_d, p_c,
-                        r.gpu.Type, r.gpu.CellID, _rank_kernel_grid(r), SimKernel.H,
-                        use_cell_overflow ? r.cl.cell_overflow : nothing, ov_slot,
-                        SimConstants, boundary_mode,
-                        r.recv_state_buf, r_idx_buf, Int32(n_r), steps[r_idx])
+                    if use_q16
+                        src16 = _state16_view(r.recv_state_buf, n_r)
+                        GC.@preserve r @cuda threads=256 blocks=cld(n_r, 256) dual_unpack_halo_state16_kernel!(
+                            pos, vel, rho, vr, pc, inv_d, p_c,
+                            r.gpu.Type, r.gpu.CellID, _rank_kernel_grid(r), SimKernel.H,
+                            use_cell_overflow ? r.cl.cell_overflow : nothing, ov_slot,
+                            SimConstants, boundary_mode,
+                            src16, r_idx_buf, Int32(n_r), steps[r_idx])
+                    else
+                        @cuda threads=256 blocks=cld(n_r, 256) dual_unpack_halo_state_kernel!(
+                            pos, vel, rho, vr, pc, inv_d, p_c,
+                            r.gpu.Type, r.gpu.CellID, _rank_kernel_grid(r), SimKernel.H,
+                            use_cell_overflow ? r.cl.cell_overflow : nothing, ov_slot,
+                            SimConstants, boundary_mode,
+                            r.recv_state_buf, r_idx_buf, Int32(n_r), steps[r_idx])
+                    end
                 end
                 if !_dual_cp_seg_active(ranks)
                     CUDA.record(r.halo_ready_ev, s)
@@ -1237,7 +1269,25 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                     else
                         (r.gpu.Position, r.gpu.Velocity, r.gpu.Density, accepted_vel_rho(r.gpu))
                     end
-                    raw = (r.send_state_buf, pos, vel, rho, vr, s_idx, Int32(n_s), r.step_state)
+                    if r.quantized_halo
+                        dst16 = _state16_view(r.send_state_buf, n_s)
+                        raw = (dst16, pos, vel, rho, vr, s_idx, Int32(n_s), Float32(SimConstants.ρ₀), r.step_state, nothing)
+                        dev_a = map(CUDA.cudaconvert, raw)
+                        k_pack = @cuda launch=false dual_pack_halo_state16_kernel!(dev_a...)
+                        nb = cld(n_s, 256)
+                        nbytes = n_s * sizeof(eltype(dst16))
+                        return _capture_or_update_single_stream(s_copy, old_exec, () -> begin
+                            _launch_preconverted!(s_copy, k_pack, dev_a, raw, 256, nb)
+                            if transfer_mode === :same_device
+                                GC.@preserve r p CUDA.CUDACore.cuMemcpyDtoDAsync_v2(pointer(p.recv_state_buf), pointer(r.send_state_buf), nbytes, s_copy)
+                            elseif transfer_mode === :p2p
+                                GC.@preserve r p CUDA.CUDACore.cuMemcpyPeerAsync(pointer(p.recv_state_buf), p.ctx, pointer(r.send_state_buf), r.ctx, nbytes, s_copy)
+                            else
+                                GC.@preserve r unsafe_copyto!(pointer(r.host_state16_stage.arr), pointer(dst16), n_s; stream = s_copy, async = true)
+                            end
+                        end, telemetry)
+                    end
+                    raw = (r.send_state_buf, pos, vel, rho, vr, s_idx, Int32(n_s), r.step_state, nothing)
                     dev_a = map(CUDA.cudaconvert, raw)
                     k_pack = @cuda launch=false dual_pack_halo_state_kernel!(dev_a...)
                     nb = cld(n_s, 256)
@@ -1268,6 +1318,22 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                          r.sup.PosCells, r.sup.InvDensity, r.sup.Pressure)
                     end
                     ov_slot = Int32(half ? 2 : 1)
+                    if r.quantized_halo
+                        src16 = _state16_view(r.recv_state_buf, n_r)
+                        raw = (pos, vel, rho, vr, pc, inv_d, p_c,
+                               r.gpu.Type, r.gpu.CellID, kgrid, SimKernel.H,
+                               cell_ov, ov_slot, SimConstants, boundary_mode,
+                               src16, r_idx_buf, Int32(n_r), r.step_state)
+                        dev_a = map(CUDA.cudaconvert, raw)
+                        k_unp = @cuda launch=false dual_unpack_halo_state16_kernel!(dev_a...)
+                        nb = cld(n_r, 256)
+                        return _capture_or_update_single_stream(s_copy, old_exec, () -> begin
+                            if transfer_mode === :host_staged
+                                GC.@preserve r p unsafe_copyto!(pointer(src16), pointer(p.host_state16_stage.arr), n_r; stream = s_copy, async = true)
+                            end
+                            _launch_preconverted!(s_copy, k_unp, dev_a, raw, 256, nb)
+                        end, telemetry)
+                    end
                     raw = (pos, vel, rho, vr, pc, inv_d, p_c,
                            r.gpu.Type, r.gpu.CellID, kgrid, SimKernel.H,
                            cell_ov, ov_slot, SimConstants, boundary_mode,

@@ -396,6 +396,9 @@ mutable struct DualRankState{D, T, TP, I <: Integer, G <: Unsigned, R, B}
     # Peak telemetry
     peak_owned::Int
     peak_halo::Int
+    # Opt-in 16-bit halo state compression (GPUQuantizedStorage = true)
+    quantized_halo::Bool
+    host_state16_stage::PortableHostBuffer{HaloStateRecord16{D, TP}}
 end
 
 function _make_support_arrays(::Val{D}, ::Type{T}, ::Type{TP},
@@ -616,6 +619,7 @@ function _rank_host_staging_bytes(r::DualRankState)
            mapped_bytes(r.cp_dot_mapped) +
            portable_bytes(r.cp_dot_host) +
            portable_bytes(r.host_state_stage) +
+           portable_bytes(r.host_state16_stage) +
            portable_bytes(r.host_wall_rho_stage) +
            portable_bytes(r.host_bstate_stage) +
            portable_bytes(r.host_vec_stage) +
@@ -1704,7 +1708,11 @@ function _dual_rebuild_and_migrate!(ranks::Tuple{DualRankState{D, T, TP, I, G}, 
             end
         end
         if transfer_mode === :host_staged
-            r.n_send > 0 && ensure_capacity!(r.host_state_stage, r.n_send)
+            if r.quantized_halo
+                r.n_send > 0 && ensure_capacity!(r.host_state16_stage, r.n_send)
+            else
+                r.n_send > 0 && ensure_capacity!(r.host_state_stage, r.n_send)
+            end
             if use_mdbc && r.n_send_walls > 0
                 if cloned_boundary
                     ensure_capacity!(r.host_bstate_stage, r.n_send_walls)

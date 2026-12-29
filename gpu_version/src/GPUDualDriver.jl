@@ -856,6 +856,8 @@ function SPHCellList.run_dual_gpu(;
                     CuVector{SVector{Dimensions, PositionType}}(undef, 1),
                     CuVector{SVector{Dimensions, FloatType}}(undef, 1),
                     0, 0,
+                    SimMetaData.GPUQuantizedStorage && FloatType === Float32,
+                    PortableHostBuffer{HaloStateRecord16{Dimensions, PositionType}}(0),
                 )
             end
         end
@@ -1098,7 +1100,9 @@ function SPHCellList.run_dual_gpu(;
     end
 
     # Exact per-step halo byte accounting helper for multi-step batches.
-    rec_state_bytes = sizeof(HaloStateRecord{Dimensions, FloatType, PositionType})
+    rec_state_bytes = ranks[1].quantized_halo ?
+        sizeof(HaloStateRecord16{Dimensions, PositionType}) :
+        sizeof(HaloStateRecord{Dimensions, FloatType, PositionType})
     wall_rec_bytes = cloned_boundary ? sizeof(BStateT) : sizeof(FloatType)
     vec_rec_bytes = sizeof(SVector{Dimensions, FloatType})
     function _record_batch_halo_telemetry!(n_steps::Int, skipped_first_accepted::Bool)
@@ -1712,6 +1716,7 @@ function SPHCellList.run_dual_gpu(;
                 free_mapped!(r.cp_dot_mapped)
                 free_portable!(r.cp_dot_host)
                 free_portable!(r.host_state_stage)
+                free_portable!(r.host_state16_stage)
                 free_portable!(r.host_wall_rho_stage)
                 free_portable!(r.host_bstate_stage)
                 free_portable!(r.host_vec_stage)
