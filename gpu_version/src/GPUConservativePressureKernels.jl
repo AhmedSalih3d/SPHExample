@@ -47,7 +47,7 @@ function _cp_reorder_mat_scatter_kernel!(dst, c1, c2, c3, n::Int32)
     return nothing
 end
 
-reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing, n_active = nothing) = nothing
+reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing, n_active = nothing; p_scratch = nothing) = nothing
 function _cp_pack_lam_shift_kernel!(lam_shift, lam, shift_vel, active, n::Int32)
     i = thread_index()
     i > n && return nothing
@@ -64,9 +64,12 @@ function _cp_pack_lam_shift_kernel!(lam_shift, lam, shift_vel, active, n::Int32)
 end
 
 function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, perm, grid_host = nothing,
-                                        n_active = nothing) where {D, T}
+                                        n_active = nothing; p_scratch = nothing) where {D, T}
     ws = st.ws
     cap = length(ws.lambda)
+    if ws.p_aliases_pos_scratch && p_scratch !== nothing && cap > 0
+        ws.p = unsafe_wrap(CuArray, CuPtr{SVector{D, T}}(pointer(p_scratch)), cap; own = false)
+    end
     cap <= 0 && return nothing
     # On fluid-only partitioned workspaces (cap < length(perm)), the very first
     # cell-list rebuild converts initial geometry order into [1:n_fluid | n_fluid+1:N]

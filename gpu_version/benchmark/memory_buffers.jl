@@ -97,7 +97,8 @@ function report_salih_cp_ale(D::Int, n_fluid::Int, n_wall::Int, label::AbstractS
     cp_comp = ConservativePressureState(cp_cfg, Val(D), T, n_fluid;
         n_tau = n_total, n_total = n_total, prefer_fused = true,
         r_scratch = gpu_comp.AccRate !== nothing ? gpu_comp.AccRate : gpu_comp.Acceleration,
-        reorder_scratch = cl_comp.ReorderScratch)
+        reorder_scratch = cl_comp.ReorderScratch,
+        p_scratch = gpu_comp.scratch.Position)
     comp_bytes = device_buffer_bytes((gpu_comp, sup_comp, cl_comp, cp_comp))
     comp_host = host_particle_bytes(host_comp)
     GC.gc(); CUDA.reclaim()

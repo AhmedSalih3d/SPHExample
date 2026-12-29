@@ -2057,7 +2057,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
 
     reorder_cleaning!(divergence_cleaning,cl.Perm,gpu.Type)
-    reorder_conservative_pressure!(conservative_pressure, cl.Perm, cl.grid, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
+    reorder_conservative_pressure!(conservative_pressure, cl.Perm, cl.grid, cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing;
+        p_scratch = pos_raw)
     if support !== nothing && support.ShiftVelocity !== nothing
         n_sv = Int32(length(support.ShiftVelocity))
         if n_sv > Int32(0)

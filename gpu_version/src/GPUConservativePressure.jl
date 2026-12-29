@@ -568,6 +568,9 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     prefer_fused::Bool
     # Tracks whether fluid-only partitioned workspaces have completed the initial reorder.
     partitioned_order_ready::Bool
+    # True when `p` aliases the fluid slice `1:n_fluid` of `gpu.scratch.Position` and must
+    # refresh its non-owning pointer after `gpu.Position` <-> `gpu.scratch.Position` swaps.
+    p_aliases_pos_scratch::Bool
     # Optional 2-level coarse-grid workspace & Float32 mixed-precision defect-correction workspace
     coarse::Union{Nothing, CoarseCPWorkspace{D, T, S}}
     mixed::Union{Nothing, MixedF32CPWorkspace{D, S}}
@@ -591,7 +594,8 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              n_tau::Integer = n,
                                              n_total::Integer = n,
                                              r_scratch = nothing,
-                                             reorder_scratch = nothing) where {D, T}
+                                             reorder_scratch = nothing,
+                                             p_scratch = nothing) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
     n_i = Int(n)
@@ -628,6 +632,12 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
             n_fs > 0 && (fs_skin_next_buf = _cp_take_scratch_slice!(raw_u8, off, UInt8, n_fs))
             p_buf = _cp_take_scratch_slice!(raw_u8, off, SVector{D, T}, n_i)
         end
+    end
+    p_aliases_pos = false
+    if p_buf === nothing && p_scratch !== nothing && n_i > 0 &&
+       length(p_scratch) * sizeof(eltype(p_scratch)) >= n_i * sizeof(SVector{D, T})
+        p_buf = unsafe_wrap(CuArray, CuPtr{SVector{D, T}}(pointer(p_scratch)), n_i; own = false)
+        p_aliases_pos = true
     end
     p_vec = p_buf === nothing ? CUDA.zeros(SVector{D, T}, n_i) : p_buf
     active_scratch_vec = active_scratch_buf === nothing ? CUDA.zeros(UInt8, n_i) : active_scratch_buf
@@ -670,6 +680,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         false,
         prefer_fused,
         false,
+        p_aliases_pos,
         nothing,
         mixed,
         ppe,
@@ -723,7 +734,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                    n_total::Integer = n,
                                    prefer_fused::Bool = false,
                                    r_scratch = nothing,
-                                   reorder_scratch = nothing) where {D, T}
+                                   reorder_scratch = nothing,
+                                   p_scratch = nothing) where {D, T}
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
@@ -753,7 +765,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         n_tau = n_tau,
         n_total = n_total,
         r_scratch = r_scratch,
-        reorder_scratch = reorder_scratch)
+        reorder_scratch = reorder_scratch,
+        p_scratch = p_scratch)
     S = (D * (D + 1)) ÷ 2
     L = D * D
     return ConservativePressureState{D, T, S, L}(cfg_t, ws)

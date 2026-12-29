@@ -957,10 +957,13 @@ end
                 (gpu.AccRate !== nothing ? gpu.AccRate : gpu.Acceleration) : nothing
             cp_reorder_scratch = (SimMetaData.GPUCompactBuffers && open_boundary === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
                 cl.ReorderScratch : nothing
+            cp_p_scratch = (SimMetaData.GPUCompactBuffers && cp_fluid_only && open_boundary === nothing &&
+                !isempty(gpu.scratch.Position) && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
+                (has_canonical_pos4(gpu) ? gpu.scratch.Pos4 : gpu.scratch.Position) : nothing
             ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, n_cp;
                 n_tau = NumberOfPoints, n_total = NumberOfPoints,
                 prefer_fused = cp_fused_setup,
-                r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch)
+                r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch, p_scratch = cp_p_scratch)
         end
         if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
             fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
