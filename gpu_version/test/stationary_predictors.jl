@@ -53,7 +53,7 @@ function context(f, D, T; compact, forces, single, lanes, cache = false)
     DRIVER.launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position, f.kernel)
     ctx = (; gpu, cl, sup, red, motion, floating, state, SimKernel = f.kernel, SimConstants = f.constants,
         SimDensityDiffusion = LinearDensityDiffusion(), SimViscosity = LaminarSPS(),
-        FlagKernel = Val(true), FlagShift = Val(true), UseMDBC = false, SingleNeighbor = single,
+        FlagKernel = Val(true), FlagShift = Val(PlanarShifting), UseMDBC = false, SingleNeighbor = single,
         threads = 128, lanes = Val(lanes), bforces = Val(forces), HourGlass = f.metadata.HourGlass,
         boundary_mode = NoMDBC(), radial = Val(forces), scalar_sps = Val(forces))
     if single
@@ -174,11 +174,15 @@ end
             @test half_velocity === gpu.scratch.Velocity
             @test DRIVER.predictor_density(compact, gpu) === (canonical_vr ? gpu.scratch.Density : compact.ρₙ⁺)
             bytes = GPUMemoryBenchmark.device_buffer_bytes
+            canonical_ar = DRIVER.has_canonical_acc_rate(gpu)
+            packed_pc = gpu.CellID isa SPHExampleGPU.GPUCellGrid.CuPosCellIDView
             saving = n * (sizeof(eltype(full.Positionₙ⁺)) + sizeof(eltype(full.Velocityₙ⁺)) +
-                (canonical_vr ? sizeof(eltype(full.ρₙ⁺)) : 0))
+                (canonical_vr ? sizeof(eltype(full.ρₙ⁺)) : 0) +
+                (canonical_ar ? sizeof(T) : 0) +
+                (packed_pc ? sizeof(eltype(full.PosCells)) : 0))
             @test bytes((gpu, full, cells)) - bytes((gpu, compact, cells)) == saving
             if D == 3 && T == Float32 && double_position
-                @test saving == 40 * n
+                @test saving == (40 + 4 + 16) * n
                 @test saving >= 40 * fixed
             end
             f.metadata.GPUCompactBuffers = false
