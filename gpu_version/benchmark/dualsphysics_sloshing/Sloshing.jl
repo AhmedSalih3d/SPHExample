@@ -429,7 +429,11 @@ function main()
     h_swl = floor(Int, (WATER_HEIGHT - 0.5 * dp) / dp) * dp
     c0 = 20.0 * sqrt(g * h_swl)
     h = 1.30 * sqrt(3.0) * dp
-    alpha = parse(Float64, get(ENV, "SPH_ALPHA", string(1e-6 * 10.0 / (h * c0))))
+    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
+    use_isph = solver_preset == "isph"
+    use_salih_cp = solver_preset == "wcsph_salih"
+    alpha_default = use_salih_cp ? 0.01 : (1e-6 * 10.0 / (h * c0))
+    alpha = parse(Float64, get(ENV, "SPH_ALPHA", string(alpha_default)))
 
     use_cp = _env_bool("SPH_CONSERVATIVE_PRESSURE", true)
     cp_iters = parse(Int, get(ENV, "SPH_CP_ITERS", "4"))
@@ -465,9 +469,6 @@ function main()
         h = FloatType(h),
     )
 
-    solver_preset = lowercase(strip(get(ENV, "SPH_SOLVER_PRESET", "")))
-    use_isph = solver_preset == "isph"
-    use_salih_cp = solver_preset == "wcsph_salih"
     BMode = use_salih_cp ? SalihBC : UpdatedMDBCNoPenetration
 
     FixedBoundary = if BMode === SalihBC
