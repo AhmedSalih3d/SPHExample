@@ -208,7 +208,7 @@ canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 quantized_storage_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
-    meta.GPUQuantizedStorage && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
+    meta.GPUQuantizedStorage && (D == 2 || D == 3) && T === Float32 && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
@@ -425,7 +425,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         Position = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
         scratch_position = similar(Position)
     end
-    use_quantized = quantized_storage && D == 3 && T === Float32
+    use_quantized = quantized_storage && (D == 2 || D == 3) && T === Float32
     use_vel_rho = !use_quantized && pack_vel_rho && D == 3 && T === Float32
     use_vel_rho_p = !use_quantized && !use_vel_rho && pack_vel_rho_p && D == 2 && T === Float32
     if use_quantized

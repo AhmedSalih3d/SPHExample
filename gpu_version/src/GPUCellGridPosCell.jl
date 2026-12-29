@@ -1031,6 +1031,57 @@ end
     return nothing
 end
 
+@inline function load_vel_rho(vr::VelRho16Array{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, j::Integer) where {N, AS}
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(vr.data, j))
+    vx = _f16_to_f32_hw(unsafe_load(ptr, 1, Val(2)))
+    vy = _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2)))
+    dr = _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2)))
+    return VelRho{2, Float32}(SVector{2, Float32}(vx, vy), vr.rho0 + dr)
+end
+@inline function store_vel_rho!(vr::VelRho16Array{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, i::Integer, v, ρ) where {N, AS}
+    sv = SVector{2, Float32}(v)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(vr.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(ρ) - vr.rho0), 3, Val(2))
+    return nothing
+end
+
+Base.@propagate_inbounds @inline function Base.getindex(a::VelRho16Array{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(a.data, i)
+    return load_vel_rho(a, i)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(a::VelRho16Array{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, val::VelRho{2, Float32}, i::Int) where {N, AS}
+    @boundscheck checkbounds(a.data, i)
+    store_vel_rho!(a, i, val.vel, val.rho)
+    return a
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16VelView{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return SVector{2, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16VelView{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{2, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRho16RhoView{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return v.rho0 + _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2)))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRho16RhoView{2, Float32, <:CuDeviceArray{VelRho16{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(val) - v.rho0), 3, Val(2))
+    return v
+end
+
 Base.@propagate_inbounds @inline function Base.getindex(a::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, i::Int) where {N, AS}
     @boundscheck checkbounds(a.data, i)
     return load_vel_rho(a, i)
@@ -1199,6 +1250,61 @@ Base.IndexStyle(::Type{<:AccRate16RateView}) = IndexLinear()
 Base.similar(v::AccRate16AccView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
 Base.similar(v::AccRate16RateView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
 
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16AccView{2, Float32, <:CuDeviceArray{AccRate16{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return SVector{2, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16AccView{2, Float32, <:CuDeviceArray{AccRate16{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{2, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16RateView{2, Float32, <:CuDeviceArray{AccRate16{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2))) * v.rho0
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRate16RateView{2, Float32, <:CuDeviceArray{AccRate16{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(val) * v.inv_rho0), 3, Val(2))
+    return v
+end
+@inline function load_acc_rate(Acceleration::AccRate16AccView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                               dρdtI::AccRate16RateView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                               i::Integer) where {N, AS}
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(Acceleration.data, i))
+    ax = _f16_to_f32_hw(unsafe_load(ptr, 1, Val(2)))
+    ay = _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2)))
+    rs = _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2)))
+    return SVector{2, Float32}(ax, ay), rs * dρdtI.rho0
+end
+@inline function store_acc_rate!(Acceleration::AccRate16AccView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                                 dρdtI::AccRate16RateView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                                 i::Integer, a, r) where {N, AS}
+    sv = SVector{2, Float32}(a)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(Acceleration.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(Float32(r) * dρdtI.inv_rho0), 3, Val(2))
+    return nothing
+end
+@inline function store_acc!(Acceleration::AccRate16AccView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                            dρdtI::AccRate16RateView{2, Float32, CuDeviceArray{AccRate16{2, Float32}, N, AS}},
+                            i::Integer, a) where {N, AS}
+    sv = SVector{2, Float32}(a)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(Acceleration.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, UInt16(0), 3, Val(2))
+    return nothing
+end
+
 Base.@propagate_inbounds @inline function Base.getindex(v::AccRate16AccView{3, Float32, <:CuDeviceArray{AccRate16{3, Float32}, N, AS}}, i::Int) where {N, AS}
     @boundscheck checkbounds(v.data, i)
     ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
@@ -1267,6 +1373,16 @@ function Base.fill!(v::CuAccRate16AccView{D, T}, val) where {D, T}
     return v
 end
 function Base.fill!(v::CuAccRate16RateView{D, T}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+function Base.fill!(v::SubArray{SVector{D, T}, 1, <:CuAccRate16AccView{D, T}}, val) where {D, T}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::SubArray{T, 1, <:CuAccRate16RateView{D, T}}, val) where {D, T}
     n = length(v); n == 0 && return v
     @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
     return v

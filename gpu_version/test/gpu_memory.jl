@@ -829,6 +829,22 @@ end
         @test r16.steps == r32.steps && r16.steps > 10
         @test maximum(norm, r16.pos .- r32.pos) < 1f-3 * dx
         @test maximum(abs, r16.rho .- r32.rho) < 0.2f0
+
+        # 2D GPUQuantizedStorage exact -18 B/p savings (unpacked 2D: 2*12+12 -> 2*6+6 = -18 B/p)
+        pts2 = [SVector{2, Float32}((i + 0.5f0) * dx, (j + 0.5f0) * dx) for j in 0:7 for i in 0:7]
+        geom2 = [SPHGeometry{2, Float32}(pts2; Density = 1000f0, GroupMarker = 1, Type = Fluid)]
+        m2_c = SimulationMetaData{2, Float32}(SimulationName = "Q2C", SaveLocation = tempdir(),
+            GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = false)
+        m2_q = SimulationMetaData{2, Float32}(SimulationName = "Q2Q", SaveLocation = tempdir(),
+            GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = true)
+        g2_c = upload_particles(AllocateDataStructures(geom2, m2_c), m2_c; rho0 = 1000f0)
+        g2_q = upload_particles(AllocateDataStructures(geom2, m2_q), m2_q; rho0 = 1000f0)
+        @test g2_q.VelRho isa SPHExampleGPU.GPUCellGrid.VelRho16Array{2, Float32}
+        @test g2_q.AccRate isa CuVector{SPHExampleGPU.GPUCellGrid.AccRate16{2, Float32}}
+        s2_c = GPUSupportArrays{2, Float32}(g2_c, m2_c)
+        s2_q = GPUSupportArrays{2, Float32}(g2_q, m2_q)
+        @test GPUMemoryBenchmark.device_buffer_bytes((g2_c, s2_c)) -
+              GPUMemoryBenchmark.device_buffer_bytes((g2_q, s2_q)) == 18 * length(pts2)
     end
 end
 
