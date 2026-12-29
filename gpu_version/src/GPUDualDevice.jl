@@ -68,7 +68,7 @@ using ..GPUPPE
 using ..GPUKernels: launch_updated_mdbc!, launch_salih_bc!, launch_fluid_wall_normals!, launch_rk4_stage!, launch_rk4_final!,
     launch_refresh_floating_ghosts!, launch_step_reduction!, ContiguousTargets,
     store_vel_rho_state!, store_pos_cell_overflow!, store_inverse_density!, store_pressure!,
-    launch_renormalized_density_gradient!, step_reduce, choose_lanes,
+    launch_renormalized_density_gradient!, step_reduce, choose_lanes, choose_interaction_threads,
     _load_partial4, step_reduce_max4, _nonneg_sqrt
 using ..GPUPairwiseTimesteps: reset_pair_signal!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning, cleaning_fields, cleaning_configuration

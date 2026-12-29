@@ -1605,7 +1605,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         Int(fused_corrector_blocks)
     else
         lanes = meta.GPULanesPerParticle <= 0 ? choose_lanes(length(gpu), Val(D)) : meta.GPULanesPerParticle
-        cld(length(gpu) * lanes, meta.GPUInteractionThreads) + (partitioned_images ? 1 : 0)
+        cld(length(gpu) * lanes, choose_interaction_threads(length(gpu), meta.GPUInteractionThreads)) + (partitioned_images ? 1 : 0)
     end
     isph = meta.TimeSteppingMode isa ISPHTimeStepping
     use_part_salih = partitioned_salih && B === SalihBC && gpu.BoundarySlot === nothing

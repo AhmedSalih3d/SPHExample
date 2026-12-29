@@ -10,11 +10,11 @@ using ..SimulationMetaDataConfiguration: periodic_images_enabled, torus_search_e
 using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, TaylorComplexDensityDiffusion, AntuonoDensityDiffusion, AbstractFourtakasDiffusion
 using ..SPHKernels: has_radial_gradient
 using ..SPHViscosityModels: ZeroViscosity, Laminar, LaminarSPS, ArtificialViscosity
-using ..GPUKernels: choose_lanes, interaction_options, symmetric_interactions_supported
+using ..GPUKernels: choose_lanes, choose_interaction_threads, interaction_options, symmetric_interactions_supported
 
 export effective_configuration
 
-function mdbc_launch_shape(meta::SimulationMetaData{D,T,S,K,B}, force_lanes) where {D,T,S,K,B}
+function mdbc_launch_shape(meta::SimulationMetaData{D,T,S,K,B}, force_lanes, force_threads::Int = choose_interaction_threads(0, meta.GPUInteractionThreads)) where {D,T,S,K,B}
     threads = meta.GPUMDBCThreads
     lanes = meta.GPUMDBCLanesPerGhost
     (threads == 0 || (32 <= threads <= 1024 && threads % 32 == 0)) ||
@@ -22,7 +22,7 @@ function mdbc_launch_shape(meta::SimulationMetaData{D,T,S,K,B}, force_lanes) whe
     lanes in (0, 1, 2, 4, 8, 16, 32) ||
         throw(ArgumentError("GPUMDBCLanesPerGhost must be zero or a power of two from 1 to 32"))
     variable = meta.VariableResolution !== nothing
-    threads = threads == 0 ? (variable ? 128 : meta.GPUInteractionThreads) : threads
+    threads = threads == 0 ? (variable ? 128 : force_threads) : threads
     lanes = lanes == 0 ? (variable ? 1 : force_lanes) : lanes
     if B === NoMDBC
         return (; threads = nothing, lanes = nothing)
@@ -97,7 +97,8 @@ end
         symmetric_interactions = symmetric_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
-    mdbc = mdbc_launch_shape(meta, lanes)
+    int_threads = choose_interaction_threads(particle_count, meta.GPUInteractionThreads)
+    mdbc = mdbc_launch_shape(meta, lanes, int_threads)
     position_type = position_float_type(meta)
     is_isph = meta.TimeSteppingMode isa ISPHTimeStepping
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
@@ -209,7 +210,7 @@ end
              (meta.TimeSteppingMode isa RK4TimeStepping && consistent_shift_fusion_ok && meta.Periodicity === nothing && !rk4_3d_cloned_sph)),
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
-        interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,
+        interaction_threads = int_threads, lanes_per_particle = lanes,
         mdbc_threads = mdbc.threads, mdbc_lanes_per_ghost = mdbc.lanes,
         short_row_bit_walk = !use_symmetric && meta.GPUShortRowBitWalk && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && lanes <= 32 && 32 % lanes == 0,

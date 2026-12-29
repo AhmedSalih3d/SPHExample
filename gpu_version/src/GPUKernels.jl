@@ -84,7 +84,7 @@ using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlu
 export launch_interactions!, launch_symmetric_interactions!, launch_renormalized_density_gradient!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_rk4_stage!, launch_rk4_final!,
        launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
-       step_map, step_reduce, choose_lanes, radial_interactions_supported, symmetric_interactions_supported,
+       step_map, step_reduce, choose_lanes, choose_interaction_threads, radial_interactions_supported, symmetric_interactions_supported,
        symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS,
        ContiguousTargets
 
@@ -195,6 +195,17 @@ function choose_lanes(n::Integer, ::Val{D}; target::Integer = 4 * CUDA.attribute
     scale = D == 2 ? 16 : 4
     return choose_lanes(n; target = cld(target, scale))
 end
+
+"""
+    choose_interaction_threads(n, requested = 0) -> Int
+
+Resolve the interaction kernel block size. When `requested <= 0` (automatic),
+selects `128` threads/block for small particle counts (`n < 24_000`) to keep all
+SMs balanced and `256` threads/block once `n >= 24_000` to halve block-reduction
+overhead on saturated GPUs.
+"""
+@inline choose_interaction_threads(n::Integer, requested::Integer = 0) =
+    requested > 0 ? Int(requested) : (Int(n) >= 24_000 ? 256 : 128)
 
 @inline _flag_bool(x::Bool) = x
 @inline _flag_bool(::Val{B}) where {B} = Bool(B)

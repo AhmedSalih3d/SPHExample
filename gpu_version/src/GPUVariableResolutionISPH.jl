@@ -1171,7 +1171,7 @@ function run_variable_resolution_isph(;
     fastmath = cfg.effective.interaction_fastmath
     always_inline = meta.GPUInteractionAlwaysInline
     use_graph = cfg.effective.use_graph && !meta.GPUSyncTimers
-    threads = Int(meta.GPUInteractionThreads)
+    threads = choose_interaction_threads(length(d.gpu), meta.GPUInteractionThreads)
     boundary_mode = typeof(meta).parameters[5]()
     scheme = SimTimeStepping
     LOGGER.start_runtime!(SimLogger, initial_time)

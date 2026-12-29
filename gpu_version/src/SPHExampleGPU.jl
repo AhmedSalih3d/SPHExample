@@ -212,7 +212,7 @@ module SPHExampleGPU
 
     using .GPUKernels
     export launch_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
-           launch_finish!, launch_commit!, launch_pos_cells!, launch_prepare_interactions!, choose_lanes
+           launch_finish!, launch_commit!, launch_pos_cells!, launch_prepare_interactions!, choose_lanes, choose_interaction_threads
 
     using .GPUConfiguration
     export effective_configuration

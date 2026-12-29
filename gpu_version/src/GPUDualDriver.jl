@@ -608,7 +608,7 @@ function SPHCellList.run_dual_gpu(;
                     split_periodic = per_plan.split_wraps)
 
     inter_opts = (;
-        threads = SimMetaData.GPUInteractionThreads,
+        threads = eff.interaction_threads,
         lanes = Val(eff.lanes_per_particle),
         bforces = Val(SimMetaData.GPUBoundaryForces),
         radial = Val(eff.radial_interactions),
@@ -617,7 +617,7 @@ function SPHCellList.run_dual_gpu(;
         always_inline = eff.interaction_always_inline,
         fastmath = eff.interaction_fastmath,
         short_row_bit_walk = Val(eff.short_row_bit_walk),
-        mdbc_threads = eff.mdbc_threads === nothing ? SimMetaData.GPUInteractionThreads : eff.mdbc_threads,
+        mdbc_threads = eff.mdbc_threads === nothing ? eff.interaction_threads : eff.mdbc_threads,
         mdbc_lanes = Val(eff.mdbc_lanes_per_ghost === nothing ? 1 : eff.mdbc_lanes_per_ghost),
         stationary_walls,
         use_cell_overflow,
@@ -817,7 +817,7 @@ function SPHCellList.run_dual_gpu(;
                     mapped_bufs[r_idx], m_loc_dev, m_peer_dev,
                     CuArray(FloatType[zero(FloatType), FloatType(Inf), zero(FloatType), zero(FloatType), zero(FloatType), zero(FloatType)]),
                     CUDA.zeros(Int32, 1), use_zero_copy_stats,
-                    CUDA.zeros(SVector{4, FloatType}, fuse_corrector ? max(1, cld(est_n * eff.lanes_per_particle, SimMetaData.GPUInteractionThreads) + 4) : 1),
+                    CUDA.zeros(SVector{4, FloatType}, fuse_corrector ? max(1, cld(est_n * eff.lanes_per_particle, eff.interaction_threads) + 4) : 1),
                     0, 0, nothing, nothing, nothing, nothing, 0, false, true,
                     nothing, nothing, false,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1003,7 +1003,7 @@ function SPHCellList.run_dual_gpu(;
         ranks, cut_dev, split_axis, SimKernel, SimConstants, boundary_mode,
         halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
         initial_owned = (recs1, recs2),
-        threads_i = SimMetaData.GPUInteractionThreads,
+        threads_i = eff.interaction_threads,
         K_i = eff.lanes_per_particle, fuse_corrector,
         per_plan, has_frozen_support, use_zone_grid)
 
@@ -1515,7 +1515,7 @@ function SPHCellList.run_dual_gpu(;
                         end
                         _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                             boundary_mode, halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
-                            threads_i = SimMetaData.GPUInteractionThreads,
+                            threads_i = eff.interaction_threads,
                             K_i = eff.lanes_per_particle, fuse_corrector,
                             per_plan, has_frozen_support, use_zone_grid)
                         rebuild_count += 1
@@ -1636,7 +1636,7 @@ function SPHCellList.run_dual_gpu(;
                     end
                     _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                         boundary_mode, halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
-                        threads_i = SimMetaData.GPUInteractionThreads,
+                        threads_i = eff.interaction_threads,
                         K_i = eff.lanes_per_particle, fuse_corrector,
                         per_plan, has_frozen_support, use_zone_grid)
                     rebuild_count += 1

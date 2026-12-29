@@ -829,7 +829,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUSyncTimers::Bool          # synchronize after every phase so the timer output is meaningful
     GPUDeterministicSort::Bool   # sort particles inside each cell for bitwise reproducible runs
     GPUMaxCells::Int             # safety limit for the size of the neighbour grid
-    GPUInteractionThreads::Int   # threads per block for the interaction kernels
+    GPUInteractionThreads::Int   # threads per block for the interaction kernels (0 = automatic: 128 for n < 24k, 256 for n >= 24k)
     GPULanesPerParticle::Int     # warp lanes per particle in the force gather (0 = automatic)
     GPUMDBCThreads::Int          # threads per mDBC block (0 = backend default)
     GPUMDBCLanesPerGhost::Int    # warp lanes per ghost owner (0 = backend default)
@@ -1011,7 +1011,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUSyncTimers::Bool                     = false,
         GPUDeterministicSort::Bool              = true,
         GPUMaxCells::Int                        = 50_000_000,
-        GPUInteractionThreads::Int              = 128,
+        GPUInteractionThreads::Int              = 0,
         GPULanesPerParticle::Int                = 0,
         GPUMDBCThreads::Int                      = 0,
         GPUMDBCLanesPerGhost::Int                = 0,

@@ -27,7 +27,7 @@ function dual_force_stage!(position,velocity,density,pairs,gpu,cl,sup,kernel,con
         launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
             source.Position,source.Density,source.Velocity,source.Type,images.cl.CellStart,images.cells,images.cl.grid_dev,step,
             diffusion,viscosity,kernel,constants,Val(false),shifting;
-            threads=meta.GPUInteractionThreads,lanes=Val(1),boundary_forces=Val(false),
+            threads=choose_interaction_threads(length(gpu), meta.GPUInteractionThreads),lanes=Val(1),boundary_forces=Val(false),
             pos_cells=images.pairs,viscous_dt=sup.dual_state.viscous,
             target_indices=images.targets,target_count=length(gpu),fast_math=meta.TimeSteppingMode.fast_math,
             always_inline=meta.GPUInteractionAlwaysInline,fastmath=meta.GPUInteractionFastMath)
@@ -47,7 +47,7 @@ function dual_force_stage!(position,velocity,density,pairs,gpu,cl,sup,kernel,con
     launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
         position,density,velocity,gpu.Type,cl.CellStart,gpu.CellID,cl.grid_dev,step,
         diffusion,viscosity,kernel,constants,Val(false),shifting;
-        threads=meta.GPUInteractionThreads, lanes=Val(1), boundary_forces=Val(false),
+        threads=choose_interaction_threads(length(gpu), meta.GPUInteractionThreads), lanes=Val(1), boundary_forces=Val(false),
         pos_cells=pairs, periodicity=cl.periodicity, periodic_bounds=query_bounds,
         periodic_cell_coordinates=meta.GPUPeriodicCellCoordinates, viscous_dt=sup.dual_state.viscous,
         fast_math=meta.TimeSteppingMode.fast_math,

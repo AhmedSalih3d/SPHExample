@@ -456,7 +456,7 @@ end
     end
     pressure_weight = T(θ_inc)
     HourGlass = meta.HourGlass
-    threads = Int(meta.GPUInteractionThreads)
+    threads = choose_interaction_threads(length(gpu), meta.GPUInteractionThreads)
     TP = eltype(eltype(gpu.Position))
     per = cl.periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, cl.periodicity)
     floats = floating !== nothing && floating.active

@@ -115,6 +115,10 @@ end
         default = metadata(D, T)
         @test default.GPUInteractionAlwaysInline
         @test default.GPUInteractionFastMath
+        @test default.GPUInteractionThreads == 0
+        @test SPHExampleGPU.choose_interaction_threads(3_027, 0) == 128
+        @test SPHExampleGPU.choose_interaction_threads(47_790, 0) == 256
+        @test SPHExampleGPU.choose_interaction_threads(47_790, 128) == 128
         kernel = SPHKernelInstance{D,T}(WendlandC2(); dx = T(0.02))
         config = effective_configuration(default, kernel, LinearDensityDiffusion(), LaminarSPS(); particle_count = 8)
         @test config.requested.interaction_always_inline
@@ -123,7 +127,8 @@ end
         @test config.effective.interaction_fastmath
         for always_inline in (false, true), fastmath in (false, true)
             meta = metadata(D, T; GPUInteractionAlwaysInline = always_inline,
-                GPUInteractionFastMath = fastmath, GPURadialInteractions = !always_inline,
+                GPUInteractionFastMath = fastmath, GPUFuseCorrector = fastmath,
+                GPURadialInteractions = !always_inline,
                 GPUScalarSPSViscosity = !fastmath)
             config = effective_configuration(meta, kernel, LinearDensityDiffusion(), LaminarSPS(); particle_count = 8)
             @test config.requested.interaction_always_inline == always_inline

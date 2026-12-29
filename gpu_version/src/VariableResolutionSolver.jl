@@ -97,8 +97,8 @@ function validate_resolution_solver(meta::SimulationMetaData{D,T,S,K,B},geometry
         throw(ArgumentError("SimulationTime must be finite and greater than TotalTime"))
     meta.Iteration >= 0 && meta.GPUMaxStepsPerSync > 0 && meta.GPUMaxCells > 0 ||
         throw(ArgumentError("iteration must be nonnegative and GPU batch/cell limits must be positive"))
-    meta.GPUInteractionThreads in (32,64,128,256,512,1024) ||
-        throw(ArgumentError("GPUInteractionThreads must be a supported whole-warp block size"))
+    meta.GPUInteractionThreads in (0,32,64,128,256,512,1024) ||
+        throw(ArgumentError("GPUInteractionThreads must be 0 (automatic) or a supported whole-warp block size"))
     return nothing
 end
 
@@ -448,7 +448,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
     use_graphs = cfg.effective.use_graph
     async_output = cfg.effective.async_output
     mdbc = mdbc_launch_shape(meta, 1)
-    interaction = (; force = (; threads = meta.GPUInteractionThreads,
+    interaction = (; force = (; threads = cfg.effective.interaction_threads,
                                 always_inline = meta.GPUInteractionAlwaysInline,
                                 fastmath = cfg.effective.interaction_fastmath,
                                 fuse_reference_forces = cfg.effective.force_fusion),

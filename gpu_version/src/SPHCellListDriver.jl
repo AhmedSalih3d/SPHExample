@@ -929,7 +929,7 @@ end
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
         pack_position = has_canonical_pos4(gpu)
         fc_blocks = if fuse_corrector
-            cld(NumberOfPoints * fc_lanes, SimMetaData.GPUInteractionThreads) + (cl.partitioned ? 1 : 0)
+            cld(NumberOfPoints * fc_lanes, choose_interaction_threads(NumberOfPoints, SimMetaData.GPUInteractionThreads)) + (cl.partitioned ? 1 : 0)
         else
             0
         end

@@ -57,7 +57,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
     boundary_mode = typeof(meta).parameters[5]()
     cfg = effective_configuration(meta,SimKernel,density_diffusion,viscosity;particle_count=sum(length(g.Particles) for g in vcat(geometries...)))
     mdbc = mdbc_launch_shape(meta, 1)
-    interaction = (; force = (; threads = meta.GPUInteractionThreads,
+    interaction = (; force = (; threads = cfg.effective.interaction_threads,
                                 always_inline = meta.GPUInteractionAlwaysInline,
                                 fastmath = cfg.effective.interaction_fastmath,
                                 fuse_reference_forces = cfg.effective.force_fusion),

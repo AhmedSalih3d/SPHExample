@@ -1079,7 +1079,7 @@ function _run_dual_gpu_dualsphysics_loop!(
                         end
                         _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                             NoMDBC(), halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
-                            threads_i = SimMetaData.GPUInteractionThreads, K_i = 1, fuse_corrector = false,
+                            threads_i = inter_opts.threads, K_i = 1, fuse_corrector = false,
                             per_plan = per_plan)
                         rebuild_count += 1
                         travel = 0.0
@@ -1218,7 +1218,7 @@ function _run_dual_gpu_dualsphysics_loop!(
                 end
                 _dual_rebuild_and_migrate!(ranks, cut_dev, split_axis, SimKernel, SimConstants,
                     NoMDBC(), halo_skin_actual, transfer_mode, origin, alloc_opts, telemetry;
-                    threads_i = SimMetaData.GPUInteractionThreads, K_i = 1, fuse_corrector = false,
+                    threads_i = inter_opts.threads, K_i = 1, fuse_corrector = false,
                     per_plan = per_plan)
                 rebuild_count += 1
                 travel = 0.0
