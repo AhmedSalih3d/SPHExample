@@ -60,7 +60,7 @@ end
             displacement = SVector{D,T}(disp64)
             distance_squared = dot(displacement, displacement)
             distance_squared <= H2 || continue
-            d = sqrt(distance_squared)
+            d = CUDA.sqrt(distance_squared)
             q = d * h_inv
             if wall_starts === nothing && (is_wall(kind) || kind == Floating)
                 if NeedSat
@@ -100,7 +100,7 @@ end
                 displacement = SVector{D,T}(query - position[j])
                 distance_squared = dot(displacement, displacement)
                 distance_squared <= H2 || continue
-                d = sqrt(distance_squared)
+                d = CUDA.sqrt(distance_squared)
                 q = d * h_inv
                 gradient = ∇Wᵢⱼ(kernel, q, displacement, d)
                 saturation -= vol_wall * dot(displacement, gradient)

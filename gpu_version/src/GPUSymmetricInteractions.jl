@@ -262,7 +262,7 @@ end
                                             mx::Float32, inv_sx::Float32, Rx::Int32, rel_ok::Bool)
     rel_ok || return -Rx, Rx
     r_yz2 > H² && return Int32(1), Int32(0)
-    rx_max = sqrt(max(0.0f0, H² - r_yz2)) + mx
+    rx_max = CUDA.sqrt(max(0.0f0, H² - r_yz2)) + mx
     rx_f = Float32(Rx)
     lo_f = clamp((rel_x - rx_max) * inv_sx, -rx_f, rx_f + 1.0f0)
     hi_f = clamp((rel_x + rx_max) * inv_sx, -rx_f - 1.0f0, rx_f)
@@ -304,7 +304,7 @@ end
     diff_coeff::Float32, hydro_coeff::Float32,
     boundary_visc_factor::Float32, ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
-    d = sqrt(r2)
+    d = CUDA.sqrt(r2)
     q = d * h⁻¹
     qm2 = q - 2.0f0
     rf = αD_grad * (qm2 * qm2 * qm2)
@@ -372,7 +372,7 @@ end
     m₀::Float32, c₀::Float32, visc_coeff::Float32,
     diff_coeff::Float32, hydro_coeff::Float32, ::Val{TrackSignal}
 ) where {D, TrackSignal}
-    d = sqrt(r2)
+    d = CUDA.sqrt(r2)
     q = d * h⁻¹
     qm2 = q - 2.0f0
     rf = αD_grad * (qm2 * qm2 * qm2)
@@ -430,7 +430,7 @@ end
     diff_coeff::Float32, boundary_visc_factor::Float32,
     ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
-    d = sqrt(r2)
+    d = CUDA.sqrt(r2)
     q = d * h⁻¹
     qm2 = q - 2.0f0
     rf = αD_grad * (qm2 * qm2 * qm2)
@@ -486,7 +486,7 @@ end
     diff_coeff::Float32, boundary_visc_factor::Float32,
     ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
-    d = sqrt(r2)
+    d = CUDA.sqrt(r2)
     q = d * h⁻¹
     qm2 = q - 2.0f0
     rf = αD_grad * (qm2 * qm2 * qm2)

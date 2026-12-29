@@ -428,7 +428,7 @@ end
 @inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
     m = T(0.5) * (B[1] + B[3])
     d = T(0.5) * (B[1] - B[3])
-    return m - sqrt(d * d + B[2] * B[2])
+    return m - CUDA.sqrt(d * d + B[2] * B[2])
 end
 
 @inline function _sym_min_eigenvalue(B::SVector{6, T}) where {T}
@@ -440,7 +440,7 @@ end
     q = (b11 + b22 + b33) / T(3)
     d11 = b11 - q; d22 = b22 - q; d33 = b33 - q
     p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
-    p = sqrt(p2 / T(6))
+    p = CUDA.sqrt(p2 / T(6))
     inv_p = inv(p)
     k11 = d11 * inv_p; k12 = b12 * inv_p; k13 = b13 * inv_p
     k22 = d22 * inv_p; k23 = b23 * inv_p; k33 = d33 * inv_p
@@ -526,7 +526,7 @@ end
         wt = clamp((λmin - T(0.20)) / T(0.15), zero(T), one(T))
         wn = clamp((λmin - T(0.75)) / T(0.15), zero(T), one(T))
         if n2 > T(1e-20)
-            n_hat = n_raw * (one(T) / sqrt(n2))
+            n_hat = n_raw * CUDA.rsqrt(n2)
             wt * (∇C - (one(T) - wn) * dot(∇C, n_hat) * n_hat)
         else
             wt * wn * ∇C
@@ -543,7 +543,7 @@ end
     else
         w2 = dot(wall_dir, wall_dir)
         if w2 > T(1e-20)
-            nw = wall_dir * (one(T) / sqrt(w2))
+            nw = wall_dir * CUDA.rsqrt(w2)
             g_out = g_out - dot(g_out, nw) * nw
         end
     end
@@ -1121,7 +1121,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         if fs_in !== nothing && typeᵢ == Fluid && ParticleType[j] == Fluid
                             near_fs |= (@inbounds fs_in[j]) != 0x00
                         end
-                        dᵢⱼ   = sqrt(xᵢⱼ²)
+                        dᵢⱼ   = CUDA.sqrt(xᵢⱼ²)
                         q     = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
                         radial_grad = viscous_dt === nothing &&
                             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
@@ -1401,7 +1401,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                         off_j = @inbounds offsets[slotⱼ]
                                         off_sq = dot(off_j, off_j)
                                         if off_sq > zero(T)
-                                            wall_n = off_j * (one(T) / sqrt(off_sq))
+                                            wall_n = off_j * CUDA.rsqrt(off_sq)
                                             w_wall = w_shift
                                         end
                                     end

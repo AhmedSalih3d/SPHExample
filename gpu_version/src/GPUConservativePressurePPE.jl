@@ -1554,7 +1554,7 @@ function _cp_ppe_apply_kernel!(Velocity, drho_out, dp, active, scalars,
         dv_max = T(0.05) * c₀
         dv2 = dot(dv, dv)
         if dv2 > dv_max * dv_max
-            dv = dv * (dv_max / sqrt(dv2))
+            dv = dv * (dv_max * CUDA.rsqrt(dv2))
         end
         Velocity[i] = Velocity[i] + dv
         max_drho = T(0.05) * ρ₀

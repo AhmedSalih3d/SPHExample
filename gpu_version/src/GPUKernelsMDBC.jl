@@ -104,7 +104,7 @@ end
         xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
         if FluidOnly || ParticleType[j] == Fluid
             if xᵢⱼ² <= H²
-                dᵢⱼ = sqrt(xᵢⱼ²)
+                dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                 q   = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
                 if Velocity !== nothing && vel_rho !== nothing
                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
@@ -143,7 +143,7 @@ end
         xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
         if FluidOnly || ParticleType[j] == Fluid
             if xᵢⱼ² <= H²
-                dᵢⱼ = sqrt(xᵢⱼ²)
+                dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                 q   = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
                 if Velocity !== nothing && vel_rho !== nothing
                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
