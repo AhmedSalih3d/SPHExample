@@ -209,7 +209,7 @@ end
 @inline function rigid_basis(axis::SVector{3,T}) where T
     seed = abs(axis[1]) < T(0.8) ? SVector{3,T}(1, 0, 0) : SVector{3,T}(0, 1, 0)
     first = cross(axis, seed)
-    first /= sqrt(dot(first, first))
+    first *= CUDA.rsqrt(dot(first, first))
     return first, cross(axis, first)
 end
 
@@ -294,8 +294,15 @@ end
     xi = rigid_particle_point(f, d, positions, ids, groups, center, q, i)
     xj = rigid_particle_point(f, d, positions, ids, groups, center, q, j)
     delta = SVector{3,T}(xi - xj)
-    distance = sqrt(dot(delta, delta))
-    n = distance > 0 ? delta / distance : SVector{3,T}(0, 0, 1)
+    d2 = dot(delta, delta)
+    if d2 > zero(T)
+        inv_d = CUDA.rsqrt(d2)
+        distance = d2 * inv_d
+        n = delta * inv_d
+    else
+        distance = zero(T)
+        n = SVector{3,T}(0, 0, 1)
+    end
     # A common world-space impulse point conserves angular momentum as well
     # as linear momentum, including tangential impulses on particle surfaces.
     point = (xi + xj) / 2
@@ -412,8 +419,8 @@ end
             candidate = old - dot(old, n) * n - ((k22 * v1 - k12 * v2) * t1 + (k11 * v2 - k12 * v1) * t2) / determinant
             @inbounds friction = d.contact_friction[rigid_pair_index(a,b)]
             limit = friction * total
-            magnitude = sqrt(dot(candidate, candidate))
-            magnitude > limit && (candidate *= limit / magnitude)
+            m2 = dot(candidate, candidate)
+            m2 > limit * limit && (candidate *= limit * CUDA.rsqrt(m2))
             @inbounds d.tangent_impulse[slot] = candidate
             impulse = candidate - old
             rigid_apply_velocity!(f, velocity, omega, q, a, ra, impulse, step)
@@ -564,7 +571,7 @@ function rigid_rotation_kernel!(f, d, q, step)
         U = eltype(eltype(f.rotation))
         f.rotation[b] = SVector{5,U}(delta[2], delta[3], delta[4], 2delta[1], 2)
         vector = SVector(delta[2], delta[3], delta[4])
-        magnitude = sqrt(dot(vector, vector))
+        magnitude = CUDA.sqrt(dot(vector, vector))
         f.turn[b] = magnitude > eps(eltype(delta)) ? vector * (2atan(magnitude, delta[1]) / magnitude) : 2vector
     end
     return nothing

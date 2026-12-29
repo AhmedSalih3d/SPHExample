@@ -31,7 +31,9 @@ end
 
 function make_vr_isph_domain(base::ResolutionDomain, viscosity, ::Type{T}, ::Val{D}; shifting::Bool = true) where {T, D}
     n = length(base.particles)
-    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS)
+    acc_proj = CUDA.zeros(SVector{D, T}, n)
+    shift = CUDA.zeros(SVector{D, T}, shifting ? n : 0)
+    ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS, scratch_pools = (acc_proj, shift, base.cells.ReorderScratch))
     return VRISPHDomain(
         base,
         ppe,
@@ -41,8 +43,8 @@ function make_vr_isph_domain(base::ResolutionDomain, viscosity, ::Type{T}, ::Val
         CUDA.ones(T, n),
         CUDA.zeros(UInt8, n),
         CUDA.zeros(T, n),
-        CUDA.zeros(SVector{D, T}, n),
-        CUDA.zeros(SVector{D, T}, shifting ? n : 0),
+        acc_proj,
+        shift,
         CUDA.zeros(Float64, 2),
         zeros(Float64, 2),
         CUDA.zeros(Float64, 2),

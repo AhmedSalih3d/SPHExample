@@ -640,7 +640,7 @@ end
         scale = T(0.5) - turn² / T(48) + turn² * turn² / T(3840)
         scalar = one(T) - turn² / T(8) + turn² * turn² / T(384)
     else
-        angle = sqrt(turn²)
+        angle = CUDA.sqrt(turn²)
         s, c = sincos(angle / T(2))
         scale = s / angle
         scalar = c
@@ -650,7 +650,7 @@ end
 
 @inline function advance_orientation(q::SVector{4, T}, turn::SVector{3, T}) where {T}
     updated = quaternion_multiply(rotation_quaternion(turn), q)
-    return updated / sqrt(dot(updated, updated))
+    return updated * CUDA.rsqrt(dot(updated, updated))
 end
 
 @inline function rotation_coefficients(turnᵤ::SVector{3, U}) where {U}
@@ -659,7 +659,7 @@ end
         sine_scale = one(U) - turn² / U(6) + turn² * turn² / U(120)
         cosine_scale = U(0.5) - turn² / U(24) + turn² * turn² / U(720)
     else
-        angle = sqrt(turn²)
+        angle = CUDA.sqrt(turn²)
         s, c = sincos(angle)
         sine_scale = s / angle
         cosine_scale = (one(U) - c) / turn²
