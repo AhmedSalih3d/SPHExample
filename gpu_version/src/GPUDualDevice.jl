@@ -860,8 +860,8 @@ const STOP_DUAL_ERROR = Int32(99)
 
 function dual_pack_halo_state_kernel!(dst::CuDeviceVector{HaloStateRecord{D, T, TP}},
                                       Position, Velocity, Density, vel_rho,
-                                      send_indices, n::Int32, step = nothing,
-                                      send_shifts = nothing) where {D, T, TP}
+                                      send_indices, n::Int32, step,
+                                      send_shifts) where {D, T, TP}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -888,7 +888,7 @@ function dual_unpack_halo_state_kernel!(Position, Velocity, Density, vel_rho,
                                         cell_overflow, ov_slot::Int32,
                                         SimConstants, boundary_mode,
                                         src::CuDeviceVector{HaloStateRecord{D, T, TP}},
-                                        recv_indices, n::Int32, step = nothing) where {D, T, TP}
+                                        recv_indices, n::Int32, step) where {D, T, TP}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     ov = zero(T)
@@ -947,7 +947,7 @@ end
 
 function dual_unpack_wall_rho_kernel!(Density, Velocity, vel_rho, InvDensity, Pressure,
                                       ParticleType, SimConstants, boundary_mode,
-                                      src, indices, n::Int32, step = nothing)
+                                      src, indices, n::Int32, step)
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -976,7 +976,7 @@ end
 
 function dual_pack_boundary_state_kernel!(dst::CuDeviceVector{HaloBoundaryState{D, T, CO, WN}},
                                           Density, vel_rho, BoundarySlot, bdata,
-                                          indices, n::Int32, step = nothing) where {D, T, CO, WN}
+                                          indices, n::Int32, step) where {D, T, CO, WN}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
@@ -1000,7 +1000,7 @@ function dual_unpack_boundary_state_kernel!(Density, Velocity, vel_rho, InvDensi
                                             ParticleType, BoundarySlot, bdata,
                                             SimConstants, boundary_mode,
                                             src::CuDeviceVector{HaloBoundaryState{D, T, CO, WN}},
-                                            indices, n::Int32, step = nothing) where {D, T, CO, WN}
+                                            indices, n::Int32, step) where {D, T, CO, WN}
     _dual_step_active(step) || return nothing
     idx = thread_index()
     idx > n && return nothing
