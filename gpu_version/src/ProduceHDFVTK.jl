@@ -2761,7 +2761,14 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             if SimMetaData.ExportGridCells
                 frame_bytes += grid_frame_bytes(n, Dimensions)
             end
-            frames_per_flush = variable_count ? 1 : buffered_frames(frame_bytes, SimMetaData.GPUOutputBufferBytes)
+            planned_frames = if SimMetaData.OutputTimes isa AbstractVector
+                count(t -> t < SimMetaData.SimulationTime, SimMetaData.OutputTimes) + 2
+            elseif isfinite(SimMetaData.OutputTimes) && SimMetaData.OutputTimes > 0
+                ceil(Int, SimMetaData.SimulationTime / SimMetaData.OutputTimes) + 2
+            else
+                MAX_BUFFERED_FRAMES
+            end
+            frames_per_flush = variable_count ? 1 : min(buffered_frames(frame_bytes, SimMetaData.GPUOutputBufferBytes), max(1, planned_frames))
 
             # Single-file mode: handles for both files. With measurements the
             # particles are one block of a multiblock, otherwise the file is

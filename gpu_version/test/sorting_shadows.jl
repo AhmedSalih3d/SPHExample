@@ -23,7 +23,7 @@ function fixture(D, T; double_position = false)
             Floating = FloatingDetails{T}(RelativeWeight = T(1.2))),
     ]
     metadata = SimulationMetaData{D, T}(SimulationName = "SortingShadows", SaveLocation = tempdir(),
-        GPUDoublePosition = double_position, SimulationTime = one(T),
+        GPUDoublePosition = double_position, GPULegacyTimestep = true, SimulationTime = one(T),
         OutputTimes = T[0, 0.001, 0.002], GPUMaxStepsPerSync = 4)
     host = AllocateDataStructures(geometry, metadata)
     for i in eachindex(host)
