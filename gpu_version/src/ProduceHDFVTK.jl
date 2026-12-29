@@ -2823,7 +2823,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 root_grid = HDF5.create_group(OutputVTKHDFGrid, "VTKHDF")
                 GenerateGeometryStructure(root_grid; vtk_file_type="UnstructuredGrid", chunk_size = 2^13)
                 GenerateStepStructure(root_grid; vtk_file_type="UnstructuredGrid")
-                grid_budget = variable_count ? 0 : max(0, SimMetaData.GPUOutputBufferBytes - frames_per_flush * particle_frame_bytes)
+                remaining_budget = max(0, SimMetaData.GPUOutputBufferBytes - frames_per_flush * particle_frame_bytes)
+                grid_budget = variable_count ? 0 : min(remaining_budget, frames_per_flush * grid_frame_bytes(n, Dimensions))
                 grid_writer = GridFrameWriter(root_grid; capacity = frames_per_flush, budget_bytes = grid_budget)
                 writer_buffer_bytes = frames_per_flush * particle_frame_bytes + grid_budget
 
