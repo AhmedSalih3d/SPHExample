@@ -1438,8 +1438,100 @@ end
     return nothing
 end
 
+"""
+    VecF16{D}
+
+Quantized `SVector{D, Float16}` (`4 B` in 2D, `6 B` in 3D) with transparent
+`VecF16View{D}` presenting `AbstractVector{SVector{D, Float32}}` via hardware
+LLVM `fpext`/`fptrunc` (used by `GPUQuantizedStorage = true` in ISPH).
+"""
+struct VecF16{D}
+    val::SVector{D, Float16}
+end
+
+struct VecF16View{D, A <: AbstractVector{VecF16{D}}} <: AbstractVector{SVector{D, Float32}}
+    data::A
+end
+
+Adapt.adapt_structure(to, v::VecF16View{D}) where {D} = VecF16View{D, typeof(Adapt.adapt(to, v.data))}(Adapt.adapt(to, v.data))
+Base.parent(v::VecF16View) = v.data
+Base.size(v::VecF16View) = size(v.data)
+Base.IndexStyle(::Type{<:VecF16View}) = IndexLinear()
+Base.similar(v::VecF16View{D, <:CuArray}, ::Type{E}, dims::Dims) where {D, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::VecF16View{2, <:CuDeviceArray{VecF16{2}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    w = unsafe_load(reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i)), 1, Val(4))
+    a, b = _unpack_u32_f16x2(w)
+    return SVector{2, Float32}(a, b)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VecF16View{2, <:CuDeviceArray{VecF16{2}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{2, Float32}(val)
+    unsafe_store!(reinterpret(Core.LLVMPtr{UInt32, AS}, pointer(v.data, i)), _pack_f16x2_u32(sv[1], sv[2]), 1, Val(4))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VecF16View{3, <:CuDeviceArray{VecF16{3}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    return SVector{3, Float32}(_f16_to_f32_hw(unsafe_load(ptr, 1, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 2, Val(2))),
+                               _f16_to_f32_hw(unsafe_load(ptr, 3, Val(2))))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VecF16View{3, <:CuDeviceArray{VecF16{3}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[1]), 1, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[2]), 2, Val(2))
+    unsafe_store!(ptr, _f32_to_f16_hw(sv[3]), 3, Val(2))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VecF16View{D}, i::Int) where {D}
+    return SVector{D, Float32}(v.data[i].val)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VecF16View{D}, val, i::Int) where {D}
+    v.data[i] = VecF16{D}(SVector{D, Float16}(val))
+    return v
+end
+
+const CuVecF16View{D} = VecF16View{D, <:CuVector}
+function Base.Array(v::CuVecF16View{D}) where {D}
+    raw = Array(v.data)
+    out = Vector{SVector{D, Float32}}(undef, length(raw))
+    @inbounds for i in eachindex(raw); out[i] = SVector{D, Float32}(raw[i].val); end
+    return out
+end
+Base.collect(v::CuVecF16View) = Array(v)
+function Base.fill!(v::CuVecF16View{D}, val) where {D}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, Float32}(val), Int32(n))
+    return v
+end
+function Base.copyto!(dst::Vector{SVector{D, Float32}}, src::CuVecF16View{D}) where {D}
+    raw = Array(src.data)
+    @inbounds for i in eachindex(raw); dst[i] = SVector{D, Float32}(raw[i].val); end
+    return dst
+end
+function Base.copyto!(dst::CuVecF16View{D}, src::AbstractVector) where {D}
+    n = length(dst); n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVecF16View} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+Base.Broadcast.BroadcastStyle(::Type{VecF16View{D, A}}) where {D, A} = Base.Broadcast.BroadcastStyle(A)
+function Base.copyto!(dst::CuVecF16View, bc::Base.Broadcast.Broadcasted{Nothing})
+    axes(dst) == axes(bc) || Base.Broadcast.throwdm(axes(dst), axes(bc))
+    n = length(dst); n == 0 && return dst
+    bc′ = Base.Broadcast.preprocess(dst, bc)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _broadcast_vel_rho_view_kernel!(dst, bc′, Int32(n))
+    return dst
+end
+Base.copyto!(dst::CuVecF16View, bc::Base.Broadcast.Broadcasted) =
+    copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
+
 const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView,
-                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView}
+                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView, VecF16View}
 Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
 Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
 Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)

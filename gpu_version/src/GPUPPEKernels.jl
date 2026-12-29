@@ -10,7 +10,7 @@ function ppe_rhs_kernel!(
     free_surface::CuDeviceVector{UInt8},
     Density::CuDeviceVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
     CellStart::CuDeviceVector{Int32},

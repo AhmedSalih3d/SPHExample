@@ -845,6 +845,24 @@ end
         s2_q = GPUSupportArrays{2, Float32}(g2_q, m2_q)
         @test GPUMemoryBenchmark.device_buffer_bytes((g2_c, s2_c)) -
               GPUMemoryBenchmark.device_buffer_bytes((g2_q, s2_q)) == 18 * length(pts2)
+
+        # ISPH GPUQuantizedStorage exact -8 B/p (2D) / -12 B/p (3D) savings via VecF16View
+        for D in (2, 3)
+            pts_i = D == 2 ? pts2 : fpts
+            geom_i = [SPHGeometry{D, Float32}(pts_i; Density = 1000f0, GroupMarker = 1, Type = Fluid)]
+            mi_c = SimulationMetaData{D, Float32}(SimulationName = "IQ_C", SaveLocation = tempdir(),
+                GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = false,
+                TimeSteppingMode = ISPHTimeStepping())
+            mi_q = SimulationMetaData{D, Float32}(SimulationName = "IQ_Q", SaveLocation = tempdir(),
+                GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = true,
+                TimeSteppingMode = ISPHTimeStepping())
+            gi_c = upload_particles(AllocateDataStructures(geom_i, mi_c), mi_c)
+            gi_q = upload_particles(AllocateDataStructures(geom_i, mi_q), mi_q)
+            @test gi_q.Velocity isa SPHExampleGPU.GPUCellGrid.VecF16View{D}
+            @test gi_q.Acceleration isa SPHExampleGPU.GPUCellGrid.VecF16View{D}
+            @test GPUMemoryBenchmark.device_buffer_bytes(gi_c) -
+                  GPUMemoryBenchmark.device_buffer_bytes(gi_q) == 2 * D * sizeof(Float16) * length(pts_i)
+        end
     end
 end
 

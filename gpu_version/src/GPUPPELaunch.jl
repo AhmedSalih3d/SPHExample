@@ -185,8 +185,8 @@ end
 # then updates fluid Acceleration = (v* - vⁿ)/Δt and Position = wrap(xⁿ + Δt v*).
 function isph_implicit_viscous_rhs_kernel!(
     VelRHS::CuDeviceVector{SVector{D, T}},
-    Velocity::CuDeviceVector{SVector{D, T}},
-    Acc::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
+    Acc::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
     n_fluid_dev,
@@ -363,8 +363,8 @@ end
 
 function isph_implicit_viscous_finalize_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
-    Acc::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
+    Acc::AbstractVector{SVector{D, T}},
     VelRHS::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
@@ -400,8 +400,8 @@ end
 
 function launch_isph_implicit_viscous!(
     Position,
-    Velocity::CuVector{SVector{D, T}},
-    Acc::CuVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
+    Acc::AbstractVector{SVector{D, T}},
     VelTmp::CuVector{SVector{D, T}},
     VelRHS::CuVector{SVector{D, T}},
     ParticleType, CellStart, grid,

@@ -1012,7 +1012,7 @@ function isph_open_inlet_pressure_kernel!(
 end
 
 function isph_open_boundary_values_kernel!(
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     Pressure::CuDeviceVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,
@@ -1257,7 +1257,7 @@ end
 
 function ppe_project_kernel!(
     AccProj::CuDeviceVector{SVector{D, T}},
-    AccTotal::CuDeviceVector{SVector{D, T}},
+    AccTotal::AbstractVector{SVector{D, T}},
     Pressure::CuDeviceVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,

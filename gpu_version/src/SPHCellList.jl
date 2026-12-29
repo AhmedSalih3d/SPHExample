@@ -209,7 +209,7 @@ canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
 
 quantized_storage_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUQuantizedStorage && (D == 2 || D == 3) && T === Float32 && meta.VariableResolution === nothing &&
-    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
     meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC || B === SalihBC) &&
@@ -403,6 +403,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           pack_vel_rho::Bool = false,
                           pack_vel_rho_p::Bool = false,
                           quantized_storage::Bool = false,
+                          quantized_isph::Bool = false,
                           rho0 = nothing,
                           pack_position::Bool = false,
                           pack_cell_id::Bool = false,
@@ -425,10 +426,24 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         Position = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
         scratch_position = similar(Position)
     end
-    use_quantized = quantized_storage && (D == 2 || D == 3) && T === Float32
-    use_vel_rho = !use_quantized && pack_vel_rho && D == 3 && T === Float32
-    use_vel_rho_p = !use_quantized && !use_vel_rho && pack_vel_rho_p && D == 2 && T === Float32
-    if use_quantized
+    use_quantized_isph = quantized_isph && (D == 2 || D == 3) && T === Float32
+    use_quantized = !use_quantized_isph && quantized_storage && (D == 2 || D == 3) && T === Float32
+    use_vel_rho = !use_quantized && !use_quantized_isph && pack_vel_rho && D == 3 && T === Float32
+    use_vel_rho_p = !use_quantized && !use_quantized_isph && !use_vel_rho && pack_vel_rho_p && D == 2 && T === Float32
+    if use_quantized_isph
+        vel_rho_dev = nothing
+        vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
+        v16_host = [VecF16{D}(SVector{D, Float16}(v)) for v in SimParticles.Velocity]
+        a16_host = [VecF16{D}(SVector{D, Float16}(a)) for a in SimParticles.Acceleration]
+        Velocity = VecF16View(CuArray(v16_host))
+        Density = CuArray(SimParticles.Density)
+        scratch_velocity = VecF16View(CuVector{VecF16{D}}(undef, reconstruct_velocity ? 0 : n))
+        scratch_density = CuVector{T}(undef, reconstruct_density ? 0 : n)
+        acc_rate_dev = nothing
+        acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
+        Acceleration = VecF16View(CuArray(a16_host))
+        scratch_acceleration = VecF16View(CuVector{VecF16{D}}(undef, reconstruct_fields ? 0 : n))
+    elseif use_quantized
         r0 = rho0 === nothing ? (n > 0 ? T(SimParticles.Density[1]) : T(1000)) : T(rho0)
         vr16_host = _pack_vel_rho16_host(SimParticles.Velocity, SimParticles.Density, T, r0)
         vr16_raw = CuArray(vr16_host)
@@ -587,7 +602,8 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
         boundary_only = compact,
         salih_bc = B === SalihBC,
         partitioned_salih = partitioned_salih && B === SalihBC,
-        pack_vel_rho, pack_vel_rho_p, quantized_storage, rho0, pack_position,
+        pack_vel_rho, pack_vel_rho_p, quantized_storage = quantized_storage && !is_isph,
+        quantized_isph = quantized_storage && is_isph, rho0, pack_position,
         pack_cell_id = compact && position_float_type(meta) !== T && !is_isph,
         origin = pos_origin)
 end
@@ -807,6 +823,8 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             pinned(eltype(extra_pressure), length(extra_pressure))
         elseif f === :FreeSurface && extra_free_surface !== nothing
             pinned(eltype(extra_free_surface), length(extra_free_surface))
+        elseif getproperty(gpu, f) isa VecF16View
+            VecF16View(pinned(eltype(parent(getproperty(gpu, f))), length(gpu)))
         else
             pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f)))
         end
@@ -861,10 +879,14 @@ end
         _copy_async_raw!(ptr, gpu.Position, nb)
     elseif f === :Velocity && gpu.Velocity isa CuVector
         _copy_async_raw!(ptr, gpu.Velocity, nb)
+    elseif f === :Velocity && gpu.Velocity isa VecF16View
+        copy_async!(parent(dl.buffers[i]), parent(gpu.Velocity))
     elseif f === :Density && gpu.Density isa CuVector
         _copy_async_raw!(ptr, gpu.Density, nb)
     elseif f === :Acceleration && gpu.Acceleration isa CuVector
         _copy_async_raw!(ptr, gpu.Acceleration, nb)
+    elseif f === :Acceleration && gpu.Acceleration isa VecF16View
+        copy_async!(parent(dl.buffers[i]), parent(gpu.Acceleration))
     elseif f === :ID
         _copy_async_raw!(ptr, gpu.ID, nb)
     elseif f === :Type
@@ -1922,12 +1944,13 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     pos_raw = canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position
     if reconstruct_velocity
         n_vel = Int32(length(gpu))
-        tmp_vel = eltype(pos_raw) === eltype(gpu.Velocity) ? pos_raw :
-            unsafe_wrap(CuArray, CuPtr{eltype(gpu.Velocity)}(pointer(pos_raw)), Int(n_vel); own = false)
+        vel_raw = gpu.Velocity isa VecF16View ? parent(gpu.Velocity) : gpu.Velocity
+        tmp_vel = eltype(pos_raw) === eltype(vel_raw) ? pos_raw :
+            unsafe_wrap(CuArray, CuPtr{eltype(vel_raw)}(pointer(pos_raw)), Int(n_vel); own = false)
         GC.@preserve pos_raw begin
             @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_vel, ELEMENTWISE_THREADS) gather_kernel!(
-                cl.Perm, (gpu.Velocity,), (tmp_vel,), n_vel)
-            copyto!(gpu.Velocity, tmp_vel)
+                cl.Perm, (vel_raw,), (tmp_vel,), n_vel)
+            copyto!(vel_raw, tmp_vel)
         end
     else
         gpu.Velocity = s.Velocity
@@ -2004,16 +2027,17 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         # The old velocity (or position when velocity scratch is omitted) buffer is idle until fixed predictors are initialized.
         if !discard_acceleration
             n = Int32(length(gpu))
+            acc_raw = gpu.Acceleration isa VecF16View ? parent(gpu.Acceleration) : gpu.Acceleration
             tmp_acc = if reconstruct_velocity
-                eltype(pos_raw) === eltype(gpu.Acceleration) ? pos_raw :
-                    unsafe_wrap(CuArray, CuPtr{eltype(gpu.Acceleration)}(pointer(pos_raw)), Int(n); own = false)
+                eltype(pos_raw) === eltype(acc_raw) ? pos_raw :
+                    unsafe_wrap(CuArray, CuPtr{eltype(acc_raw)}(pointer(pos_raw)), Int(n); own = false)
             else
                 gpu.scratch.Velocity
             end
             GC.@preserve pos_raw begin
                 @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) gather_kernel!(
-                    cl.Perm, (gpu.Acceleration,), (tmp_acc,), n)
-                copyto!(gpu.Acceleration, tmp_acc)
+                    cl.Perm, (acc_raw,), (tmp_acc,), n)
+                copyto!(acc_raw, tmp_acc)
             end
         end
     else

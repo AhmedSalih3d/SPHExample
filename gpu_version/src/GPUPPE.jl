@@ -611,7 +611,7 @@ end
 @inline _captured_graph_count(ws::PPEWorkspace) = length(ws.graphs) + sum(length, values(ws.graph_alternates); init = 0)
 @inline _pcg_graph_pointer(::Nothing) = zero(UInt)
 @inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
-@inline _pcg_graph_pointer(x::AbstractArray) = UInt(pointer(x))
+@inline _pcg_graph_pointer(x::AbstractArray) = (p = parent(x); p === x ? UInt(pointer(x)) : _pcg_graph_pointer(p))
 @inline _pcg_graph_pointer(x::ClipOverflowGrid) = hash(_pcg_graph_pointer(x.cell_overflow), hash(_pcg_graph_pointer(x.grid)))
 @inline _pcg_graph_pointer(x) = zero(UInt)
 
@@ -1213,7 +1213,7 @@ end
 function isph_mdbc_wall_velocity_kernel!(
     data,
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     GhostPoints::CuDeviceVector,
     GhostNormals::CuDeviceVector,
     GhostIndex::CuDeviceVector{Int32},
@@ -1367,7 +1367,7 @@ end
 function isph_sps_strain_kernel!(
     nu_t::CuDeviceVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
     CellStart::CuDeviceVector{Int32},
@@ -1488,9 +1488,9 @@ function isph_sps_strain_kernel!(
 end
 
 function isph_viscous_kernel!(
-    Acc::CuDeviceVector{SVector{D, T}},
+    Acc::AbstractVector{SVector{D, T}},
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
     CellStart::CuDeviceVector{Int32},
@@ -1716,8 +1716,8 @@ end
 
 function isph_predictor_update_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
-    Acc::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
+    Acc::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
     n_fluid_dev,
@@ -1761,7 +1761,7 @@ end
 
 function isph_corrector_update_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
-    Velocity::CuDeviceVector{SVector{D, T}},
+    Velocity::AbstractVector{SVector{D, T}},
     AccProj::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
     GroupMarker,
