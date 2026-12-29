@@ -592,7 +592,7 @@ Each interaction block reduces squared norms
 eliminating per-particle `sqrt`/division in the timestep reduction), and a
 1-block strict-math `finish_kernel!` recovers `dt1 = max_a2 > 0 ? sqrt(h / sqrt(max_a2)) : Inf`,
 commits the step, and selects the next timestep. Corrector integration inherits
-interaction fast math and can change trajectories slightly. Defaults to `false`.
+interaction fast math and can change trajectories slightly. Defaults to `true`.
 
 `GPUSymmetricInteractions = true` opts into a Newton's-3rd-law half-stencil
 interaction kernel (`symmetric_interaction_kernel!`) for supported uniform-grid
@@ -1048,7 +1048,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUPeriodicImages::Bool                 = true,
         GPUCacheInteractionFields::Bool         = false,
         GPUFusePredictor::Bool                  = true,
-        GPUFuseCorrector::Bool                  = false,
+        GPUFuseCorrector::Bool                  = true,
         GPUCompactBuffers::Bool                 = true,
         GPUQuantizedStorage::Bool               = false,
         GPUOutputQueueBytes::Int                = 256 * 2^20,

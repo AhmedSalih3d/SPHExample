@@ -319,6 +319,47 @@ function _isph_ab2_dt_kernel!(previous_dt, dt, device_dt)
     return nothing
 end
 
+function _rebind_isph_acc_proj_aliases!(isph_state::ISPHRuntimeState{D, T}, old_acc_proj::CuVector{SVector{D, T}}) where {D, T}
+    ppe = isph_state.ppe
+    n = length(isph_state.acc_proj)
+    n == 0 && return nothing
+    old_lo = UInt(pointer(old_acc_proj))
+    old_hi = old_lo + UInt(n * sizeof(SVector{D, T}))
+    new_base = UInt(pointer(isph_state.acc_proj))
+    @inline function _rebind(v::CuVector{T})
+        p = UInt(pointer(v))
+        if old_lo <= p < old_hi
+            return unsafe_wrap(CuArray, CuPtr{T}(new_base + (p - old_lo)), n; own = false)
+        end
+        return v
+    end
+    ppe.Ad   = _rebind(ppe.Ad)
+    ppe.b    = _rebind(ppe.b)
+    ppe.diag = _rebind(ppe.diag)
+    return nothing
+end
+
+function _isph_rebuild_cell_list!(
+    gpu, cl, isph_state::ISPHRuntimeState, inv_H;
+    support, constants, kernel, floating, rotation, logger, time, iteration,
+    inactive_particles::Bool, sort_inactive::Bool,
+)
+    old_pos_ref = gpu.Position
+    old_acc_ref = isph_state.acc_proj
+    rebuild_cell_list!(
+        gpu, cl, inv_H; support, constants, kernel, floating, rotation,
+        logger, time, iteration, inactive_particles, sort_inactive,
+        position_scratch = old_acc_ref,
+        swap_position_scratch = true,
+    )
+    if gpu.Position === old_acc_ref && old_pos_ref isa typeof(old_acc_ref)
+        isph_state.acc_proj = old_pos_ref
+        _rebind_isph_acc_proj_aliases!(isph_state, old_acc_ref)
+    end
+    _reorder_isph_pressure!(isph_state, cl.Perm)
+    return nothing
+end
+
 function _reorder_isph_pressure!(isph_state::ISPHRuntimeState, perm::CuVector{Int32})
     n = Int32(length(isph_state.pressure))
     n == Int32(0) && return nothing
@@ -472,13 +513,11 @@ end
 
     if cl.nrebuilds == 0
         @timeit HourGlass "00 ISPH Init CellList" begin
-            rebuild_cell_list!(
-                gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
+            _isph_rebuild_cell_list!(
+                gpu, cl, isph_state, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                 logger, time = meta.TotalTime, iteration = meta.Iteration,
                 inactive_particles = has_open, sort_inactive = !has_open,
-                position_scratch = isph_state.acc_proj,
             )
-            _reorder_isph_pressure!(isph_state, cl.Perm)
             if has_open
                 GPUPPE.launch_isph_open_boundary_values!(
                     gpu.Velocity, isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,
@@ -871,13 +910,11 @@ end
                 end
             end
             if need_rebuild
-                rebuild_cell_list!(
-                    gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
+                _isph_rebuild_cell_list!(
+                    gpu, cl, isph_state, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                     logger, time = t_cur + dt, iteration = meta.Iteration + 1,
                     inactive_particles = has_open, sort_inactive = !has_open,
-                    position_scratch = isph_state.acc_proj,
                 )
-                _reorder_isph_pressure!(isph_state, cl.Perm)
             end
         end
 
@@ -1231,13 +1268,11 @@ end
                     GC.@preserve open_cnt_mem copyto!(open_cnt_host, 1, open_boundary.counters, 1, 1)
                     emitted_now = Int(open_cnt_host[1])
                     if emitted_now != last_emitted
-                        rebuild_cell_list!(
-                            gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
+                        _isph_rebuild_cell_list!(
+                            gpu, cl, isph_state, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                             logger, time = t_cur + dt, iteration = meta.Iteration + 1,
                             inactive_particles = true, sort_inactive = false,
-                            position_scratch = isph_state.acc_proj,
                         )
-                        _reorder_isph_pressure!(isph_state, cl.Perm)
                         nf_dev_open = cl.partitioned ? cl.n_fluid_dev : nothing
                         GPUPPE.launch_isph_open_inlet_pressure!(
                             isph_state.pressure, gpu.Position, gpu.Type, gpu.GroupMarker,

@@ -1901,7 +1901,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
                             preserve_pressure::Bool = false, @nospecialize(kernel = nothing),
                             @nospecialize(logger = nothing), time = 0, iteration = 0, sort_inactive::Bool = true, inactive_particles::Bool = false,
                             @nospecialize(grid_override = nothing), @nospecialize(brick_zone_split = nothing),
-                            @nospecialize(position_scratch = nothing))
+                            @nospecialize(position_scratch = nothing), swap_position_scratch::Bool = false)
     support !== nothing && uses_pos_cells(support) && kernel === nothing &&
         throw(ArgumentError("Rebuilding with cell relative positions requires the SPH kernel."))
     if cl.periodicity !== nothing && cl.nrebuilds == 0 && floating === nothing
@@ -1975,15 +1975,22 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         Acceleration = reconstruct ? s.Acceleration : gpu.Acceleration,
         AccRate = canonical_ar ? gpu.AccRate : s.AccRate,
     )
+    old_pos_buf = gpu.Position
+    swapped_pos = false
     if reconstruct_position
-        copyto!(gpu.Position, pos_ext)
+        if swap_position_scratch && !pos_ext_owned && pos_ext !== nothing && typeof(pos_ext) === typeof(gpu.Position)
+            gpu.Position = pos_ext
+            swapped_pos = true
+        else
+            copyto!(gpu.Position, pos_ext)
+        end
     else
         gpu.Position = s.Position
     end
     if canonical_pos4
         gpu.Pos4 = s.Pos4
     end
-    pos_raw = reconstruct_position ? pos_ext : (canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position)
+    pos_raw = reconstruct_position ? (swapped_pos ? old_pos_buf : pos_ext) : (canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position)
     if reconstruct_velocity
         n_vel = Int32(length(gpu))
         vel_raw = gpu.Velocity isa VecF16View ? parent(gpu.Velocity) : gpu.Velocity
