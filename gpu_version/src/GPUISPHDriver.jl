@@ -476,6 +476,7 @@ end
                 gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                 logger, time = meta.TotalTime, iteration = meta.Iteration,
                 inactive_particles = has_open, sort_inactive = !has_open,
+                position_scratch = isph_state.acc_proj,
             )
             _reorder_isph_pressure!(isph_state, cl.Perm)
             if has_open
@@ -874,6 +875,7 @@ end
                     gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                     logger, time = t_cur + dt, iteration = meta.Iteration + 1,
                     inactive_particles = has_open, sort_inactive = !has_open,
+                    position_scratch = isph_state.acc_proj,
                 )
                 _reorder_isph_pressure!(isph_state, cl.Perm)
             end
@@ -1233,6 +1235,7 @@ end
                             gpu, cl, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                             logger, time = t_cur + dt, iteration = meta.Iteration + 1,
                             inactive_particles = true, sort_inactive = false,
+                            position_scratch = isph_state.acc_proj,
                         )
                         _reorder_isph_pressure!(isph_state, cl.Perm)
                         nf_dev_open = cl.partitioned ? cl.n_fluid_dev : nothing

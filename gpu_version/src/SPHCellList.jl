@@ -394,6 +394,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           compact_group_markers::Bool = compact_metadata,
                           kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
+                          reconstruct_position::Bool = false,
                           reconstruct_velocity::Bool = false,
                           reconstruct_density::Bool = false,
                           reconstruct_metadata::Bool = false,
@@ -424,7 +425,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         pos4_dev = nothing
         pos4_scratch = CuVector{Pos4{D, TP}}(undef, 0)
         Position = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
-        scratch_position = similar(Position)
+        scratch_position = CuVector{SVector{D, TP}}(undef, reconstruct_position ? 0 : n)
     end
     use_quantized_isph = quantized_isph && (D == 2 || D == 3) && T === Float32
     use_quantized = !use_quantized_isph && quantized_storage && (D == 2 || D == 3) && T === Float32
@@ -595,6 +596,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = (!compact && B !== SalihBC) || (B !== NoMDBC && B !== SalihBC), reconstruct_fields = compact,
+        reconstruct_position = is_isph && compact && position_float_type(meta) === T,
         reconstruct_velocity = is_isph && compact,
         reconstruct_density = is_isph,
         reconstruct_metadata = compact,
@@ -1878,7 +1880,8 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
                             @nospecialize(constants = nothing), @nospecialize(boundary_mode = NoMDBC()), discard_acceleration::Bool = false,
                             preserve_pressure::Bool = false, @nospecialize(kernel = nothing),
                             @nospecialize(logger = nothing), time = 0, iteration = 0, sort_inactive::Bool = true, inactive_particles::Bool = false,
-                            @nospecialize(grid_override = nothing), @nospecialize(brick_zone_split = nothing))
+                            @nospecialize(grid_override = nothing), @nospecialize(brick_zone_split = nothing),
+                            @nospecialize(position_scratch = nothing))
     support !== nothing && uses_pos_cells(support) && kernel === nothing &&
         throw(ArgumentError("Rebuilding with cell relative positions requires the SPH kernel."))
     if cl.periodicity !== nothing && cl.nrebuilds == 0 && floating === nothing
@@ -1896,6 +1899,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
+    reconstruct_position = isempty(s.Position) && !isempty(gpu.Position)
     reconstruct_velocity = isempty(s.Velocity) && !isempty(gpu.Velocity)
     reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
     reconstruct_id = isempty(s.ID) && !isempty(gpu.ID)
@@ -1907,12 +1911,16 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     fields = filter(f -> (!canonical_pos4 || f !== :Position) && (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
     reconstruct_bslot = compact_ghosts && isempty(s.BoundarySlot)
+    pos_ext = reconstruct_position ? (position_scratch !== nothing && length(position_scratch) == length(gpu) && eltype(position_scratch) === eltype(gpu.Position) ?
+        position_scratch : similar(gpu.Position)) : nothing
     srcs = (map(f -> getproperty(gpu, f), fields)...,
+        (reconstruct_position ? (gpu.Position,) : ())...,
         (canonical_pos4 ? (gpu.Pos4,) : ())...,
         (canonical_vr ? (parent(gpu.VelRho),) : ())...,
         (canonical_ar ? (gpu.AccRate,) : ())...,
         (compact_ghosts && !reconstruct_bslot ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
     dsts = (map(f -> getproperty(s, f), fields)...,
+        (reconstruct_position ? (pos_ext,) : ())...,
         (canonical_pos4 ? (s.Pos4,) : ())...,
         (canonical_vr ? (parent(s.VelRho),) : ())...,
         (canonical_ar ? (s.AccRate,) : ())...,
@@ -1923,7 +1931,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
 
     # Swap the two sets of persistent arrays.
     gpu.scratch = (
-        Position = gpu.Position,
+        Position = reconstruct_position ? s.Position : gpu.Position,
         Pos4 = canonical_pos4 ? gpu.Pos4 : s.Pos4,
         Velocity = reconstruct_velocity ? s.Velocity : gpu.Velocity,
         Density = reconstruct_density ? s.Density : gpu.Density,
@@ -1937,11 +1945,15 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
         Acceleration = reconstruct ? s.Acceleration : gpu.Acceleration,
         AccRate = canonical_ar ? gpu.AccRate : s.AccRate,
     )
-    gpu.Position      = s.Position
+    if reconstruct_position
+        copyto!(gpu.Position, pos_ext)
+    else
+        gpu.Position = s.Position
+    end
     if canonical_pos4
         gpu.Pos4 = s.Pos4
     end
-    pos_raw = canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position
+    pos_raw = reconstruct_position ? pos_ext : (canonical_pos4 ? gpu.scratch.Pos4 : gpu.scratch.Position)
     if reconstruct_velocity
         n_vel = Int32(length(gpu))
         vel_raw = gpu.Velocity isa VecF16View ? parent(gpu.Velocity) : gpu.Velocity
