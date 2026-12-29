@@ -411,7 +411,7 @@ function ppe_rhs_kernel!(
                                 ndir_contrib = Int32(1)
                                 nfs_contrib = Int32(1)
                             else
-                                n_hat = n_raw * inv(CUDA.sqrt(n2))
+                                n_hat = n_raw * CUDA.rsqrt(n2)
                                 _ppe_store_normal!(fs_normal, i, n_hat)
                                 free_surface[i] = UInt8(3) # candidate finalized by Step 2 cone-umbrella scan
                                 b[i] = rhs

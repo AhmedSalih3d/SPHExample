@@ -1044,9 +1044,11 @@ end
 @inline function step_values(r::SVector{D, TP}, v::SVector{D, T}, a, posn::SVector{D, TP}, h::T,
                              η²::T,pair_signal = nothing) where {D, TP, T}
     rT   = SVector{D, T}(r)
-    visc = pair_signal === nothing ? abs(h * dot(v, rT) / (dot(rT, rT) + η²)) : norm(v)
-    dt1  = sqrt(h / norm(a))
-    disp = T(norm(posn - r))   # the difference in the position precision
+    visc = pair_signal === nothing ? abs(h * dot(v, rT) / (dot(rT, rT) + η²)) : CUDA.sqrt(dot(v, v))
+    a2   = dot(a, a)
+    dt1  = a2 > zero(T) ? CUDA.sqrt(h * CUDA.rsqrt(a2)) : T(Inf)
+    dr   = posn - r
+    disp = T(CUDA.sqrt(dot(dr, dr)))   # the difference in the position precision
     return SVector{3, T}(visc, dt1, disp)
 end
 
@@ -1183,7 +1185,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                 A_FST = 0      # zero for internal flows
                 A_FSM = D      # 2d, 3d val different
                 A_FSC = (∇◌rᵢ[i] - A_FST) / (A_FSM - A_FST)
-                δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * norm(vₙ⁺) * dt * ∇Cᵢ[i]
+                δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * CUDA.sqrt(dot(vₙ⁺, vₙ⁺)) * dt * ∇Cᵢ[i]
                 x += (vₙ⁺ * dt + δxᵢ) * ML
             elseif is_consistent_shifting(Val(FlagShift)) && (shift_velocity_in !== nothing || shift_velocity !== nothing || !shifting_ale(Val(FlagShift))) && type == Fluid
                 δv = if shifting_ale(Val(FlagShift))
@@ -1668,7 +1670,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
             D = length(v)
             A = 2; A_FST = 0; A_FSM = D
             A_FSC = (∇◌rᵢ[i] - A_FST) / (A_FSM - A_FST)
-            δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * norm(v_avg) * dt * ∇Cᵢ[i]
+            δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * CUDA.sqrt(dot(v_avg, v_avg)) * dt * ∇Cᵢ[i]
             x += δxᵢ * ML
         elseif is_planar_shifting(Val(FlagShift)) && type == Fluid
             x += planar_shifting_displacement(∇Cᵢ[i], v_avg, dt, SimKernel.h, SimConstants.dx, shifting_fraction(FlagShift))

@@ -240,7 +240,7 @@ function resolution_copyback_kernel!(srcs, dsts, cellids, sorted_ids, owners, so
     end
     return nothing
 end
-function resolution_rebuild_finish_kernel!(starts, step, n_fluid_dev = nothing, gridarg = nothing)
+function resolution_rebuild_finish_kernel!(starts, step, n_fluid_dev, gridarg)
     GPUStepState.step_active(step) || return nothing
     @inbounds begin
         step.count[1] = starts[end]
@@ -423,7 +423,7 @@ end
 # corrector kernels use nothing to omit the indexed accesses altogether.
 resolution_shifting_fields(s) = isempty(s.∇Cᵢ) ? (nothing,nothing) : (s.∇Cᵢ,s.∇◌rᵢ)
 
-function resolution_standard_reduction_kernel!(partial,x,v,a,types,step,kernel,n,signal=nothing)
+function resolution_standard_reduction_kernel!(partial,x,v,a,types,step,kernel,n,signal)
     GPUStepState.step_active(step) || return nothing
     T = eltype(eltype(v))
     value = SVector(zero(T),T(Inf),zero(T))
@@ -462,7 +462,7 @@ end
     return Float64(constants.CFL*min(value[2],kernel.h/GPUKernels.acoustic_denominator(signal,value[1],constants.c₀,kernel.h)))
 end
 
-function resolution_standard_dt_kernel!(a,b,ka,kb,ca,cb,step,sa=nothing,sb=nothing)
+function resolution_standard_dt_kernel!(a,b,ka,kb,ca,cb,step,sa,sb)
     GPUStepState.step_active(step) || return nothing
     @inbounds begin
         dt = min(resolution_standard_dt(a,ka,ca,sa),resolution_standard_dt(b,kb,cb,sb))
@@ -515,7 +515,7 @@ end
     limited_dt = Float64(constants.CFL) * min(force,acoustic)
     return respect_stability_limits ? limited_dt : max(0.05h / sound,limited_dt)
 end
-function resolution_dt_kernel!(a,b,ka,kb,ca,cb,step,predictor,respect_stability_limits = false)
+function resolution_dt_kernel!(a,b,ka,kb,ca,cb,step,predictor,respect_stability_limits)
     GPUStepState.step_active(step) || return nothing
     @inbounds begin
         dt = min(resolution_dt(a,ka,ca,respect_stability_limits),resolution_dt(b,kb,cb,respect_stability_limits))

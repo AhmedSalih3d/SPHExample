@@ -257,8 +257,9 @@ function _vr_transfer_and_build_shadow!(ex::VRDirectionalExchange{D, T, TP}, m::
         src_ctx = CUDA.device!(ex.src_dev) do; CUDA.context(); end
         dst_ctx = CUDA.device!(ex.dst_dev) do; CUDA.context(); end
         CUDA.device!(ex.src_dev) do
-            CUDA.CUDACore.cuMemcpyPeerAsync(pointer(ex.recv_buf), dst_ctx, pointer(ex.send_buf), src_ctx, bytes, CUDA.stream())
-            CUDA.synchronize()
+            s = CUDA.stream()
+            CUDA.CUDACore.cuMemcpyPeerAsync(pointer(ex.recv_buf), dst_ctx, pointer(ex.send_buf), src_ctx, bytes, s)
+            CUDA.synchronize(s)
         end
     end
 

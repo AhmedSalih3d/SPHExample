@@ -963,7 +963,7 @@ function _cp_ppe_spmv_kernel!(Ap_out, p_in, d_in, active, scalars,
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     if hoist_wend_ppe
-                                        u = T(2) - sqrt(r2) * h⁻¹
+                                        u = T(2) - CUDA.sqrt(r2) * h⁻¹
                                         acc += (u * u * u) * p_in[j]
                                     else
                                         inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -1110,7 +1110,7 @@ end
                             r2 = dot(xij, xij)
                             if r2 <= H² && r2 > zero(T)
                                 if hoist_wend_ppe
-                                    u = T(2) - sqrt(r2) * h⁻¹
+                                    u = T(2) - CUDA.sqrt(r2) * h⁻¹
                                     acc += (u * u * u) * p_in[j]
                                 else
                                     inv_d = _cp_inv_d(r2, Val(FastMath))

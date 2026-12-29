@@ -1988,7 +1988,7 @@ function isph_shift_kernel!(
     if wall_normal_proj
         w2 = dot(wall_dir, wall_dir)
         if w2 > T(1e-12) * (SimKernel.h⁻¹ * SimKernel.h⁻¹)
-            nw = wall_dir * (one(T) / CUDA.sqrt(w2))
+            nw = wall_dir * CUDA.rsqrt(w2)
             dn = dot(dx_s, nw)
             if dn > zero(T)
                 d_n_wall = -dot(xij_wall_min, nw)
@@ -2001,7 +2001,7 @@ function isph_shift_kernel!(
     end
     n2 = sum(abs2, dx_s)
     if n2 > max_shift * max_shift
-        dx_s = dx_s * (max_shift / CUDA.sqrt(n2))
+        dx_s = dx_s * (max_shift * CUDA.rsqrt(n2))
     end
     @inbounds Shift[i] = dx_s
     if do_vel

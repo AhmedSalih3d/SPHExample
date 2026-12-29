@@ -944,7 +944,7 @@ end
 end
 
 @inline _cp_inv_d(r2::Float32, ::Val{true}) = CUDA.rsqrt(r2)
-@inline _cp_inv_d(r2::T, ::Val{FM}) where {T, FM} = one(T) / sqrt(r2)
+@inline _cp_inv_d(r2::T, ::Val{FM}) where {T, FM} = one(T) / CUDA.sqrt(r2)
 
 @inline function _cp_radial_c_and_w(SimKernel, q::T, xij::SVector{D, T}, d::T, inv_d::T, ViVj::T) where {D, T}
     if has_radial_gradient(SimKernel)

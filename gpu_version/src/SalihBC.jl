@@ -324,9 +324,11 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
             inv_w = inv(wsum)
             vf_avg = vnum * inv_w
             rbf = rnum * inv_w
-            rbf_n = norm(rbf)
-            if isfinite(rbf_n) && rbf_n > T(1e-12)
-                n_hat = rbf / rbf_n
+            rbf2 = dot(rbf, rbf)
+            if isfinite(rbf2) && rbf2 > T(1e-24)
+                inv_rbf = CUDA.rsqrt(rbf2)
+                rbf_n = rbf2 * inv_rbf
+                n_hat = rbf * inv_rbf
                 half_dx = T(0.5) * dx
                 dw = max(half_dx, dmin - half_dx)
                 yf_bar = max(half_dx, rbf_n - dw)

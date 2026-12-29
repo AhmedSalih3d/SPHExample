@@ -568,7 +568,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         normal = ghost_cache === nothing && (ParticleType[i] == Floating || ParticleType[i] == Moving) ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = normal)
-        normal /= norm(normal)
+        n2 = dot(normal, normal)
+        normal = n2 > zero(T) ? normal * CUDA.rsqrt(n2) : zero(normal)
         gravity = ConstructGravitySVector(normal, -g)
         # Interaction acceleration is not the prescribed wall acceleration.
         acceleration = if ghost_cache !== nothing
