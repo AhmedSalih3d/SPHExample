@@ -80,7 +80,7 @@ preserving reference pair orientation after sorting periodic sources.
     if EW === :linear2
         return ViVj_over_m0 * scale * (s * s) * inv_d
     elseif EW === :linear25
-        return ViVj_over_m0 * scale * (s * s * sqrt(s)) * inv_d
+        return ViVj_over_m0 * scale * (s * s * CUDA.sqrt(s)) * inv_d
     elseif EW === :linear1
         return ViVj_over_m0 * scale * s * inv_d
     elseif EW === :flat2
@@ -125,7 +125,7 @@ end
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
-    dᵢⱼ = sqrt(xᵢⱼ²)
+    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
@@ -446,7 +446,7 @@ end
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
-    dᵢⱼ = sqrt(xᵢⱼ²)
+    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
@@ -736,7 +736,7 @@ end
                     off_j = @inbounds offsets[slotⱼ]
                     off_sq = dot(off_j, off_j)
                     if off_sq > zero(T)
-                        wall_n = off_j * (one(T) / sqrt(off_sq))
+                        wall_n = off_j * CUDA.rsqrt(off_sq)
                         w_wall = w_shift
                     end
                 end
@@ -1577,7 +1577,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                 xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    dᵢⱼ = sqrt(xᵢⱼ²)
+                                    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                                     q   = dᵢⱼ * h⁻¹
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
@@ -2473,7 +2473,7 @@ function unified_partitioned_interaction_kernel!(
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    dᵢⱼ = sqrt(xᵢⱼ²)
+                                    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                                     q = dᵢⱼ * h⁻¹
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
@@ -2700,7 +2700,7 @@ function renormalized_density_gradient_kernel!(DensityGradient, Pairs, Density, 
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    dᵢⱼ = sqrt(xᵢⱼ²)
+                                    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                                     ρⱼ = vel_rho !== nothing ? load_vel_rho(vel_rho, j).rho : Density[j]
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                                     if is_wendland
@@ -2770,7 +2770,7 @@ function renormalized_density_gradient_kernel!(DensityGradient, Pairs, Density, 
                             xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                             xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                             if xᵢⱼ² <= H²
-                                dᵢⱼ = sqrt(xᵢⱼ²)
+                                dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
                                 ρⱼ = vel_rho !== nothing ? load_vel_rho(vel_rho, j).rho : Density[j]
                                 ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                                 if is_wendland

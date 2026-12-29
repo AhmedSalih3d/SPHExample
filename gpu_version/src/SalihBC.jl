@@ -19,7 +19,7 @@
 @inline function _salih_pair_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                    xij::SVector{D, T}, d2::T, vj::SVector{D, T}, ρj::T, pj::T,
                                    SimKernel) where {D, T}
-    d = sqrt(d2)
+    d = CUDA.sqrt(d2)
     q = d * SimKernel.h⁻¹
     w = Wᵢⱼ(SimKernel, q)
     wsum += w
@@ -226,11 +226,11 @@ function fluid_wall_normals_kernel!(normals::AbstractVector{SVector{D, T}}, Posi
             row isa PeriodicRow && (xij += row.shift)
             x = SVector{D, T}(xij)
             d2 = dot(x, x)
-            d2 < SimKernel.H² && (offset += Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹) * x)
+            d2 < SimKernel.H² && (offset += Wᵢⱼ(SimKernel, CUDA.sqrt(d2) * SimKernel.h⁻¹) * x)
         end
     end
     length_squared = dot(offset, offset)
-    @inbounds normals[i] = length_squared > zero(T) ? offset * inv(sqrt(length_squared)) : zero(offset)
+    @inbounds normals[i] = length_squared > zero(T) ? offset * CUDA.rsqrt(length_squared) : zero(offset)
     return nothing
 end
 

@@ -312,7 +312,7 @@ end
 @inline function _cp_sym_min_eigenvalue(B::SVector{3, T}) where {T}
     m = T(0.5) * (B[1] + B[3])
     d = T(0.5) * (B[1] - B[3])
-    return m - sqrt(d * d + B[2] * B[2])
+    return m - CUDA.sqrt(d * d + B[2] * B[2])
 end
 
 @inline function _cp_sym_min_eigenvalue(B::SVector{6, T}) where {T}
@@ -324,7 +324,7 @@ end
     q = (b11 + b22 + b33) / T(3)
     d11 = b11 - q; d22 = b22 - q; d33 = b33 - q
     p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
-    p = sqrt(p2 / T(6))
+    p = CUDA.sqrt(p2 / T(6))
     p > zero(T) || return q
     inv_p = inv(p)
     k11 = d11 * inv_p; k12 = b12 * inv_p; k13 = b13 * inv_p
@@ -362,7 +362,7 @@ end
     r_lo = T(0.80) * H
     r_lo2 = r_lo * r_lo
     min_d2_fs <= r_lo2 && return zero(T)
-    t = (sqrt(min_d2_fs) - r_lo) / (H - r_lo)
+    t = (CUDA.sqrt(min_d2_fs) - r_lo) / (H - r_lo)
     return t * t * (T(3) - T(2) * t)
 end
 
@@ -794,7 +794,7 @@ function _cp_rhs_mask_kernel!(lam_out, r_out, mu_out, r_mu_out, p_bulk_out,
                     F_sh = F_sh - (dot(F_sh, vi) / denom_v) * vi
                 end
                 if use_sdamp && w_sum > zero(T)
-                    gamma_s = T(2) * shift_damp * sqrt(T(2) * p_shift * ρ₀⁻¹) * h⁻¹
+                    gamma_s = T(2) * shift_damp * CUDA.sqrt(T(2) * p_shift * ρ₀⁻¹) * h⁻¹
                     F_sh = F_sh + (gamma_s * m₀ / w_sum) * v_diff_sum
                 end
                 dF = dF + F_sh
@@ -2123,7 +2123,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                             shift_vel_out[i] = zero(SVector{D, T})
                         else
                             g_tan = has_wall ? _wall_normal_filter(Mw, grad_C, T(0.03)) : grad_C
-                            u_rms = (need_flow_vel && u_rel_den > zero(T)) ? sqrt(u_rel_num / u_rel_den) : zero(T)
+                            u_rms = (need_flow_vel && u_rel_den > zero(T)) ? CUDA.sqrt(u_rel_num / u_rel_den) : zero(T)
                             u_shift = min(alpha_tv * c₀ + flow_coeff * u_rms, T(0.1) * c₀)
                             dv_sh = -(s_fs * h * u_shift) * g_tan
                             dv_sh2 = dot(dv_sh, dv_sh)
@@ -2157,7 +2157,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     F_sh = F_sh - (dot(F_sh, vi) / denom_v) * vi
                                 end
                                 if use_sdamp && w_sum > zero(T)
-                                    gamma_s = T(2) * shift_damp * sqrt(T(2) * p_shift * ρ₀⁻¹) * h⁻¹
+                                    gamma_s = T(2) * shift_damp * CUDA.sqrt(T(2) * p_shift * ρ₀⁻¹) * h⁻¹
                                     F_sh = F_sh + (gamma_s * m₀ / w_sum) * v_diff_sum
                                 end
                                 dF = dF + F_sh
@@ -2856,7 +2856,7 @@ function _cp_accel_kernel!(Acceleration, lam, active, Position, Density, Pressur
                             xij = SVector{D, T}(xq - Position[j])
                             r2 = dot(xij, xij)
                             if r2 <= H² && r2 > zero(T)
-                                d = sqrt(r2)
+                                d = CUDA.sqrt(r2)
                                 inv_d = inv(d)
                                 q = d * h⁻¹
                                 Vj = m₀ / Density[j]
