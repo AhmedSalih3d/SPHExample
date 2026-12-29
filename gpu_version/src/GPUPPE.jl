@@ -956,7 +956,7 @@ end
 @inline function _ppe_pair_weight(
     SimKernel::SPHKernelInstance{<:Any, D, T}, xij::SVector{D, T}, d2::T, neg2_vol0::T,
 ) where {D, T}
-    d = sqrt(d2)
+    d = CUDA.sqrt(d2)
     q = d * SimKernel.h⁻¹
     if has_radial_gradient(SimKernel)
         rf = radial_gradient_factor(SimKernel, q, d)
@@ -1295,7 +1295,7 @@ function isph_mdbc_wall_velocity_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     d2 <= SimKernel.H² || continue
-                    dij = sqrt(d2)
+                    dij = CUDA.sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     w, gW = kernel_value_and_gradient(SimKernel, q, xij, dij)
                     first_col = _mls_col(vol0 * w, vol0 * gW)
@@ -1312,7 +1312,7 @@ function isph_mdbc_wall_velocity_kernel!(
         raw_normal = (pti == Int32(Floating) || pti == Int32(Moving)) ? SVector{D, T}(gp - xi) : n0
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = raw_normal)
-        nlen = sqrt(sum(abs2, raw_normal))
+        nlen = CUDA.sqrt(sum(abs2, raw_normal))
         normal = nlen > zero(T) ? (raw_normal / nlen) : zero(raw_normal)
         ghost_vel = active ? updated_ghost_velocity(A, b_vel, dx) : zero(normal)
         surface_vel = if pti == Int32(Floating)
@@ -1428,7 +1428,7 @@ function isph_sps_strain_kernel!(
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
-                    dij = sqrt(d2)
+                    dij = CUDA.sqrt(d2)
                     q = dij * SimKernel.h⁻¹
                     gW = ∇Wᵢⱼ(SimKernel, q, xij)
                     dv = (Partitioned ? Velocity[j] : _viscous_velocity(boundary_data, Velocity, ptj, j)) - vi
@@ -1453,7 +1453,7 @@ function isph_sps_strain_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        q = sqrt(d2) * SimKernel.h⁻¹
+                        q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                         gW = ∇Wᵢⱼ(SimKernel, q, xij)
                         dv = _viscous_velocity(boundary_data, Velocity, ptj, j) - vi
                         g += vol0 * (dv * gW')
@@ -1471,7 +1471,7 @@ function isph_sps_strain_kernel!(
                             xij = SVector{D, T}(xq - Position[j])
                             d2 = sum(abs2, xij)
                             (zero(T) < d2 < SimKernel.H²) || continue
-                            q = sqrt(d2) * SimKernel.h⁻¹
+                            q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                             gW = ∇Wᵢⱼ(SimKernel, q, xij)
                             dv = _viscous_velocity(boundary_data, Velocity, ptj, j) - vi
                             g += vol0 * (dv * gW')
@@ -1483,7 +1483,7 @@ function isph_sps_strain_kernel!(
     end
     sym = T(0.5) * (g + g')
     s2 = T(2) * sum(abs2, sym)
-    @inbounds nu_t[i] = cs_dx2 * sqrt(s2)
+    @inbounds nu_t[i] = cs_dx2 * CUDA.sqrt(s2)
     return nothing
 end
 
@@ -1604,7 +1604,7 @@ function isph_viscous_kernel!(
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     if vscale != zero(T)
-                        q = sqrt(d2) * SimKernel.h⁻¹
+                        q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                         gW = ∇Wᵢⱼ(SimKernel, q, xij)
                         vij = vi - (Partitioned ? Velocity[j] : _viscous_velocity(boundary_data, Velocity, ptj, j))
                         nu_j = use_sps ? nu_sps[j] : zero(T)
@@ -1649,7 +1649,7 @@ function isph_viscous_kernel!(
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
                         if vscale != zero(T)
-                            q = sqrt(d2) * SimKernel.h⁻¹
+                            q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                             gW = ∇Wᵢⱼ(SimKernel, q, xij)
                             vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
                             if boundary_data !== nothing && hasproperty(boundary_data, :fluid_wall_normals) && visc isa Union{Laminar, LaminarSPS}
@@ -1686,7 +1686,7 @@ function isph_viscous_kernel!(
                             d2 = sum(abs2, xij)
                             (zero(T) < d2 < SimKernel.H²) || continue
                             if vscale != zero(T)
-                                q = sqrt(d2) * SimKernel.h⁻¹
+                                q = CUDA.sqrt(d2) * SimKernel.h⁻¹
                                 gW = ∇Wᵢⱼ(SimKernel, q, xij)
                                 vij = vi - _viscous_velocity(boundary_data, Velocity, ptj, j)
                                 if boundary_data !== nothing && hasproperty(boundary_data, :fluid_wall_normals) && visc isa Union{Laminar, LaminarSPS}
@@ -1826,7 +1826,7 @@ end
 @inline function _ppe_sym_min_eigenvalue(B::SVector{3, T}) where {T}
     m = T(0.5) * (B[1] + B[3])
     d = T(0.5) * (B[1] - B[3])
-    return m - sqrt(d * d + B[2] * B[2])
+    return m - CUDA.sqrt(d * d + B[2] * B[2])
 end
 
 @inline function _ppe_sym_min_eigenvalue(B::SVector{6, T}) where {T}
@@ -1838,7 +1838,7 @@ end
     q = (b11 + b22 + b33) / T(3)
     d11 = b11 - q; d22 = b22 - q; d33 = b33 - q
     p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
-    p = sqrt(p2 / T(6))
+    p = CUDA.sqrt(p2 / T(6))
     inv_p = inv(p)
     k11 = d11 * inv_p; k12 = b12 * inv_p; k13 = b13 * inv_p
     k22 = d22 * inv_p; k23 = b23 * inv_p; k33 = d33 * inv_p
@@ -2015,7 +2015,7 @@ function ppe_geometric_fs_step1_kernel!(
                         xij = SVector{D, T}(xq - Position[j])
                         d2 = sum(abs2, xij)
                         (zero(T) < d2 < SimKernel.H²) || continue
-                        dij = sqrt(d2)
+                        dij = CUDA.sqrt(d2)
                         q = dij * SimKernel.h⁻¹
                         gW = has_radial_gradient(SimKernel) ? radial_gradient_factor(SimKernel, q, dij) * xij : ∇Wᵢⱼ(SimKernel, q, xij)
                         grad_w += vol0 * gW
@@ -2046,7 +2046,7 @@ function ppe_geometric_fs_step1_kernel!(
                                 xij = SVector{D, T}(xq - Position[j])
                                 d2 = sum(abs2, xij)
                                 (zero(T) < d2 < SimKernel.H²) || continue
-                                dij = sqrt(d2)
+                                dij = CUDA.sqrt(d2)
                                 q = dij * SimKernel.h⁻¹
                                 gW = has_radial_gradient(SimKernel) ? radial_gradient_factor(SimKernel, q, dij) * xij : ∇Wᵢⱼ(SimKernel, q, xij)
                                 grad_w += vol0 * gW
@@ -2074,7 +2074,7 @@ function ppe_geometric_fs_step1_kernel!(
             if n2 <= T(1e-24)
                 free_surface[i] = UInt8(1)
             else
-                n_hat = n_raw * inv(sqrt(n2))
+                n_hat = n_raw * CUDA.rsqrt(n2)
                 _ppe_store_normal!(fs_normal, i, n_hat)
                 free_surface[i] = UInt8(3) # candidate for Step 2 cone-umbrella scan
             end

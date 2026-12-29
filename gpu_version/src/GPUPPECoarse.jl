@@ -1644,7 +1644,7 @@ end
 @inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
     m = T(0.5) * (B[1] + B[3])
     d = T(0.5) * (B[1] - B[3])
-    return m - sqrt(d * d + B[2] * B[2])
+    return m - CUDA.sqrt(d * d + B[2] * B[2])
 end
 
 @inline function _sym_min_eigenvalue(B::SVector{6, T}) where {T}
@@ -1658,7 +1658,7 @@ end
     d22 = b22 - q
     d33 = b33 - q
     p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
-    p = sqrt(p2 / T(6))
+    p = CUDA.sqrt(p2 / T(6))
     inv_p = inv(p)
     k11 = d11 * inv_p
     k12 = b12 * inv_p
