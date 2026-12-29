@@ -130,6 +130,41 @@ function main()
     report_salih_cp_ale(3, 80_000, 20_000, "Salih+CP ALE 3D F32 80/20"; double_position = false)
     report_salih_cp_ale(3, 60_000, 40_000, "Salih+CP ALE 3D F32 60/40"; double_position = false)
     report_salih_cp_ale(3, 80_000, 20_000, "Salih+CP ALE 3D dbl 80/20"; double_position = true)
+
+    println("\nQuantized 16-bit Storage (GPUQuantizedStorage = true, Float32 device positions):")
+    @printf("%-28s %9s %12s %12s %9s\n", "case", "particles", "gpu comp", "gpu Q16", "Q16 %")
+    for (D, n, label, isph) in (
+        (3, 64^3, "WCSPH 3D 64^3", false),
+        (3, 64^3, "ISPH 3D 64^3 (MG+shift)", true),
+        (2, 100_000, "ISPH 2D 100k (MG+shift)", true),
+    )
+        pts_q = [SVector{D, Float32}(ntuple(d -> 0.02f0 * ((i + d) % 64), D)) for i in 1:n]
+        geom_q = [SPHGeometry{D, Float32}(pts_q; Density = 1000, GroupMarker = 1, Type = Fluid)]
+        kq = SPHKernelInstance{D, Float32}(WendlandC2(); dx = 0.02f0)
+        cq = SimulationConstants{Float32}(dx = 0.02)
+        ts = isph ? ISPHTimeStepping(; preconditioner = :multigrid, shifting_strength = 0.5) : SymplecticTimeStepping()
+        bs = Float64[]
+        for quant in (false, true)
+            mq = SimulationMetaData{D, Float32}(SimulationName = "MQ", SaveLocation = tempdir(),
+                GPUCompactBuffers = true, GPUDoublePosition = false, GPUQuantizedStorage = quant, TimeSteppingMode = ts)
+            gq = upload_particles(AllocateDataStructures(geom_q, mq), mq; rho0 = cq.ρ₀)
+            clq = CellListWorkspace{D, Float32}(n; multi_cells = SPHExampleGPU.SPHCellList.cell_id_multi_cells_alias(gq.CellID))
+            sq = GPUSupportArrays{D, Float32}(gq, mq)
+            if isph
+                stq = SPHExampleGPU.SPHCellList.allocate_isph_state(gq, ArtificialViscosity();
+                    shifting = true, reorder_scratch = clq.ReorderScratch, compact = true)
+                isempty(stq.ppe.z) && (stq.ppe.z = CUDA.zeros(Float32, n))
+                isempty(stq.ppe.d_alt) && (stq.ppe.d_alt = CUDA.zeros(Float32, n))
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(gq, clq, kq.H⁻¹; support = sq, constants = cq, kernel = kq, position_scratch = stq.acc_proj)
+                push!(bs, device_buffer_bytes((gq, sq, clq, stq)))
+            else
+                SPHExampleGPU.SPHCellList.rebuild_cell_list!(gq, clq, kq.H⁻¹; support = sq, constants = cq, kernel = kq)
+                push!(bs, device_buffer_bytes((gq, sq, clq)))
+            end
+            GC.gc(); CUDA.reclaim()
+        end
+        @printf("%-28s %9d %12.4f %12.4f %9.2f\n", label, n, bs[1]/2^20, bs[2]/2^20, 100*(1 - bs[2]/bs[1]))
+    end
 end
 
 end

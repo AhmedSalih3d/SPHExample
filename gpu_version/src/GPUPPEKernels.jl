@@ -8,7 +8,7 @@ function ppe_rhs_kernel!(
     b::CuDeviceVector{T},
     diag::CuDeviceVector{T},
     free_surface::CuDeviceVector{UInt8},
-    Density::CuDeviceVector{T},
+    Density::AbstractVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity::AbstractVector{SVector{D, T}},
     ParticleType::CuDeviceVector,

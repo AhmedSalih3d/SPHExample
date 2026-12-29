@@ -397,6 +397,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
                           reconstruct_position::Bool = false,
                           reconstruct_velocity::Bool = false,
                           reconstruct_density::Bool = false,
+                          constant_density::Bool = false,
                           reconstruct_metadata::Bool = false,
                           reconstruct_boundary_slot::Bool = false,
                           boundary_only::Bool = false, salih_bc::Bool = false,
@@ -441,9 +442,10 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         v16_host = [VecF16{D}(SVector{D, Float16}(v)) for v in SimParticles.Velocity]
         a16_host = [VecF16{D}(SVector{D, Float16}(a)) for a in SimParticles.Acceleration]
         Velocity = VecF16View(CuArray(v16_host))
-        Density = CuArray(SimParticles.Density)
+        r0_i = rho0 === nothing ? (n > 0 ? T(SimParticles.Density[1]) : T(1000)) : T(rho0)
+        Density = constant_density ? ConstScalarVector{T}(r0_i, n) : CuArray(SimParticles.Density)
         scratch_velocity = VecF16View(CuVector{VecF16{D}}(undef, reconstruct_velocity ? 0 : n))
-        scratch_density = CuVector{T}(undef, reconstruct_density ? 0 : n)
+        scratch_density = CuVector{T}(undef, (reconstruct_density || constant_density) ? 0 : n)
         acc_rate_dev = nothing
         acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
         Acceleration = VecF16View(CuArray(a16_host))
@@ -493,9 +495,10 @@ function upload_particles(@nospecialize(SimParticles::StructArray);
         vel_rho_dev = nothing
         vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
         Velocity = CuArray(SimParticles.Velocity)
-        Density = CuArray(SimParticles.Density)
+        r0_u = rho0 === nothing ? (n > 0 ? T(SimParticles.Density[1]) : T(1000)) : T(rho0)
+        Density = constant_density ? ConstScalarVector{T}(r0_u, n) : CuArray(SimParticles.Density)
         scratch_velocity = CuVector{SVector{D, T}}(undef, reconstruct_velocity ? 0 : n)
-        scratch_density = CuVector{T}(undef, reconstruct_density ? 0 : n)
+        scratch_density = CuVector{T}(undef, (reconstruct_density || constant_density) ? 0 : n)
         acc_rate_dev = nothing
         acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
         Acceleration = CuArray(SimParticles.Acceleration)
@@ -603,6 +606,7 @@ function upload_particles(@nospecialize(SimParticles::StructArray), @nospecializ
         reconstruct_position = is_isph && compact && position_float_type(meta) === T,
         reconstruct_velocity = is_isph && compact,
         reconstruct_density = is_isph,
+        constant_density = is_isph && compact,
         reconstruct_metadata = compact,
         reconstruct_boundary_slot = compact && meta.VariableResolution === nothing,
         boundary_only = compact,
@@ -889,6 +893,8 @@ end
         copy_async!(parent(dl.buffers[i]), parent(gpu.Velocity))
     elseif f === :Density && gpu.Density isa CuVector
         _copy_async_raw!(ptr, gpu.Density, nb)
+    elseif f === :Density && gpu.Density isa ConstScalarVector
+        fill!(dl.buffers[i], gpu.Density.val)
     elseif f === :Acceleration && gpu.Acceleration isa CuVector
         _copy_async_raw!(ptr, gpu.Acceleration, nb)
     elseif f === :Acceleration && gpu.Acceleration isa VecF16View
@@ -1906,7 +1912,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     pos_delta16 = s.Position isa PosDelta16View
     reconstruct_position = (isempty(s.Position) || pos_delta16) && !isempty(gpu.Position)
     reconstruct_velocity = isempty(s.Velocity) && !isempty(gpu.Velocity)
-    reconstruct_density = isempty(s.Density) && !isempty(gpu.Density)
+    reconstruct_density = isempty(s.Density) && !isempty(gpu.Density) && !(gpu.Density isa ConstScalarVector)
     reconstruct_id = isempty(s.ID) && !isempty(gpu.ID)
     reconstruct_type = isempty(s.Type) && !isempty(gpu.Type)
     reconstruct_gm = isempty(s.GroupMarker) && !isempty(gpu.GroupMarker)
@@ -1990,7 +1996,7 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
                 cl.Perm, (gpu.Density,), (tmp_rho,), n_rho)
             copyto!(gpu.Density, tmp_rho)
         end
-    else
+    elseif !(gpu.Density isa ConstScalarVector)
         gpu.Density = s.Density
     end
     if canonical_vr

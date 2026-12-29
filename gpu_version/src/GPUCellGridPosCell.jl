@@ -1520,6 +1520,18 @@ function Base.copyto!(dst::CuVecF16View{D}, src::AbstractVector) where {D}
     @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
     return dst
 end
+function _copy_offset_view_kernel!(dst, doff::Int32, src, soff::Int32, n::Int32)
+    i = thread_index()
+    i <= n || return nothing
+    @inbounds dst[doff + i - Int32(1)] = src[soff + i - Int32(1)]
+    return nothing
+end
+function Base.copyto!(dst::CuVecF16View{D}, doff::Integer, src::AbstractVector, soff::Integer, n::Integer) where {D}
+    n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVecF16View} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(Int(n), SORT_THREADS) _copy_offset_view_kernel!(dst, Int32(doff), src_dev, Int32(soff), Int32(n))
+    return dst
+end
 Base.Broadcast.BroadcastStyle(::Type{VecF16View{D, A}}) where {D, A} = Base.Broadcast.BroadcastStyle(A)
 function Base.copyto!(dst::CuVecF16View, bc::Base.Broadcast.Broadcasted{Nothing})
     axes(dst) == axes(bc) || Base.Broadcast.throwdm(axes(dst), axes(bc))
@@ -1594,8 +1606,84 @@ function Base.Array(v::PosDelta16View{D, <:CuVector, <:CuVector}) where {D}
 end
 Base.collect(v::PosDelta16View{D, <:CuVector, <:CuVector}) where {D} = Array(v)
 
+"""
+    ConstScalarVector{T}(val, len)
+
+Zero-VRAM `AbstractVector{T}` returning constant `val` on both host and CUDA
+device (used for `gpu.Density` in compact incompressible SPH, saving 4 B/particle
+and eliminating density reorders on every cell-list rebuild).
+"""
+struct ConstScalarVector{T} <: AbstractVector{T}
+    val::T
+    len::Int
+end
+Adapt.adapt_structure(to, v::ConstScalarVector) = v
+Base.size(v::ConstScalarVector) = (v.len,)
+Base.IndexStyle(::Type{<:ConstScalarVector}) = IndexLinear()
+Base.@propagate_inbounds @inline Base.getindex(v::ConstScalarVector, i::Int) = v.val
+Base.@propagate_inbounds @inline Base.setindex!(v::ConstScalarVector, x, i::Int) = v
+Base.Array(v::ConstScalarVector{T}) where {T} = fill(v.val, v.len)
+Base.collect(v::ConstScalarVector) = Array(v)
+Base.fill!(v::ConstScalarVector, x) = v
+Base.copy(v::ConstScalarVector) = v
+Base.similar(v::ConstScalarVector) = v
+Base.similar(v::ConstScalarVector{T}, ::Type{T}, dims::Tuple{Int}) where {T} = ConstScalarVector{T}(v.val, dims[1])
+Base.copyto!(dst::Vector, src::ConstScalarVector) = (fill!(dst, src.val); dst)
+Base.copyto!(dst::ConstScalarVector, src::AbstractVector) = dst
+
+"""
+    SymMatF16{S} / SymMatF16View{S}(data, scale, inv_scale)
+
+Scaled 16-bit symmetric matrix storage (`6 B` for 2D `S=3`, `12 B` for 3D `S=6`)
+for the ConservativePressure block-diagonal Jacobi preconditioner `dmat` under
+`GPUQuantizedStorage = true` (halving `dmat` VRAM with zero effect on the physics
+operator).
+"""
+struct SymMatF16{S}
+    val::SVector{S, Float16}
+end
+Base.zero(::Type{SymMatF16{S}}) where {S} = SymMatF16{S}(zero(SVector{S, Float16}))
+
+struct SymMatF16View{S, A <: AbstractVector{SymMatF16{S}}} <: AbstractVector{SVector{S, Float32}}
+    data::A
+    scale::Float32
+    inv_scale::Float32
+end
+Adapt.adapt_structure(to, v::SymMatF16View{S}) where {S} = SymMatF16View{S, typeof(Adapt.adapt(to, v.data))}(Adapt.adapt(to, v.data), v.scale, v.inv_scale)
+Base.parent(v::SymMatF16View) = v.data
+Base.size(v::SymMatF16View) = size(v.data)
+Base.IndexStyle(::Type{<:SymMatF16View}) = IndexLinear()
+Base.similar(v::SymMatF16View{S, <:CuArray}, ::Type{E}, dims::Dims) where {S, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{S, <:CuDeviceArray{SymMatF16{S}, N, AS}}, i::Int) where {S, N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    s = v.scale
+    return SVector{S, Float32}(ntuple(k -> _f16_to_f32_hw(unsafe_load(ptr, k, Val(2))) * s, Val(S)))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{S, <:CuDeviceArray{SymMatF16{S}, N, AS}}, val, i::Int) where {S, N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{S, Float32}(val)
+    is = v.inv_scale
+    ptr = reinterpret(Core.LLVMPtr{UInt16, AS}, pointer(v.data, i))
+    ntuple(k -> unsafe_store!(ptr, _f32_to_f16_hw(sv[k] * is), k, Val(2)), Val(S))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::SymMatF16View{S}, i::Int) where {S}
+    return SVector{S, Float32}(v.data[i].val) * v.scale
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::SymMatF16View{S}, val, i::Int) where {S}
+    v.data[i] = SymMatF16{S}(SVector{S, Float16}(SVector{S, Float32}(val) * v.inv_scale))
+    return v
+end
+function Base.fill!(v::SymMatF16View{S, <:CuVector}, val) where {S}
+    n = length(v); n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{S, Float32}(val), Int32(n))
+    return v
+end
+
 const PackedFieldView = Union{Pos4PosView, PosCellIDView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView,
-                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView, VecF16View, PosDelta16View}
+                              VelRho16Array, VelRho16VelView, VelRho16RhoView, AccRate16AccView, AccRate16RateView, VecF16View, PosDelta16View, SymMatF16View}
 Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
 Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
 Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)

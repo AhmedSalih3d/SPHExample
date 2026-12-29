@@ -611,7 +611,7 @@ end
 @inline _captured_graph_count(ws::PPEWorkspace) = length(ws.graphs) + sum(length, values(ws.graph_alternates); init = 0)
 @inline _pcg_graph_pointer(::Nothing) = zero(UInt)
 @inline _pcg_graph_pointer(x::WallCellStartView) = UInt(pointer(x.data))
-@inline _pcg_graph_pointer(x::AbstractArray) = (p = parent(x); p === x ? UInt(pointer(x)) : _pcg_graph_pointer(p))
+@inline _pcg_graph_pointer(x::AbstractArray) = (p = parent(x); p === x ? (x isa CuArray ? UInt(pointer(x)) : zero(UInt)) : _pcg_graph_pointer(p))
 @inline _pcg_graph_pointer(x::ClipOverflowGrid) = hash(_pcg_graph_pointer(x.cell_overflow), hash(_pcg_graph_pointer(x.grid)))
 @inline _pcg_graph_pointer(x) = zero(UInt)
 

@@ -39,6 +39,7 @@ using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cel
                      resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds,
                      load_cell_overflow, load_slab_overflow, _rel_finite,
                      load_vel_rho, store_vel_rho!, store_vel_rho_p!, VelRhoP,
+                     VecF16, VecF16View, SymMatF16, SymMatF16View,
                      pos_cell, cell_overflow_distance, CELL_OVERFLOW_SLAB_LEN,
                      update_slab_overflow!, cell_local_z, block_update_cell_overflow!
 
@@ -516,12 +517,12 @@ function _cp_take_scratch_slice!(raw_u8::CuVector{UInt8}, offset::Base.RefValue{
     return nothing
 end
 
-mutable struct ConservativePressureWorkspace{D, T, S, L}
+mutable struct ConservativePressureWorkspace{D, T, S, L, DM <: AbstractVector{SVector{S, T}}, SV <: AbstractVector{SVector{D, T}}}
     lambda::CuVector{SVector{D, T}}
     r::CuVector{SVector{D, T}}
     p::CuVector{SVector{D, T}}
     Ap::CuVector{SVector{D, T}}     # shared between SpMV output Ap, preconditioned residual z, and ALE dm_dt
-    dmat::CuVector{SVector{S, T}}   # regularized diagonal block; D^{-1} computed on the fly via _sym_inv
+    dmat::DM                        # regularized diagonal block; D^{-1} computed on the fly via _sym_inv
     active::CuVector{UInt8}
     active_scratch::CuVector{UInt8}
     # Optional outer free-surface skin mask (allocated when free_surface_threshold > 0)
@@ -548,7 +549,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     # Optional 1st-order velocity gradient G_k = J_k*B_k^{-1} for 4th-order conservative high-pass velocity filter
     vel_grad::CuVector{SMatrix{D, D, T, L}}
     # Optional Transport-Velocity / Variable-Mass Conservative ALE buffers
-    shift_vel::CuVector{SVector{D, T}}
+    shift_vel::SV
     lam_shift::CuVector{SVector{4, Float32}}
     pmass::CuVector{T}
     pmass_half::CuVector{T}
@@ -595,7 +596,9 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              n_total::Integer = n,
                                              r_scratch = nothing,
                                              reorder_scratch = nothing,
-                                             p_scratch = nothing) where {D, T}
+                                             p_scratch = nothing,
+                                             quantized::Bool = false,
+                                             dmat_scale::Real = 1.0f0) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
     n_i = Int(n)
@@ -649,12 +652,17 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
 
     mixed = (mixed_precision && T === Float64) ? MixedF32CPWorkspace{D, S}(n_i; apply_to_density, n_total = Int(n_total)) : nothing
     ppe = pressure_projection ? PressureProjectionWorkspace{D, T}(n_i) : nothing
-    return ConservativePressureWorkspace{D, T, S, L}(
+    use_q16_dmat = quantized && T === Float32 && !velocity_filter && n_i > 0
+    d_scale = Float32(dmat_scale)
+    d_scale = (isfinite(d_scale) && d_scale > 0.0f0) ? d_scale : 1.0f0
+    dmat_vec = use_q16_dmat ? SymMatF16View(CUDA.zeros(SymMatF16{S}, n_i), d_scale, inv(d_scale)) : CUDA.zeros(SVector{S, T}, n_i)
+    shift_vel_vec = (quantized && T === Float32 && n_sv > 0) ? VecF16View(CUDA.zeros(VecF16{D}, n_sv)) : CUDA.zeros(SVector{D, T}, n_sv)
+    return ConservativePressureWorkspace{D, T, S, L, typeof(dmat_vec), typeof(shift_vel_vec)}(
         CUDA.zeros(SVector{D, T}, n_i),
         r_buf,
         p_vec,
         Ap_vec,
-        CUDA.zeros(SVector{S, T}, n_i),
+        dmat_vec,
         CUDA.zeros(UInt8, n_i),
         active_scratch_vec,
         CUDA.zeros(UInt8, n_fs),
@@ -668,7 +676,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(T, n_bk),
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
-        CUDA.zeros(SVector{D, T}, n_sv),
+        shift_vel_vec,
         CUDA.zeros(SVector{4, Float32}, n_ls),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
@@ -688,9 +696,9 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     )
 end
 
-struct ConservativePressureState{D, T, S, L}
+struct ConservativePressureState{D, T, S, L, W <: ConservativePressureWorkspace{D, T, S, L}}
     cfg::ConservativePressure{T}
-    ws::ConservativePressureWorkspace{D, T, S, L}
+    ws::W
 end
 
 @inline _cp_uses_advect_shift(cfg::ConservativePressure) =
@@ -735,7 +743,9 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                    prefer_fused::Bool = false,
                                    r_scratch = nothing,
                                    reorder_scratch = nothing,
-                                   p_scratch = nothing) where {D, T}
+                                   p_scratch = nothing,
+                                   quantized::Bool = false,
+                                   dmat_scale::Real = 1.0f0) where {D, T}
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
@@ -766,10 +776,12 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         n_total = n_total,
         r_scratch = r_scratch,
         reorder_scratch = reorder_scratch,
-        p_scratch = p_scratch)
+        p_scratch = p_scratch,
+        quantized = quantized,
+        dmat_scale = dmat_scale)
     S = (D * (D + 1)) ÷ 2
     L = D * D
-    return ConservativePressureState{D, T, S, L}(cfg_t, ws)
+    return ConservativePressureState{D, T, S, L, typeof(ws)}(cfg_t, ws)
 end
 
 const _CP_THREADS = 128
