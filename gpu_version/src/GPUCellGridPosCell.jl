@@ -996,10 +996,24 @@ end
 end
 
 @inline function _unpack_u32_f16x2(w::UInt32)
-    return (_f16_to_f32_hw((w & 0x0000ffff) % UInt16), _f16_to_f32_hw((w >> 16) % UInt16))
+    return Base.llvmcall("""
+        %v2h = bitcast i32 %0 to <2 x half>
+        %v2f = fpext <2 x half> %v2h to <2 x float>
+        %f0 = extractelement <2 x float> %v2f, i32 0
+        %f1 = extractelement <2 x float> %v2f, i32 1
+        %r0 = insertvalue [2 x float] undef, float %f0, 0
+        %r1 = insertvalue [2 x float] %r0, float %f1, 1
+        ret [2 x float] %r1
+    """, NTuple{2, Float32}, Tuple{UInt32}, w)
 end
 @inline function _pack_f16x2_u32(a::Float32, b::Float32)
-    return UInt32(_f32_to_f16_hw(a)) | (UInt32(_f32_to_f16_hw(b)) << 16)
+    return Base.llvmcall("""
+        %v0 = insertelement <2 x float> undef, float %0, i32 0
+        %v1 = insertelement <2 x float> %v0, float %1, i32 1
+        %v2h = fptrunc <2 x float> %v1 to <2 x half>
+        %u = bitcast <2 x half> %v2h to i32
+        ret i32 %u
+    """, UInt32, Tuple{Float32, Float32}, a, b)
 end
 
 @inline function load_vel_rho(vr::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, j::Integer) where {N, AS}
@@ -1017,6 +1031,15 @@ end
     return nothing
 end
 
+Base.@propagate_inbounds @inline function Base.getindex(a::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(a.data, i)
+    return load_vel_rho(a, i)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(a::VelRho16Array{3, Float32, <:CuDeviceArray{VelRho16{3, Float32}, N, AS}}, val::VelRho{3, Float32}, i::Int) where {N, AS}
+    @boundscheck checkbounds(a.data, i)
+    store_vel_rho!(a, i, val.vel, val.rho)
+    return a
+end
 Base.@propagate_inbounds @inline function Base.getindex(a::VelRho16Array{D, T}, i::Int) where {D, T}
     el = a.data[i]
     return VelRho{D, T}(SVector{D, T}(el.vel), a.rho0 + T(el.drho))
