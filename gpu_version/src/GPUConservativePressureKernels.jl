@@ -1477,7 +1477,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     alpha_tv::T = zero(T), flow_coeff::T = zero(T), dx_shift::T = zero(T),
                                     ::Val{AdvectShift} = Val(false),
                                     density_gradient_out = nothing,
-                                    ::Val{ScaledP} = Val(false)) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
+                                    ::Val{ScaledP} = Val(false),
+                                    fluid_wall_normals_out = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -1546,6 +1547,9 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     else
                         # Lightweight geometric check to update fs_skin_out and re-admit newly submerged particles.
                         Bi = zero(SVector{S, T})
+                        grho_inact = density_gradient_out === nothing ? nothing : zero(SVector{D, T})
+                        ρi_inact = density_gradient_out === nothing ? zero(T) : Density[i]
+                        fwn_inact = fluid_wall_normals_out === nothing ? nothing : zero(SVector{D, T})
                         need_w_inact = SelfFS || (fs_thresh > zero(T))
                         w_sum = need_w_inact ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
                         min_d2_fs = H²
@@ -1592,13 +1596,22 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                     wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
                                                     w_sum += Vj * wj
                                                     Bi += _cp_sym_outer(-Vj * rf, xij)
+                                                    if density_gradient_out !== nothing
+                                                        grho_inact += ((Density[j] - ρi_inact) * (Vj * rf)) * xij
+                                                    end
                                                 elseif has_radial_gradient(SimKernel)
                                                     rf = radial_gradient_factor(SimKernel, q, d)
                                                     Bi += _cp_sym_outer(-Vj * rf, xij)
+                                                    if density_gradient_out !== nothing
+                                                        grho_inact += ((Density[j] - ρi_inact) * (Vj * rf)) * xij
+                                                    end
                                                 else
                                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                     need_w_inact && (w_sum += Vj * Wᵢⱼ(SimKernel, q))
                                                     Bi = _cp_sym_b_accum(Bi, xij, g, Vj)
+                                                    if density_gradient_out !== nothing
+                                                        grho_inact += (Vj * (Density[j] - ρi_inact)) * g
+                                                    end
                                                 end
                                             end
                                         end
@@ -1606,9 +1619,18 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     end
                                 end
                             end
-                            if WallStart !== nothing
-                                if WallRowMask !== nothing && periodicity === nothing
-                                    wmask = WallRowMask[c]
+                        end
+                        if density_gradient_out !== nothing
+                            density_gradient_out[i] = _sym_solve_renorm(Bi, grho_inact)
+                        end
+                        if WallStart !== nothing
+                            need_ww_inact = need_w_inact || (fluid_wall_normals_out !== nothing)
+                            if WallRowMask !== nothing && periodicity === nothing
+                                c = _cp_stencil_cell(CellID, i, Int32(1), grid, xi, inv_s)
+                                wmask = WallRowMask[c]
+                                if wmask != zero(wmask)
+                                    relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xi, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                                    rel_ok = use_clip ? _rel_finite(relᵢ) : false
                                     while wmask != zero(wmask)
                                         bit = Int32(trailing_zeros(wmask))
                                         wmask &= wmask - one(wmask)
@@ -1625,30 +1647,47 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                         end
                                         widx = wlo
                                         while widx <= whi
-                                            xij = SVector{D, T}(xq - Position[widx])
+                                            xij = SVector{D, T}(xi - Position[widx])
                                             r2 = dot(xij, xij)
                                             if r2 <= H² && r2 > zero(T)
                                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                                 d = r2 * inv_d
                                                 q = d * h⁻¹
                                                 Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
-                                                if need_w_inact && has_radial_gradient(SimKernel)
+                                                if need_ww_inact && has_radial_gradient(SimKernel)
                                                     ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
-                                                    w_sum += Vw * ww
+                                                    need_w_inact && (w_sum += Vw * ww)
+                                                    fluid_wall_normals_out !== nothing && (fwn_inact += ww * xij)
                                                     Bi += _cp_sym_outer(-Vw * rf, xij)
                                                 elseif has_radial_gradient(SimKernel)
                                                     rf = radial_gradient_factor(SimKernel, q, d)
                                                     Bi += _cp_sym_outer(-Vw * rf, xij)
                                                 else
                                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
-                                                    need_w_inact && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
+                                                    if need_ww_inact
+                                                        ww = Wᵢⱼ(SimKernel, q)
+                                                        need_w_inact && (w_sum += Vw * ww)
+                                                        fluid_wall_normals_out !== nothing && (fwn_inact += ww * xij)
+                                                    end
                                                     Bi = _cp_sym_b_accum(Bi, xij, g, Vw)
                                                 end
                                             end
                                             widx += Int32(1)
                                         end
                                     end
-                                else
+                                    if fluid_wall_normals_out !== nothing
+                                        fwn2 = dot(fwn_inact, fwn_inact)
+                                        fluid_wall_normals_out[i] = fwn2 > zero(T) ? fwn_inact * CUDA.rsqrt(fwn2) : zero(fwn_inact)
+                                    end
+                                end
+                            else
+                                for img in Int32(1):n_img
+                                    active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                                    active_img || continue
+                                    xq = xi + shift
+                                    c = _cp_stencil_cell(CellID, i, img, grid, xq, inv_s)
+                                    relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                                    rel_ok = use_clip ? _rel_finite(relᵢ) : false
                                     for dz in dz_lo:dz_hi
                                         δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
                                         if use_clip && D == 3
@@ -1675,16 +1714,21 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                     d = r2 * inv_d
                                                     q = d * h⁻¹
                                                     Vw = m₀ * _cp_inv_rho(InvDensity, Density, widx, T)
-                                                    if need_w_inact && has_radial_gradient(SimKernel)
+                                                    if need_ww_inact && has_radial_gradient(SimKernel)
                                                         ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
-                                                        w_sum += Vw * ww
+                                                        need_w_inact && (w_sum += Vw * ww)
+                                                        fluid_wall_normals_out !== nothing && (fwn_inact += ww * xij)
                                                         Bi += _cp_sym_outer(-Vw * rf, xij)
                                                     elseif has_radial_gradient(SimKernel)
                                                         rf = radial_gradient_factor(SimKernel, q, d)
                                                         Bi += _cp_sym_outer(-Vw * rf, xij)
                                                     else
                                                         g = ∇Wᵢⱼ(SimKernel, q, xij, d)
-                                                        need_w_inact && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
+                                                        if need_ww_inact
+                                                            ww = Wᵢⱼ(SimKernel, q)
+                                                            need_w_inact && (w_sum += Vw * ww)
+                                                            fluid_wall_normals_out !== nothing && (fwn_inact += ww * xij)
+                                                        end
                                                         Bi = _cp_sym_b_accum(Bi, xij, g, Vw)
                                                     end
                                                 end
@@ -1692,6 +1736,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             end
                                         end
                                     end
+                                end
+                                if fluid_wall_normals_out !== nothing
+                                    fwn2 = dot(fwn_inact, fwn_inact)
+                                    fluid_wall_normals_out[i] = fwn2 > zero(T) ? fwn_inact * CUDA.rsqrt(fwn2) : zero(fwn_inact)
                                 end
                             end
                         end
@@ -1903,6 +1951,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     if WallStart !== nothing
                         wall_directions = HasDirections ? _cp_wall_directions(boundary_data, Val(ConsistentWall)) : nothing
                         slots = HasDirections ? _cp_boundary_slots(boundary_data) : nothing
+                        fwn_act = fluid_wall_normals_out === nothing ? nothing : zero(SVector{D, T})
                         if WallRowMask !== nothing && periodicity === nothing
                             c = _cp_stencil_cell(CellID, i, Int32(1), grid, xi, inv_s)
                             wmask = WallRowMask[c]
@@ -1942,6 +1991,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                 ww = Wᵢⱼ(SimKernel, q)
                                             end
+                                            fluid_wall_normals_out !== nothing && (fwn_act += ww * xij)
                                             Vw_g = Vw * g
                                             fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * Vw_g
                                             gp_diff += (pw - pi) * Vw_g
@@ -2016,6 +2066,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                         widx += Int32(1)
                                     end
                                 end
+                                if fluid_wall_normals_out !== nothing
+                                    fwn2 = dot(fwn_act, fwn_act)
+                                    fluid_wall_normals_out[i] = fwn2 > zero(T) ? fwn_act * CUDA.rsqrt(fwn2) : zero(fwn_act)
+                                end
                             end
                         else
                             for img in Int32(1):n_img
@@ -2061,6 +2115,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                     ww = Wᵢⱼ(SimKernel, q)
                                                 end
+                                                fluid_wall_normals_out !== nothing && (fwn_act += ww * xij)
                                                 Vw_g = Vw * g
                                                 fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * Vw_g
                                                 gp_diff += (pw - pi) * Vw_g
@@ -2136,6 +2191,10 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                         end
                                     end
                                 end
+                            end
+                            if fluid_wall_normals_out !== nothing
+                                fwn2 = dot(fwn_act, fwn_act)
+                                fluid_wall_normals_out[i] = fwn2 > zero(T) ? fwn_act * CUDA.rsqrt(fwn2) : zero(fwn_act)
                             end
                         end
                     end

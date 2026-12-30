@@ -570,15 +570,13 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         !(cp_state.cfg.conservative_viscosity > zero(cp_state.cfg.conservative_viscosity) && nu0_cp > 0) &&
         icfg.free_surface_masks === nothing
     cp_density_gradient = nothing
+    is_pred_cp = !cleaning_half && !get(ctx, :SingleNeighbor, false)
+    can_fuse_stage_extras = can_fuse_cp && provides_density_gradient(cp_state, step; is_predictor = is_pred_cp)
     if SimDensityDiffusion isa AntuonoDensityDiffusion
         sup.DensityGradient !== nothing ||
             throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
         frozen_gradient = SimDensityDiffusion.frozen && get(ctx, :rk4_state, nothing) === nothing
-        is_pred_cp = !cleaning_half && !get(ctx, :SingleNeighbor, false)
-        can_fuse_grad_exact = can_fuse_cp && provides_density_gradient(cp_state, step) &&
-            cp_state.cfg.solve_every == 1 && !(is_pred_cp && cp_state.cfg.predictor_iterations == 0)
-        if ((frozen_gradient && cleaning_half) || (!frozen_gradient && can_fuse_grad_exact)) &&
-                can_fuse_cp && provides_density_gradient(cp_state, step)
+        if can_fuse_stage_extras && (!frozen_gradient || cleaning_half || refresh_density_gradient)
             cp_density_gradient = sup.DensityGradient
         elseif !frozen_gradient || cleaning_half || refresh_density_gradient
             launch_renormalized_density_gradient!(
@@ -613,6 +611,9 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     if can_fuse_cp
         cp_periodicity = search_periodicity(ctx)
         cp_sph_clip = cp_periodicity === nothing ? icfg.spherical_row_clip : Val(false)
+        cp_fwn = (can_fuse_stage_extras && cp_periodicity === nothing &&
+                  icfg.boundary_data !== nothing && hasproperty(icfg.boundary_data, :fluid_wall_normals)) ?
+            icfg.boundary_data.fluid_wall_normals : nothing
         cp_apply, cp_commit = launch_conservative_pressure_pre_interaction!(
             cp_state, icfg.Position, icfg.Density, icfg.ParticleType,
             icfg.CellStart, cp_periodicity isa GPUKernels.TorusSearch ? nothing : icfg.wall_cell_start, icfg.grid, icfg.SimKernel, icfg.SimConstants, icfg.n_fluid;
@@ -620,9 +621,10 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             InvDensity = icfg.inverse_density, CellID = icfg.CellID,
             WallRowMask = icfg.wall_row_mask, vel_rho = icfg.vel_rho, cell_overflow = icfg.cell_overflow,
             spherical_row_clip = cp_sph_clip,
-            is_predictor = !cleaning_half && !get(ctx, :SingleNeighbor, false),
+            is_predictor = is_pred_cp,
             step = icfg.step, periodicity = cp_periodicity, pmass = cp_pmass, constrain_volume,
-            density_gradient = cp_density_gradient)
+            density_gradient = cp_density_gradient,
+            fluid_wall_normals = cp_fwn)
         icfg.cp_apply = cp_apply
     else
         icfg.cp_apply = nothing
@@ -729,10 +731,26 @@ function refresh_ghost_query_cache!(@nospecialize(cache), @nospecialize(gpu), @n
     return nothing
 end
 
+@inline function _cp_fuses_fluid_wall_normals(@nospecialize(ctx), @nospecialize(step), cleaning_half::Bool)
+    cp_state = get(ctx, :conservative_pressure, nothing)
+    cp_state === nothing && return false
+    (; cl, sup, SimViscosity) = ctx
+    (cl.partitioned && sup.PeriodicImages === nothing && get(ctx, :open_boundary, nothing) === nothing &&
+     cl.periodicity === nothing && cl.n_fluid >= 0 && wall_cell_start(cl) !== nothing &&
+     sup.FreeSurfaceMasks === nothing && sup.boundary_data !== nothing &&
+     hasproperty(sup.boundary_data, :fluid_wall_normals)) || return false
+    nu0_cp = hasproperty(SimViscosity, :ν₀) ? SimViscosity.ν₀ : 0.0
+    (!cp_state.cfg.apply_to_density &&
+     !(cp_state.cfg.conservative_viscosity > zero(cp_state.cfg.conservative_viscosity) && nu0_cp > 0)) || return false
+    is_pred_cp = !cleaning_half && !get(ctx, :SingleNeighbor, false)
+    return provides_density_gradient(cp_state, step; is_predictor = is_pred_cp)
+end
+
 function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), half::Bool;
                                       prepared::Bool = false, @nospecialize(stage_override = nothing),
                                       fraction::Float64 = half ? 0.5 : 0.0,
-                                      coefficient_slot::Int = half ? 2 : 1)
+                                      coefficient_slot::Int = half ? 2 : 1,
+                                      skip_fluid_wall_normals::Bool = false)
     (; gpu, sup, cl, SimKernel, SimConstants) = ctx
     threads = get(ctx, :mdbc_threads, ctx.threads)
     lanes = get(ctx, :mdbc_lanes, ctx.lanes)
@@ -775,10 +793,12 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             GPUKernels.PartitionedWallOwners(sup.boundary_data.slots.n_fluid,
                 Int32(length(gpu) - Int(sup.boundary_data.slots.n_fluid))) :
             gpu.GhostIndex
-        GPUKernels.launch_fluid_wall_normals!(sup.boundary_data, position, gpu.Type, gpu.CellID,
-            cl.partitioned ? wall_cell_start(cl) : cl.CellStart, kernel_grid(cl), step, SimKernel;
-            wall_row_mask = wall_row_mask(cl), periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
-            n_fluid = cl.partitioned && get(ctx, :open_boundary, nothing) === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
+        if !skip_fluid_wall_normals
+            GPUKernels.launch_fluid_wall_normals!(sup.boundary_data, position, gpu.Type, gpu.CellID,
+                cl.partitioned ? wall_cell_start(cl) : cl.CellStart, kernel_grid(cl), step, SimKernel;
+                wall_row_mask = wall_row_mask(cl), periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
+                n_fluid = cl.partitioned && get(ctx, :open_boundary, nothing) === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
+        end
         GPUKernels.launch_salih_bc!(density, position, velocity,
             salih_owners, gpu.Type, cl.CellStart, kernel_grid(cl),
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes,
@@ -846,7 +866,9 @@ function enqueue_state_derivative!(@nospecialize(ctx), @nospecialize(step), time
     launch_open_boundary_values!(get(ctx,:open_boundary,nothing),gpu.Position,gpu.Velocity,gpu.Density,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,step)
     if UseMDBC
-        @phase HourGlass mdbc_name timed enqueue_boundary_correction!(ctx, step, false; prepared = prepared_forces)
+        @phase HourGlass mdbc_name timed enqueue_boundary_correction!(ctx, step, false;
+            prepared = prepared_forces,
+            skip_fluid_wall_normals = _cp_fuses_fluid_wall_normals(ctx, step, false))
     else
         prepare_periodic_bounds!(ctx, gpu.Position, step)
     end
@@ -1381,7 +1403,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
 
     if get(ctx, :boundary_mode, SimpleMDBC()) isa ClonedPressureBoundary
         @phase HourGlass "07 Updated mDBC corrector" timed begin
-            enqueue_boundary_correction!(ctx, state, true; prepared = true)
+            enqueue_boundary_correction!(ctx, state, true; prepared = true,
+                skip_fluid_wall_normals = _cp_fuses_fluid_wall_normals(ctx, state, true))
         end
     else
         prepare_periodic_bounds!(ctx, position_half, state)
