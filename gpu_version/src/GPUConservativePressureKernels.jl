@@ -1331,22 +1331,44 @@ function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, 
         ws.pmass_ready = true
     end
     use_vmas && cfg.uniform_initial_volume && equalize_particle_volumes!(ws, Density, ParticleType, m₀, ρ₀, n_active, part_val)
-    if cfg.volume_conservation > zero(T)
-        nblocks = cld(Int(n_active), _CP_VEC_THREADS)
-        @cuda threads=_CP_VEC_THREADS blocks=nblocks _cp_volume_partial_kernel!(
-            ws.volume_partials, use_vmas ? ws.pmass : nothing, Density, InvDensity, ParticleType,
-            m₀, n_active, nothing, part_val)
-        ws.volume_reference = sum(Array(view(ws.volume_partials, 1:nblocks)))
-    end
     fm = (T === Float32)
     fm_val = Val(fm)
-    use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
+    use_self_fs = (cfg.free_surface_threshold > zero(T) || cfg.auto_domain) && !isempty(ws.fs_skin)
     if use_self_fs
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_detect_fs_skin_kernel!(
             ws.fs_skin, Position, Density, InvDensity, ParticleType,
             CellStart, WallCellStart, CellID, grid, nothing, SimKernel,
             m₀, cfg.free_surface_threshold, n_active, nothing, periodicity,
             part_val, spherical_row_clip, fm_val)
+    end
+    if cfg.auto_domain
+        has_fs = use_self_fs && maximum(view(ws.fs_skin, 1:Int(n_active))) > UInt8(0)
+        new_fs_thr = has_fs ? cfg.free_surface_threshold : zero(T)
+        new_vol = has_fs ? zero(T) : one(T)
+        new_s_coeff = (!has_fs && cfg.auto_shifting) ? T(0.001) : cfg.shifting_pressure_coeff
+        new_s_flow = (!has_fs && cfg.auto_shifting) ? T(12.0) : cfg.shifting_flow_coeff
+        state.cfg = ConservativePressure{T}(
+            cfg.iterations, cfg.omega, new_fs_thr, cfg.max_correction_ratio,
+            cfg.apply_to_density, cfg.bulk_viscosity, cfg.tolerance,
+            cfg.predictor_iterations, cfg.solve_every, cfg.mu_iterations,
+            cfg.coarse_grid, cfg.mixed_precision, cfg.regularization,
+            cfg.regularization_radius, cfg.regularization_damping, cfg.edge_weight,
+            cfg.shifting_pressure, cfg.shifting_mode, cfg.shifting_damping,
+            cfg.pressure_projection, cfg.pressure_projection_every,
+            cfg.pressure_projection_iterations, cfg.pressure_projection_coarse,
+            cfg.pressure_projection_screen, cfg.conservative_viscosity,
+            cfg.salih_consistent_operators, cfg.velocity_filter,
+            new_s_coeff, new_s_flow, new_vol, cfg.uniform_initial_volume,
+            false, false)
+        cfg = state.cfg
+        use_self_fs = cfg.free_surface_threshold > zero(T) && !isempty(ws.fs_skin)
+    end
+    if cfg.volume_conservation > zero(T) && !isempty(ws.volume_partials)
+        nblocks = cld(Int(n_active), _CP_VEC_THREADS)
+        @cuda threads=_CP_VEC_THREADS blocks=nblocks _cp_volume_partial_kernel!(
+            ws.volume_partials, use_vmas ? ws.pmass : nothing, Density, InvDensity, ParticleType,
+            m₀, n_active, nothing, part_val)
+        ws.volume_reference = sum(Array(view(ws.volume_partials, 1:nblocks)))
     end
     fs_in = use_self_fs ? ws.fs_skin : nothing
     @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_init_active_kernel!(

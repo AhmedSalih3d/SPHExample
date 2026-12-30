@@ -54,181 +54,39 @@ export ConservativePressure, ConservativePressureWorkspace, ConservativePressure
        conservative_pressure_reference
 
 """
-    ConservativePressure(; iterations = 4, omega = 2/3, free_surface_threshold = 0.0,
-                           max_correction_ratio = 0.5, apply_to_density = true,
-                           bulk_viscosity = 0.0, tolerance = -1.0,
-                           predictor_iterations = 0, solve_every = 1,
-                           mu_iterations = -1, coarse_grid = false,
-                           mixed_precision = false,
-                           regularization = 0.0, regularization_radius = 1.05,
-                           regularization_damping = 0.0, edge_weight = :kernel)
+    ConservativePressure(; free_surface = :auto, bulk_viscosity = 0.15,
+                           shifting = :conservative_ale, conservative_viscosity = 0.0,
+                           iterations = 2, solve_every = 2, ...)
 
-Configuration for strictly-central 1st-order conservative force and continuity projection.
-- `iterations`: Maximum number of matrix-free Block-PCG sweeps on the `D`-component
-  tensor Graph-Laplacian (default `4`: warm-started sweeps match `B_i^{-1}` interior
-  smoothness while preserving exact linear and angular momentum).
-- `omega`: Retained for backward-compatible API signatures.
-- `free_surface_threshold`: Normalized kernel-sum threshold `∑_j V_j W_ij` below
-  which `λ_i = 0` is enforced, with a smooth C¹ Hermite ramp over
-  `[threshold, threshold + 0.10]` (`0.0` for closed/periodic domains). In solver
-  calls without an external `free_surface_mask`, setting `free_surface_threshold > 0`
-  also runs a self-contained outer free-surface skin detector (`w_sum < threshold` or
-  `λ_min(B_i) < 0.69`) and applies a C¹ Hermite ramp over `[0.80 H, H]` from the
-  nearest skin particle so air-truncated free-surface layers remain on standard
-  symmetric SPH without anti-restoring `B_i^{-1}` inward pull.
-- `max_correction_ratio`: Pairwise-symmetric limiter `β > 0` (default `0.5`,
-  `Inf` to disable) capping `|ΔF_ij| <= β |p_i + p_j| w_ij` so positive pressure
-  never flips attractive while preserving exact linear and angular momentum.
-- `apply_to_density`: Defaults to `true`, projecting the wall-filtered 1st-order
-  continuity residual `q_i = s_i (ε / (tr(M_{w,i}) + ε)) V_i (-tr(B_i^{-1} ∇v_i) - (∇·v)_i^SPH)`
-  onto pairwise-antisymmetric volume-rate fluxes `ΔQ_ij = w_ij (μ_i - μ_j)` via a
-  fused `K = 1` pure-Neumann scalar Graph-Laplacian (exact global volume conservation
-  `∑ ΔQ_i = 0` + 1st-order continuity consistent with 1st-order momentum). Pass
-  `false` to revert to 0th-order symmetric SPH continuity. The `μ` flux is solved
-  independently of the momentum correction `λ`, so it is not energy-adjoint to it
-  and can amplify particle-scale pressure noise in violent free-surface or
-  impulsively started flows; the WCSPH example presets therefore use `false`.
-- `bulk_viscosity`: Optional dimensionless coefficient `α_bulk >= 0` (default `0.0`)
-  adding physical zero-shear Stokes bulk (dilatational) viscosity via
-  `p_bulk,i = -s_fs α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)` (homogeneous Neumann at solid
-  and floating walls, `0` on free surfaces). The pair force
-  `-V_i V_j (p_bulk,i + p_bulk,j) ∇W_ij` is applied directly (Sun et al. 2023) with
-  zero temporal lag on every predictor and corrector half-step (including `solve_every > 1`,
-  `iterations = 0`, and Dual-GPU runs). Sound of wavenumber `k` therefore decays at the
-  continuum rate `α_bulk c_0 h k² / 2` while incompressible flows (`∇·v = 0`, including
-  linear shear, vortices, and potential gravity waves) receive zero spurious force.
-- `tolerance`: Relative `D^{-1}`-norm residual tolerance for device-side CUDA-graph-safe
-  adaptive early-exit (`< 0` auto-selects `0.0` so warm-started pressurized flows never
-  freeze PCG sweeps against a static hydrostatic background; pass `> 0` explicitly to
-  enable early exit). Measured against the un-warm-started target norm `||r_target||_{D^{-1}}`.
-- `predictor_iterations`: Number of PCG sweeps on symplectic predictor half-steps
-  (default `0`: reuses the cached `λ`/`μ`/`active` from the previous corrector half-step
-  with fresh geometry and exact symmetric limiter, preserving exact momentum conservation
-  at ~1.5×–1.7× whole-solver speedup; pass `-1` to match `iterations`).
-- `solve_every`: Solve PCG every `M >= 1` solver steps (CUDA-graph-safe via device
-  `step.i[I_ITER] % M == 0`); intermediate steps apply the cached `λ`/`μ` with fresh
-  geometry and exact symmetric limiter.
-- `mu_iterations`: Iteration cap for the better-conditioned `K = 1` continuity
-  projection (`-1` auto-selects `min(2, iterations)` in `Float32` solver calls and
-  `iterations` in `Float64`).
-- `coarse_grid`: When `true`, applies a CUDA-graph-safe cell-aggregate 2-level Galerkin
-  coarse-grid warm-start (`A_c = Pᵀ A P` fused into `diag_init`) before fine Block-PCG.
-- `mixed_precision`: When `true` in `Float64` simulations, runs inner PCG sweeps in
-  `Float32` while keeping RHS construction and pairwise force application in `Float64`.
-- `regularization`: Legacy opt-in non-continuum short-range elastic pair bumper
-  (`α_reg >= 0`, default `0.0`; off in physical WCSPH presets), active only for `r_ij < r_0`
-  (`r_0 = regularization_radius * dx`), adding `a_ij = (α_reg c_0² / r_0) ξ² e_ij` where
-  `ξ = 1 - r_ij / r_0`. Preserves exact pairwise linear and angular momentum and is
-  identically zero on any uniform lattice with spacing `>= r_0`.
-- `regularization_radius`: Cutoff ratio `r_0 / dx > 0` for the short-range regularizer
-  (default `1.05`).
-- `regularization_damping`: Legacy opt-in non-continuum radial collision dashpot
-  (`α_damp >= 0`, default `0.0`; off in physical WCSPH presets) adding
-  `-(α_damp c_0 / r_0) ξ min(0, v_ij·e_ij) e_ij` for approaching pairs with `r_ij < r_0`.
-  Not a continuum fluid viscosity (scales with artificial `c_0` and `dx`, and acts on
-  incompressible shear/wave compression and floating-body contact).
-- `edge_weight`: Symmetric positive Graph-Laplacian edge weight profile decoupled from
-  the SPH kernel (`:kernel` default `V_i V_j |∇W_ij|`, `:flat1` for `V_i V_j (1-u)`,
-  `:flat2` for `V_i V_j (1-u)²`, `:linear1` for `V_i V_j u(1-u)`, `:linear2` for
-  `V_i V_j u(1-u)²`, or `:linear25` for `V_i V_j u(1-u)^2.5`, where `u = r_ij / H`).
-  Preserves exact pairwise linear and angular momentum while keeping the physical
-  no-tension limiter anchored to `w_ij^SPH = V_i V_j |∇W_ij|`.
-- `shifting_pressure`: Optional momentum-equation particle shifting pressure `p_s >= 0`
-  (in Pascals, default `0.0`, independent of artificial `c_0`), driving smooth
-  kernel-range particle regularization `F_i^shift = -2 p_s V_i ∑_j V_0 ∇_i W_ij`
-  (with constant geometric volume `V_0 = m_0 / ρ_0` so uniform lattices with
-  non-uniform density produce zero spurious shifting) inside the momentum equation
-  (usable with `NoShifting` while preserving exact linear and angular momentum).
-- `shifting_pressure_coeff`: Dimensionless momentum-equation shifting pressure
-  coefficient `C_s >= 0` (default `0.0`), setting `p_s = C_s * ρ_0 * c_0²`
-  (additive with `shifting_pressure` if both are nonzero) for scale-invariant
-  particle regularization across arbitrary fluids, densities, and sound speeds.
-- `shifting_flow_coeff`: Optional dimensionless Galilean-invariant flow-scaled
-  shifting gain `γ_flow >= 0` (default `0.0`) for `:transport_velocity` and
-  `:conservative_ale`. Scales the advection shifting velocity with the kernel-weighted
-  local velocity spread `u_rms = √(∑ V_j W_ij |v_i - v_j|² / ∑ V_j W_ij)` via
-  `u_shift = min(2 C_s c_0 + γ_flow u_rms, 0.1 c_0)`, keeping shifting active at
-  hyperbolic stagnation points and wakes while remaining zero in quiescent or
-  uniformly translating fluid and independent of artificial `c_0`.
-- `volume_conservation`: Optional gain `κ_V ∈ [0, 2]` (default `0.0`, disabled) of a
-  closed-domain volume constraint. The SPH continuity equation does not conserve the
-  total fluid volume, `d/dt ∑ V_i = -2 ∑ V_i (v_i + δv_i)·∇C_i`, so in a periodic box or
-  sealed tank the mean density drifts away from `M / V` and the mean pressure drifts by
-  `c_0²` times that error. When enabled, every corrector stage adds the uniform rate
-  `dρ_i/dt = κ_V (c_0 / h) ρ_0 (∑ m_j/ρ_j / V_ref - 1)`, with `V_ref` measured from the
-  initial state. It changes no mass, velocity or density gradient. Only valid when the
-  fluid volume is constant: it requires `free_surface_threshold = 0` and rejects open
-  boundaries.
-- `uniform_initial_volume`: Start `:conservative_ale` fluid particles with equal volumes
-  `m_0 / ρ_0`, i.e. masses `ρ_i m_0 / ρ_0`, instead of equal masses (default `false`). Use it
-  when the initial density varies over evenly spaced particles: equal masses then give
-  volumes `m_0 / ρ_i` that do not tile the domain, an `O(Ma²)` error the flow retains.
-- `shifting_mode`: Projection mode for `shifting_pressure > 0`:
-  `:wall_tangential` (default: projects `F^shift` tangentially to solid walls via
-  `ε (M_w + ε I)^{-1}` and solves via the strictly-central Graph-Laplacian),
-  `:isobar_tangential` (also orthogonal to the 1st-order pressure gradient `∇p`),
-  `:zero_work` (orthogonal to velocity `v_i`, doing zero kinetic-energy work
-  without double-filtering against wall normals), `:isotropic` (unfiltered interior Graph-Laplacian projection), `:kernel_potential`
-  (direct pairwise gradient `+2 p_s w_ij^SPH e_ij` of `p_s ∑ V_i V_j W_ij`),
-  `:transport_velocity` (Adami et al. 2013 constant-mass Transport-Velocity SPH:
-  Galilean-invariant wall-tangential advection `δv_i = -2 C_s c_0 h P_w ∇C_i` with
-  exact pairwise momentum-conserving artificial stress `V_i V_j (A_i + A_j)·∇W_ij`
-  and Sun et al. 2019 Eq. 14 ratchet-free ALE continuity matching `interaction_kernel!`),
-  or `:conservative_ale` (skew-symmetric variable-mass conservative ALE-SPH: evolves
-  `dm_i/dt = ∑ q_ij` and `m_i dv_i/dt += ∑ ½(v_j - v_i) q_ij`, simultaneously
-  preserving exact global mass, linear momentum, kinetic-energy neutrality, and
-  Galilean invariance to machine precision. The density receives the same `q_ij`,
-  `dρ_i/dt += ρ_i ∑ V_j (δv_i - δv_j)·∇W_ij + (ρ_i / m_i) ∑ q_ij`, so the particle
-  volume `m_i / ρ_i` changes only through the divergence of the transport velocity).
-- `shifting_damping`: Legacy opt-in XSPH Laplacian velocity smoothing gain `ζ >= 0`
-  (default `0.0`; off in physical WCSPH presets) adding
-  `F_i^damp = 2 ζ √(2 p_s / (ρ_0 h²)) m_0 (v̄_i - v_i)` when momentum-equation shifting
-  is active. Not a physical viscosity (adds `O(h²)` artificial Laplacian damping on
-  curved/vortical flows).
-- `pressure_projection`: Optional ISPH-style weakly-compressible pressure projection
-  damping gain `ω_p >= 0` (default `0.0`, disabled). When `> 0`, runs a post-step
-  matrix-free scalar Morris–Cummins PPE with homogeneous Neumann conditions at solid
-  walls and Dirichlet `0` on free surfaces. It updates velocity using the renormalized
-  pressure-difference gradient and density using the volume-neutral (to first order)
-  pressure correction. For finite Helmholtz screening, the density gain is
-  `min(1, ω_p M Δt / τ)`. With `salih_consistent_operators = true`, SalihBC uses a velocity gain
-  `min(1, 2ω_p √(1 + ω_p/2) M Δt / τ)`, which gives damping ratio `ω_p/2`
-  for the screening-scale mode `kℓ = 1` in the unclipped linearized acoustic equations.
-  The original formulation uses the density gain for both corrections.
-- `pressure_projection_every`: Run the post-step PPE every `M >= 1` solver steps
-  (default `1`, CUDA-graph-safe via device `step.i[I_ITER] % M == 0`).
-- `pressure_projection_iterations`: Number of fine scalar Jacobi-PCG sweeps per
-  projection (default `4`).
-- `pressure_projection_coarse`: When `true` (default), accelerates the scalar PPE
-  with a CUDA-graph-safe 2-level cell-aggregate Galerkin coarse grid (`A_c = Pᵀ A P`)
-  to damp tank-scale longitudinal acoustic waves in one solve.
-- `pressure_projection_screen`: Helmholtz acoustic screening length in units of `h`
-  (`ℓ = screen * h`, default `20.0`; `Inf` for unscreened pure Poisson). Adds the
-  exact weakly-compressible mass diagonal `V_i / ℓ²` with `τ = ℓ / c_0`, eliminating
-  the `1 / (k c_0 Δt)` low-wavenumber singularity while impedance-matching tank-scale
-  acoustic waves.
+Physical-first configuration for strictly-central 1st-order conservative pressure
+projection paired with continuum Stokes bulk viscosity and conservative ALE transport.
+
+### Primary physical parameters
+- `free_surface`: Domain type (`:auto` default, `true` for free-surface / wave /
+  dam-break / sloshing / floating flows, `false` for enclosed / periodic flows).
+  When `:auto`, the solver detects at initialization whether any initial fluid particle
+  lies on a free surface (`w_sum < 0.85` or open boundaries):
+  - **Free-surface**: `free_surface_threshold = 0.85`, `volume_conservation = 0.0`,
+    and conservative ALE transport `(shifting_pressure_coeff = 0.0005, shifting_flow_coeff = 8.0)`.
+  - **Enclosed**: `free_surface_threshold = 0.0`, `volume_conservation = 1.0`,
+    and conservative ALE transport `(shifting_pressure_coeff = 0.001, shifting_flow_coeff = 12.0)`.
+- `bulk_viscosity`: Dimensionless zero-shear Stokes dilatational viscosity coefficient
+  `α_bulk >= 0` (default `0.15`). Applies `p_bulk,i = -s_fs α_bulk ρ_i c_0 h tr(B_i^{-1} ∇v_i)`
+  directly with zero lag on every stage; damps acoustic noise at the continuum rate while
+  applying zero force to incompressible shear, vortices, and gravity waves.
+- `shifting`: Continuum particle transport mode (`:conservative_ale` default, or `:off` /
+  `false` for purely Lagrangian transport). `:conservative_ale` simultaneously preserves
+  exact global mass, linear momentum, kinetic-energy neutrality, and Galilean invariance.
 - `conservative_viscosity`: Optional blend fraction `α_v ∈ [0, 1]` (default `0.0`)
-  replacing `α_v` of the 0th-order Morris laminar viscosity with the 1st-order
-  adjoint viscous stress tensor `τ̃_i = μ_i (G_i + G_iᵀ) B_i⁻ᵀ`
-  exchanged via exact momentum-conserving pairwise forces
-  `F_ij = V_i V_j (τ̃_i + τ̃_j) · ∇W_ij` with `(1 - α_v)` Morris stabilization.
-  With `salih_consistent_operators = true`, SalihBC uses the deviatoric symmetric
-  strain and the same tangential projection for fluid-wall velocity differences and
-  their pairwise stress traction.
-- `salih_consistent_operators`: Optional SalihBC formulation (default `false`) using
-  individual wall normals for the pressure constraint, Neumann-consistent bulk and
-  Helmholtz pressure moments, deviatoric tangential viscous stress, and the normalized
-  Helmholtz velocity gain. It reuses the existing SalihBC wall-normal buffer.
-- `velocity_filter`: Legacy opt-in non-continuum 4th-order biharmonic hyperviscosity
-  filter (`α_hp >= 0`, default `0.0`; off in physical WCSPH presets, diffusivity
-  `ν_hp = α_hp c_0 h`). Exchanges symmetric fluid-fluid pair forces
-  `F_ij^hp = (4 m_0² ν_hp (x_ij · ∇_i W_ij)) / ((r_ij² + η²)(ρ_i + ρ_j)) * [(v_i - v_j) - ½(G_i + G_j) x_ij]`
-  reusing `G_i = J_i B_i⁻¹`. Conserves linear momentum (`F_ij = -F_ji`) and vanishes on
-  uniform, linear, rigid-rotation, and quadratic flows, but scales with artificial `c_0`,
-  uses particle-spacing cutoffs, and is non-central (does not conserve angular momentum).
-  With `predictor_iterations = 0`, predictor half-steps also reuse the corrector's
-  compact gradient `G_i` (carried through particle reordering), halving its
-  neighbor traversals.
+  replacing `α_v` of Morris laminar viscosity with 1st-order adjoint pairwise viscous stress.
+
+### Solver & low-level overrides (validated physical defaults)
+- `iterations = 2`, `solve_every = 2`, `predictor_iterations = 0`, `tolerance = -1.0`,
+  `max_correction_ratio = 0.5`, `apply_to_density = false`, `salih_consistent_operators = true`,
+  `edge_weight = :kernel`, `coarse_grid = false`, `mixed_precision = false`,
+  `uniform_initial_volume = false`, `pressure_projection = 0.0`.
+- Legacy non-continuum dampers (`regularization`, `regularization_damping`,
+  `shifting_damping`, `velocity_filter`) all default to `0.0`.
 """
 const _CP_EDGE_WEIGHTS = (:kernel, :flat1, :flat2, :linear1, :linear2, :linear25)
 const _CP_SHIFT_MODES  = (:wall_tangential, :isobar_tangential, :zero_work, :isotropic, :kernel_potential, :transport_velocity, :conservative_ale)
@@ -265,14 +123,16 @@ struct ConservativePressure{T <: AbstractFloat}
     shifting_flow_coeff::T
     volume_conservation::T
     uniform_initial_volume::Bool
+    auto_domain::Bool
+    auto_shifting::Bool
     function ConservativePressure{T}(iterations::Integer, omega::Real,
                                      free_surface_threshold::Real,
                                      max_correction_ratio::Real = T(0.5),
-                                     apply_to_density::Bool = true,
-                                     bulk_viscosity::Real = zero(T),
+                                     apply_to_density::Bool = false,
+                                     bulk_viscosity::Real = T(0.15),
                                      tolerance::Real = -one(T),
                                      predictor_iterations::Integer = 0,
-                                     solve_every::Integer = 1,
+                                     solve_every::Integer = 2,
                                      mu_iterations::Integer = -1,
                                      coarse_grid::Bool = false,
                                      mixed_precision::Bool = false,
@@ -281,7 +141,7 @@ struct ConservativePressure{T <: AbstractFloat}
                                      regularization_damping::Real = zero(T),
                                      edge_weight::Symbol = :kernel,
                                      shifting_pressure::Real = zero(T),
-                                     shifting_mode::Symbol = :wall_tangential,
+                                     shifting_mode::Symbol = :conservative_ale,
                                      shifting_damping::Real = zero(T),
                                      pressure_projection::Real = zero(T),
                                      pressure_projection_every::Integer = 1,
@@ -289,12 +149,14 @@ struct ConservativePressure{T <: AbstractFloat}
                                      pressure_projection_coarse::Bool = true,
                                      pressure_projection_screen::Real = T(20.0),
                                      conservative_viscosity::Real = zero(T),
-                                     salih_consistent_operators::Bool = false,
+                                     salih_consistent_operators::Bool = true,
                                      velocity_filter::Real = zero(T),
                                      shifting_pressure_coeff::Real = zero(T),
                                      shifting_flow_coeff::Real = zero(T),
                                      volume_conservation::Real = zero(T),
-                                     uniform_initial_volume::Bool = false) where {T <: AbstractFloat}
+                                     uniform_initial_volume::Bool = false,
+                                     auto_domain::Bool = false,
+                                     auto_shifting::Bool = false) where {T <: AbstractFloat}
         iterations >= 0 || throw(ArgumentError("ConservativePressure iterations must be nonnegative"))
         0 < omega <= 1 || throw(ArgumentError("ConservativePressure omega must lie in (0, 1]"))
         free_surface_threshold >= 0 || throw(ArgumentError("ConservativePressure free_surface_threshold must be nonnegative"))
@@ -334,50 +196,118 @@ struct ConservativePressure{T <: AbstractFloat}
                Int(pressure_projection_iterations), pressure_projection_coarse,
                T(pressure_projection_screen), T(conservative_viscosity), salih_consistent_operators,
                T(velocity_filter), T(shifting_pressure_coeff), T(shifting_flow_coeff), T(volume_conservation),
-               uniform_initial_volume)
+               uniform_initial_volume, auto_domain, auto_shifting)
     end
 end
 
-ConservativePressure(; iterations::Integer = 4, omega::Real = 2 / 3,
-                       free_surface_threshold::Real = 0.0,
-                       max_correction_ratio::Real = 0.5,
-                       apply_to_density::Bool = true,
-                       bulk_viscosity::Real = 0.0,
-                       tolerance::Real = -1.0,
-                       predictor_iterations::Integer = 0,
-                       solve_every::Integer = 1,
-                       mu_iterations::Integer = -1,
-                       coarse_grid::Bool = false,
-                       mixed_precision::Bool = false,
-                       regularization::Real = 0.0,
-                       regularization_radius::Real = 1.05,
-                       regularization_damping::Real = 0.0,
-                       edge_weight::Symbol = :kernel,
-                       shifting_pressure::Real = 0.0,
-                       shifting_mode::Symbol = :wall_tangential,
-                       shifting_damping::Real = 0.0,
-                       pressure_projection::Real = 0.0,
-                       pressure_projection_every::Integer = 1,
-                       pressure_projection_iterations::Integer = 4,
-                       pressure_projection_coarse::Bool = true,
-                       pressure_projection_screen::Real = 20.0,
-                       conservative_viscosity::Real = 0.0,
-                       salih_consistent_operators::Bool = false,
-                       velocity_filter::Real = 0.0,
-                       shifting_pressure_coeff::Real = 0.0,
-                       shifting_flow_coeff::Real = 0.0,
-                       volume_conservation::Real = 0.0,
-                       uniform_initial_volume::Bool = false) =
-    ConservativePressure{Float64}(iterations, omega, free_surface_threshold,
-                                  max_correction_ratio, apply_to_density, bulk_viscosity,
-                                  tolerance, predictor_iterations, solve_every, mu_iterations,
-                                  coarse_grid, mixed_precision, regularization, regularization_radius,
-                                  regularization_damping, edge_weight, shifting_pressure, shifting_mode,
-                                  shifting_damping, pressure_projection, pressure_projection_every,
-                                  pressure_projection_iterations, pressure_projection_coarse,
-                                  pressure_projection_screen, conservative_viscosity, salih_consistent_operators,
-                                  velocity_filter, shifting_pressure_coeff, shifting_flow_coeff,
-                                  volume_conservation, uniform_initial_volume)
+function ConservativePressure(;
+                              # Primary physical parameters
+                              free_surface::Union{Symbol, Bool} = :auto,
+                              bulk_viscosity::Real = 0.15,
+                              shifting::Union{Symbol, Bool} = :conservative_ale,
+                              conservative_viscosity::Real = 0.0,
+                              # Solver & low-level overrides (validated physical defaults)
+                              iterations::Integer = 2,
+                              solve_every::Integer = 2,
+                              free_surface_threshold::Union{Nothing, Real} = nothing,
+                              max_correction_ratio::Real = 0.5,
+                              apply_to_density::Bool = false,
+                              salih_consistent_operators::Bool = true,
+                              volume_conservation::Union{Nothing, Real} = nothing,
+                              shifting_mode::Union{Nothing, Symbol} = nothing,
+                              shifting_pressure::Real = 0.0,
+                              shifting_pressure_coeff::Union{Nothing, Real} = nothing,
+                              shifting_flow_coeff::Union{Nothing, Real} = nothing,
+                              uniform_initial_volume::Bool = false,
+                              tolerance::Real = -1.0,
+                              predictor_iterations::Integer = 0,
+                              mu_iterations::Integer = -1,
+                              coarse_grid::Bool = false,
+                              mixed_precision::Bool = false,
+                              edge_weight::Symbol = :kernel,
+                              pressure_projection::Real = 0.0,
+                              pressure_projection_every::Integer = 1,
+                              pressure_projection_iterations::Integer = 4,
+                              pressure_projection_coarse::Bool = true,
+                              pressure_projection_screen::Real = 20.0,
+                              # Legacy / non-continuum dampers (0.0 by default)
+                              regularization::Real = 0.0,
+                              regularization_radius::Real = 1.05,
+                              regularization_damping::Real = 0.0,
+                              shifting_damping::Real = 0.0,
+                              velocity_filter::Real = 0.0,
+                              omega::Real = 2 / 3)
+    (free_surface === :auto || free_surface isa Bool) ||
+        throw(ArgumentError("ConservativePressure free_surface must be :auto, true, or false"))
+    if free_surface === true
+        fs_thr = free_surface_threshold === nothing ? 0.85 : free_surface_threshold
+        vol_cons = volume_conservation === nothing ? 0.0 : volume_conservation
+        auto_dom = false
+    elseif free_surface === false
+        fs_thr = free_surface_threshold === nothing ? 0.0 : free_surface_threshold
+        vol_cons = volume_conservation === nothing ? 1.0 : volume_conservation
+        auto_dom = false
+    else
+        if free_surface_threshold !== nothing || volume_conservation !== nothing
+            fs_thr = free_surface_threshold === nothing ? 0.0 : free_surface_threshold
+            vol_cons = volume_conservation === nothing ? 0.0 : volume_conservation
+            auto_dom = false
+        else
+            fs_thr = 0.85
+            vol_cons = 0.0
+            auto_dom = true
+        end
+    end
+
+    if shifting === false || shifting === :off || shifting === :none
+        s_mode = shifting_mode === nothing ? :wall_tangential : shifting_mode
+        s_coeff = shifting_pressure_coeff === nothing ? 0.0 : shifting_pressure_coeff
+        s_flow = shifting_flow_coeff === nothing ? 0.0 : shifting_flow_coeff
+        auto_shift = false
+    elseif shifting_mode !== nothing
+        s_mode = shifting_mode
+        s_coeff = shifting_pressure_coeff === nothing ? 0.0 : shifting_pressure_coeff
+        s_flow = shifting_flow_coeff === nothing ? 0.0 : shifting_flow_coeff
+        auto_shift = false
+    elseif shifting_pressure > 0
+        s_mode = :wall_tangential
+        s_coeff = shifting_pressure_coeff === nothing ? 0.0 : shifting_pressure_coeff
+        s_flow = shifting_flow_coeff === nothing ? 0.0 : shifting_flow_coeff
+        auto_shift = false
+    elseif shifting_pressure_coeff !== nothing || shifting_flow_coeff !== nothing
+        s_mode = shifting === true ? :conservative_ale : shifting
+        s_coeff = shifting_pressure_coeff === nothing ? 0.0 : shifting_pressure_coeff
+        s_flow = shifting_flow_coeff === nothing ? 0.0 : shifting_flow_coeff
+        auto_shift = false
+    elseif shifting === true || shifting === :conservative_ale
+        s_mode = :conservative_ale
+        if free_surface === false
+            s_coeff = 0.001
+            s_flow = 12.0
+            auto_shift = false
+        else
+            s_coeff = 0.0005
+            s_flow = 8.0
+            auto_shift = auto_dom
+        end
+    else
+        s_mode = shifting
+        s_coeff = 0.0
+        s_flow = 0.0
+        auto_shift = false
+    end
+
+    return ConservativePressure{Float64}(iterations, omega, fs_thr,
+                                         max_correction_ratio, apply_to_density, bulk_viscosity,
+                                         tolerance, predictor_iterations, solve_every, mu_iterations,
+                                         coarse_grid, mixed_precision, regularization, regularization_radius,
+                                         regularization_damping, edge_weight, shifting_pressure, s_mode,
+                                         shifting_damping, pressure_projection, pressure_projection_every,
+                                         pressure_projection_iterations, pressure_projection_coarse,
+                                         pressure_projection_screen, conservative_viscosity, salih_consistent_operators,
+                                         velocity_filter, s_coeff, s_flow, vol_cons,
+                                         uniform_initial_volume, auto_dom, auto_shift)
+end
 
 # Optional 2-level cell-aggregate Galerkin coarse-grid workspace (allocated lazily when coarse_grid = true)
 mutable struct CoarseCPWorkspace{D, T, S}
@@ -701,7 +631,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     )
 end
 
-struct ConservativePressureState{D, T, S, L, W <: ConservativePressureWorkspace{D, T, S, L}}
+mutable struct ConservativePressureState{D, T, S, L, W <: ConservativePressureWorkspace{D, T, S, L}}
     cfg::ConservativePressure{T}
     ws::W
 end
@@ -762,7 +692,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                     cfg.pressure_projection_coarse, cfg.pressure_projection_screen,
                                     cfg.conservative_viscosity, cfg.salih_consistent_operators,
                                     cfg.velocity_filter, cfg.shifting_pressure_coeff, cfg.shifting_flow_coeff,
-                                    cfg.volume_conservation, cfg.uniform_initial_volume)
+                                    cfg.volume_conservation, cfg.uniform_initial_volume,
+                                    cfg.auto_domain, cfg.auto_shifting)
     adv_shift = _cp_uses_advect_shift(cfg)
     var_mass = adv_shift && cfg.shifting_mode === :conservative_ale
     ws = ConservativePressureWorkspace{D, T}(n;
@@ -775,8 +706,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         velocity_filter = cfg.velocity_filter > zero(cfg.velocity_filter),
         advect_shift = adv_shift,
         variable_mass = var_mass,
-        volume_conservation = cfg.volume_conservation > zero(cfg.volume_conservation),
-        free_surface = cfg.free_surface_threshold > zero(cfg.free_surface_threshold),
+        volume_conservation = cfg.volume_conservation > zero(cfg.volume_conservation) || cfg.auto_domain,
+        free_surface = cfg.free_surface_threshold > zero(cfg.free_surface_threshold) || cfg.auto_domain,
         n_tau = n_tau,
         n_total = n_total,
         r_scratch = r_scratch,

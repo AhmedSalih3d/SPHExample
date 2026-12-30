@@ -111,53 +111,8 @@ concepts only:
 - Zero non-physical numerical dampers (`velocity_filter = 0.0`, `regularization = 0.0`,
   `regularization_damping = 0.0`, `shifting_damping = 0.0`, `pressure_projection = 0.0`).
 """
-function wcsph_enclosed_cp(;
-    iterations::Int = 2,
-    solve_every::Int = 2,
-    max_correction_ratio::Real = 0.5,
-    apply_to_density::Bool = false,
-    bulk_viscosity::Real = 0.15,
-    shifting_pressure_coeff::Real = 0.001,
-    shifting_flow_coeff::Real = 12.0,
-    shifting_mode::Symbol = :conservative_ale,
-    regularization::Real = 0.0,
-    regularization_radius::Real = 0.85,
-    regularization_damping::Real = 0.0,
-    pressure_projection::Real = 0.0,
-    pressure_projection_every::Int = 8,
-    pressure_projection_iterations::Int = 4,
-    pressure_projection_coarse::Bool = true,
-    pressure_projection_screen::Real = 20.0,
-    conservative_viscosity::Real = 0.0,
-    salih_consistent_operators::Bool = true,
-    velocity_filter::Real = 0.0,
-    volume_conservation::Real = 1.0,
-    edge_weight::Symbol = :kernel,
-)
-    return ConservativePressure(;
-        iterations = iterations,
-        solve_every = solve_every,
-        free_surface_threshold = 0.0,
-        max_correction_ratio = max_correction_ratio,
-        apply_to_density = apply_to_density,
-        bulk_viscosity = bulk_viscosity,
-        shifting_pressure_coeff = shifting_pressure_coeff,
-        shifting_flow_coeff = shifting_flow_coeff,
-        shifting_mode = shifting_mode,
-        regularization = regularization,
-        regularization_radius = regularization_radius,
-        regularization_damping = regularization_damping,
-        pressure_projection = pressure_projection,
-        pressure_projection_every = pressure_projection_every,
-        pressure_projection_iterations = pressure_projection_iterations,
-        pressure_projection_coarse = pressure_projection_coarse,
-        pressure_projection_screen = pressure_projection_screen,
-        conservative_viscosity = conservative_viscosity,
-        salih_consistent_operators = salih_consistent_operators,
-        velocity_filter = velocity_filter,
-        volume_conservation = volume_conservation,
-        edge_weight = edge_weight,
-    )
+function wcsph_enclosed_cp(; kwargs...)
+    return ConservativePressure(; free_surface = false, kwargs...)
 end
 
 """
@@ -177,50 +132,6 @@ using physical concepts only (unified with `wcsph_enclosed_cp`):
 - Zero non-physical numerical dampers (`velocity_filter = 0.0`, `regularization = 0.0`,
   `regularization_damping = 0.0`, `shifting_damping = 0.0`, `pressure_projection = 0.0`).
 """
-function wcsph_free_surface_cp(;
-    iterations::Int = 2,
-    solve_every::Int = 2,
-    free_surface_threshold::Real = 0.85,
-    max_correction_ratio::Real = 0.5,
-    apply_to_density::Bool = false,
-    bulk_viscosity::Real = 0.15,
-    shifting_pressure_coeff::Real = 0.0005,
-    shifting_flow_coeff::Real = 8.0,
-    shifting_mode::Symbol = :conservative_ale,
-    regularization::Real = 0.0,
-    regularization_radius::Real = 0.85,
-    regularization_damping::Real = 0.0,
-    conservative_viscosity::Real = 0.0,
-    salih_consistent_operators::Bool = true,
-    velocity_filter::Real = 0.0,
-    edge_weight::Symbol = :kernel,
-    pressure_projection::Real = 0.0,
-    pressure_projection_every::Int = 8,
-    pressure_projection_iterations::Int = 4,
-    pressure_projection_coarse::Bool = true,
-    pressure_projection_screen::Real = 20.0,
-)
-    return ConservativePressure(;
-        iterations = iterations,
-        solve_every = solve_every,
-        free_surface_threshold = free_surface_threshold,
-        max_correction_ratio = max_correction_ratio,
-        apply_to_density = apply_to_density,
-        bulk_viscosity = bulk_viscosity,
-        shifting_pressure_coeff = shifting_pressure_coeff,
-        shifting_flow_coeff = shifting_flow_coeff,
-        shifting_mode = shifting_mode,
-        regularization = regularization,
-        regularization_radius = regularization_radius,
-        regularization_damping = regularization_damping,
-        conservative_viscosity = conservative_viscosity,
-        salih_consistent_operators = salih_consistent_operators,
-        velocity_filter = velocity_filter,
-        edge_weight = edge_weight,
-        pressure_projection = pressure_projection,
-        pressure_projection_every = pressure_projection_every,
-        pressure_projection_iterations = pressure_projection_iterations,
-        pressure_projection_coarse = pressure_projection_coarse,
-        pressure_projection_screen = pressure_projection_screen,
-    )
+function wcsph_free_surface_cp(; kwargs...)
+    return ConservativePressure(; free_surface = true, kwargs...)
 end

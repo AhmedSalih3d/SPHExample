@@ -110,7 +110,7 @@ end
 
 @testset "SalihBC deviatoric stress" begin
     cp = SPHExampleGPU.GPUConservativePressure
-    @test !ConservativePressure().salih_consistent_operators
+    @test ConservativePressure().salih_consistent_operators
     for D in (2, 3), T in (Float32, Float64)
         unit_matrix = one(SMatrix{D, D, T, D * D})
         expansion = T(0.3) * unit_matrix
@@ -340,8 +340,8 @@ end
         # Replacing all of Morris viscosity must also leave a pure wall-normal
         # velocity difference force-free on the flat wall.
         cp = SPHExampleGPU.GPUConservativePressure
-        cfg = ConservativePressure(; iterations = 4, apply_to_density = false, conservative_viscosity = 1.0,
-            salih_consistent_operators = true)
+        cfg = ConservativePressure(; iterations = 4, apply_to_density = false, bulk_viscosity = 0.0,
+            conservative_viscosity = 1.0, salih_consistent_operators = true, shifting = :off)
         state = cp.ConservativePressureState(cfg, Val(2), Float64, length(pa_n))
         floating = (; active = true, indices = gpu_n.GhostIndex, interaction_mass = nothing)
         grid = SPHExampleGPU.SPHCellList.kernel_grid(cl_n)
@@ -419,7 +419,8 @@ end
                     SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
                         bulk_viscosity = 0.15, conservative_viscosity = 0.5, salih_consistent_operators = true,
                         pressure_projection = 0.25, pressure_projection_every = 2,
-                        pressure_projection_iterations = 4, pressure_projection_coarse = true))
+                        pressure_projection_iterations = 4, pressure_projection_coarse = true,
+                        shifting = ts_mode isa RK4TimeStepping ? :off : :conservative_ale))
             finally
                 isopen(logger.LoggerIo) && close(logger.LoggerIo)
             end

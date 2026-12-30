@@ -261,7 +261,8 @@ end
 
             # 3) Fused K=1 pairwise-conservative continuity + zero-shear bulk divergence damping on GPU
             cfg_db = ConservativePressure(iterations = 8, free_surface_threshold = 0.85,
-                                          max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15)
+                                          max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15,
+                                          shifting = :off)
             st_db = ConservativePressureState(cfg_db, Val(D), Float64, n)
             # Compressible standing-wave velocity field on Fluid particles (0 on Floating)
             k_wave = 2pi / (2 * half * dx)
@@ -459,7 +460,7 @@ end
             # 2) Adaptive early-exit (tolerance), predictor_iterations=0, solve_every=2, mu_iterations=2
             cfg_sched = ConservativePressure(iterations = 8, free_surface_threshold = 0.85,
                                              apply_to_density = true, tolerance = 1e-2,
-                                             predictor_iterations = 0, mu_iterations = 2)
+                                             predictor_iterations = 0, mu_iterations = 2, shifting = :off)
             st_s = ConservativePressureState(cfg_sched, Val(D), Float32, n)
             # First corrector call solves & populates active + lambda + mu; subsequent predictor reuses
             for step_k in 1:4
@@ -504,8 +505,8 @@ end
             cl64 = CellListWorkspace{D, Float64}(n; reach = 2, x_reach = 4)
             SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu64, cl64, inv(kern64.H))
 
-            cfg_f64 = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true)
-            cfg_mix = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true, mixed_precision = true)
+            cfg_f64 = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true, shifting = :off)
+            cfg_mix = ConservativePressure(iterations = 8, free_surface_threshold = 0.85, apply_to_density = true, mixed_precision = true, shifting = :off)
             st64 = ConservativePressureState(cfg_f64, Val(D), Float64, n)
             stmx = ConservativePressureState(cfg_mix, Val(D), Float64, n)
             a64 = CUDA.zeros(SVector{D, Float64}, n); dr64 = CUDA.zeros(Float64, n)
@@ -535,13 +536,74 @@ end
             @test norm(sum(amg64_h)) < 1e-11
         end
 
-        # 6) Verify default config (F32-fast + 1st-order continuity) and CUDA-graph-safe device solve_every = 2
+        # 6) Verify physical default config and CUDA-graph-safe device solve_every = 2
         cfg_def = ConservativePressure()
-        @test cfg_def.iterations == 4
-        @test cfg_def.apply_to_density == true
+        @test cfg_def.iterations == 2
+        @test cfg_def.solve_every == 2
+        @test cfg_def.apply_to_density == false
+        @test cfg_def.bulk_viscosity == 0.15
+        @test cfg_def.salih_consistent_operators == true
+        @test cfg_def.shifting_mode === :conservative_ale
+        @test cfg_def.shifting_pressure_coeff == 0.0005
+        @test cfg_def.shifting_flow_coeff == 8.0
+        @test cfg_def.free_surface_threshold == 0.85
+        @test cfg_def.volume_conservation == 0.0
+        @test cfg_def.auto_domain == true
         @test cfg_def.predictor_iterations == 0
         @test cfg_def.tolerance < 0
         @test cfg_def.mu_iterations == -1
+        cfg_enc = ConservativePressure(free_surface = false)
+        @test cfg_enc.free_surface_threshold == 0.0
+        @test cfg_enc.volume_conservation == 1.0
+        @test cfg_enc.shifting_pressure_coeff == 0.001
+        @test cfg_enc.shifting_flow_coeff == 12.0
+        @test !cfg_enc.auto_domain
+        cfg_fs_exp = ConservativePressure(free_surface = true)
+        @test cfg_fs_exp.free_surface_threshold == 0.85
+        @test cfg_fs_exp.volume_conservation == 0.0
+        @test !cfg_fs_exp.auto_domain
+
+        # Auto-domain resolution in prepare_conservative_pressure!: enclosed tank -> enclosed defaults,
+        # free-surface tank -> free-surface defaults.
+        let dx_a = 0.05f0, rho_a = 1000.0f0
+            consts_a = SimulationConstants{Float32}(2; dx = dx_a, ρ₀ = rho_a, c₀ = 20.0f0, g = 9.81f0)
+            kern_a = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx_a)
+            # Enclosed sealed tank (4-layer walls on all 4 sides, fluid fills interior)
+            enc_wall = [SVector((ix + 0.5f0) * dx_a, (iy + 0.5f0) * dx_a) for iy in -4:9 for ix in -4:9 if !(0 <= ix < 6 && 0 <= iy < 6)]
+            enc_fl   = [SVector((ix + 0.5f0) * dx_a, (iy + 0.5f0) * dx_a) for iy in 0:5 for ix in 0:5]
+            enc_geom = [SPHGeometry{2, Float32}(enc_wall; Density = rho_a, GroupMarker = 1, Type = Fixed),
+                        SPHGeometry{2, Float32}(enc_fl; Density = rho_a, GroupMarker = 2, Type = Fluid)]
+            enc_meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                SimulationName = "CP_AutoEnc", SaveLocation = tempdir())
+            enc_gpu = upload_particles(AllocateDataStructures(enc_geom, enc_meta); position_type = Float32)
+            enc_cl = CellListWorkspace{2, Float32}(length(enc_gpu.Position))
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(enc_gpu, enc_cl, inv(kern_a.H))
+            enc_st = ConservativePressureState(ConservativePressure(), Val(2), Float32, length(enc_gpu.Position))
+            SPHExampleGPU.GPUConservativePressure.prepare_conservative_pressure!(enc_st, enc_gpu.Position, enc_gpu.Density, enc_gpu.Type,
+                enc_cl.CellStart, nothing, enc_cl.grid_dev, kern_a, consts_a, nothing; Velocity = enc_gpu.Velocity)
+            @test !enc_st.cfg.auto_domain
+            @test enc_st.cfg.free_surface_threshold == 0.0f0
+            @test enc_st.cfg.volume_conservation == 1.0f0
+            @test enc_st.cfg.shifting_pressure_coeff == 0.001f0
+            @test enc_st.cfg.shifting_flow_coeff == 12.0f0
+
+            # Free-surface open-top tank
+            fs_wall = [SVector((ix + 0.5f0) * dx_a, (iy + 0.5f0) * dx_a) for iy in -4:9 for ix in -4:9 if !(0 <= ix < 6 && 0 <= iy)]
+            fs_fl   = [SVector((ix + 0.5f0) * dx_a, (iy + 0.5f0) * dx_a) for iy in 0:3 for ix in 0:5]
+            fs_geom = [SPHGeometry{2, Float32}(fs_wall; Density = rho_a, GroupMarker = 1, Type = Fixed),
+                       SPHGeometry{2, Float32}(fs_fl; Density = rho_a, GroupMarker = 2, Type = Fluid)]
+            fs_gpu = upload_particles(AllocateDataStructures(fs_geom, enc_meta); position_type = Float32)
+            fs_cl = CellListWorkspace{2, Float32}(length(fs_gpu.Position))
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(fs_gpu, fs_cl, inv(kern_a.H))
+            fs_st = ConservativePressureState(ConservativePressure(), Val(2), Float32, length(fs_gpu.Position))
+            SPHExampleGPU.GPUConservativePressure.prepare_conservative_pressure!(fs_st, fs_gpu.Position, fs_gpu.Density, fs_gpu.Type,
+                fs_cl.CellStart, nothing, fs_cl.grid_dev, kern_a, consts_a, nothing; Velocity = fs_gpu.Velocity)
+            @test !fs_st.cfg.auto_domain
+            @test fs_st.cfg.free_surface_threshold == 0.85f0
+            @test fs_st.cfg.volume_conservation == 0.0f0
+            @test fs_st.cfg.shifting_pressure_coeff == 0.0005f0
+            @test fs_st.cfg.shifting_flow_coeff == 8.0f0
+        end
 
         dx = 0.05
         consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, c₀ = 20.0, γ = 7.0, g = 9.81, CFL = 0.2, δᵩ = 0.1)
@@ -623,7 +685,7 @@ end
             fl_stub = (active = true, indices = fl_idx_d, interaction_mass = CuArray(Float64[consts_u.m₀, m_fl_d]))
             for rdamp in (0.0, 0.05)
                 cfg_dr = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0,
-                                              regularization = 0.1, regularization_radius = 1.10, regularization_damping = rdamp)
+                                              regularization = 0.1, regularization_radius = 1.10, regularization_damping = rdamp, shifting = :off)
                 st_dr = ConservativePressureState(cfg_dr, Val(D), Float64, n_u)
                 a_dr = CUDA.zeros(SVector{D, Float64}, n_u)
                 launch_conservative_pressure_delta!(st_dr, a_dr, gpu_d.Position, gpu_d.Density, gpu_d.Type,
@@ -644,7 +706,7 @@ end
             # 8) Decoupled Graph-Laplacian edge weights: exact fluid + floating linear & angular momentum
             #    conservation across :flat1, :flat2, :linear1, :linear2, :linear25.
             for ew in (:flat1, :flat2, :linear1, :linear2, :linear25)
-                cfg_ew = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0, edge_weight = ew)
+                cfg_ew = ConservativePressure(iterations = 4, free_surface_threshold = 0.85, tolerance = 0.0, edge_weight = ew, shifting = :off)
                 st_ew = ConservativePressureState(cfg_ew, Val(D), Float64, n_u)
                 a_ew = CUDA.zeros(SVector{D, Float64}, n_u)
                 launch_conservative_pressure_delta!(st_ew, a_ew, gpu_d.Position, gpu_d.Density, gpu_d.Type,
@@ -744,7 +806,8 @@ end
                         SimTimeStepping = ts_mode,
                         SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
                             pressure_projection = 0.25, pressure_projection_every = 2,
-                            pressure_projection_iterations = 4, pressure_projection_coarse = true))
+                            pressure_projection_iterations = 4, pressure_projection_coarse = true,
+                            shifting = :off))
                 finally
                     isopen(logger_p.LoggerIo) && close(logger_p.LoggerIo)
                 end
@@ -788,7 +851,7 @@ end
             cl_v = SPHExampleGPU.SPHCellList.CellListWorkspace{D, Float64}(n_v)
             SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_v, cl_v, kern_v.H⁻¹)
             cfg_v = ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
-                                         conservative_viscosity = 0.5)
+                                         conservative_viscosity = 0.5, shifting = :off)
             st_v = ConservativePressureState(cfg_v, Val(D), Float64, n_v)
             acc_v = CUDA.zeros(SVector{D, Float64}, n_v)
             dr_v = CUDA.zeros(Float64, n_v)
@@ -803,7 +866,7 @@ end
             @test norm(sum(acc_h)) < 1e-10
             # Exact variational energy dissipation: pure f_stress (alpha_v=1: a_morris + a_delta) satisfies ∑ v_i · a_i <= 0!
             cfg_v1 = ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
-                                          conservative_viscosity = 1.0)
+                                          conservative_viscosity = 1.0, shifting = :off)
             st_v1 = ConservativePressureState(cfg_v1, Val(D), Float64, n_v)
             acc_v1 = CUDA.zeros(SVector{D, Float64}, n_v)
             SPHExampleGPU.GPUConservativePressure.launch_conservative_pressure_delta!(
@@ -840,7 +903,8 @@ end
                     SimDensityDiffusion = AntuonoDensityDiffusion(),
                     SimTimeStepping = RK4TimeStepping(),
                     SimConservativePressure = ConservativePressure(; free_surface_threshold = 0.85,
-                        conservative_viscosity = 0.5, pressure_projection = 2.0, pressure_projection_every = 2))
+                        conservative_viscosity = 0.5, pressure_projection = 2.0, pressure_projection_every = 2,
+                        shifting = :off))
             finally
                 isopen(logger_cv.LoggerIo) && close(logger_cv.LoggerIo)
             end
@@ -886,7 +950,7 @@ end
             cl_f = SPHExampleGPU.SPHCellList.CellListWorkspace{D, Float64}(n_f)
             SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_f, cl_f, kern_f.H⁻¹)
             cfg_f = ConservativePressure(iterations = 2, free_surface_threshold = 0.0, tolerance = 0.0,
-                                         velocity_filter = 0.05)
+                                         velocity_filter = 0.05, shifting = :off)
             st_f = ConservativePressureState(cfg_f, Val(D), Float64, n_f)
             acc_f = CUDA.zeros(SVector{D, Float64}, n_f)
             dr_f = CUDA.zeros(Float64, n_f)
@@ -959,9 +1023,9 @@ end
                 gpu_s = SPHExampleGPU.SPHCellList.upload_particles(pa_s, m_s)
                 cl_s = SPHExampleGPU.SPHCellList.CellListWorkspace{2, Float64}(n_s)
                 SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_s, cl_s, kern_s.H⁻¹)
-                st_dim = ConservativePressureState(ConservativePressure(iterations = 4, tolerance = 0.0,
+                st_dim = ConservativePressureState(ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
                     shifting_pressure = Cs * rho_s * c0_s^2, shifting_mode = :isotropic), Val(2), Float64, n_s)
-                st_nd = ConservativePressureState(ConservativePressure(iterations = 4, tolerance = 0.0,
+                st_nd = ConservativePressureState(ConservativePressure(iterations = 4, free_surface_threshold = 0.0, tolerance = 0.0,
                     shifting_pressure_coeff = Cs, shifting_mode = :isotropic), Val(2), Float64, n_s)
                 acc_dim = CUDA.zeros(SVector{2, Float64}, n_s)
                 acc_nd = CUDA.zeros(SVector{2, Float64}, n_s)
@@ -1073,7 +1137,7 @@ end
             end
             @test maximum(abs, (dm_u .- V_u .* dr_u) ./ ρ_u .- dV_u) < 1e-5 * maximum(abs, dV_u)
 
-            st_ale = ConservativePressureState(ConservativePressure(iterations = 0, shifting_pressure_coeff = 0.01,
+            st_ale = ConservativePressureState(ConservativePressure(iterations = 0, bulk_viscosity = 0.0, shifting_pressure_coeff = 0.01,
                 shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale, apply_to_density = false), Val(2), Float64, n_a)
             pm0 = [consts_a.m₀ * (1.0 + 0.08 * sin(1.3 * k)) for k in 1:n_a]
             copyto!(st_ale.ws.pmass, pm0); copyto!(st_ale.ws.pmass_half, pm0); st_ale.ws.pmass_ready = true
@@ -1300,7 +1364,7 @@ end
                     cp_d = ConservativePressure(; iterations = 4, free_surface_threshold = 0.85,
                         max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.15,
                         regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
-                        velocity_filter = 0.0, edge_weight = :linear2)
+                        velocity_filter = 0.0, edge_weight = :linear2, shifting = :off)
                     res_d = try
                         RunSimulation(SimGeometry = geom_d, SimMetaData = meta_d, SimConstants = consts_d, SimKernel = kern_d,
                             SimLogger = logger_d, SimParticles = parts_d,
@@ -1358,7 +1422,7 @@ end
                 cfg_f = ConservativePressure(; iterations = 6, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
                     apply_to_density = true, bulk_viscosity = 0.15, regularization = 0.005,
                     regularization_radius = 0.95, regularization_damping = 0.25,
-                    salih_consistent_operators = true, velocity_filter = 0.0, edge_weight = :linear2)
+                    salih_consistent_operators = true, velocity_filter = 0.0, edge_weight = :linear2, shifting = :off)
                 cp_f = ConservativePressureState(cfg_f, Val(2), Float64, length(gpu_f))
                 CUDA.fill!(gpu_f.Acceleration, zero(SVector{2, Float64}))
                 CUDA.fill!(sup_f.dρdtI, 0.0)
@@ -1419,7 +1483,7 @@ end
                     cp_fc = ConservativePressure(; iterations = 2, solve_every = 2, free_surface_threshold = 0.85,
                         max_correction_ratio = 0.5, apply_to_density = false, bulk_viscosity = 0.15,
                         regularization = 0.005, regularization_radius = 0.85, regularization_damping = 0.25,
-                        velocity_filter = 0.05, edge_weight = :linear2)
+                        velocity_filter = 0.05, edge_weight = :linear2, shifting = :off)
                     res_fc = try
                         RunSimulation(SimGeometry = geom_fc, SimMetaData = meta_fc, SimConstants = consts_fc, SimKernel = kern_fc,
                             SimLogger = logger_fc, SimParticles = parts_fc,
@@ -1576,9 +1640,11 @@ end
                 @test_throws "RK4" check(ale; rk4 = true)
                 @test_throws "open boundaries" check(ale; open_boundaries = true)
                 @test_throws "dual-GPU" check(ale; dual_gpu = true)
-                @test check(ConservativePressure(); rk4 = true, open_boundaries = true, dual_gpu = true) === nothing
+                @test check(ConservativePressure(); open_boundaries = true, dual_gpu = true) === nothing
+                @test_throws "RK4" check(ConservativePressure(); rk4 = true)
+                @test check(ConservativePressure(shifting = :off); rk4 = true, open_boundaries = true, dual_gpu = true) === nothing
                 @test_throws ArgumentError ConservativePressure(volume_conservation = 1.0, free_surface_threshold = 0.85)
-                @test_throws ArgumentError ConservativePressure(uniform_initial_volume = true)
+                @test_throws ArgumentError ConservativePressure(shifting = :off, uniform_initial_volume = true)
             end
 
             # The closed-domain constraint keeps ∑ m₀/ρ of a sealed tank. SalihBC fills the reciprocal
@@ -1783,7 +1849,7 @@ end
                 vel_wave = [SVector(sin(k_b * p[1]), 0.0) for p in pos_b]
                 copyto!(gpu_b.Velocity, vel_wave)
                 st_b0 = ConservativePressureState(ConservativePressure(; iterations = 0, apply_to_density = false,
-                    free_surface_threshold = 0.85, bulk_viscosity = 0.2), Val(2), Float64, n_b)
+                    free_surface_threshold = 0.85, bulk_viscosity = 0.2, shifting = :off), Val(2), Float64, n_b)
                 acc_b = CUDA.zeros(SVector{2, Float64}, n_b)
                 launch_conservative_pressure_delta!(st_b0, acc_b, gpu_b.Position, gpu_b.Density, gpu_b.Type,
                     cl_b.CellStart, nothing, cl_b.grid_dev, kern_b, consts_b, n_b; Velocity = gpu_b.Velocity)
@@ -1833,7 +1899,7 @@ end
                 ]
                 cp_phys_w = ConservativePressure(; iterations = 4, solve_every = 1, predictor_iterations = -1,
                     free_surface_threshold = 0.0, apply_to_density = false, bulk_viscosity = 0.15,
-                    salih_consistent_operators = true)
+                    salih_consistent_operators = true, shifting = :off)
                 mktempdir() do out_dir
                     meta_w = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
                         SimulationName = "CP_CurlFreeWall", SaveLocation = out_dir, SimulationTime = 0.1f0, OutputTimes = [0.1f0],
