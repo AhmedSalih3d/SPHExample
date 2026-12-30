@@ -337,6 +337,7 @@ function run_wave_runup()
         GPUBoundaryForces = !use_salih_cp,
         GPUFuseCorrector = use_salih_cp,
         GPUTensileInstabilityControl = false,
+        GPUScalarSPSViscosity = !use_isph,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 

@@ -211,6 +211,7 @@ function run_dambreak_debris()
         GPUBoundaryForces = !use_salih_cp,
         GPUFuseCorrector = use_salih_cp,
         GPUTensileInstabilityControl = false,
+        GPUScalarSPSViscosity = !use_isph,
         GPURebuildSkin = use_isph ? 0.04 : 0.0,
     )
 
