@@ -916,7 +916,7 @@ end
         end
         symmetric_interactions = symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
             floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure = SimConservativePressure, density_observer = SimDensityObserver)
-        fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
+        fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions); conservative_pressure = SimConservativePressure !== nothing) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, conservative_pressure = SimConservativePressure,
             viscosity = SimViscosity,

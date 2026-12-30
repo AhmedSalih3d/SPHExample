@@ -97,7 +97,7 @@ end
     capabilities = (; radial_interactions = options.radial_supported,
         symmetric_interactions = symmetric_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
-    lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
+    lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D); conservative_pressure) : meta.GPULanesPerParticle
     int_threads = choose_interaction_threads(particle_count, meta.GPUInteractionThreads; conservative_pressure)
     mdbc = mdbc_launch_shape(meta, lanes, int_threads)
     position_type = position_float_type(meta)

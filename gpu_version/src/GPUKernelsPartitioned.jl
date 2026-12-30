@@ -1092,16 +1092,24 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                     inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                         inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
                     ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-                    cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
-                    if cp_apply !== nothing && cp_apply.lam_shift !== nothing
-                        cp_ls_i = cp_apply.lam_shift[source_i]
-                        cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
-                        cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+                    if cp_apply !== nothing && cp_apply.pack3d !== nothing
+                        cp_p3_i = cp_apply.pack3d[source_i]
+                        cp_act_i = cp_apply.all_active isa Val{true} ? true : (T(cp_p3_i[8]) > zero(T))
+                        cp_li = cp_act_i ? SVector{3, T}(T(cp_p3_i[1]), T(cp_p3_i[2]), T(cp_p3_i[3])) : zero(vᵢ)
+                        cp_dvi = SVector{3, T}(T(cp_p3_i[5]), T(cp_p3_i[6]), T(cp_p3_i[7]))
+                        cp_mi = abs(T(cp_p3_i[8]))
                     else
-                        cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
-                        cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                        cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
+                        if cp_apply !== nothing && cp_apply.lam_shift !== nothing
+                            cp_ls_i = cp_apply.lam_shift[source_i]
+                            cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
+                            cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+                        else
+                            cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
+                            cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                        end
+                        cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
                     end
-                    cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
                     psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
                     own_lo = FluidCellStart[c] + Int32(1)
                     own_hi = FluidCellStart[c + Int32(1)]

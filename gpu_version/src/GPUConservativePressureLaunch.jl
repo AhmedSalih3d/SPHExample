@@ -876,7 +876,7 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
     @inbounds begin
         xi = Position[i]
         mi = _cp_mass(pmass, i, m₀)
-        vi, inv_ρi, _, ρi = _cp_load_state(vel_rho, Velocity, Density, InvDensity, nothing, i, c₀, ρ₀, ρ₀⁻¹, p_bg, !is_skin_i, Val(density_gradient_out !== nothing))
+        vi, inv_ρi, _, ρi = _cp_load_state(vel_rho, Velocity, Density, InvDensity, nothing, i, c₀, ρ₀, ρ₀⁻¹, p_bg, !is_skin_i, Val(true))
         Vi = mi * inv_ρi
         Bi = zero(SVector{S, T})
         J_sym = zero(SVector{S, T})
@@ -1116,7 +1116,7 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                 end
             end
             okB, Binv = si > zero(T) ? _safe_B_inv(_cp_sym_to_mat(Bi)) : (false, zero(SMatrix{D, D, T, L}))
-            p_bulk_out[i] = okB ? (-(si * bulk_visc * Density[i] * c₀ * h) * _cp_sym_trace_prod(Binv, J_sym)) : zero(T)
+            p_bulk_out[i] = okB ? (-(si * bulk_visc * ρi * c₀ * h) * _cp_sym_trace_prod(Binv, J_sym)) : zero(T)
         end
     end
     return nothing

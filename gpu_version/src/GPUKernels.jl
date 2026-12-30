@@ -191,10 +191,15 @@ resident thread's worth of particle-lanes; two-dimensional neighborhoods use
 one quarter, reflecting their lower candidate count.
 """
 function choose_lanes(n::Integer, ::Val{D}; target::Integer = 4 * CUDA.attribute(CUDA.device(),
-                                                                       CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) * 2048) where {D}
+                                                                       CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) * 2048,
+                      conservative_pressure::Bool = false) where {D}
     D in (2, 3) || throw(ArgumentError("automatic GPU lane selection supports 2D and 3D, got $D"))
     scale = D == 2 ? 16 : 4
-    return choose_lanes(n; target = cld(target, scale))
+    k = choose_lanes(n; target = cld(target, scale))
+    if D == 3 && conservative_pressure && n > 0 && Int(n) <= Int(target)
+        return max(k, 2)
+    end
+    return k
 end
 
 """
