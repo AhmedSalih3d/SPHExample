@@ -2559,9 +2559,11 @@ function _cp_update_kernel!(lam, r, p, Ap_z, dmat,
                             ::Val{IsLast} = Val(false),
                             Density = nothing, pmass = nothing,
                             ::Val{ScaledP} = Val(false),
-                            lam_shift = nothing, shift_vel = nothing) where {T, SolveMu, UseTol, IsLast, ScaledP}
+                            lam_shift = nothing, shift_vel = nothing,
+                            pack3d = nothing, p_bulk = nothing, m₀::Float32 = 1.0f0,
+                            ::Val{AllActive} = Val(false)) where {T, SolveMu, UseTol, IsLast, ScaledP, AllActive}
     _cp_step_active(step) || return nothing
-    if !(IsLast && lam_shift !== nothing)
+    if !(IsLast && (lam_shift !== nothing || pack3d !== nothing))
         _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol)) && return nothing
     end
     i = thread_index()
@@ -2593,8 +2595,26 @@ function _cp_update_kernel!(lam, r, p, Ap_z, dmat,
                     sv = shift_vel[i]
                     lam_shift[i] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
                 end
-            elseif lam_shift !== nothing
-                lam_shift[i] = zero(SVector{4, Float32})
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                    mi = pmass === nothing ? m₀ : Float32(pmass[i])
+                    pack3d[i] = SVector{8, Float32}(
+                        Float32(lam_new[1]), Float32(lam_new[2]), Float32(lam_new[3]), pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), mi)
+                end
+            else
+                if lam_shift !== nothing
+                    lam_shift[i] = zero(SVector{4, Float32})
+                end
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                    mi = pmass === nothing ? m₀ : Float32(pmass[i])
+                    pack3d[i] = SVector{8, Float32}(
+                        0.0f0, 0.0f0, 0.0f0, pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), AllActive ? mi : -mi)
+                end
             end
         end
         return nothing
