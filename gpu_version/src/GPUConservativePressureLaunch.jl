@@ -1555,11 +1555,20 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     k_el_a = use_reg ? (cfg.regularization * (c₀ * c₀) * r0_inv) : zero(T)
     k_damp_a = use_reg ? (cfg.regularization_damping * c₀ * r0_inv) : zero(T)
     nu_hp = use_vfilt ? (cfg.velocity_filter * c₀ * SimKernel.h) : zero(T)
+    all_active_val = Val(cfg.free_surface_threshold == zero(T) && eff_fs_mask === nothing)
+    use_pack3d = (D == 3 && T === Float32 && !isempty(ws.pack3d))
+    if use_pack3d
+        @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack3d_kernel!(
+            ws.pack3d, ws.lambda, use_bulk ? ws.p_bulk : nothing,
+            use_advect_shift ? ws.shift_vel : nothing, eff_pmass, ws.active,
+            Float32(m₀), n_active, step, all_active_val)
+    end
     cp_apply = (;
         lam = ws.lambda,
         active = ws.active,
-        all_active = Val(cfg.free_surface_threshold == zero(T) && eff_fs_mask === nothing),
+        all_active = all_active_val,
         lam_shift = (use_fused && use_advect_shift && !isempty(ws.lam_shift)) ? ws.lam_shift : nothing,
+        pack3d = use_pack3d ? ws.pack3d : nothing,
         p_bulk = use_bulk ? ws.p_bulk : nothing,
         vel_grad = use_vfilt ? ws.vel_grad : nothing,
         beta = cfg.max_correction_ratio,

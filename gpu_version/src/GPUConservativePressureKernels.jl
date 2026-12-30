@@ -63,6 +63,23 @@ function _cp_pack_lam_shift_kernel!(lam_shift, lam, shift_vel, active, n::Int32)
     return nothing
 end
 
+function _cp_pack3d_kernel!(pack3d, lam, p_bulk, shift_vel, pmass, active, m₀::Float32, n::Int32, step, ::Val{AllActive}) where {AllActive}
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        act = AllActive || (active[i] != UInt8(0))
+        li = act ? lam[i] : zero(SVector{3, Float32})
+        pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+        sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+        mi = pmass === nothing ? m₀ : Float32(pmass[i])
+        pack3d[i] = SVector{8, Float32}(
+            Float32(li[1]), Float32(li[2]), Float32(li[3]), pb,
+            Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), act ? mi : -mi)
+    end
+    return nothing
+end
+
 function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, perm, grid_host = nothing,
                                         n_active = nothing; p_scratch = nothing) where {D, T}
     ws = st.ws

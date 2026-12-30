@@ -481,6 +481,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L, DM <: AbstractVector{SV
     # Optional Transport-Velocity / Variable-Mass Conservative ALE buffers
     shift_vel::SV
     lam_shift::CuVector{SVector{4, Float32}}
+    pack3d::CuVector{SVector{8, Float32}}
     pmass::CuVector{T}
     pmass_half::CuVector{T}
     dm_dt::CuVector{T}
@@ -539,6 +540,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     n_vg = velocity_filter ? n_i : 0
     n_sv = advect_shift ? n_i : 0
     n_ls = (D == 2 && T === Float32 && advect_shift) ? n_i : 0
+    n_p3 = (D == 3 && T === Float32 && (advect_shift || bulk_viscosity)) ? n_i : 0
     n_pm = variable_mass ? n_i : 0
 
     r_buf = if r_scratch !== nothing && n_i > 0 && sizeof(r_scratch) >= n_i * sizeof(SVector{D, T})
@@ -613,6 +615,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
         shift_vel_vec,
         CUDA.zeros(SVector{4, Float32}, n_ls),
+        CUDA.zeros(SVector{8, Float32}, n_p3),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
         dm_dt_vec,

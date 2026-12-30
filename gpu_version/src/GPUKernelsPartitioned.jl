@@ -122,7 +122,8 @@ end
         cp_apply = nothing, cp_act_i::Bool = false, cp_li = zero(vᵢ),
         has_wall_as::Bool = false, g_wl_as = zero(vᵢ), g_fl_dot_gw = zero(ρᵢ), a_fl_dot_gw = zero(ρᵢ),
         interaction_mass = nothing, cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀, dm_dt = zero(ρᵢ),
-        inv_m₀ = inv(SimConstants.m₀), inv_cp_mi = inv(cp_mi), ale_ap_i = one(ρᵢ), ale_am_i = one(ρᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
+        inv_m₀ = inv(SimConstants.m₀), inv_cp_mi = inv(cp_mi), ale_ap_i = one(ρᵢ), ale_am_i = one(ρᵢ),
+        cp_p_bulk_i = zero(ρᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -154,8 +155,12 @@ end
         vⱼ, ρⱼ, Pⱼ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, j,
             Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
+        has_pack3d = cp_apply !== nothing && cp_apply.pack3d !== nothing
+        pack3d_j = has_pack3d ? cp_apply.pack3d[j] : zero(SVector{8, Float32})
         mass_eff = if UnitMass
             one(T)
+        elseif has_pack3d
+            abs(T(pack3d_j[8]))
         elseif cp_apply !== nothing && cp_apply.pmass !== nothing
             cp_apply.pmass[j]
         else
@@ -282,7 +287,7 @@ end
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
     ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), true, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
     direct_sum = ((cp_apply === nothing || cp_apply.p_bulk === nothing) ? pressure_sum :
-        pressure_sum + (@inbounds cp_apply.p_bulk[i] + cp_apply.p_bulk[j])) +
+        pressure_sum + (cp_p_bulk_i + (has_pack3d ? T(pack3d_j[4]) : (@inbounds cp_apply.p_bulk[j])))) +
         SPHViscosityModels.riemann_shock_pressure(SimViscosity, v_dot_x, dᵢⱼ, ρᵢ, ρⱼ, c₀)
     neg_p_term = direct_sum * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
@@ -298,9 +303,15 @@ end
     end
 
     if cp_apply !== nothing && xᵢⱼ² > zero(T)
-        act_j = cp_apply.all_active isa Val{true} ? true : (@inbounds cp_apply.active[j] != UInt8(0))
+        act_j = if cp_apply.all_active isa Val{true}
+            true
+        elseif has_pack3d
+            T(pack3d_j[8]) > zero(T)
+        else
+            @inbounds cp_apply.active[j] != UInt8(0)
+        end
         do_cp = cp_act_i && act_j
-        has_ls = cp_apply.lam_shift !== nothing
+        has_ls = !has_pack3d && cp_apply.lam_shift !== nothing
         ls_j = has_ls ? (@inbounds cp_apply.lam_shift[j]) : zero(SVector{4, Float32})
         if do_cp || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
             inv_d = FastMath ? CUDA.rsqrt(xᵢⱼ²) : inv(dᵢⱼ)
@@ -308,7 +319,13 @@ end
             if do_cp
                 ViVj_m0 = (mass_eff * ρⱼ⁻¹) * ρᵢ⁻¹
                 rf_cp = radial_grad ? radial_factor : zero(T)
-                lj = has_ls ? SVector{2, T}(T(ls_j[1]), T(ls_j[2])) : (@inbounds cp_apply.lam[j])
+                lj = if has_pack3d
+                    SVector{3, T}(T(pack3d_j[1]), T(pack3d_j[2]), T(pack3d_j[3]))
+                elseif has_ls
+                    SVector{2, T}(T(ls_j[1]), T(ls_j[2]))
+                else
+                    @inbounds cp_apply.lam[j]
+                end
                 if cp_apply.edge_weight isa Val{:kernel} && radial_grad
                     w_lim = ViVj_m0 * abs(rf_cp)
                     s_cp = inv_d * dot(cp_li - lj, xᵢⱼ)
@@ -380,7 +397,13 @@ end
             acc += df_over_d * xᵢⱼ
         end
         if !(cp_apply.use_ale isa Val{:none})
-            dvj = has_ls ? SVector{2, T}(T(ls_j[3]), T(ls_j[4])) : (@inbounds cp_apply.shift_vel[j])
+            dvj = if has_pack3d
+                SVector{3, T}(T(pack3d_j[5]), T(pack3d_j[6]), T(pack3d_j[7]))
+            elseif has_ls
+                SVector{2, T}(T(ls_j[3]), T(ls_j[4]))
+            else
+                @inbounds cp_apply.shift_vel[j]
+            end
             g_ale = radial_grad ? (radial_factor * xᵢⱼ) : ∇ᵢWᵢⱼ
             Vi_ale = cp_mi * ρᵢ⁻¹
             Vj_ale = volume_j
@@ -1121,16 +1144,26 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-            cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
-            if cp_apply !== nothing && cp_apply.lam_shift !== nothing
-                cp_ls_i = cp_apply.lam_shift[source_i]
-                cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
-                cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+            if cp_apply !== nothing && cp_apply.pack3d !== nothing
+                cp_p3_i = cp_apply.pack3d[source_i]
+                cp_act_i = cp_apply.all_active isa Val{true} ? true : (T(cp_p3_i[8]) > zero(T))
+                cp_li = cp_act_i ? SVector{3, T}(T(cp_p3_i[1]), T(cp_p3_i[2]), T(cp_p3_i[3])) : zero(vᵢ)
+                cp_p_bulk_i = cp_apply.p_bulk !== nothing ? T(cp_p3_i[4]) : zero(T)
+                cp_dvi = SVector{3, T}(T(cp_p3_i[5]), T(cp_p3_i[6]), T(cp_p3_i[7]))
+                cp_mi = abs(T(cp_p3_i[8]))
             else
-                cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
-                cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
+                if cp_apply !== nothing && cp_apply.lam_shift !== nothing
+                    cp_ls_i = cp_apply.lam_shift[source_i]
+                    cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
+                    cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+                else
+                    cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
+                    cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                end
+                cp_p_bulk_i = (cp_apply !== nothing && cp_apply.p_bulk !== nothing) ? cp_apply.p_bulk[source_i] : zero(T)
+                cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
             end
-            cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
             inv_cp_mi = inv(cp_mi)
             cp_rho_over_m = ρᵢ * inv_cp_mi
             ale_ap_i, ale_am_i = (cp_apply !== nothing && cp_apply.use_ale isa Val{:conservative_ale}) ?
@@ -1248,7 +1281,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 vel_rho, owner_i, anchor_i, pair_order,
                                                 Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                                 cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
-                                                interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i)
+                                                interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i, cp_p_bulk_i)
                                     end
                                 end
                                 if walk_bits
@@ -1325,7 +1358,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             vel_rho, owner_i, anchor_i, pair_order,
                                             Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                             cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
-                                            interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i)
+                                            interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i, cp_p_bulk_i)
                                 end
                             end
                             if walk_bits
