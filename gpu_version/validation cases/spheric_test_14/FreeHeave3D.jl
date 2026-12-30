@@ -198,11 +198,11 @@ let
         ) :
         SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    # Keep curved floating-hull Archimedes integration on exact symmetric SalihBC SPH (iterations = 0)
+    # while retaining zero-lag Stokes bulk viscosity (0.15) and conservative ALE transport.
     SimConservativePressure = use_salih_cp ? ConservativePressure(;
-        iterations = 2, solve_every = 2, free_surface_threshold = 0.85, max_correction_ratio = 0.5,
-        apply_to_density = false, bulk_viscosity = 0.15,
-        shifting_pressure_coeff = 0.0005, shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale,
-        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        free_surface = true,
+        iterations = 0,
     ) : nothing
 
     mkpath(SimMetaData.SaveLocation)
