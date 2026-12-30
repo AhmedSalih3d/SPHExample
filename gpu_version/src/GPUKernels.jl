@@ -198,15 +198,16 @@ function choose_lanes(n::Integer, ::Val{D}; target::Integer = 4 * CUDA.attribute
 end
 
 """
-    choose_interaction_threads(n, requested = 0) -> Int
+    choose_interaction_threads(n, requested = 0; conservative_pressure = false) -> Int
 
 Resolve the interaction kernel block size. When `requested <= 0` (automatic),
-selects `128` threads/block for small particle counts (`n < 24_000`) to keep all
-SMs balanced and `256` threads/block once `n >= 24_000` to halve block-reduction
-overhead on saturated GPUs.
+selects `128` threads/block for small particle counts (`n < 24_000`) or when
+`ConservativePressure` is active (matching `_CP_THREADS = 128` to avoid
+register-occupancy cliffs on high-register fused interaction kernels), and
+`256` threads/block once `n >= 24_000` for standard WCSPH.
 """
-@inline choose_interaction_threads(n::Integer, requested::Integer = 0) =
-    requested > 0 ? Int(requested) : (Int(n) >= 24_000 ? 256 : 128)
+@inline choose_interaction_threads(n::Integer, requested::Integer = 0; conservative_pressure::Bool = false) =
+    requested > 0 ? Int(requested) : ((conservative_pressure || Int(n) < 24_000) ? 128 : 256)
 
 @inline _flag_bool(x::Bool) = x
 @inline _flag_bool(::Val{B}) where {B} = Bool(B)

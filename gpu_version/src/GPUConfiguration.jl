@@ -56,12 +56,13 @@ bodies, external forces, rotation and open boundaries, and reports observed
 graph/direct batch counts and capture failures under `execution`.
 """
 function effective_configuration(meta::SimulationMetaData, kernel, diffusion, viscosity;
-                                 particle_count::Integer)
-    return _effective_configuration_impl(meta, kernel, diffusion, viscosity, Int(particle_count))
+                                 particle_count::Integer,
+                                 conservative_pressure::Bool = false)
+    return _effective_configuration_impl(meta, kernel, diffusion, viscosity, Int(particle_count), conservative_pressure)
 end
 
 @noinline function _effective_configuration_impl(@nospecialize(meta::SimulationMetaData), @nospecialize(kernel), @nospecialize(diffusion), @nospecialize(viscosity),
-                                                 particle_count::Int)
+                                                 particle_count::Int, conservative_pressure::Bool = false)
     D, T, S, K, B = typeof(meta).parameters[1:5]
     particle_count >= 0 || throw(ArgumentError("particle_count must be nonnegative"))
     options = interaction_options(kernel, diffusion, viscosity;
@@ -97,7 +98,7 @@ end
         symmetric_interactions = symmetric_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
-    int_threads = choose_interaction_threads(particle_count, meta.GPUInteractionThreads)
+    int_threads = choose_interaction_threads(particle_count, meta.GPUInteractionThreads; conservative_pressure)
     mdbc = mdbc_launch_shape(meta, lanes, int_threads)
     position_type = position_float_type(meta)
     is_isph = meta.TimeSteppingMode isa ISPHTimeStepping

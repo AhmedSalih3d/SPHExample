@@ -929,7 +929,7 @@ end
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
         pack_position = has_canonical_pos4(gpu)
         fc_blocks = if fuse_corrector
-            cld(NumberOfPoints * fc_lanes, choose_interaction_threads(NumberOfPoints, SimMetaData.GPUInteractionThreads)) + (cl.partitioned ? 1 : 0)
+            cld(NumberOfPoints * fc_lanes, choose_interaction_threads(NumberOfPoints, SimMetaData.GPUInteractionThreads; conservative_pressure = SimConservativePressure !== nothing)) + (cl.partitioned ? 1 : 0)
         else
             0
         end
@@ -990,7 +990,7 @@ end
         state = StepState{FloatType}(; time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,
             dx = one(FloatType) + SimKernel.h)
         state.configuration = effective_configuration(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
-            particle_count = NumberOfPoints)
+            particle_count = NumberOfPoints, conservative_pressure = SimConservativePressure !== nothing)
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
         effective_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&

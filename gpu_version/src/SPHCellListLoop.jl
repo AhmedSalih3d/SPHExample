@@ -481,7 +481,7 @@ end
     boundary_mode = BMode()
     SingleNeighbor = SimMetaData.TimeSteppingMode isa SingleNeighborTimeStepping
     configuration = effective_configuration(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
-        particle_count = length(gpu))
+        particle_count = length(gpu), conservative_pressure = conservative_pressure !== nothing)
     configuration = rigid_configuration(configuration, floating)
     configuration = cleaning_configuration(configuration,divergence_cleaning)
     use_symmetric = sup.N3LAcc !== nothing && symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
