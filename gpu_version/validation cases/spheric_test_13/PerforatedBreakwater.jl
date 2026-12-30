@@ -270,7 +270,8 @@ let
     )
 
     SimViscosity = ArtificialViscosity(α = 0.02)
-    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
+    dd_zero = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", ""))) in ("zero", "none", "off", "0")
+    SimDensityDiffusion = (use_isph || dd_zero) ? ZeroDensityDiffusion() : LinearDensityDiffusion()
     SimMeasurements = MeasurementConfig(pressure_probes = probes)
     SimTimeStepping = use_isph ?
         isph_case_time_stepping(

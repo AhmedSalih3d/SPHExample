@@ -129,7 +129,8 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = U_lid * L / Re)
-    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
+    dd_zero = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", ""))) in ("zero", "none", "off", "0")
+    SimDensityDiffusion = (use_isph || dd_zero) ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(velocity_probes = vel_probes)
     SimTimeStepping = if use_isph
         isph_case_time_stepping(

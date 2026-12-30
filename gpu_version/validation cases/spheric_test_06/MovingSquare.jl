@@ -237,7 +237,8 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = 1.0 / reynolds)
-    SimDensityDiffusion = AntuonoDensityDiffusion(; frozen = use_cp)
+    dd_zero = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", ""))) in ("zero", "none", "off", "0")
+    SimDensityDiffusion = dd_zero ? ZeroDensityDiffusion() : AntuonoDensityDiffusion(; frozen = use_cp)
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)

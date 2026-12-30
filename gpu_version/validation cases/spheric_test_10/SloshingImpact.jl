@@ -149,7 +149,8 @@ let
 
     # Water sloshing (Re ≈ 9.8e4) uses low-dissipation artificial viscosity; oil (Re ≈ 1748) uses physical LaminarSPS.
     SimViscosity = is_oil ? LaminarSPS(ν₀ = cfg.nu) : ArtificialViscosity(α = 0.02)
-    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ComplexDensityDiffusion()
+    dd_zero = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", ""))) in ("zero", "none", "off", "0")
+    SimDensityDiffusion = (use_isph || dd_zero) ? ZeroDensityDiffusion() : ComplexDensityDiffusion()
     SimTimeStepping = use_isph ?
         isph_case_time_stepping(
             rtol = 1e-3, maxiter = 150, max_dt = 5e-4,

@@ -127,7 +127,8 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = 1e-6)
-    SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ZeroGravityLinearDensityDiffusion()
+    dd_zero = lowercase(strip(get(ENV, "SPH_DENSITY_DIFFUSION", ""))) in ("zero", "none", "off", "0")
+    SimDensityDiffusion = (use_isph || dd_zero) ? ZeroDensityDiffusion() : ZeroGravityLinearDensityDiffusion()
     SimTimeStepping = use_isph ?
         isph_case_time_stepping(
             rtol = 1e-3, maxiter = 100,
