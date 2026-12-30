@@ -140,26 +140,29 @@ html, body {
 
 /* ---------------- Top Bar ---------------- */
 .topbar {
-  height: 46px;
-  flex: 0 0 46px;
+  min-height: 46px;
+  height: auto;
+  flex: 0 0 auto;
   background: linear-gradient(180deg, #131c2c 0%, #0f1623 100%);
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 12px;
+  gap: 6px 10px;
+  padding: 5px 12px;
   z-index: 30;
 }
 
 .topbar-left, .topbar-center, .topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
 }
 .topbar-left, .topbar-right {
-  flex-shrink: 0;
+  flex-shrink: 1;
 }
 .topbar-center {
   flex-shrink: 1;

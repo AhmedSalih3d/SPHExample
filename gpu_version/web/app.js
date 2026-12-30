@@ -4712,10 +4712,10 @@ function bindStudioUI() {
       if (lbl) lbl.textContent = `${studioState.turntableSpeed.toFixed(2)} rad/s`;
     });
   }
-  if ($("btnCamIso"))   $("btnCamIso").addEventListener("click", () => startCameraPreset("iso"));
-  if ($("btnCamFront")) $("btnCamFront").addEventListener("click", () => startCameraPreset("front"));
-  if ($("btnCamSide"))  $("btnCamSide").addEventListener("click", () => startCameraPreset("side"));
-  if ($("btnCamTop"))   $("btnCamTop").addEventListener("click", () => startCameraPreset("top"));
+  if ($("btnStudioCamIso"))   $("btnStudioCamIso").addEventListener("click", () => startCameraPreset("iso"));
+  if ($("btnStudioCamFront")) $("btnStudioCamFront").addEventListener("click", () => startCameraPreset("front"));
+  if ($("btnStudioCamSide"))  $("btnStudioCamSide").addEventListener("click", () => startCameraPreset("side"));
+  if ($("btnStudioCamTop"))   $("btnStudioCamTop").addEventListener("click", () => startCameraPreset("top"));
   if ($("btnRecordVideo")) $("btnRecordVideo").addEventListener("click", toggleVideoRecording);
 
   // Expose studio controls on debug hook

@@ -344,14 +344,19 @@ function generate_case_script(spec::AbstractDict)::String
     else
         _fmt_num(_get_f64(vd, "nu0", 1e-6))
     end
+    riemann_d = max(0.0, _get_f64_any(vd, ("riemannDissipation", "riemann_dissipation"), 0.0))
+    riemann_kw = riemann_d > 0.0 ? "; riemann_dissipation = $(_fmt_num(riemann_d))" : ""
     visc_expr = if vtype == "ArtificialViscosity"
         bf = _get_f64(vd, "boundaryFactor", 1.0)
         bf_kw = abs(bf - 1.0) > 1e-12 ? "; boundary_factor = $(_fmt_num(bf))" : ""
         "ArtificialViscosity(α = $(_fmt_num(_get_f64(vd, "alpha", 0.02)))$bf_kw)"
     elseif vtype == "Laminar"
-        "Laminar(ν₀ = $nu0_expr)"
+        "Laminar(ν₀ = $nu0_expr$riemann_kw)"
+    elseif vtype == "MonaghanGingold"
+        "MonaghanGingold(ν₀ = $nu0_expr)"
     elseif vtype == "LaminarSPS"
-        "LaminarSPS(ν₀ = $nu0_expr; SmagorinskyConstant = $(_fmt_num(_get_f64(vd, "smagorinsky", 0.12))), BlinConstant = $(_fmt_num(_get_f64(vd, "blin", 0.0066))))"
+        r_tail = riemann_d > 0.0 ? ", riemann_dissipation = $(_fmt_num(riemann_d))" : ""
+        "LaminarSPS(ν₀ = $nu0_expr; SmagorinskyConstant = $(_fmt_num(_get_f64(vd, "smagorinsky", 0.12))), BlinConstant = $(_fmt_num(_get_f64(vd, "blin", 0.0066)))$r_tail)"
     else
         "ZeroViscosity()"
     end

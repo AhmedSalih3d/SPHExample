@@ -1515,12 +1515,57 @@ end
         @test dc.kappa == 20.0 && dc.courant == 0.2 && dc.symmetric_gradient
         cp = CB._build_conservative_pressure(root, wspec)
         @test cp isa root.GPUConservativePressure.ConservativePressure
-        @test cp.iterations == 4 && cp.free_surface_threshold == 0.85 && cp.max_correction_ratio == 0.5 && cp.apply_to_density && cp.bulk_viscosity == 0.1
+        @test cp.iterations == 4 && cp.solve_every == 2 && cp.free_surface_threshold == 0.85 && cp.max_correction_ratio == 0.5 && cp.apply_to_density && cp.bulk_viscosity == 0.1 && cp.salih_consistent_operators
         script_w = CB.generate_case_script(wspec)
         @test occursin("FreeSlipMDBCNoPenetration", script_w)
         @test occursin("ale = :ricci", script_w)
         @test occursin("DivergenceCleaning(; kappa = 20.0, courant = 0.2, gradient = :symmetric)", script_w)
-        @test occursin("ConservativePressure(; iterations = 4, free_surface_threshold = 0.85, max_correction_ratio = 0.5, apply_to_density = true, bulk_viscosity = 0.1)", script_w)
+        @test occursin("ConservativePressure(; iterations = 4, free_surface_threshold = 0.85, apply_to_density = true, bulk_viscosity = 0.1)", script_w)
         @test !occursin("Expr(:error", string(Meta.parseall(script_w)))
+
+        # Physical-first ConservativePressure default, MonaghanGingold, Riemann shock pressure, and modern ISPH options
+        cp_def_spec = deepcopy(wave)
+        cp_def_spec["conservativePressure"] = Dict{String, Any}("enabled" => true)
+        cp_def = CB._build_conservative_pressure(root, cp_def_spec)
+        @test cp_def.iterations == 2 && cp_def.solve_every == 2 && cp_def.bulk_viscosity ≈ 0.15 && !cp_def.apply_to_density && cp_def.salih_consistent_operators && cp_def.auto_domain
+        @test CB._conservative_pressure_code(cp_def_spec) == "ConservativePressure()"
+
+        mg_spec = deepcopy(wave)
+        mg_spec["viscosity"] = Dict{String, Any}("type" => "MonaghanGingold", "nu0" => 1e-4)
+        @test CB._build_viscosity(root, mg_spec) isa root.SPHViscosityModels.MonaghanGingold
+        @test occursin("MonaghanGingold(ν₀ = 0.0001)", CB.generate_case_script(mg_spec))
+
+        rm_spec = deepcopy(wave)
+        rm_spec["viscosity"] = Dict{String, Any}("type" => "Laminar", "nu0" => 1e-6, "riemannDissipation" => 0.25)
+        v_rm = CB._build_viscosity(root, rm_spec)
+        @test v_rm isa root.SPHViscosityModels.Laminar && v_rm.riemann_dissipation ≈ 0.25
+        @test occursin("riemann_dissipation = 0.25", CB.generate_case_script(rm_spec))
+
+        isph_adv = deepcopy(wave)
+        isph_adv["timeStepping"] = "ISPHTimeStepping"
+        isph_adv["isph"] = Dict{String, Any}(
+            "pressure_incremental" => false,
+            "trapezoidal_predictor" => false,
+            "pressure_warm_start" => "value",
+            "predictor_ab2" => true,
+            "implicit_viscous" => true,
+            "implicit_viscous_theta" => 0.75,
+            "implicit_viscous_iters" => 6,
+        )
+        ts_adv = CB._build_time_stepping(root, isph_adv)
+        @test !ts_adv.pressure_incremental && !ts_adv.trapezoidal_predictor && ts_adv.pressure_warm_start === :value && ts_adv.predictor_ab2
+        @test ts_adv.implicit_viscous && ts_adv.implicit_viscous_theta ≈ 0.75 && ts_adv.implicit_viscous_iters == 6
+        code_adv = CB._format_time_stepping_code(isph_adv)
+        @test occursin("pressure_incremental = false", code_adv)
+        @test occursin("trapezoidal_predictor = false", code_adv)
+        @test occursin("predictor_ab2 = true", code_adv)
+        @test occursin("implicit_viscous = true", code_adv)
+
+        # Compatibility warnings when combining WCSPH-only options with ISPH
+        isph_adv["conservativePressure"] = Dict{String, Any}("enabled" => true)
+        isph_adv["viscosity"] = Dict{String, Any}("type" => "Laminar", "nu0" => 1e-6, "riemannDissipation" => 0.2)
+        d_warn = CB.discretize_builder_case(isph_adv)
+        @test any(w -> occursin("ConservativePressure", w), d_warn["warnings"])
+        @test any(w -> occursin("Riemann", w), d_warn["warnings"])
     end
 end

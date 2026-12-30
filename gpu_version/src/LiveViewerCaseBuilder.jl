@@ -512,22 +512,68 @@ function _divergence_cleaning_code(spec::AbstractDict)
 end
 
 function _cp_get(cp::AbstractDict, camel::AbstractString, snake::AbstractString, default)
-    haskey(cp, camel) && return cp[camel]
-    haskey(cp, snake) && return cp[snake]
+    haskey(cp, camel) && cp[camel] !== nothing && return cp[camel]
+    haskey(cp, snake) && cp[snake] !== nothing && return cp[snake]
     return default
 end
 
+function _cp_has(cp::AbstractDict, camel::AbstractString, snake::AbstractString)::Bool
+    return (haskey(cp, camel) && cp[camel] !== nothing && cp[camel] != "") ||
+           (haskey(cp, snake) && cp[snake] !== nothing && cp[snake] != "")
+end
+
+function _cp_parse_free_surface(raw)
+    raw isa Bool && return raw
+    s = lowercase(strip(string(raw)))
+    (s == "auto" || s == ":auto" || isempty(s)) && return :auto
+    (s == "true" || s == "free_surface" || s == "open") && return true
+    (s == "false" || s == "enclosed" || s == "closed") && return false
+    throw(ArgumentError("Unsupported conservativePressure freeSurface '$raw' (expected auto, true, or false)"))
+end
+
 function _cp_parse_fields(cp::AbstractDict)
-    iters = max(0, round(Int, Float64(_cp_get(cp, "iterations", "iterations", 4))))
-    solve_every = max(1, round(Int, Float64(_cp_get(cp, "solveEvery", "solve_every", 1))))
-    fs = max(0.0, Float64(_cp_get(cp, "freeSurfaceThreshold", "free_surface_threshold", 0.85)))
+    free_surface = _cp_parse_free_surface(_cp_get(cp, "freeSurface", "free_surface", "auto"))
+    iters = max(0, round(Int, Float64(_cp_get(cp, "iterations", "iterations", 2))))
+    solve_every = max(1, round(Int, Float64(_cp_get(cp, "solveEvery", "solve_every", 2))))
+    fs = _cp_has(cp, "freeSurfaceThreshold", "free_surface_threshold") ?
+        max(0.0, Float64(_cp_get(cp, "freeSurfaceThreshold", "free_surface_threshold", 0.85))) : nothing
     beta = Float64(_cp_get(cp, "maxCorrectionRatio", "max_correction_ratio", 0.5))
-    apply_rho = Bool(_cp_get(cp, "applyToDensity", "apply_to_density", true))
-    bulk = max(0.0, Float64(_cp_get(cp, "bulkViscosity", "bulk_viscosity", 0.0)))
+    apply_rho = Bool(_cp_get(cp, "applyToDensity", "apply_to_density", false))
+    bulk = max(0.0, Float64(_cp_get(cp, "bulkViscosity", "bulk_viscosity", 0.15)))
+    raw_shifting = _cp_get(cp, "shifting", "shifting", nothing)
+    raw_shift_mode = _cp_get(cp, "shiftingMode", "shifting_mode", nothing)
+    shifting_off = false
+    shift_mode = :conservative_ale
+    if raw_shifting !== nothing
+        if raw_shifting isa Bool
+            shifting_off = !raw_shifting
+        else
+            s = lowercase(strip(string(raw_shifting)))
+            startswith(s, ":") && (s = s[2:end])
+            if s in ("off", "false", "none")
+                shifting_off = true
+            else
+                shift_mode = Symbol(s)
+            end
+        end
+    end
+    if raw_shift_mode !== nothing
+        s = lowercase(strip(string(raw_shift_mode)))
+        startswith(s, ":") && (s = s[2:end])
+        if s in ("off", "false", "none")
+            shifting_off = true
+        else
+            shifting_off = false
+            shift_mode = Symbol(s)
+        end
+    end
     shift_p = max(0.0, Float64(_cp_get(cp, "shiftingPressure", "shifting_pressure", 0.0)))
-    shift_coeff = max(0.0, Float64(_cp_get(cp, "shiftingPressureCoeff", "shifting_pressure_coeff", 0.0)))
-    shift_flow = max(0.0, Float64(_cp_get(cp, "shiftingFlowCoeff", "shifting_flow_coeff", 0.0)))
-    shift_mode = Symbol(lowercase(strip(string(_cp_get(cp, "shiftingMode", "shifting_mode", "wall_tangential")))))
+    shift_coeff = _cp_has(cp, "shiftingPressureCoeff", "shifting_pressure_coeff") ?
+        max(0.0, Float64(_cp_get(cp, "shiftingPressureCoeff", "shifting_pressure_coeff", 0.0))) : nothing
+    shift_flow = _cp_has(cp, "shiftingFlowCoeff", "shifting_flow_coeff") ?
+        max(0.0, Float64(_cp_get(cp, "shiftingFlowCoeff", "shifting_flow_coeff", 0.0))) : nothing
+    vol_cons = _cp_has(cp, "volumeConservation", "volume_conservation") ?
+        max(0.0, Float64(_cp_get(cp, "volumeConservation", "volume_conservation", 0.0))) : nothing
     reg = max(0.0, Float64(_cp_get(cp, "regularization", "regularization", 0.0)))
     reg_r = Float64(_cp_get(cp, "regularizationRadius", "regularization_radius", 1.05))
     reg_damp = max(0.0, Float64(_cp_get(cp, "regularizationDamping", "regularization_damping", 0.0)))
@@ -537,10 +583,11 @@ function _cp_parse_fields(cp::AbstractDict)
     ppe_coarse = Bool(_cp_get(cp, "pressureProjectionCoarse", "pressure_projection_coarse", true))
     ppe_screen = Float64(_cp_get(cp, "pressureProjectionScreen", "pressure_projection_screen", 20.0))
     cvisc = Float64(_cp_get(cp, "conservativeViscosity", "conservative_viscosity", 0.0))
-    salih_ops = Bool(_cp_get(cp, "salihConsistentOperators", "salih_consistent_operators", false))
+    salih_ops = Bool(_cp_get(cp, "salihConsistentOperators", "salih_consistent_operators", true))
     vfilt = max(0.0, Float64(_cp_get(cp, "velocityFilter", "velocity_filter", 0.0)))
     ew = Symbol(lowercase(strip(string(_cp_get(cp, "edgeWeight", "edge_weight", "kernel")))))
-    return (; iters, solve_every, fs, beta, apply_rho, bulk, shift_p, shift_coeff, shift_flow, shift_mode,
+    return (; free_surface, iters, solve_every, fs, beta, apply_rho, bulk,
+        shifting_off, shift_p, shift_coeff, shift_flow, shift_mode, vol_cons,
         reg, reg_r, reg_damp, ppe, ppe_every, ppe_iters, ppe_coarse, ppe_screen,
         cvisc, salih_ops, vfilt, ew)
 end
@@ -551,13 +598,16 @@ function _build_conservative_pressure(root, spec::AbstractDict)
     _get_bool(cp, "enabled", false) || return nothing
     f = _cp_parse_fields(cp)
     return root.GPUConservativePressure.ConservativePressure(;
+        free_surface = f.free_surface,
         iterations = f.iters, solve_every = f.solve_every, free_surface_threshold = f.fs,
         max_correction_ratio = f.beta, apply_to_density = f.apply_rho,
         bulk_viscosity = f.bulk,
+        shifting = f.shifting_off ? :off : :conservative_ale,
         shifting_pressure = f.shift_p,
         shifting_pressure_coeff = f.shift_coeff,
         shifting_flow_coeff = f.shift_flow,
-        shifting_mode = f.shift_mode,
+        shifting_mode = f.shifting_off ? nothing : f.shift_mode,
+        volume_conservation = f.vol_cons,
         regularization = f.reg,
         regularization_radius = f.reg_r,
         regularization_damping = f.reg_damp,
@@ -577,19 +627,23 @@ function _conservative_pressure_code(spec::AbstractDict)
     cp isa AbstractDict || return nothing
     _get_bool(cp, "enabled", false) || return nothing
     f = _cp_parse_fields(cp)
-    parts = String[
-        "iterations = $(f.iters)",
-        "free_surface_threshold = $(_fmt_num(f.fs))",
-        "max_correction_ratio = $(_fmt_num(f.beta))",
-        "apply_to_density = $(f.apply_rho)",
-    ]
-    f.solve_every > 1 && insert!(parts, 2, "solve_every = $(f.solve_every)")
-    f.bulk > 0.0 && push!(parts, "bulk_viscosity = $(_fmt_num(f.bulk))")
-    f.shift_p > 0.0 && push!(parts, "shifting_pressure = $(_fmt_num(f.shift_p))")
-    f.shift_coeff > 0.0 && push!(parts, "shifting_pressure_coeff = $(_fmt_num(f.shift_coeff))")
-    f.shift_flow > 0.0 && push!(parts, "shifting_flow_coeff = $(_fmt_num(f.shift_flow))")
-    (f.shift_p > 0.0 || f.shift_coeff > 0.0 || f.shift_flow > 0.0 || f.shift_mode !== :wall_tangential) &&
-        push!(parts, "shifting_mode = :$(f.shift_mode)")
+    parts = String[]
+    f.free_surface !== :auto && push!(parts, "free_surface = $(f.free_surface)")
+    f.iters != 2 && push!(parts, "iterations = $(f.iters)")
+    f.solve_every != 2 && push!(parts, "solve_every = $(f.solve_every)")
+    f.fs !== nothing && push!(parts, "free_surface_threshold = $(_fmt_num(f.fs))")
+    abs(f.beta - 0.5) > 1e-12 && push!(parts, "max_correction_ratio = $(_fmt_num(f.beta))")
+    f.apply_rho && push!(parts, "apply_to_density = true")
+    abs(f.bulk - 0.15) > 1e-12 && push!(parts, "bulk_viscosity = $(_fmt_num(f.bulk))")
+    if f.shifting_off
+        push!(parts, "shifting = :off")
+    else
+        f.shift_p > 0.0 && push!(parts, "shifting_pressure = $(_fmt_num(f.shift_p))")
+        f.shift_coeff !== nothing && push!(parts, "shifting_pressure_coeff = $(_fmt_num(f.shift_coeff))")
+        f.shift_flow !== nothing && push!(parts, "shifting_flow_coeff = $(_fmt_num(f.shift_flow))")
+        f.shift_mode !== :conservative_ale && push!(parts, "shifting_mode = :$(f.shift_mode)")
+    end
+    f.vol_cons !== nothing && push!(parts, "volume_conservation = $(_fmt_num(f.vol_cons))")
     if f.reg > 0.0 || f.reg_damp > 0.0
         push!(parts, "regularization = $(_fmt_num(f.reg))")
         push!(parts, "regularization_radius = $(_fmt_num(f.reg_r))")
@@ -603,10 +657,10 @@ function _conservative_pressure_code(spec::AbstractDict)
         push!(parts, "pressure_projection_screen = $(_fmt_num(f.ppe_screen))")
     end
     f.cvisc > 0.0 && push!(parts, "conservative_viscosity = $(_fmt_num(f.cvisc))")
-    f.salih_ops && push!(parts, "salih_consistent_operators = true")
+    !f.salih_ops && push!(parts, "salih_consistent_operators = false")
     f.vfilt > 0.0 && push!(parts, "velocity_filter = $(_fmt_num(f.vfilt))")
     f.ew !== :kernel && push!(parts, "edge_weight = :$(f.ew)")
-    return "ConservativePressure(; $(join(parts, ", ")))"
+    return isempty(parts) ? "ConservativePressure()" : "ConservativePressure(; $(join(parts, ", ")))"
 end
 
 function _resolve_float_type(name::AbstractString)
@@ -865,17 +919,21 @@ function _build_viscosity(root, spec::AbstractDict)
     vd = get(spec, "viscosity", Dict{String, Any}())
     vd isa AbstractDict || (vd = Dict{String, Any}())
     vtype = _get_str(vd, "type", "ArtificialViscosity")
+    riemann = max(0.0, _get_f64_any(vd, ("riemannDissipation", "riemann_dissipation"), 0.0))
     if vtype == "ArtificialViscosity"
         alpha = _get_f64(vd, "alpha", 0.02)
         bf = _get_f64(vd, "boundaryFactor", 1.0)
         return SV.ArtificialViscosity(α = alpha, boundary_factor = bf)
     elseif vtype == "Laminar"
-        return SV.Laminar(ν₀ = _resolve_viscosity_nu0(vd))
+        return SV.Laminar(ν₀ = _resolve_viscosity_nu0(vd), riemann_dissipation = riemann)
+    elseif vtype == "MonaghanGingold"
+        return SV.MonaghanGingold(ν₀ = _resolve_viscosity_nu0(vd))
     elseif vtype == "LaminarSPS"
         return SV.LaminarSPS(
             ν₀ = _resolve_viscosity_nu0(vd),
             SmagorinskyConstant = _get_f64(vd, "smagorinsky", 0.12),
             BlinConstant = _get_f64(vd, "blin", 0.0066),
+            riemann_dissipation = riemann,
         )
     elseif vtype == "ZeroViscosity"
         return SV.ZeroViscosity()
@@ -1053,7 +1111,7 @@ function _parse_isph_spec(spec::AbstractDict)
     preconditioner = _parse_isph_symbol(
         _get_str_any(d, ("preconditioner",), default_preconditioner),
         "preconditioner",
-        (:auto, :jacobi, :chebyshev, :multigrid),
+        (:auto, :jacobi, :chebyshev, :multigrid, :multigrid_additive, :multigrid_persistent),
     )
     mixed_precision = _get_bool_any(d, ("mixed_precision", "mixedPrecision"), false)
     pcg_check_every = _get_int_any(d, ("pcg_check_every", "pcgCheckEvery"), 8)
@@ -1069,6 +1127,37 @@ function _parse_isph_spec(spec::AbstractDict)
     pressure_incremental = _get_bool_any(
         d, ("pressure_incremental", "pressureIncremental"), default_incremental,
     )
+    default_inc_weight = (single_gpu && pressure_incremental) ? 0.5 : 1.0
+    incremental_pressure_weight = _get_f64_any(
+        d, ("incremental_pressure_weight", "incrementalPressureWeight"), default_inc_weight,
+    )
+    (0.0 <= incremental_pressure_weight <= 1.0) ||
+        throw(ArgumentError("ISPH incremental_pressure_weight must lie in [0, 1], got $incremental_pressure_weight"))
+    default_warm_start = single_gpu ? "extrapolate" : "value"
+    pressure_warm_start = _parse_isph_symbol(
+        _get_str_any(d, ("pressure_warm_start", "pressureWarmStart"), default_warm_start),
+        "pressure_warm_start",
+        (:value, :extrapolate, :balanced_extrapolate, :residual_history, :recycle),
+    )
+    trapezoidal_predictor = _get_bool_any(
+        d, ("trapezoidal_predictor", "trapezoidalPredictor"), single_gpu,
+    )
+    predictor_ab2 = _get_bool_any(
+        d, ("predictor_ab2", "predictorAb2", "predictorAB2"), false,
+    )
+    implicit_viscous = _get_bool_any(
+        d, ("implicit_viscous", "implicitViscous"), false,
+    )
+    implicit_viscous_theta = _get_f64_any(
+        d, ("implicit_viscous_theta", "implicitViscousTheta"), 0.5,
+    )
+    (0.0 <= implicit_viscous_theta <= 1.0) ||
+        throw(ArgumentError("ISPH implicit_viscous_theta must lie in [0, 1], got $implicit_viscous_theta"))
+    implicit_viscous_iters = _get_int_any(
+        d, ("implicit_viscous_iters", "implicitViscousIters"), 4,
+    )
+    implicit_viscous_iters >= 1 ||
+        throw(ArgumentError("ISPH implicit_viscous_iters must be >= 1, got $implicit_viscous_iters"))
 
     return (;
         rtol, maxiter, gauge,
@@ -1081,7 +1170,9 @@ function _parse_isph_spec(spec::AbstractDict)
         pressure_gradient, boundary_pressure_bc,
         preconditioner, mixed_precision, pcg_check_every,
         kernel_gradient_renormalization, renormalization_min_eigenvalue,
-        pressure_incremental,
+        pressure_incremental, incremental_pressure_weight,
+        pressure_warm_start, trapezoidal_predictor, predictor_ab2,
+        implicit_viscous, implicit_viscous_theta, implicit_viscous_iters,
     )
 end
 
@@ -1121,6 +1212,13 @@ function _build_time_stepping(root, spec::AbstractDict)
             kernel_gradient_renormalization = p.kernel_gradient_renormalization,
             renormalization_min_eigenvalue = p.renormalization_min_eigenvalue,
             pressure_incremental = p.pressure_incremental,
+            incremental_pressure_weight = p.incremental_pressure_weight,
+            pressure_warm_start = p.pressure_warm_start,
+            trapezoidal_predictor = p.trapezoidal_predictor,
+            predictor_ab2 = p.predictor_ab2,
+            implicit_viscous = p.implicit_viscous,
+            implicit_viscous_theta = p.implicit_viscous_theta,
+            implicit_viscous_iters = p.implicit_viscous_iters,
         )
     end
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
@@ -1130,8 +1228,10 @@ function _format_time_stepping_code(spec::AbstractDict)::String
     ts = _resolve_time_stepping_name(spec)
     ts != "ISPHTimeStepping" && return "$(ts)()"
     p = _parse_isph_spec(spec)
+    backend = _builder_isph_backend(spec)
+    single_gpu = backend === :single_gpu
     lines = String[
-        "backend = :$(_builder_isph_backend(spec))",
+        "backend = :$(backend)",
         "rtol = $(_fmt_num(p.rtol))",
         "maxiter = $(p.maxiter)",
         "free_surface = $(p.free_surface)",
@@ -1160,8 +1260,29 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         push!(lines, "kernel_gradient_renormalization = true")
     abs(p.renormalization_min_eigenvalue - 0.25) > 1e-12 &&
         push!(lines, "renormalization_min_eigenvalue = $(_fmt_num(p.renormalization_min_eigenvalue))")
-    p.pressure_incremental &&
-        push!(lines, "pressure_incremental = true")
+    if p.pressure_incremental || single_gpu
+        push!(lines, "pressure_incremental = $(p.pressure_incremental)")
+    end
+    default_inc_w = (single_gpu && p.pressure_incremental) ? 0.5 : 1.0
+    if abs(p.incremental_pressure_weight - default_inc_w) > 1e-12
+        push!(lines, "incremental_pressure_weight = $(_fmt_num(p.incremental_pressure_weight))")
+    end
+    default_ws = single_gpu ? :extrapolate : :value
+    if p.pressure_warm_start !== default_ws
+        push!(lines, "pressure_warm_start = :$(p.pressure_warm_start)")
+    end
+    if p.trapezoidal_predictor != single_gpu
+        push!(lines, "trapezoidal_predictor = $(p.trapezoidal_predictor)")
+    end
+    p.predictor_ab2 &&
+        push!(lines, "predictor_ab2 = true")
+    if p.implicit_viscous
+        push!(lines, "implicit_viscous = true")
+        abs(p.implicit_viscous_theta - 0.5) > 1e-12 &&
+            push!(lines, "implicit_viscous_theta = $(_fmt_num(p.implicit_viscous_theta))")
+        p.implicit_viscous_iters != 4 &&
+            push!(lines, "implicit_viscous_iters = $(p.implicit_viscous_iters)")
+    end
     abs(p.shifting_strength - 0.5) > 1e-12 &&
         push!(lines, "shifting_strength = $(_fmt_num(p.shifting_strength))")
     abs(p.max_shift_fraction - 0.05) > 1e-12 &&
@@ -1994,6 +2115,21 @@ function discretize_builder_case(spec::AbstractDict)
     if sim_constants.g > 0.0 && water_depth > 0.0 && c0 < 10.0 * sqrt(sim_constants.g * water_depth)
         push!(warnings, "c₀ = $(round(c0; digits=1)) m/s may be too low for water depth $(round(water_depth; digits=2)) m (recommended ≥ $(recommended_c0) m/s).")
     end
+    cp_cfg = get(spec, "conservativePressure", nothing)
+    if ts_str == "ISPHTimeStepping" && cp_cfg isa AbstractDict && _get_bool(cp_cfg, "enabled", false)
+        push!(warnings, "ConservativePressure applies to WCSPH only and is ignored when ISPH is selected.")
+    end
+    if ts_str == "ISPHTimeStepping"
+        p_isph = _parse_isph_spec(spec)
+        if _builder_isph_backend(spec) !== :single_gpu &&
+           (p_isph.mixed_precision || p_isph.predictor_ab2 || p_isph.pressure_warm_start in (:balanced_extrapolate, :residual_history, :recycle))
+            push!(warnings, "Mixed precision, AB2 predictor, and balanced/residual warm starts require single-GPU uniform ISPH.")
+        end
+    end
+    vd_warn = get(spec, "viscosity", nothing)
+    if ts_str == "ISPHTimeStepping" && vd_warn isa AbstractDict && _get_f64_any(vd_warn, ("riemannDissipation", "riemann_dissipation"), 0.0) > 0.0
+        push!(warnings, "Riemann shock pressure applies to WCSPH Laminar/LaminarSPS runs, not ISPH.")
+    end
 
     est_vram = _estimate_vram_bytes(total_n, bound_n, dims, T, double_pos, bmode_str,
                                     shift_str, ts_str, Float64(sim_kernel.H), r_sub, dom_lo, dom_hi)
@@ -2031,8 +2167,8 @@ function discretize_builder_case(spec::AbstractDict)
     )
 end
 
-include("LiveViewerCaseBuilderExport.jl")
-include("LiveViewerCaseBuilderTemplates.jl")
+include(joinpath(@__DIR__, "LiveViewerCaseBuilderExport.jl"))
+include(joinpath(@__DIR__, "LiveViewerCaseBuilderTemplates.jl"))
 
 end # module CaseBuilder
 

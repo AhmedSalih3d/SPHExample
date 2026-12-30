@@ -73,37 +73,40 @@ html, body {
 .sweep-tile .colorbar-card { transform: scale(.72); transform-origin: bottom right; }
 
 .topbar {
-  height: 46px;
-  flex: 0 0 46px;
+  min-height: 46px;
+  height: auto;
+  flex: 0 0 auto;
   background: linear-gradient(180deg, #131c2c 0%, #0f1623 100%);
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 10px;
+  gap: 6px 10px;
+  padding: 5px 10px;
   z-index: 20;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .topbar-left, .topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
-  flex-shrink: 0;
+  flex-shrink: 1;
 }
 .topbar-left {
   flex-shrink: 1;
 }
-.topbar-right { flex-shrink: 1; overflow-x: auto; }
+.topbar-right { flex-shrink: 1; overflow: visible; }
 .topbar-right > * { flex-shrink: 0; }
 .topbar-right:has([data-exporting]) > :not([data-exporting]) { display: none; }
 
 .topbar-center {
   flex: 1 1 200px;
   max-width: 360px;
-  min-width: 150px;
+  min-width: 170px;
 }
 
 .brand {

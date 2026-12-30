@@ -543,6 +543,17 @@ end
                     r_bh = _http_get("127.0.0.1", cb_port, "/builder.html")
                     @test occursin("200 OK", r_bh.status)
                     @test occursin("Case Builder", String(r_bh.body))
+                    # Clean route aliases (/builder, /help) & CORS headers & UTF-16 surrogate pair decoding
+                    r_ba = _http_get("127.0.0.1", cb_port, "/builder")
+                    @test occursin("200 OK", r_ba.status)
+                    @test occursin("Case Builder", String(r_ba.body))
+                    r_ha = _http_get("127.0.0.1", cb_port, "/help")
+                    @test occursin("200 OK", r_ha.status)
+                    r_trav = _http_get("127.0.0.1", cb_port, "/%2e%2e/Project.toml")
+                    @test occursin("403", r_trav.status)
+                    @test occursin("X-Builder-Delete", get(r_opt.headers, "access-control-allow-headers", ""))
+                    @test SPHExampleGPU.LiveViewerModule._json_extract_string_unescaped("{\"s\":\"\\uD83D\\uDE00\"}", "s") == "😀"
+                    @test SPHExampleGPU.LiveViewerModule._parse_json("{\"s\":\"\\uD83D\\uDE00\"}")["s"] == "😀"
                 finally
                     close(v_cb)
                 end

@@ -258,8 +258,41 @@ function _json_extract_string_unescaped(msg::AbstractString, key::AbstractString
                 end
                 if length(hex_chars) == 4
                     cp = tryparse(UInt32, String(hex_chars); base = 16)
-                    cp === nothing || write(io, Char(cp))
                     pos = p2
+                    if cp !== nothing
+                        if 0xD800 <= cp <= 0xDBFF
+                            # Decode UTF-16 surrogate pair if followed by \uXXXX low surrogate
+                            p_next = nextind(msg, pos)
+                            if p_next <= n_end && msg[p_next] == '\\'
+                                p_u = nextind(msg, p_next)
+                                if p_u <= n_end && msg[p_u] == 'u'
+                                    lo_chars = Char[]
+                                    p3 = p_u
+                                    for _ in 1:4
+                                        p3 = nextind(msg, p3)
+                                        p3 <= n_end || break
+                                        push!(lo_chars, msg[p3])
+                                    end
+                                    if length(lo_chars) == 4
+                                        lo = tryparse(UInt32, String(lo_chars); base = 16)
+                                        if lo !== nothing && 0xDC00 <= lo <= 0xDFFF
+                                            full_cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                            write(io, Char(full_cp))
+                                            pos = p3
+                                            escaped = false
+                                            pos = nextind(msg, pos)
+                                            continue
+                                        end
+                                    end
+                                end
+                            end
+                            write(io, '\uFFFD')
+                        elseif 0xDC00 <= cp <= 0xDFFF
+                            write(io, '\uFFFD')
+                        else
+                            write(io, Char(cp))
+                        end
+                    end
                 end
             else
                 write(io, c)
@@ -1134,7 +1167,7 @@ function _http_response(sock::TCPSocket, status::String, content_type::String, b
              etag_line *
              "Access-Control-Allow-Origin: *\r\n" *
              "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" *
-             "Access-Control-Allow-Headers: Content-Type\r\n" *
+             "Access-Control-Allow-Headers: Content-Type, X-Builder-Delete, X-Builder-Restore\r\n" *
              "Connection: close\r\n\r\n"
     write(sock, header)
     (!head_only && !isempty(body)) && write(sock, body)
@@ -1164,19 +1197,29 @@ end
 
 function _serve_static(v::LiveViewer, sock::TCPSocket, target::String,
                        headers::Dict{String, String} = Dict{String, String}(); head_only::Bool = false)
-    path_only = first(split(target, '?'))
-    if path_only == "/" || isempty(path_only)
-        rel = "index.html"
+    path_only = _url_decode(String(first(split(target, '?'))))
+    rel = if path_only == "/" || isempty(path_only)
+        "index.html"
+    elseif path_only == "/builder" || path_only == "/builder/"
+        "builder.html"
+    elseif path_only == "/help" || path_only == "/help/"
+        "help.html"
+    elseif path_only == "/sweep" || path_only == "/sweep/"
+        "sweep.html"
     else
-        rel = lstrip(path_only, '/')
+        lstrip(path_only, '/')
     end
-    # Reject path traversal
-    if occursin("..", rel) || occursin('\\', rel)
+    # Reject path traversal and null bytes
+    if occursin("..", rel) || occursin('\\', rel) || occursin('\0', rel)
         _http_response(sock, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden")
         return nothing
     end
-    full = normpath(joinpath(v.web_root, rel))
-    if !startswith(full, normpath(v.web_root)) || !isfile(full)
+    root_norm = normpath(v.web_root)
+    sep = Base.Filesystem.path_separator
+    root_prefix = endswith(root_norm, sep) ? root_norm : root_norm * sep
+    full = normpath(joinpath(root_norm, rel))
+    in_root = Sys.iswindows() ? startswith(lowercase(full), lowercase(root_prefix)) : startswith(full, root_prefix)
+    if !in_root || !isfile(full)
         _http_response(sock, "404 Not Found", "text/plain; charset=utf-8", "Not found: $(path_only)")
         return nothing
     end

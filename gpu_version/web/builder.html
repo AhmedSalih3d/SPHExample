@@ -734,10 +734,12 @@
                   <option value="SimpleMDBC" selected>Simple mDBC</option>
                   <option value="UpdatedMDBC">Updated mDBC</option>
                   <option value="UpdatedMDBCNoPenetration">Updated mDBC (No Penetration)</option>
+                  <option value="UpdatedMDBCWithImpedance">Updated mDBC (Impedance)</option>
                   <option value="FreeSlipMDBC">Free-Slip mDBC</option>
                   <option value="FreeSlipMDBCNoPenetration">Free-Slip mDBC (No Penetration)</option>
                   <option value="SalihBC">SalihBC (Geometry-Free)</option>
                   <option value="DBCPlus">DBCPlus</option>
+                  <option value="DBCPlusImpedance">DBCPlus (Impedance)</option>
                 </select>
               </label>
             </div>
@@ -871,7 +873,8 @@
                 <span>Viscosity</span>
                 <select id="selViscosity">
                   <option value="ArtificialViscosity" selected>Artificial Viscosity</option>
-                  <option value="Laminar">Laminar</option>
+                  <option value="Laminar">Laminar (Morris)</option>
+                  <option value="MonaghanGingold">Laminar (Monaghan-Gingold)</option>
                   <option value="LaminarSPS">Laminar SPS</option>
                   <option value="ZeroViscosity">Zero Viscosity</option>
                 </select>
@@ -890,6 +893,7 @@
                 </label>
                 <div id="viscNu0DirectFields" class="grid-2">
                   <label class="mini-field"><span>ν₀ (m²/s)</span><input id="inpViscNu0" type="number" step="any" min="0" value="0.000001" /></label>
+                  <label id="viscRiemannField" class="mini-field" title="Compressive-only Riemann shock pressure coefficient (0 disables)"><span>Riemann Shock</span><input id="inpViscRiemann" type="number" step="0.05" min="0" value="0" /></label>
                 </div>
                 <div id="viscReynoldsFields" class="hidden">
                   <div class="grid-2">
@@ -903,6 +907,7 @@
                 </div>
                 <div id="viscSpsExtra" class="grid-2 hidden">
                   <label class="mini-field"><span>Smagorinsky</span><input id="inpViscSmag" type="number" step="0.01" min="0" value="0.12" /></label>
+                  <label class="mini-field"><span>Blin C<sub>I</sub></span><input id="inpViscBlin" type="number" step="0.001" min="0" value="0.0066" /></label>
                 </div>
               </div>
               <label class="ctrl-row">
@@ -943,20 +948,48 @@
                   </select>
                 </label>
               </div>
-              <label class="ctrl-row" title="1st-order strictly-central Block-PCG conservative pressure force projection (GPUConservativePressure): exact pairwise linear &amp; angular momentum conservation with 1st-order B^-1 interior accuracy.">
+              <label class="ctrl-row" title="Physical-first strictly-central 1st-order conservative pressure projection + Stokes bulk viscosity + conservative ALE transport (GPUConservativePressure).">
                 <span>Conservative Pressure</span>
                 <input id="chkConsPress" type="checkbox" />
               </label>
               <div id="consPressFields" class="sub-card hidden">
-                <div class="grid-2">
-                  <label class="mini-field"><span>PCG Iters</span><input id="inpConsPressIters" type="number" step="1" min="1" max="64" value="4" /></label>
-                  <label class="mini-field"><span>FS Threshold</span><input id="inpConsPressFs" type="number" step="0.05" min="0" max="1" value="0.85" /></label>
+                <div class="section-header" style="margin-bottom:4px;">
+                  <span class="sub-card-title" style="margin:0;">Physical ConservativePressure</span>
+                  <button id="btnConsPressDefaults" type="button" class="btn-mini" title="Reset to validated physical defaults">Defaults</button>
                 </div>
                 <div class="grid-2">
+                  <label class="mini-field" title="Auto-detects free-surface vs enclosed domain at initialization">
+                    <span>Domain</span>
+                    <select id="selConsPressDomain">
+                      <option value="auto" selected>Auto-Detect</option>
+                      <option value="true">Free-Surface</option>
+                      <option value="false">Enclosed</option>
+                    </select>
+                  </label>
+                  <label class="mini-field" title="Continuum particle transport mode">
+                    <span>Shifting</span>
+                    <select id="selConsPressShift">
+                      <option value="conservative_ale" selected>Conservative ALE</option>
+                      <option value="off">Off (Lagrangian)</option>
+                      <option value="wall_tangential">Wall Tangential</option>
+                      <option value="transport_velocity">Transport Velocity</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Block-PCG sweeps per solve (physical default: 2)"><span>PCG Iters</span><input id="inpConsPressIters" type="number" step="1" min="0" max="64" value="2" /></label>
+                  <label class="mini-field" title="Solve interval in steps (physical default: 2)"><span>Solve Every</span><input id="inpConsPressEvery" type="number" step="1" min="1" max="16" value="2" /></label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Zero-shear Stokes dilatational bulk viscosity α_bulk (physical default: 0.15)"><span>Bulk α</span><input id="inpConsPressBulk" type="number" step="0.05" min="0" max="1" value="0.15" /></label>
+                  <label class="mini-field" title="Optional 1st-order adjoint pairwise viscous blend α_v ∈ [0, 1]"><span>Cons. Visc α<sub>v</sub></span><input id="inpConsPressCVisc" type="number" step="0.1" min="0" max="1" value="0" /></label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Leave blank for domain auto threshold (0.85 free-surface / 0 enclosed)"><span>FS Threshold</span><input id="inpConsPressFs" type="number" step="0.05" min="0" max="1" placeholder="Auto" /></label>
                   <label class="mini-field"><span>Max Ratio β</span><input id="inpConsPressBeta" type="number" step="0.05" min="0.05" max="1" value="0.5" /></label>
-                  <label class="mini-field" title="Zero-shear 1st-order acoustic bulk divergence damping (α_bulk, 0 disables)"><span>Bulk α</span><input id="inpConsPressBulk" type="number" step="0.05" min="0" max="1" value="0" /></label>
                 </div>
-                <label class="ctrl-row" style="margin:0;"><span>Conservative 1st-Order dρ/dt</span><input id="chkConsPressDensity" type="checkbox" /></label>
+                <label class="check-row"><input id="chkConsPressSalih" type="checkbox" checked /><span>Salih Consistent Operators</span></label>
+                <label class="check-row"><input id="chkConsPressDensity" type="checkbox" /><span>1st-Order Conservative dρ/dt</span></label>
               </div>
               <label id="rowTimeStepping" class="ctrl-row">
                 <span>Time Stepping</span>
@@ -1055,15 +1088,66 @@
                     <span>Preconditioner</span>
                     <select id="selIsphPreconditioner">
                       <option value="auto" selected>Automatic (recommended)</option>
-                      <option value="jacobi">Jacobi</option>
+                      <option value="multigrid">Multigrid (2-Level Galerkin)</option>
+                      <option value="multigrid_additive">Multigrid Additive</option>
+                      <option value="multigrid_persistent">Multigrid Persistent</option>
                       <option value="chebyshev">Chebyshev</option>
-                      <option value="multigrid">Multigrid</option>
+                      <option value="jacobi">Jacobi</option>
                     </select>
                   </label>
                   <label class="mini-field" title="Pipelined PCG convergence-check interval &amp; CUDA graph chunk size">
                     <span>PCG Check Interval</span>
                     <input id="inpIsphCheckEvery" type="number" step="1" min="1" value="8" />
                   </label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Single-GPU PCG initial guess strategy">
+                    <span>Warm Start</span>
+                    <select id="selIsphWarmStart">
+                      <option value="extrapolate" selected>Extrapolate</option>
+                      <option value="value">Previous Value</option>
+                      <option value="balanced_extrapolate">Balanced Extrapolate</option>
+                      <option value="residual_history">Residual History</option>
+                      <option value="recycle">Krylov Recycle</option>
+                    </select>
+                  </label>
+                  <label class="mini-field" title="Fraction θ of pⁿ kept in incremental predictor (0.5 cancels Chorin energy dissipation)">
+                    <span>Incremental θ</span>
+                    <input id="inpIsphIncWeight" type="number" step="0.1" min="0" max="1" value="0.5" />
+                  </label>
+                </div>
+                <label class="check-row" title="Van Kan (1986) 2nd-order pressure-incremental projection">
+                  <input id="chkIsphIncremental" type="checkbox" checked />
+                  <span>Incremental Projection (Van Kan)</span>
+                </label>
+                <label class="check-row" title="Advance explicit predictor positions with xⁿ + Δt (vⁿ + v*)/2">
+                  <input id="chkIsphTrapezoidal" type="checkbox" checked />
+                  <span>Trapezoidal Predictor</span>
+                </label>
+                <label class="check-row" title="Variable-step Adams-Bashforth explicit predictor (single uniform GPU)">
+                  <input id="chkIsphAb2" type="checkbox" />
+                  <span>AB2 Explicit Predictor</span>
+                </label>
+                <label class="check-row" title="Float32 PCG defect corrections with Float64 residual checks (Float64 single-GPU)">
+                  <input id="chkIsphMixedPrecision" type="checkbox" />
+                  <span>Mixed Precision PCG (F64→F32)</span>
+                </label>
+                <label class="check-row" title="θ-method implicit viscous predictor for Laminar viscosity (lifts viscous CFL for θ ≥ 0.5)">
+                  <input id="chkIsphImplicitVisc" type="checkbox" />
+                  <span>Implicit Viscous Predictor</span>
+                </label>
+                <div id="rowIsphImplicitVisc" class="grid-2 hidden">
+                  <label class="mini-field"><span>Implicit θ</span><input id="inpIsphImplTheta" type="number" step="0.05" min="0" max="1" value="0.5" /></label>
+                  <label class="mini-field"><span>Jacobi Iters</span><input id="inpIsphImplIters" type="number" step="1" min="1" max="32" value="4" /></label>
+                </div>
+                <div class="grid-3">
+                  <label class="mini-field" title="Convective CFL (Δt ≤ cfl_conv × Δx / U_max)"><span>CFL Conv</span><input id="inpIsphCflConv" type="number" step="0.02" min="0.005" value="0.1" /></label>
+                  <label class="mini-field" title="Viscous CFL (Δt ≤ cfl_visc × h² / ν)"><span>CFL Visc</span><input id="inpIsphCflVisc" type="number" step="0.025" min="0.005" value="0.125" /></label>
+                  <label class="mini-field" title="Force CFL (Δt ≤ cfl_force × √(h / a_max))"><span>CFL Force</span><input id="inpIsphCflForce" type="number" step="0.05" min="0.01" value="0.25" /></label>
+                </div>
+                <div class="grid-2">
+                  <label class="mini-field" title="Optional fixed timestep overriding adaptive CFL"><span>Fixed Δt (s)</span><input id="inpIsphFixedDt" type="number" step="any" min="0" placeholder="Adaptive" /></label>
+                  <label class="mini-field" title="Optional upper cap on adaptive timestep"><span>Max Δt (s)</span><input id="inpIsphMaxDt" type="number" step="any" min="0" placeholder="∞" /></label>
                 </div>
                 <div class="muted" style="font-size:10px; line-height:1.3;">
                   Solves matrix-free GPU PPE via fused pipelined PCG; uses built-in shifting instead of ShiftingMode / DensityDiffusion.

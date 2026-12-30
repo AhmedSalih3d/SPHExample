@@ -7000,10 +7000,12 @@
     $("inpViscBF").value = v.boundaryFactor ?? 1.0;
     $("selViscNu0Mode").value = v.nu0Mode || "nu0";
     $("inpViscNu0").value = v.nu0 ?? 1e-6;
+    if ($("inpViscRiemann")) $("inpViscRiemann").value = v.riemannDissipation ?? v.riemann_dissipation ?? 0.0;
     $("inpViscRe").value = v.reynolds ?? 100;
     $("inpViscCharVel").value = v.characteristicVelocity ?? 1.0;
     $("inpViscCharLen").value = v.characteristicLength ?? 1.0;
     $("inpViscSmag").value = v.smagorinsky ?? 0.12;
+    if ($("inpViscBlin")) $("inpViscBlin").value = v.blin ?? 0.0066;
     updateViscosityFieldsVisibility();
 
     $("selDensityDiff").value = (sp.densityDiffusion && sp.densityDiffusion.type) || "LinearDensityDiffusion";
@@ -7022,11 +7024,23 @@
     if ($("chkConsPress")) {
       $("chkConsPress").checked = cpEnabled;
       $("consPressFields").classList.toggle("hidden", !cpEnabled);
-      $("inpConsPressIters").value = cp.iterations ?? 4;
-      $("inpConsPressFs").value = cp.freeSurfaceThreshold ?? 0.85;
-      $("inpConsPressBeta").value = cp.maxCorrectionRatio ?? 0.5;
-      $("inpConsPressBulk").value = cp.bulkViscosity ?? 0.0;
-      $("chkConsPressDensity").checked = Boolean(cp.applyToDensity ?? true);
+      if ($("selConsPressDomain")) {
+        const fsDom = cp.freeSurface ?? cp.free_surface;
+        $("selConsPressDomain").value = fsDom === true ? "true" : fsDom === false ? "false" : (String(fsDom ?? "auto"));
+      }
+      if ($("selConsPressShift")) {
+        const sm = cp.shifting === false || cp.shifting === "off" ? "off" : (cp.shiftingMode ?? cp.shifting_mode ?? "conservative_ale");
+        $("selConsPressShift").value = sm;
+      }
+      $("inpConsPressIters").value = cp.iterations ?? 2;
+      if ($("inpConsPressEvery")) $("inpConsPressEvery").value = cp.solveEvery ?? cp.solve_every ?? 2;
+      const fsThr = cp.freeSurfaceThreshold ?? cp.free_surface_threshold;
+      $("inpConsPressFs").value = (fsThr == null || fsThr === "") ? "" : fsThr;
+      $("inpConsPressBeta").value = cp.maxCorrectionRatio ?? cp.max_correction_ratio ?? 0.5;
+      $("inpConsPressBulk").value = cp.bulkViscosity ?? cp.bulk_viscosity ?? 0.15;
+      if ($("inpConsPressCVisc")) $("inpConsPressCVisc").value = cp.conservativeViscosity ?? cp.conservative_viscosity ?? 0.0;
+      if ($("chkConsPressSalih")) $("chkConsPressSalih").checked = Boolean(cp.salihConsistentOperators ?? cp.salih_consistent_operators ?? true);
+      $("chkConsPressDensity").checked = Boolean(cp.applyToDensity ?? cp.apply_to_density ?? false);
     }
     const stepping = sp.timeStepping?.type || sp.timeStepping || "SymplecticTimeStepping";
     const isIsph = stepping === "ISPHTimeStepping";
@@ -7053,6 +7067,22 @@
     $("inpIsphMaxShift").value = isph.max_shift_fraction ?? isph.maxShiftFraction ?? 0.05;
     $("selIsphPreconditioner").value = isph.preconditioner ?? "auto";
     $("inpIsphCheckEvery").value = isph.pcg_check_every ?? isph.pcgCheckEvery ?? 8;
+    if ($("chkIsphIncremental")) $("chkIsphIncremental").checked = Boolean(isph.pressure_incremental ?? isph.pressureIncremental ?? true);
+    if ($("inpIsphIncWeight")) $("inpIsphIncWeight").value = isph.incremental_pressure_weight ?? isph.incrementalPressureWeight ?? 0.5;
+    if ($("selIsphWarmStart")) $("selIsphWarmStart").value = isph.pressure_warm_start ?? isph.pressureWarmStart ?? "extrapolate";
+    if ($("chkIsphTrapezoidal")) $("chkIsphTrapezoidal").checked = Boolean(isph.trapezoidal_predictor ?? isph.trapezoidalPredictor ?? true);
+    if ($("chkIsphAb2")) $("chkIsphAb2").checked = Boolean(isph.predictor_ab2 ?? isph.predictorAb2 ?? false);
+    if ($("chkIsphMixedPrecision")) $("chkIsphMixedPrecision").checked = Boolean(isph.mixed_precision ?? isph.mixedPrecision ?? false);
+    if ($("chkIsphImplicitVisc")) $("chkIsphImplicitVisc").checked = Boolean(isph.implicit_viscous ?? isph.implicitViscous ?? false);
+    if ($("inpIsphImplTheta")) $("inpIsphImplTheta").value = isph.implicit_viscous_theta ?? isph.implicitViscousTheta ?? 0.5;
+    if ($("inpIsphImplIters")) $("inpIsphImplIters").value = isph.implicit_viscous_iters ?? isph.implicitViscousIters ?? 4;
+    if ($("inpIsphCflConv")) $("inpIsphCflConv").value = isph.cfl_convective ?? isph.cflConvective ?? 0.1;
+    if ($("inpIsphCflVisc")) $("inpIsphCflVisc").value = isph.cfl_viscous ?? isph.cflViscous ?? 0.125;
+    if ($("inpIsphCflForce")) $("inpIsphCflForce").value = isph.cfl_force ?? isph.cflForce ?? 0.25;
+    const fdt = isph.fixed_dt ?? isph.fixedDt;
+    if ($("inpIsphFixedDt")) $("inpIsphFixedDt").value = (fdt == null || fdt === "") ? "" : fdt;
+    const mdt = isph.max_dt ?? isph.maxDt;
+    if ($("inpIsphMaxDt")) $("inpIsphMaxDt").value = (mdt == null || mdt === "" || !Number.isFinite(Number(mdt))) ? "" : mdt;
     updateTimeSteppingFieldsVisibility();
 
     // GPU
@@ -7156,11 +7186,13 @@
 
   function updateViscosityFieldsVisibility() {
     const vtype = $("selViscosity").value;
-    const isLaminar = vtype === "Laminar" || vtype === "LaminarSPS";
+    const isLaminar = vtype === "Laminar" || vtype === "LaminarSPS" || vtype === "MonaghanGingold";
+    const supportsRiemann = vtype === "Laminar" || vtype === "LaminarSPS";
     const nu0Mode = $("selViscNu0Mode").value || "nu0";
     $("viscArtificialFields").classList.toggle("hidden", vtype !== "ArtificialViscosity");
     $("viscLaminarFields").classList.toggle("hidden", !isLaminar);
     $("viscNu0DirectFields").classList.toggle("hidden", !isLaminar || nu0Mode !== "nu0");
+    if ($("viscRiemannField")) $("viscRiemannField").classList.toggle("hidden", !supportsRiemann);
     $("viscReynoldsFields").classList.toggle("hidden", !isLaminar || nu0Mode !== "reynolds");
     $("viscSpsExtra").classList.toggle("hidden", vtype !== "LaminarSPS");
     updateViscosityReynoldsHint();
@@ -7177,16 +7209,20 @@
     $("rowIsphFsLambda").classList.toggle("hidden", !isGeo);
     $("rowIsphDensityRelax").classList.toggle("hidden", !(isIsph && $("chkIsphDensityInvariant").checked));
     $("rowIsphRenormMinEig").classList.toggle("hidden", !(isIsph && $("chkIsphKernelGradRenorm").checked));
+    if ($("rowIsphImplicitVisc")) {
+      $("rowIsphImplicitVisc").classList.toggle("hidden", !(isIsph && $("chkIsphImplicitVisc")?.checked));
+    }
   }
 
   function updateOutputVariablesUI() {
-    const isNoMdbc = (state.spec.boundaryMode || "NoMDBC") === "NoMDBC";
+    const bm = state.spec.boundaryMode || "NoMDBC";
+    const isNoGhost = bm === "NoMDBC" || bm === "SalihBC";
     let kernelOut = false;
     $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
       const isGhost = cb.value === "GhostPoints" || cb.value === "GhostNormals";
       if (isGhost) {
-        cb.disabled = isNoMdbc;
-        if (cb.parentElement) cb.parentElement.style.opacity = isNoMdbc ? "0.45" : "";
+        cb.disabled = isNoGhost;
+        if (cb.parentElement) cb.parentElement.style.opacity = isNoGhost ? "0.45" : "";
       }
       if ((cb.value === "Kernel" || cb.value === "KernelGradient") && cb.checked) {
         kernelOut = true;
@@ -7194,7 +7230,7 @@
     });
     const hints = [];
     if (kernelOut) hints.push("StoreKernelOutput enabled for Kernel / KernelGradient.");
-    if (isNoMdbc) hints.push("GhostPoints / GhostNormals require an mDBC boundary mode.");
+    if (isNoGhost) hints.push("GhostPoints / GhostNormals require an mDBC boundary mode (not used by DBC or SalihBC).");
     const hintEl = $("outVarHint");
     if (hintEl) hintEl.textContent = hints.join(" ");
   }
@@ -7357,6 +7393,7 @@
       updateViscosityFieldsVisibility();
     }, false);
     wire("inpViscNu0", (e) => { state.spec.viscosity.nu0 = Math.max(0, Number(e.value) || 0); }, false);
+    if ($("inpViscRiemann")) wire("inpViscRiemann", (e) => { state.spec.viscosity.riemannDissipation = Math.max(0, Number(e.value) || 0); }, false);
     wire("inpViscRe", (e) => {
       const val = Number(e.value);
       if (Number.isFinite(val) && val > 0) state.spec.viscosity.reynolds = val;
@@ -7373,6 +7410,7 @@
       updateViscosityReynoldsHint();
     }, false);
     wire("inpViscSmag", (e) => { state.spec.viscosity.smagorinsky = Math.max(0, Number(e.value) || 0); }, false);
+    if ($("inpViscBlin")) wire("inpViscBlin", (e) => { state.spec.viscosity.blin = Math.max(0, Number(e.value) || 0); }, false);
 
     wire("selDensityDiff", (e) => { state.spec.densityDiffusion = { type: e.value }; }, false);
     wire("selShifting", (e) => { state.spec.shiftingMode = e.value; }, true);
@@ -7390,9 +7428,21 @@
     wire("inpDivCleanKappa", (e) => { ensureDivClean().kappa = Math.max(0.1, Number(e.value) || 20.0); }, false);
     wire("inpDivCleanCourant", (e) => { ensureDivClean().courant = Math.min(0.5, Math.max(0.01, Number(e.value) || 0.2)); }, false);
     wire("selDivCleanGrad", (e) => { ensureDivClean().gradient = e.value; }, false);
+    const defaultConsPress = () => ({
+      enabled: true,
+      freeSurface: "auto",
+      iterations: 2,
+      solveEvery: 2,
+      maxCorrectionRatio: 0.5,
+      applyToDensity: false,
+      bulkViscosity: 0.15,
+      shiftingMode: "conservative_ale",
+      conservativeViscosity: 0.0,
+      salihConsistentOperators: true,
+    });
     const ensureConsPress = () => {
       if (!state.spec.conservativePressure) {
-        state.spec.conservativePressure = { enabled: false, iterations: 4, freeSurfaceThreshold: 0.85, maxCorrectionRatio: 0.5, applyToDensity: true, bulkViscosity: 0.0 };
+        state.spec.conservativePressure = { ...defaultConsPress(), enabled: false };
       }
       return state.spec.conservativePressure;
     };
@@ -7400,11 +7450,45 @@
       const cp = ensureConsPress();
       cp.enabled = e.checked;
       $("consPressFields").classList.toggle("hidden", !e.checked);
+      if (e.checked) syncAllUIFromSpec();
     }, false);
-    wire("inpConsPressIters", (e) => { ensureConsPress().iterations = Math.max(1, Math.min(64, Math.round(Number(e.value) || 4))); }, false);
-    wire("inpConsPressFs", (e) => { ensureConsPress().freeSurfaceThreshold = Math.min(1.0, Math.max(0.0, Number(e.value) || 0.0)); }, false);
+    if ($("btnConsPressDefaults")) {
+      $("btnConsPressDefaults").addEventListener("click", () => {
+        pushUndo();
+        state.spec.conservativePressure = defaultConsPress();
+        syncAllUIFromSpec();
+      });
+    }
+    if ($("selConsPressDomain")) wire("selConsPressDomain", (e) => {
+      const cp = ensureConsPress();
+      cp.freeSurface = e.value === "true" ? true : e.value === "false" ? false : "auto";
+    }, false);
+    if ($("selConsPressShift")) wire("selConsPressShift", (e) => {
+      const cp = ensureConsPress();
+      if (e.value === "off") {
+        cp.shifting = "off";
+        delete cp.shiftingMode;
+      } else {
+        delete cp.shifting;
+        cp.shiftingMode = e.value;
+      }
+    }, false);
+    wire("inpConsPressIters", (e) => { ensureConsPress().iterations = Math.max(0, Math.min(64, Math.round(Number(e.value) || 0))); }, false);
+    if ($("inpConsPressEvery")) wire("inpConsPressEvery", (e) => { ensureConsPress().solveEvery = Math.max(1, Math.min(16, Math.round(Number(e.value) || 2))); }, false);
+    wire("inpConsPressFs", (e) => {
+      const cp = ensureConsPress();
+      const s = String(e.value).trim();
+      if (s === "") {
+        delete cp.freeSurfaceThreshold;
+        delete cp.free_surface_threshold;
+      } else {
+        cp.freeSurfaceThreshold = Math.min(1.0, Math.max(0.0, Number(s) || 0.0));
+      }
+    }, false);
     wire("inpConsPressBeta", (e) => { ensureConsPress().maxCorrectionRatio = Math.max(0.05, Number(e.value) || 0.5); }, false);
     wire("inpConsPressBulk", (e) => { ensureConsPress().bulkViscosity = Math.max(0.0, Number(e.value) || 0.0); }, false);
+    if ($("inpConsPressCVisc")) wire("inpConsPressCVisc", (e) => { ensureConsPress().conservativeViscosity = Math.min(1.0, Math.max(0.0, Number(e.value) || 0.0)); }, false);
+    if ($("chkConsPressSalih")) wire("chkConsPressSalih", (e) => { ensureConsPress().salihConsistentOperators = e.checked; }, false);
     wire("chkConsPressDensity", (e) => { ensureConsPress().applyToDensity = e.checked; }, false);
     wire("selSolver", (e) => {
       setTimeStepping(e.value === "WCSPH" ? $("selTimeStepping").value : e.value);
@@ -7475,6 +7559,31 @@
     wire("inpIsphCheckEvery", (e) => {
       const v = parsePos(e.value, 8);
       ensureIsphSpec().pcg_check_every = Math.max(1, Math.round(v));
+    }, false);
+    if ($("chkIsphIncremental")) wire("chkIsphIncremental", (e) => { ensureIsphSpec().pressure_incremental = e.checked; }, false);
+    if ($("inpIsphIncWeight")) wire("inpIsphIncWeight", (e) => { ensureIsphSpec().incremental_pressure_weight = Math.min(1.0, parseNonNeg(e.value, 0.5)); }, false);
+    if ($("selIsphWarmStart")) wire("selIsphWarmStart", (e) => { ensureIsphSpec().pressure_warm_start = e.value; }, false);
+    if ($("chkIsphTrapezoidal")) wire("chkIsphTrapezoidal", (e) => { ensureIsphSpec().trapezoidal_predictor = e.checked; }, false);
+    if ($("chkIsphAb2")) wire("chkIsphAb2", (e) => { ensureIsphSpec().predictor_ab2 = e.checked; }, false);
+    if ($("chkIsphMixedPrecision")) wire("chkIsphMixedPrecision", (e) => { ensureIsphSpec().mixed_precision = e.checked; }, false);
+    if ($("chkIsphImplicitVisc")) wire("chkIsphImplicitVisc", (e) => {
+      ensureIsphSpec().implicit_viscous = e.checked;
+      updateTimeSteppingFieldsVisibility();
+    }, false);
+    if ($("inpIsphImplTheta")) wire("inpIsphImplTheta", (e) => { ensureIsphSpec().implicit_viscous_theta = Math.min(1.0, parseNonNeg(e.value, 0.5)); }, false);
+    if ($("inpIsphImplIters")) wire("inpIsphImplIters", (e) => { ensureIsphSpec().implicit_viscous_iters = Math.max(1, Math.round(parsePos(e.value, 4))); }, false);
+    if ($("inpIsphCflConv")) wire("inpIsphCflConv", (e) => { ensureIsphSpec().cfl_convective = parsePos(e.value, 0.1); }, false);
+    if ($("inpIsphCflVisc")) wire("inpIsphCflVisc", (e) => { ensureIsphSpec().cfl_viscous = parsePos(e.value, 0.125); }, false);
+    if ($("inpIsphCflForce")) wire("inpIsphCflForce", (e) => { ensureIsphSpec().cfl_force = parsePos(e.value, 0.25); }, false);
+    if ($("inpIsphFixedDt")) wire("inpIsphFixedDt", (e) => {
+      const s = String(e.value).trim();
+      if (s === "") delete ensureIsphSpec().fixed_dt;
+      else ensureIsphSpec().fixed_dt = parsePos(s, 1e-4);
+    }, false);
+    if ($("inpIsphMaxDt")) wire("inpIsphMaxDt", (e) => {
+      const s = String(e.value).trim();
+      if (s === "") delete ensureIsphSpec().max_dt;
+      else ensureIsphSpec().max_dt = parsePos(s, 1.0);
     }, false);
 
     wire("inpCellSub", (e) => { state.spec.gpu.cellSubdivision = Math.max(1, Math.round(Number(e.value) || 1)); }, true);

@@ -1555,8 +1555,8 @@ function _send_http(sock, status::String, content_type::String, body::String)
              "Content-Length: $(length(bytes))\r\n" *
              "Cache-Control: no-cache, no-store, must-revalidate\r\n" *
              "Access-Control-Allow-Origin: *\r\n" *
-             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" *
-             "Access-Control-Allow-Headers: Content-Type\r\n" *
+             "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" *
+             "Access-Control-Allow-Headers: Content-Type, X-Builder-Delete, X-Builder-Restore\r\n" *
              "Connection: close\r\n\r\n"
     write(sock, header)
     isempty(bytes) || write(sock, bytes)
@@ -1671,7 +1671,9 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
             ref_id = ""
             for kv in split(qstr, '&')
                 if startswith(kv, "id=")
-                    ref_id = kv[4:end]
+                    pm = parentmodule(@__MODULE__)
+                    raw_id = kv[4:end]
+                    ref_id = isdefined(pm, :_url_decode) ? pm._url_decode(raw_id) : raw_id
                     break
                 end
             end

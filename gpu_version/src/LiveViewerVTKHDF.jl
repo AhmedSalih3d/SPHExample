@@ -142,8 +142,25 @@ function _parse_json_string(s::String, i::Int, n::Int)::Tuple{String, Int}
             elseif esc == 0x74; write(buf, UInt8('\t')); i += 1
             elseif esc == 0x75 && i + 4 <= n # \uXXXX
                 cp = parse(UInt32, s[(i + 1):(i + 4)]; base = 16)
-                write(buf, Char(cp))
                 i += 5
+                if 0xD800 <= cp <= 0xDBFF
+                    if i + 5 <= n && codeunit(s, i) == 0x5c && codeunit(s, i + 1) == 0x75
+                        lo = parse(UInt32, s[(i + 2):(i + 5)]; base = 16)
+                        if 0xDC00 <= lo <= 0xDFFF
+                            full_cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            write(buf, Char(full_cp))
+                            i += 6
+                        else
+                            write(buf, '\uFFFD')
+                        end
+                    else
+                        write(buf, '\uFFFD')
+                    end
+                elseif 0xDC00 <= cp <= 0xDFFF
+                    write(buf, '\uFFFD')
+                else
+                    write(buf, Char(cp))
+                end
             else
                 write(buf, esc)
                 i += 1
