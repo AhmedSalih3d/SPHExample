@@ -76,7 +76,8 @@ export AbstractCellGrid, CellGrid, YMajorCellGrid, SplitXCellGrid, BrickGridMeta
        load_cell_overflow_coherent, load_slab_overflow, update_cell_overflow!, block_update_cell_overflow!,
        update_slab_overflow!,
        prepare_cell_grid!, sync_cell_grid!, consume_cell_grid!, GRID_OK, GRID_NOT_NEEDED, GRID_CAPACITY,
-       GRID_NONFINITE, GRID_COORD_OVERFLOW, GRID_CELL_OVERFLOW, GRID_MAX_CELLS, GRID_FIXED_BOUNDS
+       GRID_NONFINITE, GRID_COORD_OVERFLOW, GRID_CELL_OVERFLOW, GRID_MAX_CELLS, GRID_FIXED_BOUNDS,
+       ActiveWallSubset, active_wall_count, active_wall_index
 
 const SORT_THREADS = 256
 # Padded launch indices and the final, one-based cell boundary must fit Int32.
@@ -1347,6 +1348,22 @@ end
     end
     return nothing
 end
+
+"""
+Device-side compact subset of active (wet) wall particle or ghost-owner indices
+with an exact device-side count. Used by wall-processing kernels so CUDA graphs
+can launch a bucketed block count while skipping dry wall particles.
+"""
+struct ActiveWallSubset{V<:AbstractVector{Int32}, C<:AbstractVector{Int32}}
+    indices::V
+    count::C
+end
+Adapt.adapt_structure(to, s::ActiveWallSubset) =
+    ActiveWallSubset(Adapt.adapt(to, s.indices), Adapt.adapt(to, s.count))
+
+@inline active_wall_count(s::ActiveWallSubset) = @inbounds s.count[1]
+@inline active_wall_index(s::ActiveWallSubset, idx::Integer) = @inbounds s.indices[idx]
+@inline Base.getindex(s::ActiveWallSubset, idx::Integer) = @inbounds s.indices[idx]
 
 include("GPUCellGridPosCell.jl")
 include("GPUCellGridKernels.jl")

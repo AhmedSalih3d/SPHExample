@@ -56,7 +56,7 @@ mutable struct _SimLoopArgs
     logger::Any; diagnostics::Any; divergence_cleaning::Any; conservative_pressure::Any; density_observer::Any
     output_clip_times::Any; sample_deadline::Float64; clip_to_sample::Bool
     pair_signal::Any; pipeline::Any; stationary_walls::Bool
-    ghost_cache::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any; isph_state::Any
+    ghost_cache::Any; active_walls::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any; isph_state::Any
     _SimLoopArgs() = new()
 end
 
@@ -114,7 +114,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
                         divergence_cleaning = nothing, conservative_pressure = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
                         pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
-                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing,
+                        ghost_cache = nothing, active_walls = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing,
                         isph_state = nothing) where {Dimensions, FloatType}
     if state.reuse_loop_context && state.primed && state.cached_loop_state isa _CachedLoopState{FloatType}
         return _simulation_loop_cached!(
@@ -130,7 +130,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
     a.divergence_cleaning = divergence_cleaning; a.conservative_pressure = conservative_pressure; a.density_observer = density_observer
     a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
     a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
-    a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
+    a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.active_walls = active_walls; a.wall_dispatch = wall_dispatch
     a.l2_policy = l2_policy; a.rk4_state = rk4_state; a.isph_state = isph_state
     return _simulation_loop_body!(a)
 end
@@ -190,6 +190,10 @@ end
         end
     end
     refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
+    if refresh_active_walls_ctx!(ctx) && cl.generation != generation
+        invalidate_graphs!(state)
+        generation = cl.generation
+    end
     if sup.PeriodicImages !== nothing
         configure_periodic_images!(sup.PeriodicImages, cl.periodicity, cl.grid, SimKernel)
         if image_generation != sup.PeriodicImages.cl.generation
@@ -414,7 +418,7 @@ end
     (; SimDensityDiffusion, SimViscosity, SimKernel, SimConstants, gpu, cl, sup, red, motion,
        floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning, conservative_pressure,
        density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal,
-       stationary_walls, ghost_cache, wall_dispatch, l2_policy, rk4_state, isph_state) = a
+       stationary_walls, ghost_cache, active_walls, wall_dispatch, l2_policy, rk4_state, isph_state) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -435,7 +439,7 @@ end
             reorder_scratch = cl.ReorderScratch, compact = SimMetaData.GPUCompactBuffers) : isph_state
         return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
             gpu, cl, sup, motion, rotation, floating, external_forces, damping,
-            state, st; open_boundary, logger, diagnostics, sample_deadline)
+            state, st; open_boundary, logger, diagnostics, sample_deadline, active_walls)
     end
     HourGlass = SimMetaData.HourGlass
     h = SimKernel.h
@@ -615,6 +619,7 @@ end
     ctx.pair_signal = pair_signal
     ctx.stationary_walls = stationary_walls
     ctx.ghost_cache = ghost_cache
+    ctx.active_walls = active_walls
     ctx.wall_dispatch = timed ? nothing : wall_dispatch
     ctx.use_vel_rho = use_vel_rho || use_vel_rho_p
     ctx.cell_overflow = cell_overflow
@@ -670,6 +675,9 @@ end
         end
         if ghost_cache !== nothing && cl.nrebuilds > 0
             refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
+        end
+        if active_walls !== nothing && cl.nrebuilds > 0
+            refresh_active_walls_ctx!(ctx)
         end
         if cache_final_state && cl.nrebuilds > 0
             prepare_state_caches!(ctx, HostStep(state))

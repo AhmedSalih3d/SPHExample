@@ -343,6 +343,8 @@ function _isph_rebuild_cell_list!(
     gpu, cl, isph_state::ISPHRuntimeState, inv_H;
     support, constants, kernel, floating, rotation, logger, time, iteration,
     inactive_particles::Bool, sort_inactive::Bool,
+    active_walls = nothing, use_adami::Bool = false, use_visc_mirror::Bool = false,
+    rebuild_limit::Real = kernel.h,
 )
     old_pos_ref = gpu.Position
     old_acc_ref = isph_state.acc_proj
@@ -357,6 +359,23 @@ function _isph_rebuild_cell_list!(
         _rebind_isph_acc_proj_aliases!(isph_state, old_acc_ref)
     end
     _reorder_isph_pressure!(isph_state, cl.Perm)
+    if active_walls !== nothing && cl.partitioned && cl.periodicity === nothing && !is_sparse(cl) &&
+            !inactive_particles && cl.n_fluid > 0
+        changed = GPUKernels.refresh_active_walls!(
+            active_walls, gpu.Position, gpu.Type, gpu.CellID, cl.CellStart, cl.n_fluid_dev,
+            cl.n_fluid, length(gpu), kernel_grid(cl), kernel, constants, cl.scan_ws;
+            GhostPoints = gpu.GhostPoints, GhostNormals = gpu.GhostNormals, GhostIndex = gpu.GhostIndex,
+            compact_ghosts = Val(gpu.BoundarySlot !== nothing),
+            Velocity = gpu.Velocity,
+            boundary_data = support.boundary_data,
+            isph_p = use_adami ? isph_state.pressure : nothing,
+            isph_p2 = use_adami ? isph_state.pressure_scratch : nothing,
+            wall_reset_mode = use_adami ? :isph_adami : :none,
+            ghost_reset_mode = use_visc_mirror ? :isph_vel : :none,
+            rebuild_limit,
+        )
+        changed && (cl.generation += 1)
+    end
     return nothing
 end
 
@@ -426,6 +445,7 @@ end
     logger = nothing,
     diagnostics = nothing,
     sample_deadline::Float64 = Inf,
+    active_walls = nothing,
 ) where {D, T}
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
     if scheme.fixed_dt !== nothing && !(isfinite(scheme.fixed_dt) && scheme.fixed_dt > 0)
@@ -510,6 +530,8 @@ end
     clip_grid = use_sph_clip ? ClipOverflowGrid(cl.grid_dev, cl.cell_overflow) : cl.grid_dev
     track_overflow = use_skin || use_sph_clip
     has_active_walls = boundary_forces || floats || motion.active || rotation !== nothing
+    use_adami = scheme.boundary_pressure_bc === :adami
+    aw_rebuild_limit = use_skin ? Float64(skin_limit) : Float64(kernel.h)
 
     if cl.nrebuilds == 0
         @timeit HourGlass "00 ISPH Init CellList" begin
@@ -517,6 +539,7 @@ end
                 gpu, cl, isph_state, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                 logger, time = meta.TotalTime, iteration = meta.Iteration,
                 inactive_particles = has_open, sort_inactive = !has_open,
+                active_walls, use_adami, use_visc_mirror, rebuild_limit = aw_rebuild_limit,
             )
             if has_open
                 GPUPPE.launch_isph_open_boundary_values!(
@@ -552,7 +575,6 @@ end
     shift_coeff = T(scheme.shifting_strength * Float64(kernel.h)^2)
     max_shift = T(scheme.max_shift_fraction * Float64(constants.dx))
     do_shift = scheme.shifting_strength > 0.0 && scheme.max_shift_fraction > 0.0
-    use_adami = scheme.boundary_pressure_bc === :adami
     # Wall and inlet extrapolation can change pressure before differencing.
     fuse_difference = !use_adami && !has_open
     open_cnt_mem = has_open ? CUDA.alloc(CUDA.HostMemory, sizeof(Int32)) : nothing
@@ -739,6 +761,8 @@ end
                     step = step,
                     floating_state = flt_state_pre,
                     viscous_scale = visc_scale,
+                    active_ghosts = (cl.partitioned && !has_open && per === nothing && !is_sparse(cl)) ? GPUKernels.active_ghost_subset(active_walls)[1] : nothing,
+                    ghost_launch_cap = (cl.partitioned && !has_open && per === nothing && !is_sparse(cl)) ? GPUKernels.active_ghost_subset(active_walls)[2] : 0,
                     threads,
                 )
                 if has_ext
@@ -914,6 +938,7 @@ end
                     gpu, cl, isph_state, kernel.H⁻¹; support = sup, constants, kernel, floating, rotation,
                     logger, time = t_cur + dt, iteration = meta.Iteration + 1,
                     inactive_particles = has_open, sort_inactive = !has_open,
+                    active_walls, use_adami, use_visc_mirror, rebuild_limit = aw_rebuild_limit,
                 )
             end
         end
@@ -1079,6 +1104,8 @@ end
                     sph_clip = use_sph_clip, fastmath, always_inline,
                     wall_stamp = use_ws ? isph_state.ppe.wall_fluid_stamp : nothing,
                     stamp_val = use_ws ? isph_state.ppe.wall_fluid_stamp_val : Int32(0),
+                    active_walls = (cl.partitioned && !has_open && per === nothing && !is_sparse(cl)) ? GPUKernels.active_wall_subset(active_walls)[1] : nothing,
+                    wall_launch_cap = (cl.partitioned && !has_open && per === nothing && !is_sparse(cl)) ? GPUKernels.active_wall_subset(active_walls)[2] : 0,
                     threads,
                 )
             end

@@ -66,6 +66,7 @@ mutable struct StepContext
     pair_signal::Any
     stationary_walls::Bool
     ghost_cache::Any
+    active_walls::Any
     wall_dispatch::Any
     use_vel_rho::Bool
     cell_overflow::Any
@@ -541,6 +542,11 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.wall_cell_start = wall_cell_start_arg; icfg.wall_row_mask = wall_row_mask_arg
     icfg.n_fluid_dev = n_fluid_dev; icfg.n_fluid = n_fluid
     icfg.wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing
+    bm_icfg = icfg.boundary_mode
+    use_aw_icfg = use_partitioned && images === nothing && open_boundary === nothing && cl.periodicity === nothing &&
+        (bm_icfg isa SalihBC || bm_icfg isa Union{NoMDBC, SimpleMDBC})
+    aw_sub, aw_cap = use_aw_icfg ? GPUKernels.active_wall_subset(get(ctx, :active_walls, nothing)) : (nothing, 0)
+    icfg.active_walls = aw_sub; icfg.wall_launch_cap = aw_cap
     icfg.stationary_walls = stationary_walls; icfg.has_floating = has_floating
     icfg.vel_rho = vel_rho; icfg.cell_overflow = cell_overflow; icfg.spherical_row_clip = spherical_row_clip
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
@@ -731,6 +737,52 @@ function refresh_ghost_query_cache!(@nospecialize(cache), @nospecialize(gpu), @n
     return nothing
 end
 
+function refresh_active_walls_ctx!(@nospecialize(ctx))
+    aw = get(ctx, :active_walls, nothing)
+    aw === nothing && return false
+    (; gpu, cl, sup, SimKernel, SimConstants) = ctx
+    (cl.partitioned && cl.periodicity === nothing && !is_sparse(cl) &&
+     get(ctx, :open_boundary, nothing) === nothing && cl.n_fluid > 0) || return false
+    boundary_mode = get(ctx, :boundary_mode, NoMDBC())
+    wall_reset_mode = if boundary_mode isa SalihBC
+        :salih
+    elseif boundary_mode isa Union{NoMDBC, SimpleMDBC}
+        :simple_or_dbc
+    else
+        :none
+    end
+    ghost_reset_mode = if boundary_mode isa SalihBC
+        :none
+    elseif boundary_mode isa ClonedPressureBoundary
+        :updated_mdbc
+    elseif boundary_mode isa SimpleMDBC
+        :simple_mdbc
+    else
+        :none
+    end
+    use_vr = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
+    changed = GPUKernels.refresh_active_walls!(
+        aw, gpu.Position, gpu.Type, gpu.CellID, cl.CellStart, cl.n_fluid_dev,
+        cl.n_fluid, length(gpu), kernel_grid(cl), SimKernel, SimConstants, cl.scan_ws;
+        GhostPoints = gpu.GhostPoints, GhostNormals = gpu.GhostNormals, GhostIndex = gpu.GhostIndex,
+        compact_ghosts = Val(gpu.BoundarySlot !== nothing),
+        ghost_cache = get(ctx, :ghost_cache, nothing),
+        Density = gpu.Density, Velocity = gpu.Velocity,
+        vel_rho = use_vr ? accepted_vel_rho(gpu) : nothing,
+        InvDensity = sup.InvDensity, Pressure = sup.Pressure,
+        Density_half = predictor_density(sup, gpu),
+        vel_rho_half = use_vr ? predictor_vel_rho(sup, gpu) : nothing,
+        InvDensity_half = sup.InvDensityₙ⁺, Pressure_half = sup.Pressureₙ⁺,
+        dρdtI = sup.dρdtI, boundary_data = sup.boundary_data,
+        wall_reset_mode, ghost_reset_mode,
+        rebuild_limit = get(ctx, :rebuild_limit, SimKernel.h),
+    )
+    if changed
+        cl.generation += 1
+    end
+    return changed
+end
+
 @inline function _cp_fuses_fluid_wall_normals(@nospecialize(ctx), @nospecialize(step), cleaning_half::Bool)
     cp_state = get(ctx, :conservative_pressure, nothing)
     cp_state === nothing && return false
@@ -787,6 +839,10 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
     wall_dispatch = get(ctx, :wall_dispatch, nothing)
+    aw_ctx = (cl.partitioned && cl.periodicity === nothing && !is_sparse(cl) && get(ctx, :open_boundary, nothing) === nothing) ?
+        get(ctx, :active_walls, nothing) : nothing
+    aw_walls, aw_wall_cap = GPUKernels.active_wall_subset(aw_ctx)
+    aw_ghosts, aw_ghost_cap = GPUKernels.active_ghost_subset(aw_ctx)
     if boundary_mode isa SalihBC
         salih_owners = (isempty(gpu.GhostIndex) && sup.boundary_data !== nothing &&
                         sup.boundary_data.slots isa GPUKernels.PartitionedWallSlots) ?
@@ -810,7 +866,8 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             floating_state = floating_mdbc_state(ctx, half; fraction),
             fluid_only, vel_rho, cell_overflow, spherical_row_clip,
-            external_forces = get(ctx, :external_forces, ()))
+            external_forces = get(ctx, :external_forces, ()),
+            active_walls = aw_walls, launch_cap = aw_wall_cap)
     elseif boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
@@ -823,7 +880,8 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             free_slip = free_slip_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half; fraction),
-            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch,
+            active_ghosts = aw_ghosts, ghost_launch_cap = aw_ghost_cap)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -832,7 +890,8 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
+            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch,
+            active_ghosts = aw_ghosts, ghost_launch_cap = aw_ghost_cap)
     end
     return nothing
 end

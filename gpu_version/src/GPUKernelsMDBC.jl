@@ -461,6 +461,10 @@ end
 
 @inline _ghost_owner_index(::Nothing, idx::Int32) = idx
 @inline _ghost_owner_index(owners::AbstractVector{Int32}, idx::Int32) = @inbounds owners[idx]
+@inline _ghost_owner_index(owners::ActiveWallSubset, idx::Int32) = active_wall_index(owners, idx)
+
+@inline _ghost_subset_count(::Any, nghost::Int32) = nghost
+@inline _ghost_subset_count(owners::ActiveWallSubset, ::Int32) = active_wall_count(owners)
 
 @inline load_cached_ghost_ref(refs::AbstractVector{<:PosCell}, g::Integer) = load_pos_cell(refs, g)
 @inline load_cached_ghost_ref(refs::AbstractVector, g::Integer) = @inbounds refs[g]
@@ -770,7 +774,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     g     = Int32(1)
     i     = Int32(1)
     gp    = zero(SVector{D, TP})
-    valid = idx <= nghost
+    valid = idx <= _ghost_subset_count(owner_subset, nghost)
     @inbounds if valid
         g = _ghost_owner_index(owner_subset, idx)
         i = GhostIndex[g]
@@ -882,6 +886,7 @@ mutable struct _MdbcLaunchCfg
     periodic_bounds::Any; reset_dry::Any; floating_pose::Any; fluid_only::Any
     vel_rho::Any; Velocity::Any; cell_overflow::Any; spherical_row_clip::Any
     ghost_cache::Any; hybrid_ghost_cache::Any; l2_policy::Any; wall_dispatch::Any
+    active_ghosts::Any; ghost_launch_cap::Int
     _MdbcLaunchCfg() = new()
 end
 
@@ -892,7 +897,7 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
                       fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
                       cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing,
                       hybrid_ghost_cache::Val = Val(false), l2_policy = nothing,
-                      wall_dispatch = nothing)
+                      wall_dispatch = nothing, active_ghosts = nothing, ghost_launch_cap::Int = 0)
     cfg = _MdbcLaunchCfg()
     cfg.Density = Density; cfg.Position = Position; cfg.GhostPoints = GhostPoints; cfg.GhostIndex = GhostIndex
     cfg.ParticleType = ParticleType; cfg.CellStart = CellStart; cfg.grid = grid; cfg.step = step
@@ -904,6 +909,7 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
     cfg.cell_overflow = cell_overflow; cfg.spherical_row_clip = spherical_row_clip
     cfg.ghost_cache = ghost_cache; cfg.hybrid_ghost_cache = hybrid_ghost_cache
     cfg.l2_policy = l2_policy; cfg.wall_dispatch = wall_dispatch
+    cfg.active_ghosts = active_ghosts; cfg.ghost_launch_cap = ghost_launch_cap
     return _launch_mdbc_impl!(cfg)
 end
 
@@ -912,9 +918,12 @@ end
        SimKernel, SimConstants, threads, lanes, pos_cells, compact_ghosts,
        inverse_density, pressure, periodicity, ghost_normals, periodic_bounds, reset_dry,
        floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip,
-       ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch) = cfg
-    n = length(GhostIndex)
-    n == 0 && return nothing
+       ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch, active_ghosts, ghost_launch_cap) = cfg
+    n_total = length(GhostIndex)
+    n_total == 0 && return nothing
+    use_active = active_ghosts !== nothing && ghost_launch_cap > 0
+    n = use_active ? ghost_launch_cap : n_total
+    primary_subset = use_active ? active_ghosts : nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
         throw(ArgumentError("Packed VelRho updates in launch_mdbc! require Velocity"))
     K = typeof(lanes).parameters[1]
@@ -931,7 +940,7 @@ end
         try
             @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
                 Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-                SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, nothing)
+                SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, primary_subset)
         finally
             l2_win === nothing || reset_stream_access_policy!(s1)
         end
@@ -953,7 +962,7 @@ end
     try
         @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
             Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, nothing)
+            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, primary_subset)
         if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
             @cuda threads=threads blocks=cld(ndyn * K, threads) mdbc_kernel!(

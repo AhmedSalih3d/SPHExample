@@ -522,7 +522,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
     t = thread_index()
     idx = (t - Int32(1)) ÷ Int32(K) + Int32(1)
     lane = (t - Int32(1)) % Int32(K)
-    valid = idx <= nghost
+    valid = idx <= _ghost_subset_count(owner_subset, nghost)
     N = D + 1
     A = _mdbc_init_matrix(Val(D), T, Val(SPHKernels.has_radial_gradient(SimKernel)))
     b = zero(UpdatedMDBCRHS{D, N, T})
@@ -663,9 +663,12 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
                                vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
                                ghost_cache = nothing, hybrid_ghost_cache::Val = Val(false), l2_policy = nothing,
-                               wall_dispatch = nothing)
-    n = length(GhostIndex)
-    n == 0 && return nothing
+                               wall_dispatch = nothing, active_ghosts = nothing, ghost_launch_cap::Int = 0)
+    n_total = length(GhostIndex)
+    n_total == 0 && return nothing
+    use_active = active_ghosts !== nothing && ghost_launch_cap > 0
+    n = use_active ? ghost_launch_cap : n_total
+    primary_subset = use_active ? active_ghosts : nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
     if vel_rho === nothing
         vel_rho = canonical_vr
@@ -693,7 +696,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
                 Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-                spherical_row_clip, ghost_cache, nothing, Val(free_slip))
+                spherical_row_clip, ghost_cache, primary_subset, Val(free_slip))
         finally
             l2_win === nothing || reset_stream_access_policy!(s1)
         end
@@ -722,7 +725,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
             inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
             Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-            spherical_row_clip, ghost_cache, nothing, Val(free_slip))
+            spherical_row_clip, ghost_cache, primary_subset, Val(free_slip))
         if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
             @cuda always_inline=true threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(

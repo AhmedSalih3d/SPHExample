@@ -312,13 +312,16 @@ end
 # or `FrozenParticles = true`. (With `ReusePredictors = true`, `pos_cells === nothing`,
 # and no Frozen particles, Fixed predictors are already initialized on rebuild and
 # `07 Updated mDBC corrector` overwrites every wall density before the corrector gather.)
+@inline _target_subset_count(t::ActiveWallSubset) = active_wall_count(t)
+@inline _target_subset_count(t) = length(t) % Int32
+
 function copy_cloned_wall_predictor_kernel!(out, n_fluid_dev, step, SimConstants, boundary_mode,
                                             n::Int32, ::Val{FrozenParticles},
                                             wall_targets = nothing) where {FrozenParticles}
     step_active(step) || return nothing
     t = thread_index()
     if wall_targets !== nothing
-        t > (length(wall_targets) % Int32) && return nothing
+        t > _target_subset_count(wall_targets) && return nothing
         i = @inbounds wall_targets[t]
     else
         n_cur = step_particle_count(step, n)
@@ -680,7 +683,7 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
     active = false
     i = Int32(0)
     if wall_targets !== nothing
-        if t <= (length(wall_targets) % Int32)
+        if t <= _target_subset_count(wall_targets)
             i = @inbounds wall_targets[t]
             active = true
         end

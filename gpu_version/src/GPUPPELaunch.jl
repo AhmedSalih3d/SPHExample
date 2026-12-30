@@ -43,10 +43,14 @@ function launch_isph_wall_velocity!(
     partitioned::Bool = false,
     fastmath::Bool = true,
     always_inline::Bool = true,
+    active_owners = nothing,
+    owner_launch_cap::Int = 0,
     threads::Int = 128,
 ) where {D, T}
     nghost = length(GhostIndex)
     nghost == 0 && return nothing
+    use_active = active_owners !== nothing && owner_launch_cap > 0
+    launch_n = use_active ? owner_launch_cap : nghost
     if !prepared && prescribed_motion !== nothing
         step === nothing && throw(ArgumentError("Unprepared prescribed_motion in launch_isph_wall_velocity! requires `step`"))
         prepare_prescribed_mdbc!(prescribed_motion, step, Float64(fraction))
@@ -54,11 +58,12 @@ function launch_isph_wall_velocity!(
     slot = Int32(prepared ? coefficient_slot : 1)
     mirror = mirror_wall_viscosity(boundary_mode)
     free_slip = free_slip_wall_viscosity(boundary_mode)
-    @cuda always_inline=always_inline threads=threads blocks=cld(nghost, threads) isph_mdbc_wall_velocity_kernel!(
+    @cuda always_inline=always_inline threads=threads blocks=cld(launch_n, threads) isph_mdbc_wall_velocity_kernel!(
         boundary_data, Position, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
         GroupMarker, CellStart, grid, SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀),
         T(SimConstants.dx), prescribed_motion, slot, floating_state,
         compact_ghosts, Val(mirror), Val(free_slip), Val(partitioned), periodicity,
+        use_active ? active_owners : nothing,
     )
     return nothing
 end
@@ -94,6 +99,8 @@ function launch_isph_viscous!(
     prescribed_motion = nothing, prepared::Bool = false, coefficient_slot::Integer = 1,
     fraction::Real = 0.0, step = nothing, floating_state = nothing,
     viscous_scale::Real = 1.0,
+    active_ghosts = nothing,
+    ghost_launch_cap::Int = 0,
     threads::Int = 128,
 ) where {D, T}
     n = length(Position)
@@ -125,7 +132,8 @@ function launch_isph_viscous!(
                     ParticleType, CellStart, grid, SimKernel, SimConstants;
                     boundary_mode, compact_ghosts, GroupMarker, prescribed_motion,
                     prepared, coefficient_slot, fraction, step, floating_state, periodicity,
-                    partitioned, fastmath, always_inline, threads,
+                    partitioned, fastmath, always_inline,
+                    active_owners = active_ghosts, owner_launch_cap = ghost_launch_cap, threads,
                 )
                 active_bdata = bdata
             elseif boundary_data !== nothing
@@ -716,6 +724,7 @@ function launch_adami_wall_pressure!(
     partitioned::Bool = (n_fluid_dev !== nothing),
     sph_clip::Bool = false, fastmath::Bool = true, always_inline::Bool = true,
     wall_stamp = nothing, stamp_val::Int32 = Int32(0),
+    active_walls = nothing, wall_launch_cap::Int = 0,
     threads::Int = 128,
 ) where {D, T}
     n = length(Position)
@@ -730,7 +739,8 @@ function launch_adami_wall_pressure!(
         step === nothing && throw(ArgumentError("Unprepared prescribed_motion in launch_adami_wall_pressure! requires `step`"))
         prepare_prescribed_mdbc!(prescribed_motion, step, Float64(fraction))
     end
-    launch_n = (partitioned && 0 <= n_fluid <= n) ? (n - n_fluid) : n
+    use_active = active_walls !== nothing && wall_launch_cap > 0
+    launch_n = use_active ? wall_launch_cap : ((partitioned && 0 <= n_fluid <= n) ? (n - n_fluid) : n)
     launch_n == 0 && return nothing
     slot = Int32(prepared ? coefficient_slot : 1)
     eff_step = (step === nothing && floating_state !== nothing) ? HostStep(zero(T), 0.0) : step
@@ -744,6 +754,7 @@ function launch_adami_wall_pressure!(
         WallAcceleration, Velocity, GroupMarker, eff_step,
         active_motion, prescribed_motion, slot, floating_state, periodicity,
         Val(partitioned), clip_val, wall_stamp, stamp_val,
+        use_active ? active_walls : nothing,
     )
     return nothing
 end

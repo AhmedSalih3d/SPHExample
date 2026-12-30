@@ -1047,6 +1047,15 @@ end
         else
             nothing
         end
+        n_wall_init = count(t -> t != Fluid, SimParticles.Type)
+        active_walls = if get(ENV, "SPH_ACTIVE_WALL_CULLING", "1") != "0" &&
+                cl.partitioned && SimMetaData.Periodicity === nothing && !is_sparse(cl) &&
+                open_boundary === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+                n_wall_init >= 512 && n_wall_init < NumberOfPoints
+            GPUKernels.ActiveWallWorkspace(n_wall_init, length(gpu.GhostIndex))
+        else
+            nothing
+        end
         CUDA.synchronize()
     end
 
@@ -1054,7 +1063,7 @@ end
         dynamic_partition = open_boundary !== nothing)
     occ_ws = SimMetaData.ExportGridCells ? OccupiedCellsWorkspace(NumberOfPoints) : nothing
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary, divergence_cleaning, conservative_pressure, red === nothing ? nothing : red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary, divergence_cleaning, conservative_pressure, red === nothing ? nothing : red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, active_walls, occ_ws))
 
     initial_floating = has_floating ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]
@@ -1356,7 +1365,7 @@ end
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
                                                                  floating = floating, external_forces, damping = device_damping, divergence_cleaning, conservative_pressure, rotation, open_boundary, logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
-                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch,
+                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, active_walls, wall_dispatch,
                                                                  l2_policy = active_l2_policy, rk4_state, isph_state)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline

@@ -2460,7 +2460,7 @@ function unified_partitioned_interaction_kernel!(
             i = nf + w
             valid = i <= n_cur
         else
-            valid = w <= (length(wall_targets) % Int32)
+            valid = w <= _target_subset_count(wall_targets)
             i = valid ? (@inbounds wall_targets[w]) : Int32(1)
         end
         wall_radial_wendland = (Radial || FuseReferenceForces) && SimKernel isa SPHKernelInstance{<:WendlandC2}
@@ -2940,12 +2940,15 @@ mutable struct _InteractionLaunchCfg
     vel_rho::Any; cell_overflow::Any; spherical_row_clip::Any; l2_policy::Any
     tensile_instability_control::Any; shift_velocity::Any; density_gradient::Any; free_surface_masks::Any
     cp_apply::Any
+    active_walls::Any; wall_launch_cap::Int
     function _InteractionLaunchCfg()
         cfg = new()
         cfg.wall_target_indices = nothing
         cfg.inplace_targets = Val(false)
         cfg.free_surface_masks = nothing
         cfg.cp_apply = nothing
+        cfg.active_walls = nothing
+        cfg.wall_launch_cap = 0
         return cfg
     end
 end
@@ -2980,7 +2983,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               shift_velocity = nothing,
                               density_gradient = nothing,
                               free_surface_masks = nothing,
-                              cp_apply = nothing)
+                              cp_apply = nothing,
+                              active_walls = nothing, wall_launch_cap::Int = 0)
     cfg = _InteractionLaunchCfg()
     cfg.dρdtI = dρdtI; cfg.Acceleration = Acceleration; cfg.Kernel = Kernel; cfg.KernelGradient = KernelGradient
     cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.Position = Position; cfg.Density = Density
@@ -3010,6 +3014,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     cfg.density_gradient = density_gradient
     cfg.free_surface_masks = free_surface_masks
     cfg.cp_apply = cp_apply
+    cfg.active_walls = active_walls
+    cfg.wall_launch_cap = wall_launch_cap
     return _launch_interactions_impl!(cfg)
 end
 
@@ -3024,7 +3030,7 @@ end
        pair_signal_precleared, pair_signal_trailing_zeroed, short_row_bit_walk, boundary_mode,
        wall_cell_start, wall_row_mask, n_fluid_dev, n_fluid, wall_dispatch, stationary_walls,
        has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy, tensile_instability_control,
-       shift_velocity, density_gradient, free_surface_masks, cp_apply) = cfg
+       shift_velocity, density_gradient, free_surface_masks, cp_apply, active_walls, wall_launch_cap) = cfg
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -3242,14 +3248,17 @@ end
             ((!(inplace_targets isa Val{true}) && target_indices === nothing && n_fluid !== nothing && fluid_blocks > 0 && run_walls) ||
              (inplace_targets isa Val{true} && (fluid_blocks > 0 || run_walls)))
         if use_unified_dispatch
+            use_active_u = !(inplace_targets isa Val{true}) && active_walls !== nothing && wall_launch_cap > 0
             u_fluid_targets = inplace_targets isa Val{true} ?
                 (target_indices === nothing ? ContiguousTargets(Int32(0), Int32(0)) : target_indices) : nothing
             u_wall_targets = inplace_targets isa Val{true} ?
-                (wall_target_indices === nothing ? ContiguousTargets(Int32(0), Int32(0)) : wall_target_indices) : nothing
+                (wall_target_indices === nothing ? ContiguousTargets(Int32(0), Int32(0)) : wall_target_indices) :
+                (use_active_u ? active_walls : nothing)
+            u_wall_blocks = use_active_u ? cld(wall_launch_cap * K, threads) : wall_blocks
             s1 = CUDA.stream()
             l2_win === nothing || set_stream_access_policy!(s1, l2_win)
             try
-                @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=(fluid_blocks + wall_blocks) unified_partitioned_interaction_kernel!(
+                @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=(fluid_blocks + u_wall_blocks) unified_partitioned_interaction_kernel!(
                     dρdtI, Acceleration, ∇Cᵢ,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
                     CellStart, wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
@@ -3341,19 +3350,28 @@ end
 
         if skip_wall_targets && corrector_output !== nothing
             if nw_launch > 0 || length(corrector_output.partials) > fluid_blocks
-                @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_corrector_kernel!(
+                use_active_copy = !(inplace_targets isa Val{true}) && stationary_walls isa Val{true} &&
+                    active_walls !== nothing && wall_launch_cap > 0
+                copy_blocks = use_active_copy ? max(1, cld(wall_launch_cap, ELEMENTWISE_THREADS)) : wall_copy_blocks
+                copy_targets = inplace_targets isa Val{true} ? wall_target_indices :
+                    (use_active_copy ? active_walls : nothing)
+                @cuda threads=ELEMENTWISE_THREADS blocks=copy_blocks copy_cloned_wall_corrector_kernel!(
                     corrector_output, n_fluid_dev, step, SimConstants, SimKernel, boundary_mode,
                     Int32(n), Int32(fluid_blocks), frozen_particles, Val(!(stationary_walls isa Val{true})),
-                    inplace_targets isa Val{true} ? wall_target_indices : nothing)
+                    copy_targets)
             end
         elseif skip_wall_targets && predictor_output !== nothing &&
                 !(predictor_output.reuse_predictors isa Val{true} && predictor_output.pos_cells === nothing && frozen_particles isa Val{false})
             if nw_launch > 0
-                wall_copy_blocks = max(1, cld(nw_launch, ELEMENTWISE_THREADS))
+                use_active_copy = !(inplace_targets isa Val{true}) && stationary_walls isa Val{true} &&
+                    active_walls !== nothing && wall_launch_cap > 0
+                wall_copy_blocks = max(1, cld(use_active_copy ? wall_launch_cap : nw_launch, ELEMENTWISE_THREADS))
+                copy_targets = inplace_targets isa Val{true} ? wall_target_indices :
+                    (use_active_copy ? active_walls : nothing)
                 @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_predictor_kernel!(
                     predictor_output, n_fluid_dev, step, SimConstants, boundary_mode,
                     Int32(n), frozen_particles,
-                    inplace_targets isa Val{true} ? wall_target_indices : nothing)
+                    copy_targets)
             end
         elseif run_walls
             s1 = CUDA.stream()

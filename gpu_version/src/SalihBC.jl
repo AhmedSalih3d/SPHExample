@@ -293,12 +293,13 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
                           InvDensity, Pressure, ::Val{PressureReady}, nghost::Int32, periodicity, periodic_bounds,
                           floating_state, ::Val{FluidOnly}, vel_rho,
                           cell_overflow, ::Val{SphClip}, external_forces, time_fraction::Float64,
+                          active_walls = nothing,
                           ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K, PressureReady}
     step_active(step) || return nothing
     t = thread_index()
-    owner = (t - Int32(1)) ÷ Int32(K) + Int32(1)
+    idx = (t - Int32(1)) ÷ Int32(K) + Int32(1)
     lane = (t - Int32(1)) % Int32(K)
-    valid = owner <= nghost
+    valid = active_walls === nothing ? (idx <= nghost) : (idx <= active_wall_count(active_walls))
     K == 1 && !valid && return nothing
     grid = load_grid(gridarg)
     (; ρ₀, c₀, g, dx, m₀, Cb, BackgroundPressure) = SimConstants
@@ -309,11 +310,18 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
     vnum = zero(SVector{D, T})
     rnum = zero(SVector{D, T})
     dmin = SimKernel.H
+    owner = Int32(1)
     i = Int32(1)
     ptype = Frozen
     xi = zero(SVector{D, TP})
     @inbounds if valid
-        i = GhostIndex[owner]
+        if active_walls !== nothing
+            i = active_wall_index(active_walls, idx)
+            owner = data.slots === nothing ? i : data.slots[i]
+        else
+            owner = idx
+            i = GhostIndex[owner]
+        end
         ptype = ParticleType[i]
         if ptype != Frozen
             xi = Position[i]
@@ -421,8 +429,9 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
                           periodicity = nothing, periodic_bounds = nothing,
                           floating_state = nothing, fluid_only::Val = Val(false),
                           vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
-                          external_forces = ())
-    n = length(GhostIndex)
+                          external_forces = (), active_walls = nothing, launch_cap::Int = 0)
+    use_active = active_walls !== nothing && launch_cap > 0
+    n = use_active ? launch_cap : length(GhostIndex)
     n == 0 && return nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
     if vel_rho === nothing
@@ -441,6 +450,6 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
         prescribed_motion, Int32(coefficient_slot),
         inverse_density, pressure, pressure_ready, Int32(n), periodicity, periodic_bounds,
         floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip,
-        external_forces, Float64(fraction), lanes)
+        external_forces, Float64(fraction), use_active ? active_walls : nothing, lanes)
     return nothing
 end

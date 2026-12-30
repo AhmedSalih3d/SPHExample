@@ -16,7 +16,8 @@ using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, local_coords, global_co
     cell_size, cell_anchor, row_range, clipped_row_range, load_grid, bin_scale, reach, x_reach,
     resolve_wall_cell_start, WallCellStartView, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds, _rel_finite,
     clip_overflow, ClipOverflowGrid, pos_cell, cell_overflow_distance, block_update_cell_overflow!,
-    FastU32Div, fast_u32_div, fast_udiv
+    FastU32Div, fast_u32_div, fast_udiv,
+    ActiveWallSubset, active_wall_count, active_wall_index
 using ..GPUKernels: updated_ghost_velocity, wall_acceleration, prescribed_wall_acceleration,
     floating_wall_acceleration, prescribed_ghost_offset, floating_ghost_offset,
     prescribed_surface_velocity, floating_surface_velocity, prepare_prescribed_mdbc!,
@@ -1233,9 +1234,16 @@ function isph_mdbc_wall_velocity_kernel!(
     ::Val{FreeSlip},
     ::Val{Partitioned},
     per,
+    active_owners = nothing,
 ) where {D, T, TP, Compact, MirrorViscosity, FreeSlip, Partitioned}
-    owner = _thread_id()
-    owner <= length(GhostIndex) || return nothing
+    tid = _thread_id()
+    owner = if active_owners !== nothing
+        tid <= active_wall_count(active_owners) || return nothing
+        active_wall_index(active_owners, tid)
+    else
+        tid <= length(GhostIndex) || return nothing
+        tid
+    end
     @inbounds begin
         i = GhostIndex[owner]
         pti = Int32(ParticleType[i])

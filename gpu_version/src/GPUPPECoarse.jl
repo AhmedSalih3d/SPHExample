@@ -1148,10 +1148,14 @@ function adami_wall_pressure_kernel!(
     ::Val{SphClip} = Val(false),
     wall_stamp = nothing,
     stamp_val::Int32 = Int32(0),
+    active_walls = nothing,
 ) where {D, T, TP, Partitioned, SphClip}
     tid = _thread_id()
     n_tot = length(Position) % Int32
-    i = if Partitioned && n_fluid_dev !== nothing
+    i = if active_walls !== nothing
+        tid <= active_wall_count(active_walls) || return nothing
+        active_wall_index(active_walls, tid)
+    elseif Partitioned && n_fluid_dev !== nothing
         idx = (@inbounds n_fluid_dev[1]) + tid
         idx <= n_tot || return nothing
         idx

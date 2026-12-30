@@ -87,7 +87,7 @@ export launch_interactions!, launch_symmetric_interactions!, launch_renormalized
        launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
        step_map, step_reduce, choose_lanes, choose_interaction_threads, radial_interactions_supported, symmetric_interactions_supported,
        symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS,
-       ContiguousTargets
+       ContiguousTargets, ActiveWallWorkspace, active_wall_subset, active_ghost_subset, refresh_active_walls!
 
 """
     ContiguousTargets(offset::Int32, count::Int32)
@@ -1568,6 +1568,7 @@ end
 include("GPUKernelsPartitioned.jl")
 include("GPUKernelsMDBC.jl")
 include("GPUKernelsTimeStep.jl")
+include("GPUActiveWalls.jl")
 
 include("GPUDualSymplectic.jl")
 include("GPUSymmetricInteractions.jl")
