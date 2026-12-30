@@ -77,8 +77,15 @@ end
     xi = rigid_particle_point(f,d,positions,ids,groups,center,angle,i)
     xj = rigid_particle_point(f,d,positions,ids,groups,center,angle,j)
     delta = SVector{2,T}(xi-xj)
-    distance = norm(delta)
-    n = distance > 0 ? delta/distance : SVector{2,T}(0,1)
+    d2 = dot(delta, delta)
+    if d2 > zero(T)
+        inv_d = CUDA.rsqrt(d2)
+        distance = d2 * inv_d
+        n = delta * inv_d
+    else
+        distance = zero(T)
+        n = SVector{2,T}(0, 1)
+    end
     point = (xi+xj)/2
     return n,distance-d.parameters.distance,SVector{2,T}(point-center[a]),b == 0 ? zero(n) : SVector{2,T}(point-center[b])
 end

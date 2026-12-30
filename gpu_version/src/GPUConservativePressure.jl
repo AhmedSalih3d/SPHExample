@@ -974,7 +974,7 @@ end
     if EW === :linear2
         return ViVj * scale * (s * s) * inv_d
     elseif EW === :linear25
-        return ViVj * scale * (s * s * sqrt(s)) * inv_d
+        return ViVj * scale * (s * s * CUDA.sqrt(s)) * inv_d
     elseif EW === :linear1
         return ViVj * scale * s * inv_d
     elseif EW === :flat2

@@ -189,9 +189,11 @@ end
             (is_wall(types[j]) || types[j] == Floating) || continue
             displacement = SVector{D,Float64}(position[j]) - query
             distance_squared = dot(displacement,displacement)
-            if distance_squared < dx^2 && (iszero(distance_squared) ||
-                    dot(normal,displacement) < sqrt(0.5distance_squared))
-                return true
+            if distance_squared < dx^2
+                nd = dot(normal, displacement)
+                if iszero(distance_squared) || nd <= 0.0 || nd * nd < 0.5 * distance_squared
+                    return true
+                end
             end
         end
     end

@@ -1230,7 +1230,8 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         if (is_concentration_shifting(Val(FlagShift)) || cp_ale !== nothing) && type == Fluid
             # A shift can partly cancel the corrector's advective displacement.
             # Include the excursion to the predictor in the rebuild bound.
-            values = setindex(values, max(values[3], T(norm(Positionₙ⁺[i] - old_x))), 3)
+            d_pred = Positionₙ⁺[i] - old_x
+            values = setindex(values, max(values[3], T(CUDA.sqrt(dot(d_pred, d_pred)))), 3)
         end
         acc_red = step_reduce(acc_red, values)
         acc_diagnostic = diagnostic_accumulate(acc_diagnostic, values, particle_ids, i)
@@ -1697,11 +1698,12 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
 
         values = step_values(x, v, a_avg, old_x, SimKernel.h, SimKernel.η², pair_signal)
         if is_concentration_shifting(Val(FlagShift)) && type == Fluid
-            values = setindex(values, max(values[3], T(norm(Positionₛ[i] - old_x))), 3)
+            d_s = Positionₛ[i] - old_x
+            values = setindex(values, max(values[3], T(CUDA.sqrt(dot(d_s, d_s)))), 3)
         elseif type == Moving && !motion.active
-            values = setindex(values, max(values[3], norm(v) * dt), 3)
+            values = setindex(values, max(values[3], CUDA.sqrt(dot(v, v)) * dt), 3)
         elseif type == Floating
-            values = setindex(values, max(values[3], norm(v_s4) * dt), 3)
+            values = setindex(values, max(values[3], CUDA.sqrt(dot(v_s4, v_s4)) * dt), 3)
         end
         acc_red = step_reduce(acc_red, values)
         acc_diagnostic = diagnostic_accumulate(acc_diagnostic, values, particle_ids, i)

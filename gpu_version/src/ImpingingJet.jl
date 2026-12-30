@@ -81,7 +81,7 @@ end
                     delta = SVector{2,T}(positions[j]-ghost)
                     distance2 = dot(delta,delta)
                     if T(1e-18) <= distance2 <= kernel.H²
-                        w = SPHKernels.Wᵢⱼ(kernel,sqrt(distance2)*kernel.h⁻¹)*constants.m₀/density[j]
+                        w = SPHKernels.Wᵢⱼ(kernel,CUDA.sqrt(distance2)*kernel.h⁻¹)*constants.m₀/density[j]
                         weight += w
                         v += w*velocity[j]
                     end

@@ -596,7 +596,7 @@ function _cp_compute_shift_vel_kernel!(shift_vel, free_surface_mask, pmass,
             g_tan = _wall_normal_filter(Mw, g_tan, T(0.03))
         end
         s_fs = free_surface_mask === nothing ? one(T) : _cp_fs_ramp(min_d2_fs, H, H²)
-        u_rms = (need_flow_vel && u_rel_den > zero(T)) ? sqrt(u_rel_num / u_rel_den) : zero(T)
+        u_rms = (need_flow_vel && u_rel_den > zero(T)) ? CUDA.sqrt(u_rel_num / u_rel_den) : zero(T)
         u_shift = min(alpha_tv * c₀ + flow_coeff * u_rms, T(0.1) * c₀)
         dv = -(s_fs * h * u_shift) * g_tan
         dv2 = dot(dv, dv)
