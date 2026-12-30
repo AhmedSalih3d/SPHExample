@@ -59,14 +59,14 @@ end
         ws, Position, PositionRef, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
         m₀::T, n_active::Int32, cur::Int32, nxt::Int32, tol_sq::Float64, step, periodicity,
         part_val, check_types, solve_mu, sph_clip, use_tol, ew_val,
-        pmass = nothing, fused_val = Val(false), next_val = Val(true); fastmath::Bool = (T === Float32)) where {T}
+        pmass = nothing, fused_val = Val(false), next_val = Val(true), pos4 = nothing; fastmath::Bool = (T === Float32)) where {T}
     blocks = cld(Int(n_active), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_spmv_kernel!(
         ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
         ws.active, ws.scalars,
         Position, PositionRef, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
         m₀, n_active, cur, nxt, tol_sq, step, periodicity, part_val, check_types, solve_mu, sph_clip,
-        Val(fastmath), use_tol, ew_val, pmass, fused_val, next_val)
+        Val(fastmath), use_tol, ew_val, pmass, fused_val, next_val, pos4)
     return nothing
 end
 
@@ -101,14 +101,15 @@ end
         Position, Density, InvDensity, Velocity, ParticleType,
         CellStart, WallCellStart, WallRowMask, vel_rho, CellID, grid, cell_overflow, SimKernel,
         m₀::T, c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, fs_thresh::T, bulk_visc::T,
-        n_active::Int32, step, periodicity, part_val, sph_clip, pmass = nothing;
+        n_active::Int32, step, periodicity, part_val, sph_clip, pmass = nothing, pos4 = nothing;
         fastmath::Bool = (T === Float32)) where {T}
     blocks = cld(Int(n_active), _CP_THREADS)
     @cuda threads=_CP_THREADS blocks=blocks fastmath=fastmath _cp_bulk_pressure_kernel!(
         p_bulk, fs_mask, Position, Density, InvDensity, Velocity, ParticleType,
         CellStart, WallCellStart, WallRowMask, vel_rho, CellID, grid, cell_overflow, SimKernel,
         m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, fs_thresh, bulk_visc,
-        n_active, step, periodicity, part_val, sph_clip, Val(fastmath), pmass)
+        n_active, step, periodicity, part_val, sph_clip, Val(fastmath), pmass,
+        nothing, nothing, nothing, nothing, nothing, nothing, Val(false), pos4)
     return nothing
 end
 
@@ -843,7 +844,8 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                    density_gradient_out = nothing,
                                    fluid_wall_normals_out = nothing,
                                    pack3d_out = nothing, lam_in = nothing, shift_vel_in = nothing, active_in = nothing,
-                                   ::Val{AllActive} = Val(false)) where {T, Partitioned, SphClip, FastMath, AllActive}
+                                   ::Val{AllActive} = Val(false),
+                                   pos4 = nothing) where {T, Partitioned, SphClip, FastMath, AllActive}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -852,7 +854,18 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
         density_gradient_out === nothing || (density_gradient_out[i] = zero(SVector{length(eltype(Position)), T}))
         return nothing
     end
-    is_skin_i = @inbounds (fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
+    D = length(eltype(Position))
+    TP = eltype(eltype(Position))
+    if pos4 !== nothing
+        xi_p4, wi_p4 = _cp_load_pos4(pos4, i)
+        xi = SVector{D, TP}(xi_p4)
+        mi = pmass === nothing ? m₀ : abs(T(wi_p4))
+        is_skin_i = (fs_skin_in !== nothing && wi_p4 < 0.0f0)
+    else
+        is_skin_i = @inbounds (fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
+        xi = zero(SVector{D, TP})
+        mi = zero(T)
+    end
     if is_skin_i && density_gradient_out === nothing && fluid_wall_normals_out === nothing
         @inbounds begin
             p_bulk_out[i] = zero(T)
@@ -860,7 +873,7 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                 act = AllActive || (active_in[i] != UInt8(0))
                 li = act ? lam_in[i] : zero(SVector{3, Float32})
                 sv = shift_vel_in === nothing ? zero(SVector{3, Float32}) : shift_vel_in[i]
-                mi_p = Float32(_cp_mass(pmass, i, m₀))
+                mi_p = pos4 !== nothing ? Float32(mi) : Float32(_cp_mass(pmass, i, m₀))
                 pack3d_out[i] = SVector{8, Float32}(
                     Float32(li[1]), Float32(li[2]), Float32(li[3]), 0.0f0,
                     Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), act ? mi_p : -mi_p)
@@ -869,10 +882,8 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
         return nothing
     end
     grid = load_grid(gridarg)
-    D = length(eltype(Position))
     L = D * D
     S = (D * (D + 1)) ÷ 2
-    TP = eltype(eltype(Position))
     (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
     R = _cp_stencil_reach(grid, periodicity)
     nx = grid.dims[1]
@@ -887,8 +898,10 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
     need_w = fs_thresh > zero(T)
     n_img = _cp_periodic_shift_count(periodicity)
     @inbounds begin
-        xi = Position[i]
-        mi = _cp_mass(pmass, i, m₀)
+        if pos4 === nothing
+            xi = Position[i]
+            mi = _cp_mass(pmass, i, m₀)
+        end
         vi, inv_ρi, _, ρi = _cp_load_state(vel_rho, Velocity, Density, InvDensity, nothing, i, c₀, ρ₀, ρ₀⁻¹, p_bg, !is_skin_i, Val(true))
         Vi = mi * inv_ρi
         Bi = zero(SVector{S, T})
@@ -925,18 +938,25 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                         j = jlo
                         while j <= jhi
                             if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                                xij = SVector{D, T}(xq - Position[j])
+                                if pos4 !== nothing
+                                    xj_p4, wj_p4 = _cp_load_pos4(pos4, j)
+                                    xij = SVector{D, T}(xq - SVector{D, TP}(xj_p4))
+                                else
+                                    xij = SVector{D, T}(xq - Position[j])
+                                    wj_p4 = 0.0f0
+                                end
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                                    if !is_skin_i && is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                    if !is_skin_i && is_fluid_j && fs_skin_in !== nothing &&
+                                       (pos4 !== nothing ? (wj_p4 < 0.0f0) : (fs_skin_in[j] != UInt8(0)))
                                         min_d2_fs = min(min_d2_fs, r2)
                                     end
                                     inv_d = _cp_inv_d(r2, Val(FastMath))
                                     d = r2 * inv_d
                                     q = d * h⁻¹
                                     vj, inv_ρj, _, ρj = _cp_load_state(vel_rho, Velocity, Density, InvDensity, nothing, j, c₀, ρ₀, ρ₀⁻¹, p_bg, !is_skin_i, Val(density_gradient_out !== nothing))
-                                    mj = is_fluid_j ? _cp_mass(pmass, j, m₀) : m₀
+                                    mj = is_fluid_j ? (pos4 !== nothing ? (pmass === nothing ? m₀ : abs(T(wj_p4))) : _cp_mass(pmass, j, m₀)) : m₀
                                     Vj = mj * inv_ρj
                                     if need_w && !is_skin_i && has_radial_gradient(SimKernel)
                                         wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
@@ -1224,7 +1244,14 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
                 !cfg.coarse_grid && !cfg.mixed_precision && !use_visc
     solve_step = (step !== nothing && cfg.solve_every > 1) ? _SolveStep(step, Int32(cfg.solve_every)) : step
     shift_vel_fused = false
+    use_pos4 = (D == 3 && T === Float32 && partitioned && eltype(eltype(Position)) === Float32 && !isempty(ws.pos4))
+    pos4_packed = false
     if use_fused
+        if use_pos4
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
+                ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, step)
+            pos4_packed = true
+        end
         eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
@@ -1243,13 +1270,13 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
-            nothing, Val(true))
+            nothing, Val(true), nothing, pos4_packed ? ws.pos4 : nothing)
         shift_vel_fused = use_advect_shift
         for k in 1:eff_iters
             cur = Int32((k - 1) & 1)
             nxt = Int32(k & 1)
             _cp_launch_spmv!(ws, Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters); fastmath = fm)
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing; fastmath = fm)
             _cp_launch_update!(ws, n_active, cur, nxt, tol_sq, solve_step, T, Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true); fastmath = fm)
             if k < eff_iters
                 _cp_launch_p_update!(ws, n_active, cur, nxt, tol_sq, solve_step, T, Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true); fastmath = fm)
@@ -1285,11 +1312,17 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
     end
     if use_bulk && (eff_iters == 0 || (step !== nothing && cfg.solve_every > 1))
         bulk_step = eff_iters == 0 ? step : _SkipSolveStep(step, Int32(cfg.solve_every))
+        if use_pos4 && !pos4_packed
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
+                ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, bulk_step)
+            pos4_packed = true
+        end
         _cp_launch_bulk_pressure!(ws.p_bulk, eff_fs_mask,
             Position, Density, InvDensity, Velocity, ParticleType,
             CellStart, WallCellStart, WallRowMask, vel_rho, CellID, grid, cell_overflow, SimKernel,
             m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, cfg.free_surface_threshold, cfg.bulk_viscosity,
-            n_active, bulk_step, periodicity, part_val, spherical_row_clip, eff_pmass; fastmath = fm)
+            n_active, bulk_step, periodicity, part_val, spherical_row_clip, eff_pmass,
+            pos4_packed ? ws.pos4 : nothing; fastmath = fm)
     end
     if !use_fused && (use_visc || (use_vfilt && !(is_predictor && cfg.predictor_iterations == 0)))
         # Compute variational adjoint stress tensor tau_k (fluid+wall) and/or compact 1st-order velocity
@@ -1460,9 +1493,16 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     shift_vel_fused = false
     all_active_val = Val(cfg.free_surface_threshold == zero(T) && eff_fs_mask === nothing)
     use_pack3d = (D == 3 && T === Float32 && !isempty(ws.pack3d))
+    use_pos4 = (D == 3 && T === Float32 && eltype(eltype(Position)) === Float32 && !isempty(ws.pos4))
+    pos4_packed = false
     pack3d_fused_solve = false
     pack3d_fused_bulk = false
     if use_fused
+        if use_pos4
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
+                ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, step)
+            pos4_packed = true
+        end
         eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
@@ -1481,7 +1521,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
-            density_gradient, Val(true), fluid_wall_normals)
+            density_gradient, Val(true), fluid_wall_normals, pos4_packed ? ws.pos4 : nothing)
         shift_vel_fused = use_advect_shift
         for k in 1:eff_iters
             cur = Int32((k - 1) & 1)
@@ -1490,7 +1530,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                 ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
+                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing)
             pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
             pack_p3 = (k == eff_iters) && use_pack3d
             pack_p3 && (pack3d_fused_solve = true)
@@ -1569,6 +1609,11 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                 part_val, spherical_row_clip, fm_val)
         end
         bulk_step = eff_iters == 0 ? step : _SkipSolveStep(step, Int32(cfg.solve_every))
+        if use_pos4 && !pos4_packed
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
+                ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, bulk_step)
+            pos4_packed = true
+        end
         pack_p3_bulk = use_pack3d
         pack_p3_bulk && (pack3d_fused_bulk = true)
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_bulk_pressure_kernel!(
@@ -1580,7 +1625,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             density_gradient, fluid_wall_normals,
             pack_p3_bulk ? ws.pack3d : nothing, pack_p3_bulk ? ws.lambda : nothing,
             (pack_p3_bulk && use_advect_shift) ? ws.shift_vel : nothing, pack_p3_bulk ? ws.active : nothing,
-            all_active_val)
+            all_active_val, pos4_packed ? ws.pos4 : nothing)
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
     r0 = cfg.regularization_radius * T(SimConstants.dx)

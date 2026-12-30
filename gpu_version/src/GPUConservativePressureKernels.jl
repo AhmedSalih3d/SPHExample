@@ -80,6 +80,49 @@ function _cp_pack3d_kernel!(pack3d, lam, p_bulk, shift_vel, pmass, active, m₀:
     return nothing
 end
 
+@inline function _cp_load_pos4(arr::CuDeviceArray{SVector{4, Float32}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), j, Val(16))
+    return (SVector{3, Float32}(
+        reinterpret(Float32, v[1].value),
+        reinterpret(Float32, v[2].value),
+        reinterpret(Float32, v[3].value),
+    ), reinterpret(Float32, v[4].value))
+end
+@inline function _cp_load_pos4(arr::AbstractVector{SVector{4, Float32}}, j::Integer)
+    p = @inbounds arr[j]
+    return (SVector{3, Float32}(p[1], p[2], p[3]), p[4])
+end
+
+@inline function _cp_store_pos4!(arr::CuDeviceArray{SVector{4, Float32}, N, AS}, i::Integer,
+                                 x::Float32, y::Float32, z::Float32, w::Float32) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, x)),
+              VecElement(reinterpret(UInt32, y)),
+              VecElement(reinterpret(UInt32, z)),
+              VecElement(reinterpret(UInt32, w)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), packed, i, Val(16))
+    return nothing
+end
+@inline function _cp_store_pos4!(arr::AbstractVector{SVector{4, Float32}}, i::Integer,
+                                 x::Float32, y::Float32, z::Float32, w::Float32)
+    @inbounds arr[i] = SVector{4, Float32}(x, y, z, w)
+    return nothing
+end
+
+function _cp_pack_pos4_kernel!(pos4, Position, pmass, fs_skin, m₀::Float32, n::Int32, step)
+    _cp_step_active(step) || return nothing
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        xi = Position[i]
+        mi = pmass === nothing ? m₀ : Float32(pmass[i])
+        w = (fs_skin !== nothing && fs_skin[i] != UInt8(0)) ? -mi : mi
+        _cp_store_pos4!(pos4, i, Float32(xi[1]), Float32(xi[2]), Float32(xi[3]), w)
+    end
+    return nothing
+end
+
 function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, perm, grid_host = nothing,
                                         n_active = nothing; p_scratch = nothing) where {D, T}
     ws = st.ws
@@ -1495,7 +1538,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     ::Val{AdvectShift} = Val(false),
                                     density_gradient_out = nothing,
                                     ::Val{ScaledP} = Val(false),
-                                    fluid_wall_normals_out = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
+                                    fluid_wall_normals_out = nothing,
+                                    pos4 = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -1524,10 +1568,20 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                 density_gradient_out === nothing || (density_gradient_out[i] = zero(SVector{D, T}))
             else
                 act_i = active_in[i] != UInt8(0)
-                ext_fs_i = (!SelfFS && fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0))
-                skin_i = SelfFS && (fs_skin_in[i] != UInt8(0))
                 grid = load_grid(gridarg)
                 TP = eltype(eltype(Position))
+                if pos4 !== nothing
+                    xi_p4, wi_p4 = _cp_load_pos4(pos4, i)
+                    xi = SVector{D, TP}(xi_p4)
+                    mi = pmass === nothing ? m₀ : abs(T(wi_p4))
+                    is_skin_i = fs_skin_in !== nothing && wi_p4 < 0.0f0
+                else
+                    xi = Position[i]
+                    mi = _cp_mass(pmass, i, m₀)
+                    is_skin_i = fs_skin_in !== nothing && fs_skin_in[i] != UInt8(0)
+                end
+                ext_fs_i = !SelfFS && is_skin_i
+                skin_i = SelfFS && is_skin_i
                 (; h, h⁻¹, H, H⁻¹, H²) = SimKernel
                 R = _cp_stencil_reach(grid, periodicity)
                 nx = grid.dims[1]
@@ -1545,8 +1599,6 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                 need_flow_vel = AdvectShift && (flow_coeff > zero(T)) && (Velocity !== nothing)
                 need_vel = UseBulk || use_sdamp || UseVelFilter || need_flow_vel
                 n_img = _cp_periodic_shift_count(periodicity)
-                xi = Position[i]
-                mi = _cp_mass(pmass, i, m₀)
                 Vi = mi * _cp_inv_rho(InvDensity, Density, i, T)
                 WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
 
@@ -1597,17 +1649,24 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     j = jlo
                                     while j <= jhi
                                         if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                                            xij = SVector{D, T}(xq - Position[j])
+                                            if pos4 !== nothing
+                                                xj_p4, wj_p4 = _cp_load_pos4(pos4, j)
+                                                xij = SVector{D, T}(xq - SVector{D, TP}(xj_p4))
+                                            else
+                                                xij = SVector{D, T}(xq - Position[j])
+                                                wj_p4 = 0.0f0
+                                            end
                                             r2 = dot(xij, xij)
                                             if r2 <= H² && r2 > zero(T)
                                                 is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
-                                                if is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                                if is_fluid_j && fs_skin_in !== nothing &&
+                                                   (pos4 !== nothing ? (wj_p4 < 0.0f0) : (fs_skin_in[j] != UInt8(0)))
                                                     min_d2_fs = min(min_d2_fs, r2)
                                                 end
                                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                                 d = r2 * inv_d
                                                 q = d * h⁻¹
-                                                mj_in = is_fluid_j ? _cp_mass(pmass, j, m₀) : m₀
+                                                mj_in = is_fluid_j ? (pos4 !== nothing ? (pmass === nothing ? m₀ : abs(T(wj_p4))) : _cp_mass(pmass, j, m₀)) : m₀
                                                 Vj = mj_in * _cp_inv_rho(InvDensity, Density, j, T)
                                                 if need_w_inact && has_radial_gradient(SimKernel)
                                                     wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
@@ -1834,19 +1893,26 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                 j = jlo
                                 while j <= jhi
                                     if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
-                                        xij = SVector{D, T}(xq - Position[j])
+                                        if pos4 !== nothing
+                                            xj_p4, wj_p4 = _cp_load_pos4(pos4, j)
+                                            xij = SVector{D, T}(xq - SVector{D, TP}(xj_p4))
+                                        else
+                                            xij = SVector{D, T}(xq - Position[j])
+                                            wj_p4 = 0.0f0
+                                        end
                                         r2 = dot(xij, xij)
                                         if r2 <= H² && r2 > zero(T)
                                             is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
                                             act_j = is_fluid_j && active_in[j] != UInt8(0)
-                                            if is_fluid_j && fs_skin_in !== nothing && fs_skin_in[j] != UInt8(0)
+                                            if is_fluid_j && fs_skin_in !== nothing &&
+                                               (pos4 !== nothing ? (wj_p4 < 0.0f0) : (fs_skin_in[j] != UInt8(0)))
                                                 min_d2_fs = min(min_d2_fs, r2)
                                             end
                                             inv_d = _cp_inv_d(r2, Val(FastMath))
                                             d = r2 * inv_d
                                             q = d * h⁻¹
                                             vj_s, inv_ρj, pj, ρj = _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, j, c₀, ρ₀, ρ₀⁻¹, p_bg, need_vel, Val(density_gradient_out !== nothing))
-                                            mj = is_fluid_j ? _cp_mass(pmass, j, m₀) : m₀
+                                            mj = is_fluid_j ? (pos4 !== nothing ? (pmass === nothing ? m₀ : abs(T(wj_p4))) : _cp_mass(pmass, j, m₀)) : m₀
                                             Vj = mj * inv_ρj
                                             need_w = need_w_all || !is_fluid_j
                                             rf = zero(T)
@@ -2379,7 +2445,8 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                           m₀::T, n_active::Int32, cur::Int32, nxt::Int32, tol_sq::Float64, step, periodicity,
                           ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{SolveMu},
                           ::Val{SphClip}, ::Val{FastMath}, ::Val{UseTol}, ::Val{EdgeWeight},
-                          pmass = nothing, ::Val{ScaledP} = Val(false), ::Val{WriteAp} = Val(true)) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight, ScaledP, WriteAp}
+                          pmass = nothing, ::Val{ScaledP} = Val(false), ::Val{WriteAp} = Val(true),
+                          pos4 = nothing) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight, ScaledP, WriteAp}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol))
@@ -2420,8 +2487,14 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
             s_clip = use_clip ? cell_size(grid, H) : zero(T)
             δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
             n_img = _cp_periodic_shift_count(periodicity)
-            xi = Position[i]
-            mi = _cp_mass(pmass, i, m₀)
+            if pos4 !== nothing
+                xi_p4, wi_p4 = _cp_load_pos4(pos4, i)
+                xi = SVector{D, TP}(xi_p4)
+                mi = pmass === nothing ? m₀ : abs(T(wi_p4))
+            else
+                xi = Position[i]
+                mi = _cp_mass(pmass, i, m₀)
+            end
             inv_ρi = _cp_inv_rho(InvDensity, Density, i, T)
             Vi = mi * inv_ρi
             Vi_m0 = Vi * m₀
@@ -2471,7 +2544,8 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                                 if ScaledP && !SolveMu
                                     # p_in[j] already stores active[j] ? w_j * p[j] : 0, eliminating
                                     # active[j], InvDensity[j], and pmass[j] loads from the inner loop.
-                                    xij = SVector{D, T}(xq - Position[j])
+                                    xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                                    xij = SVector{D, T}(xq - xj)
                                     r2 = dot(xij, xij)
                                     if r2 <= H² && r2 > zero(T)
                                         inv_d = _cp_inv_d(r2, Val(FastMath))
@@ -2493,13 +2567,19 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                                         end
                                     end
                                 elseif active[j] != UInt8(0)
-                                    xij = SVector{D, T}(xq - Position[j])
+                                    if pos4 !== nothing
+                                        xj_p4, wj_p4 = _cp_load_pos4(pos4, j)
+                                        xij = SVector{D, T}(xq - SVector{D, TP}(xj_p4))
+                                    else
+                                        xij = SVector{D, T}(xq - Position[j])
+                                        wj_p4 = 0.0f0
+                                    end
                                     r2 = dot(xij, xij)
                                     if r2 <= H² && r2 > zero(T)
                                         inv_d = _cp_inv_d(r2, Val(FastMath))
                                         d = r2 * inv_d
                                         inv_ρj = _cp_inv_rho(InvDensity, Density, j, T)
-                                        mj = _cp_mass(pmass, j, m₀)
+                                        mj = pos4 !== nothing ? (pmass === nothing ? m₀ : abs(T(wj_p4))) : _cp_mass(pmass, j, m₀)
                                         if hoist_wend_k
                                             w_j = pmass === nothing ? inv_ρj : (mj * inv_ρj)
                                             if EdgeWeight === :kernel

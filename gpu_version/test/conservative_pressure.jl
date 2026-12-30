@@ -1926,4 +1926,113 @@ end
     end
 end
 
+@testset "3D Float32 Pos4 packing parity in _cp_* kernels" begin
+    if CUDA.functional()
+        dx = 0.04f0
+        ρ₀ = 1000.0f0
+        c₀ = 20.0f0
+        kern = SPHKernelInstance{3, Float32}(WendlandC2(); h = 1.4f0 * dx)
+        consts = SimulationConstants{Float32}(3; dx = dx, ρ₀ = ρ₀, c₀ = c₀, g = 0.0f0)
+        fpts = SVector{3, Float32}[]
+        wpts = SVector{3, Float32}[]
+        for ix in -3:3, iy in -3:3, iz in -3:3
+            p = SVector{3, Float32}(ix * dx, iy * dx, iz * dx)
+            if iz <= -2
+                push!(wpts, p)
+            else
+                jit = SVector{3, Float32}(0.05f0 * dx * sin(1.7f0 * ix + iy), 0.05f0 * dx * cos(1.3f0 * iy - iz), 0.05f0 * dx * sin(2.1f0 * iz + ix))
+                push!(fpts, p + jit)
+            end
+        end
+        geom = [
+            SPHGeometry{3, Float32}(wpts; Density = ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{3, Float32}(fpts; Density = ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+        meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+            SimulationName = "CP_Pos4_Parity", SaveLocation = tempdir())
+        gpu = upload_particles(AllocateDataStructures(geom, meta); position_type = Float32)
+        n_tot = length(gpu)
+        cl = CellListWorkspace{3, Float32}(n_tot; partitioned = true)
+        SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kern.H⁻¹)
+        nf = cl.n_fluid
+        pos_h = Array(gpu.Position)
+        vel_h = [SVector{3, Float32}(0.3f0 * sin(8f0 * p[1]), -0.2f0 * cos(6f0 * p[2]), 0.1f0 * sin(5f0 * p[3])) for p in pos_h]
+        rho_h = [ρ₀ + 5f0 * sin(7f0 * p[1] + 3f0 * p[3]) for p in pos_h]
+        copyto!(gpu.Velocity, vel_h)
+        copyto!(gpu.Density, rho_h)
+
+        GCP = SPHExampleGPU.GPUConservativePressure
+        cfg = ConservativePressure(; iterations = 2, free_surface_threshold = 0.85,
+            apply_to_density = false, bulk_viscosity = 0.15,
+            shifting_pressure_coeff = 0.0005, shifting_flow_coeff = 8.0, shifting_mode = :conservative_ale)
+        st_ref = ConservativePressureState(cfg, Val(3), Float32, nf)
+        st_p4 = ConservativePressureState(cfg, Val(3), Float32, nf)
+        @test length(st_p4.ws.pos4) == nf
+
+        pmass_h = Float32[consts.m₀ * (1.0f0 + 0.08f0 * sin(Float32(i))) for i in 1:nf]
+        fs_h = UInt8[i % 5 == 0 ? UInt8(1) : UInt8(0) for i in 1:nf]
+        act_h = UInt8[fs_h[i] == UInt8(0) ? UInt8(1) : UInt8(0) for i in 1:nf]
+        for st in (st_ref, st_p4)
+            copyto!(st.ws.pmass, pmass_h)
+            copyto!(st.ws.fs_skin, fs_h)
+            copyto!(st.ws.active, act_h)
+        end
+
+        @cuda threads=256 blocks=cld(nf, 256) GCP._cp_pack_pos4_kernel!(
+            st_p4.ws.pos4, gpu.Position, st_p4.ws.pmass, st_p4.ws.fs_skin, Float32(consts.m₀), Int32(nf), nothing)
+        CUDA.synchronize()
+        p4_h = Array(st_p4.ws.pos4)
+        @test all(i -> SVector{3, Float32}(p4_h[i][1], p4_h[i][2], p4_h[i][3]) == pos_h[i], 1:nf)
+        @test all(i -> (p4_h[i][4] < 0.0f0) == (fs_h[i] != UInt8(0)) && abs(p4_h[i][4]) == pmass_h[i], 1:nf)
+
+        m₀ = Float32(consts.m₀); ρ₀⁻¹ = inv(ρ₀); p_bg = Float32(consts.BackgroundPressure)
+        wstart = SPHExampleGPU.SPHCellList.wall_cell_start(cl)
+        grid = SPHExampleGPU.SPHCellList.kernel_grid(cl)
+
+        # 1) _cp_bulk_pressure_kernel! parity
+        GCP._cp_launch_bulk_pressure!(st_ref.ws.p_bulk, st_ref.ws.fs_skin,
+            gpu.Position, gpu.Density, nothing, gpu.Velocity, gpu.Type,
+            cl.CellStart, wstart, nothing, nothing, gpu.CellID, grid, cl.cell_overflow, kern,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.85f0, 0.15f0, Int32(nf), nothing, nothing, Val(true), Val(false), st_ref.ws.pmass, nothing; fastmath = true)
+        GCP._cp_launch_bulk_pressure!(st_p4.ws.p_bulk, st_p4.ws.fs_skin,
+            gpu.Position, gpu.Density, nothing, gpu.Velocity, gpu.Type,
+            cl.CellStart, wstart, nothing, nothing, gpu.CellID, grid, cl.cell_overflow, kern,
+            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.85f0, 0.15f0, Int32(nf), nothing, nothing, Val(true), Val(false), st_p4.ws.pmass, st_p4.ws.pos4; fastmath = true)
+        CUDA.synchronize()
+        @test Array(st_p4.ws.p_bulk) == Array(st_ref.ws.p_bulk)
+
+        # 2) _cp_fused_rhs_diag_kernel! + _cp_spmv_kernel! parity
+        blocks = cld(nf, GCP._CP_THREADS)
+        for (st, p4_arg) in ((st_ref, nothing), (st_p4, st_p4.ws.pos4))
+            @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_fused_rhs_diag_kernel!(
+                st.ws.lambda, st.ws.r, st.ws.p, st.ws.dmat,
+                st.ws.vel_grad, st.ws.p_bulk,
+                st.ws.active, st.ws.active_scratch, st.ws.fs_skin, st.ws.fs_skin_next, st.ws.scalars,
+                gpu.Position, gpu.Density, nothing, gpu.Velocity, nothing, gpu.Type,
+                cl.CellStart, wstart, nothing, nothing, gpu.CellID, nothing, grid, cl.cell_overflow, kern,
+                m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.85f0, 0.15f0, 0.2f0, 0.0f0, 1.0f0,
+                Int32(nf), nothing, nothing,
+                Val(true), Val(true), Val(false), Val(true),
+                Val(false), Val(false), Val(false), Val(true),
+                Val(false), Val(:linear2), Val(:none),
+                st.ws.pmass, st.ws.shift_vel, 0.001f0, 8.0f0, dx, Val(true),
+                nothing, Val(true), nothing, p4_arg)
+            GCP._cp_launch_spmv!(st.ws, gpu.Position, nothing, gpu.Density, nothing, gpu.Type,
+                cl.CellStart, gpu.CellID, grid, cl.cell_overflow, kern,
+                m₀, Int32(nf), Int32(0), Int32(1), 0.0, nothing, nothing,
+                Val(true), Val(true), Val(false), Val(false), Val(false), Val(:linear2),
+                st.ws.pmass, Val(true), Val(true), p4_arg; fastmath = true)
+        end
+        CUDA.synchronize()
+        @test Array(st_p4.ws.r) == Array(st_ref.ws.r)
+        @test Array(st_p4.ws.p) == Array(st_ref.ws.p)
+        @test Array(st_p4.ws.dmat) == Array(st_ref.ws.dmat)
+        @test Array(st_p4.ws.p_bulk) == Array(st_ref.ws.p_bulk)
+        @test Array(st_p4.ws.shift_vel) == Array(st_ref.ws.shift_vel)
+        @test Array(st_p4.ws.fs_skin_next) == Array(st_ref.ws.fs_skin_next)
+        @test Array(st_p4.ws.active_scratch) == Array(st_ref.ws.active_scratch)
+        @test Array(st_p4.ws.Ap) == Array(st_ref.ws.Ap)
+    end
+end
+
 end
