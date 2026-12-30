@@ -213,7 +213,29 @@ function fluid_wall_normals_kernel!(normals::AbstractVector{SVector{D, T}}, Posi
     i > (FluidOnly ? n : step_particle_count(step, n)) && return nothing
     FluidOnly || (@inbounds ParticleType[i] == Fluid || return nothing)
     c = @inbounds CellID[i]
-    WallRowMask === nothing || !iszero(@inbounds WallRowMask[c]) || return nothing
+    if WallRowMask !== nothing && periodicity === nothing
+        wmask = @inbounds WallRowMask[c]
+        iszero(wmask) && return nothing
+        grid = load_grid(gridarg)
+        starts = resolve_wall_cell_start(WallStarts, grid)
+        xi = @inbounds Position[i]
+        offset = zero(SVector{D, T})
+        while !iszero(wmask)
+            bit = Int32(trailing_zeros(wmask))
+            wmask &= wmask - one(wmask)
+            row = wall_mask_row(grid, bit)
+            jlo, jhi = row_range(grid, starts, c, row)
+            for j in jlo:jhi
+                FluidOnly || (@inbounds is_pressure_boundary(ParticleType[j]) || continue)
+                x = SVector{D, T}(xi - @inbounds Position[j])
+                d2 = dot(x, x)
+                d2 < SimKernel.H² && (offset += Wᵢⱼ(SimKernel, CUDA.sqrt(d2) * SimKernel.h⁻¹) * x)
+            end
+        end
+        length_squared = dot(offset, offset)
+        @inbounds normals[i] = length_squared > zero(T) ? offset * CUDA.rsqrt(length_squared) : zero(offset)
+        return nothing
+    end
     grid = load_grid(gridarg)
     starts = resolve_wall_cell_start(WallStarts, grid)
     xi = @inbounds Position[i]
@@ -221,7 +243,7 @@ function fluid_wall_normals_kernel!(normals::AbstractVector{SVector{D, T}}, Posi
     for row in neighbor_rows(periodicity, grid, c, cell_size(grid, SimKernel.H), xi, periodic_bounds)
         jlo, jhi = row_range(grid, starts, c, row)
         for j in jlo:jhi
-            @inbounds is_pressure_boundary(ParticleType[j]) || continue
+            FluidOnly || (@inbounds is_pressure_boundary(ParticleType[j]) || continue)
             xij = xi - @inbounds Position[j]
             row isa PeriodicRow && (xij += row.shift)
             x = SVector{D, T}(xij)
