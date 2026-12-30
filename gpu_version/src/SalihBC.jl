@@ -26,7 +26,7 @@
     pnum += w * pj
     mnum += (w * ρj) * xij
     vnum += w * vj
-    rnum += w * (-xij)
+    rnum -= w * xij
     dmin = min(dmin, d)
     return wsum, pnum, mnum, vnum, rnum, dmin
 end

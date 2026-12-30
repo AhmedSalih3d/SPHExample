@@ -920,13 +920,20 @@ Adapt.@adapt_structure FluidOnlyMass
     i <= masses.n_fluid ? (@inbounds masses.pmass[i]) : (@inbounds masses.floating.values[masses.floating.groups[i]])
 @inline interaction_particle_mass(masses, i, default) = @inbounds masses.values[masses.groups[i]]
 
-@inline function _ale_mass_limit_factors(m::T, m0::T) where {T}
-    r = m / m0
+@inline function _ale_mass_limit_factors_ratio(r::T) where {T}
     t_lo = clamp((r - T(0.5)) * (one(T) / T(0.15)), zero(T), one(T))
     t_hi = clamp((T(1.5) - r) * (one(T) / T(0.15)), zero(T), one(T))
     am = t_lo * t_lo * (T(3) - T(2) * t_lo)
     ap = t_hi * t_hi * (T(3) - T(2) * t_hi)
     return ap, am
+end
+
+@inline _ale_mass_limit_factors(m::T, m0::T) where {T} = _ale_mass_limit_factors_ratio(m / m0)
+
+@inline function _ale_limit_mass_flux_fast(q_raw::T, ap_i::T, am_i::T, r_j::T) where {T}
+    ap_j, am_j = _ale_mass_limit_factors_ratio(r_j)
+    phi = q_raw >= zero(T) ? min(ap_i, am_j) : min(ap_j, am_i)
+    return phi * q_raw
 end
 
 @inline function _ale_limit_mass_flux(q_raw::T, mi::T, mj::T, m0::T) where {T}

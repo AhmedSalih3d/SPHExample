@@ -357,6 +357,29 @@ end
         B[6] - Vj * x[3] * g[3],
     )
 
+@inline function _cp_sym_j_accum(J::SVector{3, T}, dv::SVector{2, T}, vg::SVector{2, T}) where {T}
+    return SVector{3, T}(
+        J[1] + dv[1] * vg[1],
+        J[2] + dv[1] * vg[2] + dv[2] * vg[1],
+        J[3] + dv[2] * vg[2],
+    )
+end
+@inline function _cp_sym_j_accum(J::SVector{6, T}, dv::SVector{3, T}, vg::SVector{3, T}) where {T}
+    return SVector{6, T}(
+        J[1] + dv[1] * vg[1],
+        J[2] + dv[1] * vg[2] + dv[2] * vg[1],
+        J[3] + dv[1] * vg[3] + dv[3] * vg[1],
+        J[4] + dv[2] * vg[2],
+        J[5] + dv[2] * vg[3] + dv[3] * vg[2],
+        J[6] + dv[3] * vg[3],
+    )
+end
+@inline _cp_sym_trace_prod(Binv::SMatrix{2, 2, T, 4}, J::SVector{3, T}) where {T} =
+    Binv[1, 1] * J[1] + Binv[1, 2] * J[2] + Binv[2, 2] * J[3]
+@inline _cp_sym_trace_prod(Binv::SMatrix{3, 3, T, 9}, J::SVector{6, T}) where {T} =
+    Binv[1, 1] * J[1] + Binv[1, 2] * J[2] + Binv[1, 3] * J[3] +
+    Binv[2, 2] * J[4] + Binv[2, 3] * J[5] + Binv[3, 3] * J[6]
+
 # C1 Hermite ramp over [0.80 H, H] from the nearest outer free-surface skin particle:
 # strictly 0 inside d <= 0.80 H (keeping every air-truncated layer on standard symmetric SPH
 # without anti-restoring B_i^{-1} inward pull) and C1-continuous across r = H.
@@ -1704,7 +1727,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     Di = zero(SVector{S, T})
                     off_lam = zero(SVector{D, T})
                     Bi = zero(SVector{S, T})
-                    J_raw = UseBulk ? zero(SMatrix{D, D, T, L}) : nothing
+                    J_sym = UseBulk ? zero(SVector{S, T}) : nothing
                     Bi_c = UseVelFilter ? zero(SVector{S, T}) : nothing
                     Jv_c = UseVelFilter ? zero(SMatrix{D, D, T, L}) : nothing
                     use_adv_rep = AdvectShift && (dx_shift > zero(T))
@@ -1774,10 +1797,11 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 wj = need_w ? Wᵢⱼ(SimKernel, q) : zero(T)
                                             end
                                             p_sph_j = is_fluid_j ? (pi + pj) : _cp_wall_pressure_sum(boundary_data, pi, pj)
-                                            fsph -= p_sph_j * ((Vi * Vj) * g)
-                                            gp_diff += (Vj * (pj - pi)) * g
+                                            Vj_g = Vj * g
+                                            fsph -= p_sph_j * Vj_g
+                                            gp_diff += (pj - pi) * Vj_g
                                             if density_gradient_out !== nothing
-                                                grho_diff += (Vj * (ρj - ρi)) * g
+                                                grho_diff += (ρj - ρi) * Vj_g
                                             end
                                             if need_grad_c
                                                 if use_adv_rep
@@ -1796,7 +1820,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             if need_vel
                                                 vj = vj_s
                                                 if UseBulk
-                                                    J_raw += Vj * ((vj - vi) * g')
+                                                    J_sym = _cp_sym_j_accum(J_sym, vj - vi, Vj_g)
                                                 end
                                                 if use_sdamp
                                                     v_diff_sum += (Vj * wj) * (vj - vi)
@@ -1918,8 +1942,9 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                 ww = Wᵢⱼ(SimKernel, q)
                                             end
-                                            fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * ((Vi * Vw) * g)
-                                            gp_diff += (Vw * (pw - pi)) * g
+                                            Vw_g = Vw * g
+                                            fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * Vw_g
+                                            gp_diff += (pw - pi) * Vw_g
                                             if need_grad_c
                                                 if use_adv_rep
                                                     wr_w = ww * inv_W_dx
@@ -1936,7 +1961,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             end
                                             if need_vel
                                                 if UseBulk
-                                                    J_raw += Vw * ((vw_s - vi) * g')
+                                                    J_sym = _cp_sym_j_accum(J_sym, vw_s - vi, Vw_g)
                                                 end
                                                 if use_sdamp
                                                     v_diff_sum += (Vw * ww) * (vw_s - vi)
@@ -2036,8 +2061,9 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
                                                     ww = Wᵢⱼ(SimKernel, q)
                                                 end
-                                                fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * ((Vi * Vw) * g)
-                                                gp_diff += (Vw * (pw - pi)) * g
+                                                Vw_g = Vw * g
+                                                fsph -= _cp_wall_pressure_sum(boundary_data, pi, pw) * Vw_g
+                                                gp_diff += (pw - pi) * Vw_g
                                                 if need_grad_c
                                                     if use_adv_rep
                                                         wr_w = ww * inv_W_dx
@@ -2054,7 +2080,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 end
                                                 if need_vel
                                                     if UseBulk
-                                                        J_raw += Vw * ((vw_s - vi) * g')
+                                                        J_sym = _cp_sym_j_accum(J_sym, vw_s - vi, Vw_g)
                                                     end
                                                     if use_sdamp
                                                         v_diff_sum += (Vw * ww) * (vw_s - vi)
@@ -2165,7 +2191,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                         r_target = zero(SVector{D, T})
                         if okB
                             F_corr = -Vi * (Binv * gp_diff)
-                            dF = F_corr - fsph
+                            dF = F_corr - Vi * fsph
                             if use_proj_shift
                                 F_sh = -(T(2) * p_shift * Vi) * grad_C
                                 if ShiftMode !== :isotropic && ShiftMode !== :zero_work && has_wall
@@ -2189,7 +2215,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                             end
                             r_target = si * dF
                             if UseBulk
-                                div_corr = sum(Binv .* transpose(J_raw))
+                                div_corr = _cp_sym_trace_prod(Binv, J_sym)
                                 p_bulk_out[i] = -(si * bulk_visc * Density[i] * c₀ * h) * div_corr
                             end
                             if UseVelFilter

@@ -833,29 +833,6 @@ and accumulate the additive strictly-central conservative corrections directly i
 #   p_bulk[i] = -(s_fs * α_bulk * ρ_i * c_0 * h) * tr(B_i^{-1} ∇v_i)
 # Strictly zero on free surfaces (s_fs = 0) and active everywhere in the fluid interior
 # right up to solid and floating walls (homogeneous Neumann p_bulk,w = p_bulk,i).
-@inline function _cp_sym_j_accum(J::SVector{3, T}, dv::SVector{2, T}, g::SVector{2, T}, V::T) where {T}
-    return SVector{3, T}(
-        J[1] + V * (dv[1] * g[1]),
-        J[2] + V * (dv[1] * g[2] + dv[2] * g[1]),
-        J[3] + V * (dv[2] * g[2]),
-    )
-end
-@inline function _cp_sym_j_accum(J::SVector{6, T}, dv::SVector{3, T}, g::SVector{3, T}, V::T) where {T}
-    return SVector{6, T}(
-        J[1] + V * (dv[1] * g[1]),
-        J[2] + V * (dv[1] * g[2] + dv[2] * g[1]),
-        J[3] + V * (dv[1] * g[3] + dv[3] * g[1]),
-        J[4] + V * (dv[2] * g[2]),
-        J[5] + V * (dv[2] * g[3] + dv[3] * g[2]),
-        J[6] + V * (dv[3] * g[3]),
-    )
-end
-@inline _cp_sym_trace_prod(Binv::SMatrix{2, 2, T, 4}, J::SVector{3, T}) where {T} =
-    Binv[1, 1] * J[1] + Binv[1, 2] * J[2] + Binv[2, 2] * J[3]
-@inline _cp_sym_trace_prod(Binv::SMatrix{3, 3, T, 9}, J::SVector{6, T}) where {T} =
-    Binv[1, 1] * J[1] + Binv[1, 2] * J[2] + Binv[1, 3] * J[3] +
-    Binv[2, 2] * J[4] + Binv[2, 3] * J[5] + Binv[3, 3] * J[6]
-
 function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                    Position, Density, InvDensity, Velocity, ParticleType,
                                    CellStart, WallCellStart, WallRowMask, vel_rho, CellID, gridarg, cell_overflow, SimKernel,
@@ -941,19 +918,22 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                 Vj = mj * inv_ρj
                                 if need_w && has_radial_gradient(SimKernel)
                                     wj, rf = kernel_value_and_radial_factor(SimKernel, q, d)
-                                    g = rf * xij
+                                    Vj_rf = Vj * rf
+                                    vg = Vj_rf * xij
                                     w_sum += Vj * wj
-                                    Bi += _cp_sym_outer(-Vj * rf, xij)
+                                    Bi += _cp_sym_outer(-Vj_rf, xij)
                                 elseif has_radial_gradient(SimKernel)
                                     rf = radial_gradient_factor(SimKernel, q, d)
-                                    g = rf * xij
-                                    Bi += _cp_sym_outer(-Vj * rf, xij)
+                                    Vj_rf = Vj * rf
+                                    vg = Vj_rf * xij
+                                    Bi += _cp_sym_outer(-Vj_rf, xij)
                                 else
                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                    vg = Vj * g
                                     need_w && (w_sum += Vj * Wᵢⱼ(SimKernel, q))
                                     Bi = _cp_sym_b_accum(Bi, xij, g, Vj)
                                 end
-                                J_sym = _cp_sym_j_accum(J_sym, vj - vi, g, Vj)
+                                J_sym = _cp_sym_j_accum(J_sym, vj - vi, vg)
                             end
                         end
                         j += Int32(1)
@@ -994,19 +974,22 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                 Vw = m₀ * inv_ρw
                                 if need_w && has_radial_gradient(SimKernel)
                                     ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
-                                    g = rf * xij
+                                    Vw_rf = Vw * rf
+                                    vg = Vw_rf * xij
                                     w_sum += Vw * ww
-                                    Bi += _cp_sym_outer(-Vw * rf, xij)
+                                    Bi += _cp_sym_outer(-Vw_rf, xij)
                                 elseif has_radial_gradient(SimKernel)
                                     rf = radial_gradient_factor(SimKernel, q, d)
-                                    g = rf * xij
-                                    Bi += _cp_sym_outer(-Vw * rf, xij)
+                                    Vw_rf = Vw * rf
+                                    vg = Vw_rf * xij
+                                    Bi += _cp_sym_outer(-Vw_rf, xij)
                                 else
                                     g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                    vg = Vw * g
                                     need_w && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
                                     Bi = _cp_sym_b_accum(Bi, xij, g, Vw)
                                 end
-                                J_sym = _cp_sym_j_accum(J_sym, vw - vi, g, Vw)
+                                J_sym = _cp_sym_j_accum(J_sym, vw - vi, vg)
                             end
                             widx += Int32(1)
                         end
@@ -1049,19 +1032,22 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                     Vw = m₀ * inv_ρw
                                     if need_w && has_radial_gradient(SimKernel)
                                         ww, rf = kernel_value_and_radial_factor(SimKernel, q, d)
-                                        g = rf * xij
+                                        Vw_rf = Vw * rf
+                                        vg = Vw_rf * xij
                                         w_sum += Vw * ww
-                                        Bi += _cp_sym_outer(-Vw * rf, xij)
+                                        Bi += _cp_sym_outer(-Vw_rf, xij)
                                     elseif has_radial_gradient(SimKernel)
                                         rf = radial_gradient_factor(SimKernel, q, d)
-                                        g = rf * xij
-                                        Bi += _cp_sym_outer(-Vw * rf, xij)
+                                        Vw_rf = Vw * rf
+                                        vg = Vw_rf * xij
+                                        Bi += _cp_sym_outer(-Vw_rf, xij)
                                     else
                                         g = ∇Wᵢⱼ(SimKernel, q, xij, d)
+                                        vg = Vw * g
                                         need_w && (w_sum += Vw * Wᵢⱼ(SimKernel, q))
                                         Bi = _cp_sym_b_accum(Bi, xij, g, Vw)
                                     end
-                                    J_sym = _cp_sym_j_accum(J_sym, vw - vi, g, Vw)
+                                    J_sym = _cp_sym_j_accum(J_sym, vw - vi, vg)
                                 end
                                 widx += Int32(1)
                             end

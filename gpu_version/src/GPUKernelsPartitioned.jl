@@ -121,7 +121,8 @@ end
         grad_ρᵢ = nothing, DensityGradient = nothing,
         cp_apply = nothing, cp_act_i::Bool = false, cp_li = zero(vᵢ),
         has_wall_as::Bool = false, g_wl_as = zero(vᵢ), g_fl_dot_gw = zero(ρᵢ), a_fl_dot_gw = zero(ρᵢ),
-        interaction_mass = nothing, cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀, dm_dt = zero(ρᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
+        interaction_mass = nothing, cp_dvi = zero(vᵢ), cp_mi = SimConstants.m₀, dm_dt = zero(ρᵢ),
+        inv_m₀ = inv(SimConstants.m₀), inv_cp_mi = inv(cp_mi), ale_ap_i = one(ρᵢ), ale_am_i = one(ρᵢ)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -199,7 +200,7 @@ end
     ρa⁻¹ = i_first ? ρᵢ⁻¹ : ρⱼ⁻¹
     ρb⁻¹ = i_first ? ρⱼ⁻¹ : ρᵢ⁻¹
     has_var_mass_j = !UnitMass && (interaction_mass !== nothing || (cp_apply !== nothing && cp_apply.pmass !== nothing))
-    dd_mass_scale = has_var_mass_j ? (mass_eff / m₀) : one(T)
+    dd_mass_scale = has_var_mass_j ? (mass_eff * inv_m₀) : one(T)
     if SimDensityDiffusion isa AbstractFourtakasDiffusion
         if radial_grad
             inner_diffusion += dd_mass_scale * SPHDensityDiffusionModels.fourtakas_diffusion(
@@ -385,14 +386,14 @@ end
             Vj_ale = volume_j
             if cp_apply.use_ale isa Val{:conservative_ale}
                 q_raw = T(0.5) * (ρᵢ + ρⱼ) * (Vi_ale * Vj_ale) * dot(cp_dvi + dvj, g_ale)
-                q_ij = _ale_limit_mass_flux(q_raw, cp_mi, mass_eff, m₀)
+                q_ij = _ale_limit_mass_flux_fast(q_raw, ale_ap_i, ale_am_i, dd_mass_scale)
                 dm_dt += q_ij
-                acc += (T(0.5) * q_ij / cp_mi) * (vⱼ - vᵢ)
-                # The density gains the same limited mass flux, so V = m/ρ changes only
-                # through the divergence of the transport velocity.
-                dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale)) + q_ij * (ρᵢ / cp_mi)
+                acc -= (T(0.5) * q_ij * inv_cp_mi) * vᵢⱼ
+                # The density gains the same limited mass flux (added once after the loop as
+                # dm_dt * (ρᵢ / cp_mi)), so V = m/ρ changes only through div(δv).
+                dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale))
             else
-                acc += ((Vi_ale * Vj_ale) / cp_mi) * (ρᵢ * vᵢ * dot(cp_dvi, g_ale) + ρⱼ * vⱼ * dot(dvj, g_ale))
+                acc += ((Vi_ale * Vj_ale) * inv_cp_mi) * (ρᵢ * vᵢ * dot(cp_dvi, g_ale) + ρⱼ * vⱼ * dot(dvj, g_ale))
                 dρdt += Vj_ale * (ρᵢ * dot(cp_dvi - dvj, g_ale) + dot(ρᵢ * cp_dvi + ρⱼ * dvj, g_ale))
             end
         end
@@ -1018,6 +1019,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
 
     dρdt = zero(T)
     dm_dt = zero(T)
+    cp_rho_over_m = zero(T)
+    inv_m₀ = inv(m₀)
     divergence_sum = zero(T)
     inner_diffusion = zero(T)
     diffusion_blocked = false
@@ -1128,6 +1131,10 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                 cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
             end
             cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
+            inv_cp_mi = inv(cp_mi)
+            cp_rho_over_m = ρᵢ * inv_cp_mi
+            ale_ap_i, ale_am_i = (cp_apply !== nothing && cp_apply.use_ale isa Val{:conservative_ale}) ?
+                _ale_mass_limit_factors_ratio(cp_mi * inv_m₀) : (one(T), one(T))
             if TIC || corrected_pressure_enabled(Val(FlagShift))
                 tic_active = true
                 tic_P = Pᵢ
@@ -1241,7 +1248,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 vel_rho, owner_i, anchor_i, pair_order,
                                                 Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                                 cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
-                                                interaction_mass, cp_dvi, cp_mi, dm_dt)
+                                                interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i)
                                     end
                                 end
                                 if walk_bits
@@ -1318,7 +1325,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             vel_rho, owner_i, anchor_i, pair_order,
                                             Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
                                             cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
-                                            interaction_mass, cp_dvi, cp_mi, dm_dt)
+                                            interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i)
                                 end
                             end
                             if walk_bits
@@ -1426,6 +1433,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         end
         if cp_apply !== nothing && cp_apply.dm_dt !== nothing
             cp_apply.dm_dt[out_i] = dm_dt
+        end
+        if cp_apply !== nothing && cp_apply.use_ale isa Val{:conservative_ale}
+            dρdt += dm_dt * cp_rho_over_m
         end
         if cp_apply !== nothing && cp_apply.volume_rate !== nothing
             dρdt += cp_apply.volume_rate[1]
