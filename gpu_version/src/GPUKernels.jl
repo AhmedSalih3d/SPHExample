@@ -1170,6 +1170,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         volume_j = mass_j * ρⱼ⁻¹
                         vᵢⱼ  = vᵢ - vⱼ
                         need_v_dot_x = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
+                            (SPHViscosityModels.riemann_eta(SimViscosity) > 0) ||
                             radial_grad || ((boundary_data === nothing || salih_anti_stick_enabled(boundary_data)) && SimViscosity isa ArtificialViscosityLike)
                         v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
                         need_inv_d2 = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
@@ -1366,6 +1367,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 (viscous_dt === nothing ? interaction_pressure(Pressure,j,ρⱼ,ParticleType[j],c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
                                 dual_pressure(ρⱼ,SimConstants,Val(FastMath),ρ₀⁻¹))
                             ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
+                            pressure_sum += SPHViscosityModels.riemann_shock_pressure(SimViscosity, v_dot_x, dᵢⱼ, ρᵢ, ρⱼ, c₀)
                             Pfac = viscous_dt === nothing ? pressure_sum * (ρᵢ⁻¹ * ρⱼ⁻¹) : pressure_sum / (ρᵢ * ρⱼ)
                             f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹) :
                                 tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)

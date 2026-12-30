@@ -915,3 +915,25 @@ end
     @test isapprox(prs_ef[w_idx], rho0 * 5.0 * dx; rtol = 1e-4)
 end
 
+@testset "Low-dissipation compressive-only Riemann shock pressure" begin
+    vm = SPHExampleGPU.SPHViscosityModels
+    @test_throws ArgumentError Laminar(ν₀ = 1e-6; riemann_dissipation = -0.1)
+    @test_throws ArgumentError LaminarSPS(ν₀ = 1e-6; riemann_dissipation = -0.1)
+    m_lam = Laminar(ν₀ = 1e-6; riemann_dissipation = 0.25)
+    m_sps = LaminarSPS(ν₀ = 1e-6; riemann_dissipation = 0.25)
+    @test vm.riemann_eta(Laminar(ν₀ = 1e-6)) == 0.0
+    @test vm.riemann_eta(m_lam) == 0.25
+    @test vm.riemann_eta(m_sps) == 0.25
+    # Zero on separating (v_dot_x > 0) and hydrostatic / pure tangential shear (v_dot_x == 0) pairs
+    @test vm.riemann_shock_pressure(m_sps, 0.0, 0.01, 1000.0, 1000.0, 20.0) == 0.0
+    @test vm.riemann_shock_pressure(m_sps, +0.02, 0.01, 1000.0, 1000.0, 20.0) == 0.0
+    # Subsonic approaching pair: 2*Δp* = 0.5*(ρᵢ+ρⱼ)*η*u_in² — strictly positive and c₀-independent!
+    p_c20 = vm.riemann_shock_pressure(m_sps, -0.02, 0.01, 1000.0, 1000.0, 20.0)
+    p_c80 = vm.riemann_shock_pressure(m_sps, -0.02, 0.01, 1000.0, 1000.0, 80.0)
+    @test p_c20 ≈ 0.5 * 2000.0 * 0.25 * 2.0^2 rtol = 1e-12
+    @test p_c20 == p_c80
+    # Supersonic cap at acoustic impedance 0.5*(ρᵢ+ρⱼ)*c₀*u_in
+    p_sup = vm.riemann_shock_pressure(LaminarSPS(ν₀ = 1e-6; riemann_dissipation = 3.0), -0.10, 0.01, 1000.0, 1000.0, 20.0)
+    @test p_sup ≈ 0.5 * 2000.0 * 20.0 * 10.0 rtol = 1e-12
+end
+

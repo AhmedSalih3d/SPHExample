@@ -163,7 +163,8 @@ end
         volume_j = mass_eff * ρⱼ⁻¹
     end
     vᵢⱼ = vᵢ - vⱼ
-    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosityLike)
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosityLike) ||
+        (SPHViscosityModels.riemann_eta(SimViscosity) > 0)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) || !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
     inverse_distance = need_inv_d2 ? one(T) / (xᵢⱼ² + SimKernel.η²) : zero(T)
@@ -279,8 +280,9 @@ end
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
     ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), true, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
-    direct_sum = (cp_apply === nothing || cp_apply.p_bulk === nothing) ? pressure_sum :
-        pressure_sum + (@inbounds cp_apply.p_bulk[i] + cp_apply.p_bulk[j])
+    direct_sum = ((cp_apply === nothing || cp_apply.p_bulk === nothing) ? pressure_sum :
+        pressure_sum + (@inbounds cp_apply.p_bulk[i] + cp_apply.p_bulk[j])) +
+        SPHViscosityModels.riemann_shock_pressure(SimViscosity, v_dot_x, dᵢⱼ, ρᵢ, ρⱼ, c₀)
     neg_p_term = direct_sum * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
         if defer_grad
@@ -494,7 +496,9 @@ end
         volume_j = mass_j * ρⱼ⁻¹
     end
     vᵢⱼ = (StationaryFixedJ && boundary_data === nothing) ? vᵢ : (vᵢ - vⱼ)
-    need_v_dot_x = (pair_signal !== nothing) || radial_grad || ((boundary_data === nothing || salih_anti_stick_enabled(boundary_data)) && SimViscosity isa ArtificialViscosityLike)
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad ||
+        ((boundary_data === nothing || salih_anti_stick_enabled(boundary_data)) && SimViscosity isa ArtificialViscosityLike) ||
+        (SPHViscosityModels.riemann_eta(SimViscosity) > 0)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) ||
         !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion, AntuonoDensityDiffusion}) ||
@@ -626,8 +630,9 @@ end
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx * h⁻¹, ρᵢ⁻¹, ρⱼ⁻¹)
         ∇C, pressure_sum = _pressure_pair(∇C, Val(FlagShift), typeᵢ == Fluid, Pᵢ, Pⱼ, volume_j, ∇ᵢWᵢⱼ)
         # Walls mirror the bulk pressure of the fluid particle.
-        direct_sum = (cp_apply === nothing || cp_apply.p_bulk === nothing || typeᵢ != Fluid) ? pressure_sum :
-            pressure_sum + T(2) * @inbounds(cp_apply.p_bulk[i])
+        direct_sum = ((cp_apply === nothing || cp_apply.p_bulk === nothing || typeᵢ != Fluid) ? pressure_sum :
+            pressure_sum + T(2) * @inbounds(cp_apply.p_bulk[i])) +
+            SPHViscosityModels.riemann_shock_pressure(SimViscosity, v_dot_x, dᵢⱼ, ρᵢ, ρⱼ, c₀)
         neg_p_term = direct_sum * (neg_p_scale * ρⱼ⁻¹) - mass_j * f_ab
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
             if defer_grad

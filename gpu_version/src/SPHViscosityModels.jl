@@ -53,16 +53,19 @@ Standard laminar viscosity governed by the kinematic viscosity `ν₀`.
 """
 struct Laminar <: SPHViscosity
     ν₀::Float64
-    function Laminar(ν₀::Real)
+    riemann_dissipation::Float64
+    function Laminar(ν₀::Real; riemann_dissipation::Real = 0.0)
         isfinite(ν₀) && ν₀ >= 0 || throw(ArgumentError("ν₀ must be finite and nonnegative"))
-        return new(Float64(ν₀))
+        isfinite(riemann_dissipation) && riemann_dissipation >= 0 ||
+            throw(ArgumentError("riemann_dissipation must be finite and nonnegative"))
+        return new(Float64(ν₀), Float64(riemann_dissipation))
     end
 end
 
-function Laminar(; ν₀ = nothing, ν = nothing, nu = nothing)
+function Laminar(; ν₀ = nothing, ν = nothing, nu = nothing, riemann_dissipation::Real = 0.0)
     count(!isnothing, (ν₀, ν, nu)) <= 1 || throw(ArgumentError("Specify only one of `ν₀`, `ν`, or `nu`"))
     val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
-    return Laminar(val)
+    return Laminar(val; riemann_dissipation)
 end
 
 """
@@ -102,22 +105,26 @@ struct LaminarSPS <: SPHViscosity
     ν₀::Float64
     SmagorinskyConstant::Float64
     BlinConstant::Float64
-    function LaminarSPS(ν₀::Real, SmagorinskyConstant::Real, BlinConstant::Real)
+    riemann_dissipation::Float64
+    function LaminarSPS(ν₀::Real, SmagorinskyConstant::Real, BlinConstant::Real, riemann_dissipation::Real = 0.0)
         isfinite(ν₀) && ν₀ >= 0 || throw(ArgumentError("ν₀ must be finite and nonnegative"))
         isfinite(SmagorinskyConstant) && SmagorinskyConstant >= 0 || throw(ArgumentError("SmagorinskyConstant must be finite and nonnegative"))
         isfinite(BlinConstant) && BlinConstant >= 0 || throw(ArgumentError("BlinConstant must be finite and nonnegative"))
-        return new(Float64(ν₀), Float64(SmagorinskyConstant), Float64(BlinConstant))
+        isfinite(riemann_dissipation) && riemann_dissipation >= 0 ||
+            throw(ArgumentError("riemann_dissipation must be finite and nonnegative"))
+        return new(Float64(ν₀), Float64(SmagorinskyConstant), Float64(BlinConstant), Float64(riemann_dissipation))
     end
 end
 
-LaminarSPS(ν₀::Real; SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066) =
-    LaminarSPS(ν₀, SmagorinskyConstant, BlinConstant)
+LaminarSPS(ν₀::Real; SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066, riemann_dissipation::Real = 0.0) =
+    LaminarSPS(ν₀, SmagorinskyConstant, BlinConstant, riemann_dissipation)
 
 function LaminarSPS(; ν₀ = nothing, ν = nothing, nu = nothing,
-                    SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066)
+                    SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066,
+                    riemann_dissipation::Real = 0.0)
     count(!isnothing, (ν₀, ν, nu)) <= 1 || throw(ArgumentError("Specify only one of `ν₀`, `ν`, or `nu`"))
     val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
-    return LaminarSPS(val, SmagorinskyConstant, BlinConstant)
+    return LaminarSPS(val, SmagorinskyConstant, BlinConstant, riemann_dissipation)
 end
 
 """
@@ -139,7 +146,9 @@ end
 
 struct _DeviceLaminar{T<:AbstractFloat} <: SPHViscosity
     ν₀::T
+    riemann_dissipation::T
 end
+_DeviceLaminar{T}(ν₀::T) where {T<:AbstractFloat} = _DeviceLaminar{T}(ν₀, zero(T))
 
 struct _DeviceMonaghanGingold{T<:AbstractFloat} <: SPHViscosity
     ν₀::T
@@ -149,6 +158,7 @@ struct _DeviceLaminarSPS{T<:AbstractFloat} <: SPHViscosity
     ν₀::T
     SmagorinskyConstant::T
     BlinConstant::T
+    riemann_dissipation::T
 end
 
 const ArtificialViscosityLike = Union{ArtificialViscosity, _DeviceArtificialViscosity}
@@ -159,12 +169,27 @@ const LaminarSPSLike = Union{LaminarSPS, _DeviceLaminarSPS}
 @inline device_viscosity(::Type{T}, v::ArtificialViscosity) where {T<:AbstractFloat} =
     _DeviceArtificialViscosity{T}(T(v.α), T(v.boundary_factor))
 @inline device_viscosity(::Type{T}, v::Laminar) where {T<:AbstractFloat} =
-    _DeviceLaminar{T}(T(v.ν₀))
+    _DeviceLaminar{T}(T(v.ν₀), T(v.riemann_dissipation))
 @inline device_viscosity(::Type{T}, v::MonaghanGingold) where {T<:AbstractFloat} =
     _DeviceMonaghanGingold{T}(T(v.ν₀))
 @inline device_viscosity(::Type{T}, v::LaminarSPS) where {T<:AbstractFloat} =
-    _DeviceLaminarSPS{T}(T(v.ν₀), T(v.SmagorinskyConstant), T(v.BlinConstant))
+    _DeviceLaminarSPS{T}(T(v.ν₀), T(v.SmagorinskyConstant), T(v.BlinConstant), T(v.riemann_dissipation))
 @inline device_viscosity(::Type{T}, v::SPHViscosity) where {T<:AbstractFloat} = v
+
+# Low-dissipation Zhang-Hu-Adams (2017) compressive-only Riemann excess pressure 2*Δp*_ij:
+#   2*Δp*_ij = 0.5 * (ρᵢ + ρⱼ) * min(η * u_in, c₀) * u_in,  u_in = max(0, -vᵢⱼ·xᵢⱼ / d)
+# Strictly central, pairwise-symmetric (exact linear & angular momentum), strictly
+# dissipative, identically zero on separating/shear/hydrostatic pairs, and independent
+# of artificial sound speed c₀ for all subsonic impacts (η * u_in <= c₀).
+@inline riemann_eta(::Any) = 0.0
+@inline riemann_eta(m::Union{Laminar, _DeviceLaminar, LaminarSPS, _DeviceLaminarSPS}) = m.riemann_dissipation
+
+@inline function riemann_shock_pressure(model, v_dot_x::T, d::T, ρᵢ::T, ρⱼ::T, c₀::T) where {T<:AbstractFloat}
+    η = T(riemann_eta(model))
+    (η > zero(T) && v_dot_x < zero(T) && d > zero(T)) || return zero(T)
+    u_in = -v_dot_x / d
+    return T(0.5) * (ρᵢ + ρⱼ) * min(η * u_in, c₀) * u_in
+end
 
 
 """
