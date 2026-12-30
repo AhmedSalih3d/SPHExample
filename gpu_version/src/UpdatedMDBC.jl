@@ -123,20 +123,21 @@ end
 @inline free_slip_contact_enabled(data) = hasproperty(data, :free_slip_contact)
 
 # Geometry-free SalihBC directed normal contact using unit outward `wall_normals` (`n_hat`).
-# Identically zero at normal clearance (`dot(x_f - x_w, n_hat) >= 0.75 dx`), so hydrostatic,
-# submerged laminar, and floating-roll benchmarks remain undisturbed.
+# Identically zero outside the physical wall surface (`|x_f - x_w| >= 0.65 dx` or
+# `dot(x_f - x_w, n_hat) >= 0.55 dx`), so submerged stagnation faces (MovingSquare),
+# hydrostatic tanks, laminar channels, and floating-roll benchmarks remain undisturbed.
 @inline function salih_normal_contact_rate(normal::SVector{D,T}, separation, relative_velocity, dx, sound_speed) where {D,T}
     distance_squared = dot(separation, separation)
     n2 = dot(normal, normal)
-    if !(n2 > T(0.25) && distance_squared < (T(0.85) * dx)^2)
+    if !(n2 > T(0.25) && distance_squared < (T(0.60) * dx)^2)
         return zero(normal)
     end
     inv_dx = inv(dx)
     depth = dot(separation, normal) * inv_dx
-    depth < T(0.75) || return zero(normal)
-    ramp = clamp(T(3) - T(4) * depth, zero(T), one(T))
+    depth < T(0.50) || return zero(normal)
+    overlap = clamp(T(0.50) - depth, zero(T), T(0.25))
+    ramp = clamp(overlap * T(4), zero(T), one(T))
     inward_speed = max(zero(T), -dot(relative_velocity, normal))
-    overlap = clamp(T(0.5) - depth, zero(T), T(0.25))
     return (sound_speed * inv_dx * ramp * (inward_speed + sound_speed * overlap)) * normal
 end
 

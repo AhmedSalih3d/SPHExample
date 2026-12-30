@@ -871,13 +871,14 @@ end
     c0 = 20.0
     n_x = SVector(1.0, 0.0)
     n_corner = SVector(1.0 / sqrt(2.0), 1.0 / sqrt(2.0))
-    # Zero at equilibrium lattice spacing (1.0 dx), including 45-degree convex corners
+    # Zero at equilibrium lattice spacing (1.0 dx), 45-degree convex corners, and submerged stagnation compression (0.70 dx)
     @test iszero(kernels.salih_normal_contact_rate(n_x, SVector(dx, 0.0), SVector(-1.0, 0.0), dx, c0))
     @test iszero(kernels.salih_normal_contact_rate(n_corner, SVector(0.0, dx), SVector(-1.0, 0.0), dx, c0))
-    # Positive directed +n_hat damping & elastic repulsion for penetrating particles (< 0.85 dx)
-    f_damp = kernels.salih_normal_contact_rate(n_x, SVector(0.6 * dx, 0.0), SVector(-1.0, 0.0), dx, c0)
+    @test iszero(kernels.salih_normal_contact_rate(n_x, SVector(0.70 * dx, 0.0), SVector(-1.0, 0.0), dx, c0))
+    # Positive directed +n_hat damping & elastic repulsion strictly inside the physical wall plane (< 0.50 dx)
+    f_damp = kernels.salih_normal_contact_rate(n_x, SVector(0.45 * dx, 0.0), SVector(-1.0, 0.0), dx, c0)
     @test f_damp[1] > 0.0 && f_damp[2] == 0.0
-    f_spring = kernels.salih_normal_contact_rate(n_x, SVector(0.4 * dx, 0.0), SVector(0.0, 0.0), dx, c0)
+    f_spring = kernels.salih_normal_contact_rate(n_x, SVector(0.35 * dx, 0.0), SVector(0.0, 0.0), dx, c0)
     @test f_spring[1] > 0.0 && f_spring[2] == 0.0
 
     # SalihBC must include ExternalForce(global_gravity = false) lateral acceleration in wall pressure
