@@ -154,7 +154,7 @@ let
         pressure_projection = 2.0, pressure_projection_every = 8,
         pressure_projection_iterations = 4, pressure_projection_coarse = true,
         pressure_projection_screen = 20.0,
-        conservative_viscosity = 0.0, salih_consistent_operators = true,
+        conservative_viscosity = parse(Float64, get(ENV, "SPH_CP_VISC", "0.0")), salih_consistent_operators = true,
         velocity_filter = 0.0, volume_conservation = 1.0,
     ) : nothing
 
