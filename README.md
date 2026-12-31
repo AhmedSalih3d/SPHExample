@@ -1,5 +1,7 @@
 # SPH Example
 
+[![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://AhmedSalihNOV.github.io/SPHExample/dev/)
+
 A Julia implementation of a basic Smoothed Particle Hydrodynamics (SPH) solver. The code is primarily written for educational purposes and contains several ready to run examples such as 2D and 3D dam breaks or wedge impacts. Custom particle setups can also be loaded from the `input/` folder.
 
 Please consider giving the project a :star: if it is useful in your work. Citation is appreciated for academic use and feel free to reach out with feedback or questions.

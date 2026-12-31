@@ -19,3 +19,9 @@ Manifest.toml
 # Ignore local Julia archives
 julia-*.tar.gz
 /gpu_version/output
+# Ignore Documenter.jl build artifacts and staged writeups
+/docs/build/
+/docs/src/generated/
+/docs/.staged_*/
+/docs/LocalPreferences.toml
+

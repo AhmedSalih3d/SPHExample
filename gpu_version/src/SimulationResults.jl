@@ -7,7 +7,7 @@ export SimulationResult
 """
     SimulationResult
 
-Result returned by [`RunSimulation`](@ref) after output workers have finished
+Result returned by [`SPHExampleGPU.SPHCellList.RunSimulation`](@ref) after output workers have finished
 and files have closed. Its fields are:
 
 - `final_state`: a named tuple with `particles`, `floating`, `time`, `iteration`,

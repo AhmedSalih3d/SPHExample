@@ -459,6 +459,23 @@ mutable struct _RunSimArgs
     _RunSimArgs() = new()
 end
 
+"""
+    RunSimulation(; SimGeometry, SimMetaData, SimConstants, SimKernel,
+                    SimLogger, SimParticles, SimViscosity, SimDensityDiffusion,
+                    SimTimeStepping, kwargs...) -> SimulationResult
+
+Run a 2D or 3D SPH simulation on one or two NVIDIA CUDA GPUs and return a
+[`SimulationResult`](@ref) containing final state, output paths, and runtime
+diagnostics.
+
+Optional keyword arguments enable mDBC normals (`ParticleNormalsPath`), probes
+(`SimMeasurements`), external forces (`SimExternalForces`), rigid/floating body
+constraints (`SimRigidBodyDynamics`), open boundaries (`SimOpenBoundaries`),
+damping zones (`SimDamping`), divergence cleaning (`SimDivergenceCleaning`),
+conservative pressure (`SimConservativePressure`), prescribed motions
+(`SimRotation`, `SimMotion`), live streaming (`SimLiveViewer`), restart
+checkpoints (`SimRestart`), and dual-GPU execution (`SimDualGPU`).
+"""
 function RunSimulation(; SimGeometry::AbstractVector,
     SimMetaData::SimulationMetaData,
     SimConstants::SimulationConstants,

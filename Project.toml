@@ -21,7 +21,7 @@ UnicodePlots = "b8865327-cd53-5732-bb35-84acbb429228"
 
 [compat]
 Bumper = "0.7.1"
-CSV = "0.10.14"
+CSV = "0.10.14, 1"
 Dates = "1.10"
 FastPow = "0.1.0"
 HDF5 = "0.17.2"
@@ -33,7 +33,7 @@ Printf = "1.10"
 ProgressMeter = "1.10.0"
 StaticArrays = "1.9.3"
 StructArrays = "0.7.0"
-TimerOutputs = "0.5.23"
+TimerOutputs = "0.5.23, 1"
 UnicodePlots = "3.7.2"
 julia = "1.10"
 

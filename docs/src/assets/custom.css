@@ -1,0 +1,13 @@
+/* Keep wide validation atlases and SVG diagrams crisp and readable */
+.docs-main article img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+    margin: 0.75rem 0;
+}
+
+.docs-main table {
+    display: block;
+    overflow-x: auto;
+    max-width: 100%;
+}

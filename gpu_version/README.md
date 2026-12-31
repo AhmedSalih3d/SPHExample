@@ -1,5 +1,7 @@
 # SPHExampleGPU – CUDA version of SPHExample
 
+[![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://AhmedSalihNOV.github.io/SPHExample/dev/)
+
 `gpu_version/` is a copy of `src/` ported to NVIDIA GPUs with
 [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl). It is a self contained Julia
 package (`SPHExampleGPU`) with the same public API as the CPU package: the
