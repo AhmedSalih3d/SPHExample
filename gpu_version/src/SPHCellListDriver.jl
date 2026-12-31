@@ -979,7 +979,8 @@ end
                 r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch, p_scratch = cp_p_scratch,
                 quantized = SimMetaData.GPUQuantizedStorage && FloatType === Float32,
                 dmat_scale = cp_dmat_scale,
-                row_mask_rows = cp_rm_rows)
+                row_mask_rows = cp_rm_rows,
+                canonical_pos4 = has_canonical_pos4(gpu))
         end
         if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
             fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))

@@ -1213,7 +1213,69 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             end
 
             # Pass 1: Fluid–Fluid pairs only (keeps wall pointers/boundary_data out of live registers).
-            if periodicity === nothing
+            if periodicity === nothing && cp_apply !== nothing && cp_apply.row_masks !== nothing && target_indices === nothing && !FrozenParticles
+                rm = cp_apply.row_masks
+                nrows_rm = Int32(size(rm, 2))
+                xi_rm = Position[source_i]
+                lane_bitmask = K == 1 ? typemax(UInt32) : ((typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane)
+                for r_idx in Int32(1):nrows_rm
+                    rm_lo, rm_bits = rm[source_i, r_idx]
+                    rm_lo == Int32(0) && continue
+                    if rm_lo > Int32(0)
+                        bits = rm_bits & lane_bitmask
+                        while bits != UInt32(0)
+                            j = rm_lo + Int32(trailing_zeros(bits))
+                            bits &= bits - UInt32(1)
+                            xᵢⱼ = SVector{D, T}(xi_rm - Position[j])
+                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                            if fs_in !== nothing
+                                near_fs |= (@inbounds fs_in[j]) != 0x00
+                            end
+                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_dot_gw, a_fl_dot_gw, dm_dt =
+                                partitioned_fluid_fluid_pair(
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
+                                    source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
+                                    Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                    Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                    Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
+                                    pair_signal === nothing ? corrector_output : pair_signal,
+                                    vel_rho, owner_i, anchor_i, pair_order,
+                                    Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                    cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
+                                    interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i, cp_p_bulk_i)
+                        end
+                    else
+                        j = -rm_lo + lane
+                        jhi_rm = Int32(rm_bits)
+                        while j <= jhi_rm
+                            if j != source_i
+                                xᵢⱼ = SVector{D, T}(xi_rm - Position[j])
+                                xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                                if xᵢⱼ² <= H²
+                                    if fs_in !== nothing
+                                        near_fs |= (@inbounds fs_in[j]) != 0x00
+                                    end
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate, g_fl_dot_gw, a_fl_dot_gw, dm_dt =
+                                        partitioned_fluid_fluid_pair(
+                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
+                                            source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
+                                            Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
+                                            vel_rho, owner_i, anchor_i, pair_order,
+                                            Val(hoist_alpha_grad), Val(hoist_m0), δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient,
+                                            cp_apply, cp_act_i, cp_li, has_wall_as, g_wl_as, g_fl_dot_gw, a_fl_dot_gw,
+                                            interaction_mass, cp_dvi, cp_mi, dm_dt, inv_m₀, inv_cp_mi, ale_ap_i, ale_am_i, cp_p_bulk_i)
+                                end
+                            end
+                            j += Int32(K)
+                        end
+                    end
+                end
+            elseif periodicity === nothing
                 R_g = reach(grid)
                 Rx_g = x_reach(grid)
                 n1_g = row_stride_y(grid)

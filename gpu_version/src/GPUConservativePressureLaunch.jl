@@ -857,7 +857,8 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                    fluid_wall_normals_out = nothing,
                                    pack3d_out = nothing, lam_in = nothing, shift_vel_in = nothing, active_in = nothing,
                                    ::Val{AllActive} = Val(false),
-                                   pos4 = nothing) where {T, Partitioned, SphClip, FastMath, AllActive}
+                                   pos4 = nothing,
+                                   row_masks = nothing) where {T, Partitioned, SphClip, FastMath, AllActive}
     _cp_step_active(step) || return nothing
     i = thread_index()
     i > n_active && return nothing
@@ -878,7 +879,7 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
         xi = zero(SVector{D, TP})
         mi = zero(T)
     end
-    if is_skin_i && density_gradient_out === nothing && fluid_wall_normals_out === nothing
+    if is_skin_i && density_gradient_out === nothing && fluid_wall_normals_out === nothing && row_masks === nothing
         @inbounds begin
             p_bulk_out[i] = zero(T)
             if pack3d_out !== nothing
@@ -922,7 +923,8 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
         w_sum = need_w ? (Vi * Wᵢⱼ(SimKernel, zero(T))) : zero(T)
         min_d2_fs = H²
         WallStart = (Partitioned && WallCellStart !== nothing) ? resolve_wall_cell_start(WallCellStart, grid) : nothing
-        if !is_skin_i || density_gradient_out !== nothing
+        if !is_skin_i || density_gradient_out !== nothing || row_masks !== nothing
+            row_stride = Int32(2) * R + Int32(1)
             for img in Int32(1):n_img
                 active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
                 active_img || continue
@@ -931,22 +933,35 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                 relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
                 rel_ok = use_clip ? _rel_finite(relᵢ) : false
                 for dz in dz_lo:dz_hi
+                    dz_base = (dz - dz_lo) * row_stride
                     δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
                     if use_clip && D == 3
                         δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
                         r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                        ok_dz && r_z² > H² && continue
+                        if ok_dz && r_z² > H²
+                            if row_masks !== nothing
+                                for dy_z in -R:R
+                                    row_masks[i, dz_base + (dy_z + R) + Int32(1)] = (Int32(0), UInt32(0))
+                                end
+                            end
+                            continue
+                        end
                     end
                     zoff = dz * ny
                     for dy in -R:R
+                        row_idx = dz_base + (dy + R) + Int32(1)
                         rowoff = (dy + zoff) * nx
                         if use_clip
                             dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                            dx_lo > dx_hi && continue
+                            if dx_lo > dx_hi
+                                row_masks !== nothing && (row_masks[i, row_idx] = (Int32(0), UInt32(0)))
+                                continue
+                            end
                             jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                         else
                             jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                         end
+                        rm_lo = Int32(0); rm_bits = UInt32(0); rm_ovf = false
                         j = jlo
                         while j <= jhi
                             if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
@@ -960,6 +975,23 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                 r2 = dot(xij, xij)
                                 if r2 <= H² && r2 > zero(T)
                                     is_fluid_j = Partitioned || Int32(ParticleType[j]) == Int32(Fluid)
+                                    if row_masks !== nothing && is_fluid_j && !rm_ovf
+                                        if rm_lo == Int32(0)
+                                            rm_lo = j
+                                            rm_bits = UInt32(1)
+                                        else
+                                            rm_off = j - rm_lo
+                                            if rm_off < Int32(32)
+                                                rm_bits |= UInt32(1) << rm_off
+                                            else
+                                                rm_ovf = true
+                                            end
+                                        end
+                                    end
+                                    if is_skin_i && density_gradient_out === nothing
+                                        j += Int32(1)
+                                        continue
+                                    end
                                     if !is_skin_i && is_fluid_j && fs_skin_in !== nothing &&
                                        (pos4 !== nothing ? (wj_p4 < 0.0f0) : (fs_skin_in[j] != UInt8(0)))
                                         min_d2_fs = min(min_d2_fs, r2)
@@ -996,6 +1028,9 @@ function _cp_bulk_pressure_kernel!(p_bulk_out, fs_skin_in,
                                 end
                             end
                             j += Int32(1)
+                        end
+                        if row_masks !== nothing
+                            row_masks[i, row_idx] = rm_ovf ? (-jlo, UInt32(jhi)) : (rm_lo, rm_bits)
                         end
                     end
                 end
@@ -1551,28 +1586,33 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     shift_vel_fused = false
     all_active_val = Val(cfg.free_surface_threshold == zero(T) && eff_fs_mask === nothing)
     use_pack3d = (D == 3 && T === Float32 && !isempty(ws.pack3d))
-    use_pos4 = (D == 3 && T === Float32 && eltype(eltype(Position)) === Float32 && !isempty(ws.pos4))
-    pos4_packed = false
+    reuse_canon_pos4 = (D == 3 && T === Float32 && Position isa Pos4PosView{3, Float32} &&
+                        eff_pmass === nothing && eff_fs_mask === nothing)
+    use_pos4 = !reuse_canon_pos4 && (D == 3 && T === Float32 && eltype(eltype(Position)) === Float32 && !isempty(ws.pos4))
+    pos4_buf = reuse_canon_pos4 ? Position.data : nothing
+    pos4_packed = reuse_canon_pos4
     pack3d_fused_solve = false
     pack3d_fused_bulk = false
+    rm_fused_built = nothing
+    rm_bulk_built = nothing
+    gp_pre = periodicity === nothing ? _cp_cellgrid_params(grid) : nothing
+    rm_pre_nrows = gp_pre === nothing ? 0 : (gp_pre[1] == 2 ? (2 * gp_pre[2] + 1) : (2 * gp_pre[2] + 1)^2)
+    rm_pre_ready_2d = gp_pre !== nothing && gp_pre[1] == 2 &&
+                      size(ws.row_masks, 1) >= Int(n_active) && size(ws.row_masks, 2) == rm_pre_nrows
     if use_fused
         if use_pos4
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
                 ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, step)
+            pos4_buf = ws.pos4
             pos4_packed = true
         end
         eff_tol = _cp_solver_tolerance(cfg)
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
-        gp = periodicity === nothing ? _cp_cellgrid_params(grid) : nothing
-        use_rm = gp !== nothing && eff_iters >= 2 && (gp[1] == 2 || gp[3] >= 2)
-        rm_arg = if use_rm
-            nrows = gp[1] == 2 ? (2 * gp[2] + 1) : (2 * gp[2] + 1)^2
-            _cp_ensure_row_masks!(ws, Int(n_active), nrows)
-        else
-            nothing
-        end
+        use_rm = gp_pre !== nothing && eff_iters >= 2 && (gp_pre[1] == 2 || gp_pre[3] >= 2)
+        rm_arg = use_rm ? _cp_ensure_row_masks!(ws, Int(n_active), rm_pre_nrows) : nothing
+        rm_fused_built = rm_arg
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk,
@@ -1587,7 +1627,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
-            density_gradient, Val(true), fluid_wall_normals, pos4_packed ? ws.pos4 : nothing, rm_arg)
+            density_gradient, Val(true), fluid_wall_normals, pos4_buf, rm_arg)
         shift_vel_fused = use_advect_shift
         used_coop = false
         if D == 2 && eff_iters >= 2
@@ -1599,14 +1639,13 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                 sv_arg = (pack_ls_c || pack_p3_c) && use_advect_shift ? ws.shift_vel : nothing
                 p3_arg = pack_p3_c ? ws.pack3d : nothing
                 pb_arg = (pack_p3_c && use_bulk) ? ws.p_bulk : nothing
-                pos4_arg = pos4_packed ? ws.pos4 : nothing
                 k_coop = @cuda launch=false fastmath=fm _cp_coop_pcg_kernel!(
                     ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars,
                     Position, Density, InvDensity, ParticleType,
                     CellStart, CellID, grid, cell_overflow, SimKernel,
                     m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
                     part_val, spherical_row_clip, fm_val, use_tol, ew_val,
-                    eff_pmass, pos4_arg, rm_arg,
+                    eff_pmass, pos4_buf, rm_arg,
                     ls_arg, sv_arg, p3_arg, pb_arg, Float32(m₀), all_active_val)
                 max_cblocks = _cp_coop_max_blocks(k_coop.fun, _CP_THREADS, dev_sms)
                 if max_cblocks >= 1
@@ -1616,7 +1655,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                         CellStart, CellID, grid, cell_overflow, SimKernel,
                         m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
                         part_val, spherical_row_clip, fm_val, use_tol, ew_val,
-                        eff_pmass, pos4_arg, rm_arg,
+                        eff_pmass, pos4_buf, rm_arg,
                         ls_arg, sv_arg, p3_arg, pb_arg, Float32(m₀), all_active_val;
                         threads = _CP_THREADS, blocks = cblocks, cooperative = true)
                     pack_p3_c && (pack3d_fused_solve = true)
@@ -1632,7 +1671,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                     ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
                     ws.active, ws.scalars,
                     Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                    m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing, rm_arg)
+                    m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_buf, rm_arg)
                 pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
                 pack_p3 = (k == eff_iters) && use_pack3d
                 pack_p3 && (pack3d_fused_solve = true)
@@ -1715,10 +1754,13 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         if use_pos4 && !pos4_packed
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_pack_pos4_kernel!(
                 ws.pos4, Position, eff_pmass, eff_fs_mask, Float32(m₀), n_active, bulk_step)
+            pos4_buf = ws.pos4
             pos4_packed = true
         end
         pack_p3_bulk = use_pack3d
         pack_p3_bulk && (pack3d_fused_bulk = true)
+        rm_bulk_arg = rm_pre_ready_2d ? ws.row_masks : nothing
+        rm_bulk_built = rm_bulk_arg
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_bulk_pressure_kernel!(
             ws.p_bulk, eff_fs_mask,
             Position, Density, InvDensity, Velocity, ParticleType,
@@ -1728,7 +1770,7 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             density_gradient, fluid_wall_normals,
             pack_p3_bulk ? ws.pack3d : nothing, pack_p3_bulk ? ws.lambda : nothing,
             (pack_p3_bulk && use_advect_shift) ? ws.shift_vel : nothing, pack_p3_bulk ? ws.active : nothing,
-            all_active_val, pos4_packed ? ws.pos4 : nothing)
+            all_active_val, pos4_buf, rm_bulk_arg)
     end
     use_reg = cfg.regularization > zero(T) || cfg.regularization_damping > zero(T)
     r0 = cfg.regularization_radius * T(SimConstants.dx)
@@ -1746,10 +1788,21 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             use_advect_shift ? ws.shift_vel : nothing, eff_pmass, ws.active,
             Float32(m₀), n_active, step, all_active_val)
     end
+    interact_rm = if D != 2
+        nothing
+    elseif eff_iters > 0 && use_fused && rm_fused_built !== nothing &&
+           (step === nothing || cfg.solve_every <= 1 || rm_bulk_built !== nothing)
+        rm_fused_built
+    elseif eff_iters == 0 && rm_bulk_built !== nothing
+        rm_bulk_built
+    else
+        nothing
+    end
     cp_apply = (;
         lam = ws.lambda,
         active = ws.active,
         all_active = all_active_val,
+        row_masks = interact_rm,
         lam_shift = (use_fused && use_advect_shift && !isempty(ws.lam_shift)) ? ws.lam_shift : nothing,
         pack3d = use_pack3d ? ws.pack3d : nothing,
         p_bulk = use_bulk ? ws.p_bulk : nothing,

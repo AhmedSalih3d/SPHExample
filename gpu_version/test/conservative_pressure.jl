@@ -2181,6 +2181,13 @@ end
                 end
             end
         end
+
+        # Canonical Pos4 reuse omits ws.pos4 on enclosed constant-mass 3D flows
+        cp_enc = ConservativePressure(; free_surface = false, shifting = :off, iterations = 2)
+        st_c4 = ConservativePressureState(cp_enc, Val(3), Float32, 64; canonical_pos4 = true)
+        st_s4 = ConservativePressureState(cp_enc, Val(3), Float32, 64; canonical_pos4 = false)
+        @test isempty(st_c4.ws.pos4)
+        @test length(st_s4.ws.pos4) == 64
     end
 end
 

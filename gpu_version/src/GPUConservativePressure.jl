@@ -34,6 +34,7 @@ using ..GPUStepState: step_active, step_dt, HostStep, I_ITER, F_DT
 using ..GPUReductions: block_reduce
 using ..GPUKernels: _ale_limit_mass_flux, _sym_solve_renorm, wall_friction_normal, TorusSearch, torus_image, torus_image_count, torus_row_range
 using ..GPUCellGrid: AbstractCellGrid, CellGrid, LoadedBrickGrid, load_grid, cell_coords, linear_cell,
+                     Pos4, Pos4PosView,
                      local_coords, global_coords, cell_size, cell_anchor,
                      row_range, clipped_row_range, bin_scale, reach, x_reach, thread_index,
                      resolve_wall_cell_start, wall_mask_row, sph_clip_dz_r2, sph_clip_row_xbounds,
@@ -532,7 +533,8 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              p_scratch = nothing,
                                              quantized::Bool = false,
                                              dmat_scale::Real = 1.0f0,
-                                             row_mask_rows::Int = 0) where {D, T}
+                                             row_mask_rows::Int = 0,
+                                             canonical_pos4::Bool = false) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
     n_i = Int(n)
@@ -544,7 +546,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     n_sv = advect_shift ? n_i : 0
     n_ls = (D == 2 && T === Float32 && advect_shift) ? n_i : 0
     n_p3 = (D == 3 && T === Float32 && (advect_shift || bulk_viscosity)) ? n_i : 0
-    n_p4 = (D == 3 && T === Float32) ? n_i : 0
+    n_p4 = (D == 3 && T === Float32 && !(canonical_pos4 && !variable_mass && !free_surface)) ? n_i : 0
     n_pm = variable_mass ? n_i : 0
 
     r_buf = if r_scratch !== nothing && n_i > 0 && sizeof(r_scratch) >= n_i * sizeof(SVector{D, T})
@@ -690,7 +692,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                    p_scratch = nothing,
                                    quantized::Bool = false,
                                    dmat_scale::Real = 1.0f0,
-                                   row_mask_rows::Int = 0) where {D, T}
+                                   row_mask_rows::Int = 0,
+                                   canonical_pos4::Bool = false) where {D, T}
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
@@ -725,7 +728,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         p_scratch = p_scratch,
         quantized = quantized,
         dmat_scale = dmat_scale,
-        row_mask_rows = row_mask_rows)
+        row_mask_rows = row_mask_rows,
+        canonical_pos4 = canonical_pos4)
     S = (D * (D + 1)) ÷ 2
     L = D * D
     return ConservativePressureState{D, T, S, L, typeof(ws)}(cfg_t, ws)
