@@ -1,5 +1,17 @@
 # Included in GPUConservativePressure.jl
 
+@inline _cp_cellgrid_params(::Type{CellGrid{D, R, Rx}}) where {D, R, Rx} = (D, R, Rx)
+@inline _cp_cellgrid_params(::CellGrid{D, R, Rx}) where {D, R, Rx} = (D, R, Rx)
+@inline _cp_cellgrid_params(g::AbstractArray{<:CellGrid}) = _cp_cellgrid_params(eltype(g))
+@inline _cp_cellgrid_params(::Any) = nothing
+
+function _cp_ensure_row_masks!(ws::ConservativePressureWorkspace, n::Int, nrows::Int)
+    if size(ws.row_masks, 1) < n || size(ws.row_masks, 2) != nrows
+        ws.row_masks = CuMatrix{Tuple{Int32, UInt32}}(undef, n, nrows)
+    end
+    return ws.row_masks
+end
+
 # ---------------------------------------------------------------------------
 # Shared CP Kernel Launch Wrappers (Single-GPU & Dual-GPU)
 # ---------------------------------------------------------------------------
@@ -1256,6 +1268,14 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
+        gp_d = periodicity === nothing ? _cp_cellgrid_params(grid) : nothing
+        use_rm_d = gp_d !== nothing && eff_iters >= 2 && (gp_d[1] == 2 || gp_d[3] >= 2)
+        rm_arg_d = if use_rm_d
+            nrows_d = gp_d[1] == 2 ? (2 * gp_d[2] + 1) : (2 * gp_d[2] + 1)^2
+            _cp_ensure_row_masks!(ws, Int(n_active), nrows_d)
+        else
+            nothing
+        end
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk,
@@ -1270,16 +1290,54 @@ function launch_conservative_pressure_delta!(state::ConservativePressureState{D,
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
-            nothing, Val(true), nothing, pos4_packed ? ws.pos4 : nothing)
+            nothing, Val(true), nothing, pos4_packed ? ws.pos4 : nothing, rm_arg_d)
         shift_vel_fused = use_advect_shift
-        for k in 1:eff_iters
-            cur = Int32((k - 1) & 1)
-            nxt = Int32(k & 1)
-            _cp_launch_spmv!(ws, Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing; fastmath = fm)
-            _cp_launch_update!(ws, n_active, cur, nxt, tol_sq, solve_step, T, Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true); fastmath = fm)
-            if k < eff_iters
-                _cp_launch_p_update!(ws, n_active, cur, nxt, tol_sq, solve_step, T, Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true); fastmath = fm)
+        used_coop_d = false
+        if D == 2 && eff_iters >= 2
+            coop_ok_d, dev_sms_d = _cp_device_coop_caps()
+            if coop_ok_d
+                pos4_arg_d = pos4_packed ? ws.pos4 : nothing
+                k_coop_d = @cuda launch=false fastmath=fm _cp_coop_pcg_kernel!(
+                    ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars,
+                    Position, Density, InvDensity, ParticleType,
+                    CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
+                    part_val, spherical_row_clip, fm_val, use_tol, ew_val,
+                    eff_pmass, pos4_arg_d, rm_arg_d,
+                    nothing, nothing, nothing, nothing, Float32(m₀), Val(false))
+                max_cb_d = _cp_coop_max_blocks(k_coop_d.fun, _CP_THREADS, dev_sms_d)
+                if max_cb_d >= 1
+                    cb_d = max(1, min(max_cb_d, blocks))
+                    k_coop_d(ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars,
+                        Position, Density, InvDensity, ParticleType,
+                        CellStart, CellID, grid, cell_overflow, SimKernel,
+                        m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
+                        part_val, spherical_row_clip, fm_val, use_tol, ew_val,
+                        eff_pmass, pos4_arg_d, rm_arg_d,
+                        nothing, nothing, nothing, nothing, Float32(m₀), Val(false);
+                        threads = _CP_THREADS, blocks = cb_d, cooperative = true)
+                    used_coop_d = true
+                end
+            end
+        end
+        if !used_coop_d
+            for k in 1:eff_iters
+                cur = Int32((k - 1) & 1)
+                nxt = Int32(k & 1)
+                @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_spmv_kernel!(
+                    ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
+                    ws.active, ws.scalars,
+                    Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing, rm_arg_d)
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_update_kernel!(
+                    ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                    ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                    ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true))
+                if k < eff_iters
+                    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_p_update_kernel!(
+                        ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
+                        ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true))
+                end
             end
         end
         lam = ws.lambda
@@ -1507,6 +1565,14 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
         tol_sq = eff_tol * eff_tol
         use_tol = Val(tol_sq > 0.0)
         has_directions = Val(_cp_wall_directions(boundary_data, consistent_wall) !== nothing)
+        gp = periodicity === nothing ? _cp_cellgrid_params(grid) : nothing
+        use_rm = gp !== nothing && eff_iters >= 2 && (gp[1] == 2 || gp[3] >= 2)
+        rm_arg = if use_rm
+            nrows = gp[1] == 2 ? (2 * gp[2] + 1) : (2 * gp[2] + 1)^2
+            _cp_ensure_row_masks!(ws, Int(n_active), nrows)
+        else
+            nothing
+        end
         @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_fused_rhs_diag_kernel!(
             ws.lambda, ws.r, ws.p, ws.dmat,
             ws.vel_grad, ws.p_bulk,
@@ -1521,29 +1587,66 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
             use_tol, ew_val, shift_val,
             eff_pmass, use_advect_shift ? ws.shift_vel : nothing,
             alpha_tv, cfg.shifting_flow_coeff, T(SimConstants.dx), Val(use_advect_shift),
-            density_gradient, Val(true), fluid_wall_normals, pos4_packed ? ws.pos4 : nothing)
+            density_gradient, Val(true), fluid_wall_normals, pos4_packed ? ws.pos4 : nothing, rm_arg)
         shift_vel_fused = use_advect_shift
-        for k in 1:eff_iters
-            cur = Int32((k - 1) & 1)
-            nxt = Int32(k & 1)
-            @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_spmv_kernel!(
-                ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
-                ws.active, ws.scalars,
-                Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
-                m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing)
-            pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
-            pack_p3 = (k == eff_iters) && use_pack3d
-            pack_p3 && (pack3d_fused_solve = true)
-            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_update_kernel!(
-                ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
-                ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true),
-                pack_ls ? ws.lam_shift : nothing, (pack_ls || pack_p3) && use_advect_shift ? ws.shift_vel : nothing,
-                pack_p3 ? ws.pack3d : nothing, (pack_p3 && use_bulk) ? ws.p_bulk : nothing, Float32(m₀), all_active_val)
-            if k < eff_iters
-                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_p_update_kernel!(
-                    ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
-                    ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true))
+        used_coop = false
+        if D == 2 && eff_iters >= 2
+            coop_ok, dev_sms = _cp_device_coop_caps()
+            if coop_ok
+                pack_ls_c = use_advect_shift && !isempty(ws.lam_shift)
+                pack_p3_c = use_pack3d
+                ls_arg = pack_ls_c ? ws.lam_shift : nothing
+                sv_arg = (pack_ls_c || pack_p3_c) && use_advect_shift ? ws.shift_vel : nothing
+                p3_arg = pack_p3_c ? ws.pack3d : nothing
+                pb_arg = (pack_p3_c && use_bulk) ? ws.p_bulk : nothing
+                pos4_arg = pos4_packed ? ws.pos4 : nothing
+                k_coop = @cuda launch=false fastmath=fm _cp_coop_pcg_kernel!(
+                    ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars,
+                    Position, Density, InvDensity, ParticleType,
+                    CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
+                    part_val, spherical_row_clip, fm_val, use_tol, ew_val,
+                    eff_pmass, pos4_arg, rm_arg,
+                    ls_arg, sv_arg, p3_arg, pb_arg, Float32(m₀), all_active_val)
+                max_cblocks = _cp_coop_max_blocks(k_coop.fun, _CP_THREADS, dev_sms)
+                if max_cblocks >= 1
+                    cblocks = max(1, min(max_cblocks, blocks))
+                    k_coop(ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat, ws.active, ws.scalars,
+                        Position, Density, InvDensity, ParticleType,
+                        CellStart, CellID, grid, cell_overflow, SimKernel,
+                        m₀, n_active, Int32(eff_iters), tol_sq, solve_step, periodicity,
+                        part_val, spherical_row_clip, fm_val, use_tol, ew_val,
+                        eff_pmass, pos4_arg, rm_arg,
+                        ls_arg, sv_arg, p3_arg, pb_arg, Float32(m₀), all_active_val;
+                        threads = _CP_THREADS, blocks = cblocks, cooperative = true)
+                    pack_p3_c && (pack3d_fused_solve = true)
+                    used_coop = true
+                end
+            end
+        end
+        if !used_coop
+            for k in 1:eff_iters
+                cur = Int32((k - 1) & 1)
+                nxt = Int32(k & 1)
+                @cuda threads=_CP_THREADS blocks=blocks fastmath=fm _cp_spmv_kernel!(
+                    ws.Ap, ws.p, ws.dmat, ws.Ap_mu, ws.p_mu, ws.d_mu,
+                    ws.active, ws.scalars,
+                    Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, fm_val, use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters), pos4_packed ? ws.pos4 : nothing, rm_arg)
+                pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
+                pack_p3 = (k == eff_iters) && use_pack3d
+                pack_p3 && (pack3d_fused_solve = true)
+                @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_update_kernel!(
+                    ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
+                    ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
+                    ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true),
+                    pack_ls ? ws.lam_shift : nothing, (pack_ls || pack_p3) && use_advect_shift ? ws.shift_vel : nothing,
+                    pack_p3 ? ws.pack3d : nothing, (pack_p3 && use_bulk) ? ws.p_bulk : nothing, Float32(m₀), all_active_val)
+                if k < eff_iters
+                    @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=fm _cp_p_update_kernel!(
+                        ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
+                        ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Density, InvDensity, eff_pmass, Val(true))
+                end
             end
         end
     elseif eff_iters > 0

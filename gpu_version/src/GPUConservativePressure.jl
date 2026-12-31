@@ -483,6 +483,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L, DM <: AbstractVector{SV
     lam_shift::CuVector{SVector{4, Float32}}
     pack3d::CuVector{SVector{8, Float32}}
     pos4::CuVector{SVector{4, Float32}}
+    row_masks::CuMatrix{Tuple{Int32, UInt32}}
     pmass::CuVector{T}
     pmass_half::CuVector{T}
     dm_dt::CuVector{T}
@@ -530,7 +531,8 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
                                              reorder_scratch = nothing,
                                              p_scratch = nothing,
                                              quantized::Bool = false,
-                                             dmat_scale::Real = 1.0f0) where {D, T}
+                                             dmat_scale::Real = 1.0f0,
+                                             row_mask_rows::Int = 0) where {D, T}
     S = (D * (D + 1)) ÷ 2
     L = D * D
     n_i = Int(n)
@@ -619,6 +621,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(SVector{4, Float32}, n_ls),
         CUDA.zeros(SVector{8, Float32}, n_p3),
         CUDA.zeros(SVector{4, Float32}, n_p4),
+        (row_mask_rows > 0 && n_i > 0) ? CuMatrix{Tuple{Int32, UInt32}}(undef, n_i, row_mask_rows) : CuMatrix{Tuple{Int32, UInt32}}(undef, 0, 0),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
         dm_dt_vec,
@@ -686,7 +689,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
                                    reorder_scratch = nothing,
                                    p_scratch = nothing,
                                    quantized::Bool = false,
-                                   dmat_scale::Real = 1.0f0) where {D, T}
+                                   dmat_scale::Real = 1.0f0,
+                                   row_mask_rows::Int = 0) where {D, T}
     cfg_t = ConservativePressure{T}(cfg.iterations, cfg.omega, cfg.free_surface_threshold,
                                     cfg.max_correction_ratio, cfg.apply_to_density, cfg.bulk_viscosity,
                                     cfg.tolerance, cfg.predictor_iterations, cfg.solve_every,
@@ -720,7 +724,8 @@ function ConservativePressureState(cfg::ConservativePressure, ::Val{D}, ::Type{T
         reorder_scratch = reorder_scratch,
         p_scratch = p_scratch,
         quantized = quantized,
-        dmat_scale = dmat_scale)
+        dmat_scale = dmat_scale,
+        row_mask_rows = row_mask_rows)
     S = (D * (D + 1)) ÷ 2
     L = D * D
     return ConservativePressureState{D, T, S, L, typeof(ws)}(cfg_t, ws)

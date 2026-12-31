@@ -1539,7 +1539,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                     density_gradient_out = nothing,
                                     ::Val{ScaledP} = Val(false),
                                     fluid_wall_normals_out = nothing,
-                                    pos4 = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
+                                    pos4 = nothing,
+                                    row_masks = nothing) where {T, Partitioned, UseBulk, UseVelFilter, SelfFS, HasDirections, ConsistentWall, SphClip, FastMath, TrackRef, EdgeWeight, ShiftMode, AdvectShift, ScaledP}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if i == Int32(1)
@@ -1866,6 +1867,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     wall_dir = (!HasDirections && !Partitioned) ? zero(SVector{D, T}) : nothing
                     w_wall_sum = (!HasDirections && !Partitioned) ? zero(T) : nothing
 
+                    row_stride = Int32(2) * R + Int32(1)
                     for img in Int32(1):n_img
                         active_img, shift = _cp_periodic_shift(xi, TP(H), periodicity, img)
                         active_img || continue
@@ -1874,22 +1876,37 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                         relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
                         rel_ok = use_clip ? _rel_finite(relᵢ) : false
                         for dz in dz_lo:dz_hi
+                            dz_base = (dz - dz_lo) * row_stride
                             δ_dz = δ_ov; r_z² = zero(T); ok_dz = rel_ok
                             if use_clip && D == 3
                                 δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
                                 r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
-                                ok_dz && r_z² > H² && continue
+                                if ok_dz && r_z² > H²
+                                    if row_masks !== nothing
+                                        for dy_z in -R:R
+                                            row_masks[i, dz_base + (dy_z + R) + Int32(1)] = (Int32(0), UInt32(0))
+                                        end
+                                    end
+                                    continue
+                                end
                             end
                             zoff = dz * ny
                             for dy in -R:R
+                                row_idx = dz_base + (dy + R) + Int32(1)
                                 rowoff = (dy + zoff) * nx
                                 if use_clip
                                     dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
-                                    dx_lo > dx_hi && continue
+                                    if dx_lo > dx_hi
+                                        row_masks !== nothing && (row_masks[i, row_idx] = (Int32(0), UInt32(0)))
+                                        continue
+                                    end
                                     jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
                                 else
                                     jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
                                 end
+                                rm_lo = Int32(0)
+                                rm_bits = UInt32(0)
+                                rm_ovf = false
                                 j = jlo
                                 while j <= jhi
                                     if j != i && (Partitioned || Int32(ParticleType[j]) != Int32(Frozen))
@@ -2012,11 +2029,27 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                                 Di += _cp_sym_outer(cij, xij)
                                                 if act_j
                                                     off_lam += (cij * dot(xij, lam_io[j])) * xij
+                                                    if row_masks !== nothing && !rm_ovf
+                                                        if rm_lo == Int32(0)
+                                                            rm_lo = j
+                                                            rm_bits = UInt32(1)
+                                                        else
+                                                            rm_off = j - rm_lo
+                                                            if rm_off < Int32(32)
+                                                                rm_bits |= UInt32(1) << rm_off
+                                                            else
+                                                                rm_ovf = true
+                                                            end
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
                                     end
                                     j += Int32(1)
+                                end
+                                if row_masks !== nothing
+                                    row_masks[i, row_idx] = rm_ovf ? (-jlo, UInt32(jhi)) : (rm_lo, rm_bits)
                                 end
                             end
                         end
@@ -2446,7 +2479,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                           ::Val{Partitioned}, ::Val{CheckTypes}, ::Val{SolveMu},
                           ::Val{SphClip}, ::Val{FastMath}, ::Val{UseTol}, ::Val{EdgeWeight},
                           pmass = nothing, ::Val{ScaledP} = Val(false), ::Val{WriteAp} = Val(true),
-                          pos4 = nothing) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight, ScaledP, WriteAp}
+                          pos4 = nothing, row_masks = nothing) where {T, Partitioned, CheckTypes, SolveMu, SphClip, FastMath, UseTol, EdgeWeight, ScaledP, WriteAp}
     _cp_step_active(step) || return nothing
     i = thread_index()
     if _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol))
@@ -2508,6 +2541,72 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
             accL = hoist_wend_k ? zero(SVector{D, T}) : _sym_mul(dmat[i], pi_vec)
             pmi = SolveMu ? p_mu_in[i] : zero(T)
             acc_mu = SolveMu ? d_mu[i] * pmi : zero(T)
+            if row_masks !== nothing && ScaledP && !SolveMu && periodicity === nothing
+                nrows = Int32(size(row_masks, 2))
+                for r_idx in Int32(1):nrows
+                    rm_lo, rm_bits = row_masks[i, r_idx]
+                    rm_lo == Int32(0) && continue
+                    if rm_lo > Int32(0)
+                        bits = rm_bits
+                        while bits != UInt32(0)
+                            j = rm_lo + Int32(trailing_zeros(bits))
+                            bits &= bits - UInt32(1)
+                            xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                            xij = SVector{D, T}(xi - xj)
+                            r2 = dot(xij, xij)
+                            inv_d = _cp_inv_d(r2, Val(FastMath))
+                            d = r2 * inv_d
+                            pj_vec = p_in[j]
+                            if hoist_wend_k
+                                if EdgeWeight === :kernel
+                                    u = T(2) - d * h⁻¹
+                                    c_part = (u * u * u) * inv_d
+                                else
+                                    s = max(one(T) - d * H⁻¹, zero(T))
+                                    c_part = (s * s) * inv_d
+                                end
+                                accL += (c_part * dot(xij, pj_vec)) * xij
+                            else
+                                q = d * h⁻¹
+                                v_sc = pmass === nothing ? Vi_m0 : Vi
+                                cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
+                                accL -= (cij * dot(xij, pj_vec)) * xij
+                            end
+                        end
+                    else
+                        j = -rm_lo
+                        jhi = Int32(rm_bits)
+                        while j <= jhi
+                            if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                                xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                                xij = SVector{D, T}(xi - xj)
+                                r2 = dot(xij, xij)
+                                if r2 <= H² && r2 > zero(T)
+                                    inv_d = _cp_inv_d(r2, Val(FastMath))
+                                    d = r2 * inv_d
+                                    pj_vec = p_in[j]
+                                    if hoist_wend_k
+                                        if EdgeWeight === :kernel
+                                            u = T(2) - d * h⁻¹
+                                            c_part = (u * u * u) * inv_d
+                                        else
+                                            s = max(one(T) - d * H⁻¹, zero(T))
+                                            c_part = (s * s) * inv_d
+                                        end
+                                        accL += (c_part * dot(xij, pj_vec)) * xij
+                                    else
+                                        q = d * h⁻¹
+                                        v_sc = pmass === nothing ? Vi_m0 : Vi
+                                        cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
+                                        accL -= (cij * dot(xij, pj_vec)) * xij
+                                    end
+                                end
+                            end
+                            j += Int32(1)
+                        end
+                    end
+                end
+            else
             xi_grid = GridPosition === nothing ? xi : GridPosition[i]
             for img in Int32(1):n_img
                 active_img, shift_g = _cp_periodic_shift(xi_grid, TP(H), periodicity, img)
@@ -2550,6 +2649,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                                     if r2 <= H² && r2 > zero(T)
                                         inv_d = _cp_inv_d(r2, Val(FastMath))
                                         d = r2 * inv_d
+                                        pj_vec = p_in[j]
                                         if hoist_wend_k
                                             if EdgeWeight === :kernel
                                                 u = T(2) - d * h⁻¹
@@ -2558,12 +2658,12 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                                                 s = max(one(T) - d * H⁻¹, zero(T))
                                                 c_part = (s * s) * inv_d
                                             end
-                                            accL += (c_part * dot(xij, p_in[j])) * xij
+                                            accL += (c_part * dot(xij, pj_vec)) * xij
                                         else
                                             q = d * h⁻¹
                                             v_sc = pmass === nothing ? Vi_m0 : Vi
                                             cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
-                                            accL -= (cij * dot(xij, p_in[j])) * xij
+                                            accL -= (cij * dot(xij, pj_vec)) * xij
                                         end
                                     end
                                 elseif active[j] != UInt8(0)
@@ -2609,6 +2709,7 @@ function _cp_spmv_kernel!(Ap_out, p_in, dmat, Ap_mu_out, p_mu_in, d_mu,
                         end
                     end
                 end
+            end
             end
             if hoist_wend_k
                 v_sc = pmass === nothing ? Vi_m0 : Vi
@@ -2770,6 +2871,472 @@ function _cp_p_update_kernel!(p, z, p_mu, z_mu, active, scalars, n_active::Int32
             rz_m_nxt = scalars[Int32(7) + nxt]
             beta_m = (rz_m_cur > 1e-30 && rz_m_nxt > 1e-30) ? T(rz_m_nxt / rz_m_cur) : zero(T)
             p_mu[i] = z_mu[i] + beta_m * p_mu[i]
+        end
+    end
+    return nothing
+end
+
+@inline function _cp_spmv_row_scaled(i::Int32, p_in, dmat, Position, Density, InvDensity, ParticleType,
+                                     CellStart, CellID, grid, cell_overflow, SimKernel,
+                                     m₀::T, periodicity, ::Val{Partitioned}, ::Val{CheckTypes},
+                                     ::Val{SphClip}, ::Val{FastMath}, ::Val{EdgeWeight},
+                                     pmass, pos4, row_masks) where {T, Partitioned, CheckTypes, SphClip, FastMath, EdgeWeight}
+    D = length(eltype(Position))
+    TP = eltype(eltype(Position))
+    (; h⁻¹, H, H⁻¹, H²) = SimKernel
+    @inbounds begin
+        if pos4 !== nothing
+            xi_p4, wi_p4 = _cp_load_pos4(pos4, i)
+            xi = SVector{D, TP}(xi_p4)
+            mi = pmass === nothing ? m₀ : abs(T(wi_p4))
+        else
+            xi = Position[i]
+            mi = _cp_mass(pmass, i, m₀)
+        end
+        inv_ρi = _cp_inv_rho(InvDensity, Density, i, T)
+        Vi = mi * inv_ρi
+        Vi_m0 = Vi * m₀
+        pi_raw = p_in[i]
+        inv_wi = pmass === nothing ? Density[i] : (Density[i] / mi)
+        pi_vec = inv_wi * pi_raw
+        hoist_wend_k = (SimKernel isa SPHKernelInstance{<:WendlandC2}) && (EdgeWeight === :kernel || EdgeWeight === :linear2)
+        accL = hoist_wend_k ? zero(SVector{D, T}) : _sym_mul(dmat[i], pi_vec)
+        if row_masks !== nothing && periodicity === nothing
+            nrows = Int32(size(row_masks, 2))
+            for r_idx in Int32(1):nrows
+                rm_lo, rm_bits = row_masks[i, r_idx]
+                rm_lo == Int32(0) && continue
+                if rm_lo > Int32(0)
+                    bits = rm_bits
+                    while bits != UInt32(0)
+                        j = rm_lo + Int32(trailing_zeros(bits))
+                        bits &= bits - UInt32(1)
+                        xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                        xij = SVector{D, T}(xi - xj)
+                        r2 = dot(xij, xij)
+                        inv_d = _cp_inv_d(r2, Val(FastMath))
+                        d = r2 * inv_d
+                        pj_vec = p_in[j]
+                        if hoist_wend_k
+                            if EdgeWeight === :kernel
+                                u = T(2) - d * h⁻¹
+                                c_part = (u * u * u) * inv_d
+                            else
+                                s = max(one(T) - d * H⁻¹, zero(T))
+                                c_part = (s * s) * inv_d
+                            end
+                            accL += (c_part * dot(xij, pj_vec)) * xij
+                        else
+                            q = d * h⁻¹
+                            v_sc = pmass === nothing ? Vi_m0 : Vi
+                            cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
+                            accL -= (cij * dot(xij, pj_vec)) * xij
+                        end
+                    end
+                else
+                    j = -rm_lo
+                    jhi = Int32(rm_bits)
+                    while j <= jhi
+                        if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                            xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                            xij = SVector{D, T}(xi - xj)
+                            r2 = dot(xij, xij)
+                            if r2 <= H² && r2 > zero(T)
+                                inv_d = _cp_inv_d(r2, Val(FastMath))
+                                d = r2 * inv_d
+                                pj_vec = p_in[j]
+                                if hoist_wend_k
+                                    if EdgeWeight === :kernel
+                                        u = T(2) - d * h⁻¹
+                                        c_part = (u * u * u) * inv_d
+                                    else
+                                        s = max(one(T) - d * H⁻¹, zero(T))
+                                        c_part = (s * s) * inv_d
+                                    end
+                                    accL += (c_part * dot(xij, pj_vec)) * xij
+                                else
+                                    q = d * h⁻¹
+                                    v_sc = pmass === nothing ? Vi_m0 : Vi
+                                    cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
+                                    accL -= (cij * dot(xij, pj_vec)) * xij
+                                end
+                            end
+                        end
+                        j += Int32(1)
+                    end
+                end
+            end
+        else
+            R = _cp_stencil_reach(grid, periodicity)
+            nx = grid.dims[1]
+            ny = D == 3 ? grid.dims[2] : Int32(1)
+            dz_lo = D == 3 ? -R : Int32(0)
+            dz_hi = D == 3 ? R : Int32(0)
+            inv_s = bin_scale(grid, TP(H⁻¹))
+            use_clip = SphClip && periodicity === nothing && grid isa CellGrid
+            s_cell = use_clip ? cell_size(grid, TP(H)) : zero(TP)
+            s_clip = use_clip ? cell_size(grid, H) : zero(T)
+            δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+            n_img = _cp_periodic_shift_count(periodicity)
+            for img in Int32(1):n_img
+                active_img, shift_g = _cp_periodic_shift(xi, TP(H), periodicity, img)
+                active_img || continue
+                xq = xi + SVector{D, eltype(xi)}(shift_g)
+                c = _cp_stencil_cell(CellID, i, img, grid, xq, inv_s)
+                relᵢ, lzᵢ = use_clip ? _cp_pair_rel_and_lz(xq, c, grid, s_cell, T) : (zero(SVector{D, T}), Int32(0))
+                rel_ok = use_clip ? _rel_finite(relᵢ) : false
+                for dz in dz_lo:dz_hi
+                    δ_dz = δ_ov
+                    r_z² = zero(T)
+                    ok_dz = rel_ok
+                    if use_clip && D == 3
+                        δ_dz = cell_overflow === nothing ? zero(T) : load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(false))
+                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s_clip, H, δ_dz, dz)
+                        if ok_dz && r_z² > H²
+                            continue
+                        end
+                    end
+                    zoff = dz * ny
+                    for dy in -R:R
+                        rowoff = (dy + zoff) * nx
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s_clip, H, H², H⁻¹, δ_dz, dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                            jlo, jhi = clipped_row_range(CellStart, c + rowoff, dx_lo, dx_hi)
+                        else
+                            jlo, jhi = _cp_row_range(periodicity, grid, CellStart, c, rowoff, xq, dy, dz, cell_overflow, H)
+                        end
+                        j = jlo
+                        while j <= jhi
+                            if j != i && (!CheckTypes || Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
+                                xj = pos4 !== nothing ? SVector{D, TP}(_cp_load_pos4(pos4, j)[1]) : Position[j]
+                                xij = SVector{D, T}(xq - xj)
+                                r2 = dot(xij, xij)
+                                if r2 <= H² && r2 > zero(T)
+                                    inv_d = _cp_inv_d(r2, Val(FastMath))
+                                    d = r2 * inv_d
+                                    pj_vec = p_in[j]
+                                    if hoist_wend_k
+                                        if EdgeWeight === :kernel
+                                            u = T(2) - d * h⁻¹
+                                            c_part = (u * u * u) * inv_d
+                                        else
+                                            s = max(one(T) - d * H⁻¹, zero(T))
+                                            c_part = (s * s) * inv_d
+                                        end
+                                        accL += (c_part * dot(xij, pj_vec)) * xij
+                                    else
+                                        q = d * h⁻¹
+                                        v_sc = pmass === nothing ? Vi_m0 : Vi
+                                        cij = _cp_gl_c(SimKernel, q, xij, d, inv_d, v_sc, Val(EdgeWeight))
+                                        accL -= (cij * dot(xij, pj_vec)) * xij
+                                    end
+                                end
+                            end
+                            j += Int32(1)
+                        end
+                    end
+                end
+            end
+        end
+        if hoist_wend_k
+            v_sc = pmass === nothing ? Vi_m0 : Vi
+            scale_i = EdgeWeight === :kernel ? (v_sc * abs(SimKernel.αD_grad)) : (v_sc * (T(8) * SimKernel.αD_grad))
+            accL = _sym_mul(dmat[i], pi_vec) - scale_i * accL
+        end
+        return accL, pi_raw, pi_vec, inv_wi
+    end
+end
+
+function _cp_coop_pcg_kernel!(lam, r, p_buf, Ap_z, dmat, active, scalars,
+                              Position, Density, InvDensity, ParticleType,
+                              CellStart, CellID, gridarg, cell_overflow, SimKernel,
+                              m₀::T, n_active::Int32, eff_iters::Int32, tol_sq::Float64,
+                              step, periodicity,
+                              ::Val{Partitioned}, ::Val{SphClip}, ::Val{FastMath},
+                              ::Val{UseTol}, ::Val{EdgeWeight},
+                              pmass, pos4, row_masks,
+                              lam_shift, shift_vel, pack3d, p_bulk, m₀_f32::Float32,
+                              ::Val{AllActive}) where {T, Partitioned, SphClip, FastMath, UseTol, EdgeWeight, AllActive}
+    _cp_step_active(step) || return nothing
+    g = CUDA.CG.this_grid()
+    tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    stride = gridDim().x * blockDim().x
+    grid = load_grid(gridarg)
+    D = length(eltype(Position))
+    resident = (n_active <= stride)
+
+    if resident
+        # 1 particle per thread: keep accL, pi_raw, pi_vec, inv_wi, zi in registers across syncs (zero Ap/z global traffic!)
+        act_i = tid <= n_active && (@inbounds active[tid] != UInt8(0))
+        for k in Int32(1):eff_iters
+            cur = (k - Int32(1)) & Int32(1)
+            nxt = k & Int32(1)
+            is_last = (k == eff_iters)
+            conv = _cp_std_converged(scalars, cur, tol_sq, Val(false), Val(UseTol))
+            if conv
+                if !is_last
+                    break
+                end
+            else
+                if tid == Int32(1)
+                    @inbounds scalars[Int32(1) + nxt] = 0.0
+                end
+                pAp_local = 0.0
+                accL = zero(SVector{D, T})
+                pi_raw = zero(SVector{D, T})
+                pi_vec = zero(SVector{D, T})
+                inv_wi = zero(T)
+                if act_i
+                    accL, pi_raw, pi_vec, inv_wi = _cp_spmv_row_scaled(
+                        tid, p_buf, dmat, Position, Density, InvDensity, ParticleType,
+                        CellStart, CellID, grid, cell_overflow, SimKernel,
+                        m₀, periodicity, Val(Partitioned), Val(true),
+                        Val(SphClip), Val(FastMath), Val(EdgeWeight),
+                        pmass, pos4, row_masks)
+                    pAp_local = Float64(dot(pi_vec, accL))
+                end
+                _block_atomic_add_f64!(scalars, Int32(4) + cur, pAp_local, Val(4))
+                CUDA.CG.sync(g)
+
+                if !is_last && tid == Int32(1)
+                    @inbounds scalars[Int32(4) + nxt] = 0.0
+                end
+                @inbounds rz_cur = scalars[Int32(1) + cur]
+                @inbounds pAp_cur = scalars[Int32(4) + cur]
+                lam_conv = UseTol && (rz_cur <= tol_sq * (@inbounds scalars[Int32(13)]))
+                alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
+
+                if is_last
+                    if tid <= n_active
+                        @inbounds if act_i
+                            lam_new = lam[tid] + alpha * pi_vec
+                            lam[tid] = lam_new
+                            if lam_shift !== nothing
+                                sv = shift_vel[tid]
+                                lam_shift[tid] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
+                            end
+                            if pack3d !== nothing
+                                pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[tid])
+                                sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[tid]
+                                mi = pmass === nothing ? m₀_f32 : Float32(pmass[tid])
+                                pack3d[tid] = SVector{8, Float32}(
+                                    Float32(lam_new[1]), Float32(lam_new[2]), Float32(lam_new[3]), pb,
+                                    Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), mi)
+                            end
+                        else
+                            if lam_shift !== nothing
+                                lam_shift[tid] = zero(SVector{4, Float32})
+                            end
+                            if pack3d !== nothing
+                                pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[tid])
+                                sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[tid]
+                                mi = pmass === nothing ? m₀_f32 : Float32(pmass[tid])
+                                pack3d[tid] = SVector{8, Float32}(
+                                    0.0f0, 0.0f0, 0.0f0, pb,
+                                    Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), AllActive ? mi : -mi)
+                            end
+                        end
+                    end
+                    return nothing
+                end
+
+                rz_local = 0.0
+                zi_new = zero(SVector{D, T})
+                if act_i
+                    @inbounds begin
+                        lam[tid] = lam[tid] + alpha * pi_vec
+                        ri_new = r[tid] - alpha * accL
+                        zi_new = _sym_mul(_sym_inv(dmat[tid]), ri_new)
+                        r[tid] = ri_new
+                        rz_local = Float64(dot(ri_new, zi_new))
+                    end
+                end
+                _block_atomic_add_f64!(scalars, Int32(1) + nxt, rz_local, Val(4))
+                CUDA.CG.sync(g)
+
+                if act_i
+                    @inbounds rz_nxt = scalars[Int32(1) + nxt]
+                    beta_cg = (rz_cur > 1e-30 && rz_nxt > 1e-30) ? T(rz_nxt / rz_cur) : zero(T)
+                    inv_ρi = _cp_inv_rho(InvDensity, Density, tid, T)
+                    w_i = pmass === nothing ? inv_ρi : (@inbounds(pmass[tid]) * inv_ρi)
+                    @inbounds p_buf[tid] = w_i * zi_new + beta_cg * pi_raw
+                end
+                CUDA.CG.sync(g)
+            end
+        end
+        # Early-exit path (UseTol=true) still needs final pack3d / lam_shift writes
+        if (lam_shift !== nothing || pack3d !== nothing) && tid <= n_active
+            @inbounds if act_i
+                lam_new = lam[tid]
+                if lam_shift !== nothing
+                    sv = shift_vel[tid]
+                    lam_shift[tid] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
+                end
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[tid])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[tid]
+                    mi = pmass === nothing ? m₀_f32 : Float32(pmass[tid])
+                    pack3d[tid] = SVector{8, Float32}(
+                        Float32(lam_new[1]), Float32(lam_new[2]), Float32(lam_new[3]), pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), mi)
+                end
+            else
+                if lam_shift !== nothing
+                    lam_shift[tid] = zero(SVector{4, Float32})
+                end
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[tid])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[tid]
+                    mi = pmass === nothing ? m₀_f32 : Float32(pmass[tid])
+                    pack3d[tid] = SVector{8, Float32}(
+                        0.0f0, 0.0f0, 0.0f0, pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), AllActive ? mi : -mi)
+                end
+            end
+        end
+        return nothing
+    end
+
+    # Grid-stride cooperative path (n_active > stride): eliminates all inter-iteration kernel launches
+    for k in Int32(1):eff_iters
+        cur = (k - Int32(1)) & Int32(1)
+        nxt = k & Int32(1)
+        is_last = (k == eff_iters)
+        conv = _cp_std_converged(scalars, cur, tol_sq, Val(false), Val(UseTol))
+        if conv
+            break
+        end
+        if tid == Int32(1)
+            @inbounds scalars[Int32(1) + nxt] = 0.0
+        end
+        pAp_local = 0.0
+        i = tid
+        while i <= n_active
+            @inbounds if active[i] != UInt8(0)
+                accL, _, pi_vec, _ = _cp_spmv_row_scaled(
+                    i, p_buf, dmat, Position, Density, InvDensity, ParticleType,
+                    CellStart, CellID, grid, cell_overflow, SimKernel,
+                    m₀, periodicity, Val(Partitioned), Val(true),
+                    Val(SphClip), Val(FastMath), Val(EdgeWeight),
+                    pmass, pos4, row_masks)
+                !is_last && (Ap_z[i] = accL)
+                pAp_local += Float64(dot(pi_vec, accL))
+            elseif !is_last
+                Ap_z[i] = zero(SVector{D, T})
+            end
+            i += stride
+        end
+        _block_atomic_add_f64!(scalars, Int32(4) + cur, pAp_local, Val(4))
+        CUDA.CG.sync(g)
+
+        if !is_last && tid == Int32(1)
+            @inbounds scalars[Int32(4) + nxt] = 0.0
+        end
+        @inbounds rz_cur = scalars[Int32(1) + cur]
+        @inbounds pAp_cur = scalars[Int32(4) + cur]
+        lam_conv = UseTol && (rz_cur <= tol_sq * (@inbounds scalars[Int32(13)]))
+        alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
+
+        if is_last
+            i = tid
+            while i <= n_active
+                @inbounds if active[i] != UInt8(0)
+                    inv_wi = pmass === nothing ? Density[i] : (Density[i] / pmass[i])
+                    lam_new = lam[i] + alpha * (inv_wi * p_buf[i])
+                    lam[i] = lam_new
+                    if lam_shift !== nothing
+                        sv = shift_vel[i]
+                        lam_shift[i] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
+                    end
+                    if pack3d !== nothing
+                        pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                        sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                        mi = pmass === nothing ? m₀_f32 : Float32(pmass[i])
+                        pack3d[i] = SVector{8, Float32}(
+                            Float32(lam_new[1]), Float32(lam_new[2]), Float32(lam_new[3]), pb,
+                            Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), mi)
+                    end
+                else
+                    if lam_shift !== nothing
+                        lam_shift[i] = zero(SVector{4, Float32})
+                    end
+                    if pack3d !== nothing
+                        pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                        sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                        mi = pmass === nothing ? m₀_f32 : Float32(pmass[i])
+                        pack3d[i] = SVector{8, Float32}(
+                            0.0f0, 0.0f0, 0.0f0, pb,
+                            Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), AllActive ? mi : -mi)
+                    end
+                end
+                i += stride
+            end
+            return nothing
+        end
+
+        rz_local = 0.0
+        i = tid
+        while i <= n_active
+            @inbounds if active[i] != UInt8(0)
+                inv_wi = pmass === nothing ? Density[i] : (Density[i] / pmass[i])
+                lam[i] = lam[i] + alpha * (inv_wi * p_buf[i])
+                ri_new = r[i] - alpha * Ap_z[i]
+                zi_new = _sym_mul(_sym_inv(dmat[i]), ri_new)
+                r[i] = ri_new
+                Ap_z[i] = zi_new
+                rz_local += Float64(dot(ri_new, zi_new))
+            end
+            i += stride
+        end
+        _block_atomic_add_f64!(scalars, Int32(1) + nxt, rz_local, Val(4))
+        CUDA.CG.sync(g)
+
+        @inbounds rz_nxt = scalars[Int32(1) + nxt]
+        beta_cg = (rz_cur > 1e-30 && rz_nxt > 1e-30) ? T(rz_nxt / rz_cur) : zero(T)
+        i = tid
+        while i <= n_active
+            @inbounds if active[i] != UInt8(0)
+                inv_ρi = _cp_inv_rho(InvDensity, Density, i, T)
+                w_i = pmass === nothing ? inv_ρi : (pmass[i] * inv_ρi)
+                p_buf[i] = w_i * Ap_z[i] + beta_cg * p_buf[i]
+            end
+            i += stride
+        end
+        CUDA.CG.sync(g)
+    end
+
+    if lam_shift !== nothing || pack3d !== nothing
+        i = tid
+        while i <= n_active
+            @inbounds if active[i] != UInt8(0)
+                lam_new = lam[i]
+                if lam_shift !== nothing
+                    sv = shift_vel[i]
+                    lam_shift[i] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
+                end
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                    mi = pmass === nothing ? m₀_f32 : Float32(pmass[i])
+                    pack3d[i] = SVector{8, Float32}(
+                        Float32(lam_new[1]), Float32(lam_new[2]), Float32(lam_new[3]), pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), mi)
+                end
+            else
+                if lam_shift !== nothing
+                    lam_shift[i] = zero(SVector{4, Float32})
+                end
+                if pack3d !== nothing
+                    pb = p_bulk === nothing ? 0.0f0 : Float32(p_bulk[i])
+                    sv = shift_vel === nothing ? zero(SVector{3, Float32}) : shift_vel[i]
+                    mi = pmass === nothing ? m₀_f32 : Float32(pmass[i])
+                    pack3d[i] = SVector{8, Float32}(
+                        0.0f0, 0.0f0, 0.0f0, pb,
+                        Float32(sv[1]), Float32(sv[2]), Float32(sv[3]), AllActive ? mi : -mi)
+                end
+            end
+            i += stride
         end
     end
     return nothing

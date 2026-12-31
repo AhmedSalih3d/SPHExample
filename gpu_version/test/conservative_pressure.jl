@@ -2033,6 +2033,155 @@ end
         @test Array(st_p4.ws.active_scratch) == Array(st_ref.ws.active_scratch)
         @test Array(st_p4.ws.Ap) == Array(st_ref.ws.Ap)
     end
+
+    @testset "ConservativePressure row_masks and 2D cooperative PCG parity" begin
+        GCP = SPHExampleGPU.GPUConservativePressure
+        for (D, sub, xsub, clip) in ((2, 1, 1, false), (3, 2, 4, true))
+            dx = D == 2 ? 0.02f0 : 0.04f0
+            h = Float32(sqrt(D * dx^2))
+            kern = SPHKernelInstance{D, Float32}(WendlandC2(); h = h)
+            ρ₀ = 1000.0f0; c₀ = 20.0f0
+            consts = SimulationConstants{Float32}(D; dx = dx, c₀ = c₀, ρ₀ = ρ₀)
+            fpts = D == 2 ?
+                [SVector{2, Float32}(ix * dx, iy * dx) for iy in 0:19, ix in 0:19][:] :
+                [SVector{3, Float32}(ix * dx, iy * dx, iz * dx) for iz in 0:7, iy in 0:7, ix in 0:7][:]
+            geom = [SPHGeometry{D, Float32}(fpts; Density = ρ₀, GroupMarker = 1, Type = Fluid)]
+            meta = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CP_RowMasks_Coop", SaveLocation = tempdir(),
+                GPUCellSubdivision = sub, GPUXCellSubdivision = xsub, GPUSphericalRowClip = clip)
+            gpu = upload_particles(AllocateDataStructures(geom, meta); position_type = Float32)
+            nf = length(fpts)
+            cl = CellListWorkspace{D, Float32}(nf; partitioned = true, reach = sub, x_reach = xsub)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kern.H⁻¹)
+            pos_h = Array(gpu.Position)
+            copyto!(gpu.Density, Float32[ρ₀ + 8f0 * sin(12f0 * p[1] + 9f0 * p[D]) for p in pos_h])
+            m₀ = Float32(consts.m₀); ρ₀⁻¹ = inv(ρ₀); p_bg = Float32(consts.BackgroundPressure)
+            wstart = SPHExampleGPU.SPHCellList.wall_cell_start(cl)
+            grid = SPHExampleGPU.SPHCellList.kernel_grid(cl)
+            nrows = D == 2 ? (2 * sub + 1) : (2 * sub + 1)^2
+
+            cfg = ConservativePressure(; iterations = 4, free_surface_threshold = 0.0,
+                apply_to_density = false, bulk_viscosity = 0.15, shifting = :off)
+            st_ref = ConservativePressureState(cfg, Val(D), Float32, nf)
+            st_rm = ConservativePressureState(cfg, Val(D), Float32, nf; row_mask_rows = nrows)
+            @test size(st_rm.ws.row_masks) == (nf, nrows)
+            fill!(st_ref.ws.active, UInt8(1))
+            fill!(st_rm.ws.active, UInt8(1))
+            blocks = cld(nf, GCP._CP_THREADS)
+            vec_blocks = cld(nf, GCP._CP_VEC_THREADS)
+
+            for (st, rm_arg) in ((st_ref, nothing), (st_rm, st_rm.ws.row_masks))
+                @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_fused_rhs_diag_kernel!(
+                    st.ws.lambda, st.ws.r, st.ws.p, st.ws.dmat,
+                    st.ws.vel_grad, st.ws.p_bulk,
+                    st.ws.active, st.ws.active_scratch, nothing, st.ws.fs_skin_next, st.ws.scalars,
+                    gpu.Position, gpu.Density, nothing, gpu.Velocity, nothing, gpu.Type,
+                    cl.CellStart, wstart, nothing, nothing, gpu.CellID, nothing, grid, cl.cell_overflow, kern,
+                    m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.0f0, 0.15f0, 0.0f0, 0.0f0, inv(kern.H),
+                    Int32(nf), nothing, nothing,
+                    Val(true), Val(true), Val(false), Val(false),
+                    Val(false), Val(false), Val(clip), Val(true),
+                    Val(false), Val(:kernel), Val(:none),
+                    nothing, nothing, 0.0f0, 0.0f0, dx, Val(false),
+                    nothing, Val(true), nothing, nothing, rm_arg)
+                @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_spmv_kernel!(
+                    st.ws.Ap, st.ws.p, st.ws.dmat, st.ws.Ap_mu, st.ws.p_mu, st.ws.d_mu,
+                    st.ws.active, st.ws.scalars,
+                    gpu.Position, nothing, gpu.Density, nothing, gpu.Type, cl.CellStart, gpu.CellID, grid, cl.cell_overflow, kern,
+                    m₀, Int32(nf), Int32(0), Int32(1), 0.0, nothing, nothing,
+                    Val(true), Val(true), Val(false), Val(clip), Val(true), Val(false), Val(:kernel),
+                    nothing, Val(true), Val(true), nothing, rm_arg)
+            end
+            CUDA.synchronize()
+            @test Array(st_rm.ws.Ap) == Array(st_ref.ws.Ap)
+            @test all(x -> x[1] >= Int32(0), Array(st_rm.ws.row_masks))
+
+            if D == 2
+                # Verify both resident (blocks >= cld(nf, 128)) and grid-stride (blocks = 1) cooperative PCG
+                coop_ok, dev_sms = GCP._cp_device_coop_caps()
+                if coop_ok
+                    # Reference 4-iteration 3-kernel PCG (fresh fused_rhs_diag so scalars[4] starts at 0)
+                    fill!(st_ref.ws.lambda, zero(SVector{2, Float32}))
+                    @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_fused_rhs_diag_kernel!(
+                        st_ref.ws.lambda, st_ref.ws.r, st_ref.ws.p, st_ref.ws.dmat,
+                        st_ref.ws.vel_grad, st_ref.ws.p_bulk,
+                        st_ref.ws.active, st_ref.ws.active_scratch, nothing, st_ref.ws.fs_skin_next, st_ref.ws.scalars,
+                        gpu.Position, gpu.Density, nothing, gpu.Velocity, nothing, gpu.Type,
+                        cl.CellStart, wstart, nothing, nothing, gpu.CellID, nothing, grid, cl.cell_overflow, kern,
+                        m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.0f0, 0.15f0, 0.0f0, 0.0f0, inv(kern.H),
+                        Int32(nf), nothing, nothing,
+                        Val(true), Val(true), Val(false), Val(false),
+                        Val(false), Val(false), Val(clip), Val(true),
+                        Val(false), Val(:kernel), Val(:none),
+                        nothing, nothing, 0.0f0, 0.0f0, dx, Val(false),
+                        nothing, Val(true), nothing, nothing, nothing)
+                    for k in 1:4
+                        cur = Int32((k - 1) & 1); nxt = Int32(k & 1)
+                        @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_spmv_kernel!(
+                            st_ref.ws.Ap, st_ref.ws.p, st_ref.ws.dmat, st_ref.ws.Ap_mu, st_ref.ws.p_mu, st_ref.ws.d_mu,
+                            st_ref.ws.active, st_ref.ws.scalars,
+                            gpu.Position, nothing, gpu.Density, nothing, gpu.Type, cl.CellStart, gpu.CellID, grid, cl.cell_overflow, kern,
+                            m₀, Int32(nf), cur, nxt, 0.0, nothing, nothing,
+                            Val(true), Val(true), Val(false), Val(clip), Val(true), Val(false), Val(:kernel),
+                            nothing, Val(true), Val(k < 4), nothing, nothing)
+                        @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks fastmath=true GCP._cp_update_kernel!(
+                            st_ref.ws.lambda, st_ref.ws.r, st_ref.ws.p, st_ref.ws.Ap, st_ref.ws.dmat,
+                            st_ref.ws.mu, st_ref.ws.r_mu, st_ref.ws.p_mu, st_ref.ws.Ap_mu, st_ref.ws.d_mu,
+                            st_ref.ws.active, st_ref.ws.scalars, Int32(nf), cur, nxt, 0.0, nothing, Val(Float32), Val(false), Val(false), Val(k == 4),
+                            gpu.Density, nothing, Val(true))
+                        if k < 4
+                            @cuda threads=GCP._CP_VEC_THREADS blocks=vec_blocks fastmath=true GCP._cp_p_update_kernel!(
+                                st_ref.ws.p, st_ref.ws.Ap, st_ref.ws.p_mu, st_ref.ws.Ap_mu, st_ref.ws.active,
+                                st_ref.ws.scalars, Int32(nf), cur, nxt, 0.0, nothing, Val(Float32), Val(false), Val(false),
+                                gpu.Density, nothing, nothing, Val(true))
+                        end
+                    end
+                    lam_ref = Array(st_ref.ws.lambda)
+                    max_lam = maximum(x -> maximum(abs, x), lam_ref)
+                    @test max_lam > 0.0f0
+
+                    for forced_blocks in (blocks, 1)
+                        fill!(st_rm.ws.lambda, zero(SVector{2, Float32}))
+                        @cuda threads=GCP._CP_THREADS blocks=blocks fastmath=true GCP._cp_fused_rhs_diag_kernel!(
+                            st_rm.ws.lambda, st_rm.ws.r, st_rm.ws.p, st_rm.ws.dmat,
+                            st_rm.ws.vel_grad, st_rm.ws.p_bulk,
+                            st_rm.ws.active, st_rm.ws.active_scratch, nothing, st_rm.ws.fs_skin_next, st_rm.ws.scalars,
+                            gpu.Position, gpu.Density, nothing, gpu.Velocity, nothing, gpu.Type,
+                            cl.CellStart, wstart, nothing, nothing, gpu.CellID, nothing, grid, cl.cell_overflow, kern,
+                            m₀, c₀, ρ₀, ρ₀⁻¹, p_bg, 0.0f0, 0.15f0, 0.0f0, 0.0f0, inv(kern.H),
+                            Int32(nf), nothing, nothing,
+                            Val(true), Val(true), Val(false), Val(false),
+                            Val(false), Val(false), Val(clip), Val(true),
+                            Val(false), Val(:kernel), Val(:none),
+                            nothing, nothing, 0.0f0, 0.0f0, dx, Val(false),
+                            nothing, Val(true), nothing, nothing, st_rm.ws.row_masks)
+                        k_coop = @cuda launch=false fastmath=true GCP._cp_coop_pcg_kernel!(
+                            st_rm.ws.lambda, st_rm.ws.r, st_rm.ws.p, st_rm.ws.Ap, st_rm.ws.dmat, st_rm.ws.active, st_rm.ws.scalars,
+                            gpu.Position, gpu.Density, nothing, gpu.Type,
+                            cl.CellStart, gpu.CellID, grid, cl.cell_overflow, kern,
+                            m₀, Int32(nf), Int32(4), 0.0, nothing, nothing,
+                            Val(true), Val(clip), Val(true), Val(false), Val(:kernel),
+                            nothing, nothing, st_rm.ws.row_masks,
+                            nothing, nothing, nothing, nothing, m₀, Val(true))
+                        max_cb = GCP._cp_coop_max_blocks(k_coop.fun, GCP._CP_THREADS, dev_sms)
+                        cb = max(1, min(max_cb, forced_blocks))
+                        k_coop(st_rm.ws.lambda, st_rm.ws.r, st_rm.ws.p, st_rm.ws.Ap, st_rm.ws.dmat, st_rm.ws.active, st_rm.ws.scalars,
+                            gpu.Position, gpu.Density, nothing, gpu.Type,
+                            cl.CellStart, gpu.CellID, grid, cl.cell_overflow, kern,
+                            m₀, Int32(nf), Int32(4), 0.0, nothing, nothing,
+                            Val(true), Val(clip), Val(true), Val(false), Val(:kernel),
+                            nothing, nothing, st_rm.ws.row_masks,
+                            nothing, nothing, nothing, nothing, m₀, Val(true);
+                            threads = GCP._CP_THREADS, blocks = cb, cooperative = true)
+                        CUDA.synchronize()
+                        lam_c = Array(st_rm.ws.lambda)
+                        rel_err = maximum(i -> maximum(abs, lam_c[i] - lam_ref[i]), eachindex(lam_ref)) / max_lam
+                        @test rel_err < 1f-6
+                    end
+                end
+            end
+        end
+    end
 end
 
 end

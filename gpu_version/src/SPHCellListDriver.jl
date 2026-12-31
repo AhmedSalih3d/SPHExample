@@ -968,12 +968,18 @@ end
                 !isempty(gpu.scratch.Position) && !(gpu.scratch.Position isa PosDelta16View) && !(SimTimeStepping isa DualSPHysicsSymplectic)) ?
                 (has_canonical_pos4(gpu) ? gpu.scratch.Pos4 : gpu.scratch.Position) : nothing
             cp_dmat_scale = Float32(SimConstants.m₀ * (SimConstants.m₀ / SimConstants.ρ₀) / SimKernel.h)
+            cp_sub = max(1, Int(SimMetaData.GPUCellSubdivision))
+            cp_xsub = max(cp_sub, Int(SimMetaData.GPUXCellSubdivision))
+            cp_rm_rows = (cp_fused_setup && cl.periodicity === nothing &&
+                SimConservativePressure.iterations >= 2 &&
+                (Dimensions == 2 || cp_xsub >= 2)) ? (Dimensions == 2 ? (2 * cp_sub + 1) : (2 * cp_sub + 1)^2) : 0
             ConservativePressureState(SimConservativePressure, Val(Dimensions), FloatType, n_cp;
                 n_tau = NumberOfPoints, n_total = NumberOfPoints,
                 prefer_fused = cp_fused_setup,
                 r_scratch = cp_r_scratch, reorder_scratch = cp_reorder_scratch, p_scratch = cp_p_scratch,
                 quantized = SimMetaData.GPUQuantizedStorage && FloatType === Float32,
-                dmat_scale = cp_dmat_scale)
+                dmat_scale = cp_dmat_scale,
+                row_mask_rows = cp_rm_rows)
         end
         if conservative_pressure !== nothing && !isempty(conservative_pressure.ws.pmass)
             fill!(conservative_pressure.ws.pmass, FloatType(SimConstants.m₀))
