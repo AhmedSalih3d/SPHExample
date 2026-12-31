@@ -5,8 +5,9 @@ using SPHExampleGPU
 const REPO_ROOT = normpath(joinpath(@__DIR__, ".."))
 const GPU_DOCS_DIR = joinpath(REPO_ROOT, "gpu_version", "docs")
 const HAND_SRC_DIR = joinpath(@__DIR__, "src")
-const GITHUB_BLOB_BASE = "https://github.com/AhmedSalihNOV/SPHExample/blob/main/gpu_version/"
-const GITHUB_TREE_BASE = "https://github.com/AhmedSalihNOV/SPHExample/tree/main/gpu_version/"
+const DOCS_BRANCH = get(ENV, "DOCUMENTER_DEVBRANCH", "main")
+const GITHUB_BLOB_BASE = "https://github.com/AhmedSalihNOV/SPHExample/blob/$(DOCS_BRANCH)/gpu_version/"
+const GITHUB_TREE_BASE = "https://github.com/AhmedSalihNOV/SPHExample/tree/$(DOCS_BRANCH)/gpu_version/"
 
 """
     convert_gfm_math(line)
@@ -227,6 +228,6 @@ end
 
 deploydocs(;
     repo = "github.com/AhmedSalihNOV/SPHExample.git",
-    devbranch = "main",
+    devbranch = DOCS_BRANCH,
     push_preview = true,
 )
