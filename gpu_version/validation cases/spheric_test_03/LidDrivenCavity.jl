@@ -141,7 +141,7 @@ let
             pressure_incremental = true, implicit_viscous = true,
         )
     elseif use_salih_cp
-        SymplecticTimeStepping()
+        lowercase(strip(get(ENV, "SPH_TIME_STEPPING", ""))) == "single_neighbor" ? SingleNeighborTimeStepping() : SymplecticTimeStepping()
     else
         RK4TimeStepping()
     end

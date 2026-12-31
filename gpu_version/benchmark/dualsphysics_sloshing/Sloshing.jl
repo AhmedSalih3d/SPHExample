@@ -547,7 +547,7 @@ function main()
             boundary_pressure_bc = :adami,
             shifting_strength = 0.2, max_shift_fraction = 0.05,
         ) :
-        SymplecticTimeStepping()
+        lowercase(strip(get(ENV, "SPH_TIME_STEPPING", ""))) == "single_neighbor" ? SingleNeighborTimeStepping() : SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
     cp_cfg = if use_isph
         nothing
