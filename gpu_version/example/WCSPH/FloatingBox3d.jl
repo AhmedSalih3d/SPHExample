@@ -22,7 +22,10 @@ function run_wcsph_floating_box_3d(;
     tank_length, tank_width, tank_height = 16.0, 6.0, 6.0
     water_height = 4.0
     piston_x, piston_thickness, piston_height = 0.7, 0.3, 5.0
-    box_corner, box_size, box_mass = (10.0, 2.0, 3.0), 2.0, 10_000.0
+    # Under zero-gap SalihBC, the 2 m box displaces its true particle volume (~9.26 m^3 at dx=0.1);
+    # 6_000 kg (RelativeWeight ≈ 0.65) floats physically, whereas DualSPHysics' 10_000 kg (RW ≈ 1.08)
+    # only hung above the bed due to DBC's artificial boundary gap.
+    box_corner, box_size, box_mass = (10.0, 2.0, 3.0), 2.0, 6_000.0
 
     y_min, y_max = -dx / 2, tank_width - dx / 2
     plan(x, extent) = rectangle((x, y_min), extent, tank_width)
