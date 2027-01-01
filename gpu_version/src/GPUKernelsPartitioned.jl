@@ -127,7 +127,13 @@ end
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
-    dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
+    if cp_apply !== nothing && FastMath && T === Float32
+        inv_d_cp = xᵢⱼ² > zero(T) ? CUDA.rsqrt(xᵢⱼ²) : zero(T)
+        dᵢⱼ = xᵢⱼ² * inv_d_cp
+    else
+        inv_d_cp = zero(T)
+        dᵢⱼ = CUDA.sqrt(xᵢⱼ²)
+    end
     q   = dᵢⱼ * h⁻¹
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
@@ -314,7 +320,7 @@ end
         has_ls = !has_pack3d && cp_apply.lam_shift !== nothing
         ls_j = has_ls ? (@inbounds cp_apply.lam_shift[j]) : zero(SVector{4, Float32})
         if do_cp || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
-            inv_d = FastMath ? CUDA.rsqrt(xᵢⱼ²) : inv(dᵢⱼ)
+            inv_d = (FastMath && T === Float32) ? inv_d_cp : inv(dᵢⱼ)
             df_over_d = zero(T)
             if do_cp
                 ViVj_m0 = (mass_eff * ρⱼ⁻¹) * ρᵢ⁻¹
